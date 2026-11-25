@@ -16,6 +16,15 @@ use warp_flow::app::Launch;
 use warp_flow::theme;
 use warp_flow::ui::window::FlowApp;
 
+/// A 1×1 RGBA PNG: small enough to inline, real enough for the decoder.
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xcf, 0xc0, 0x50,
+    0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 /// `HOME` is process-global and the settings document resolves from it, so the
 /// one scenario takes the lock.
 static HOME_LOCK: Mutex<()> = Mutex::new(());
@@ -171,6 +180,139 @@ fn new_run_writes_the_issue_folder_and_opens_the_run(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("flow-run-start").is_some(),
         "a new run offers Start run"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// The request's files become the issue folder's attachments: the picker puts
+/// them in the strip, the X takes one back out, a folder is skipped, and Create
+/// writes the rest byte for byte and names them in `spec.md` in attach order.
+#[gpui_kit::gpui::test]
+fn new_run_attaches_files_to_the_request(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("attachments");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    let mut page = None;
+    let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        let app = FlowApp::new(
+            Launch {
+                repos: vec![repo.clone()],
+            },
+            window,
+            cx,
+        );
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    click(cx, "flow-runs-new");
+    cx.simulate_input("Probe the attached request");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Create a run with attachments.");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-new-run-attach").is_some(),
+        "the form offers Attach files"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-attachments").is_none(),
+        "an empty request has no strip"
+    );
+
+    let notes = home.join("notes.txt");
+    fs::write(&notes, "the failing log\n").expect("notes");
+    let shot = home.join("shot.png");
+    fs::write(&shot, TINY_PNG).expect("png");
+    let folder = home.join("folder");
+    fs::create_dir(&folder).expect("folder");
+
+    click(cx, "flow-new-run-attach");
+    assert!(cx.did_prompt_for_paths(), "the attach opens the picker");
+    cx.simulate_path_prompt_response(|_| Some(vec![notes.clone(), shot.clone(), folder.clone()]));
+    settle(cx);
+
+    assert_eq!(
+        page.read_with(cx, |page, _| page.new_run_attachments_for_probe()),
+        vec!["notes.txt".to_owned(), "shot.png".to_owned()],
+        "the folder was skipped and the two files landed in order"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-attachments").is_some(),
+        "the strip draws"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-error").is_some(),
+        "the folder's refusal reaches the message line"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-attachment-notes.txt")
+            .is_some(),
+        "the text file has a chip"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-attachment-shot.png")
+            .is_some(),
+        "the image has a chip"
+    );
+
+    click(cx, "flow-new-run-attachment-remove-notes.txt");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.new_run_attachments_for_probe()),
+        vec!["shot.png".to_owned()],
+        "the X takes one file back out"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-attachment-notes.txt")
+            .is_none(),
+        "the removed chip is gone"
+    );
+
+    // re-attaching lands the same file after the one that stayed: attach order
+    // is what `spec.md` follows.
+    click(cx, "flow-new-run-attach");
+    assert!(
+        cx.did_prompt_for_paths(),
+        "the second attach opens the picker"
+    );
+    cx.simulate_path_prompt_response(|_| Some(vec![notes.clone()]));
+    settle(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page.new_run_attachments_for_probe()),
+        vec!["shot.png".to_owned(), "notes.txt".to_owned()]
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-error").is_none(),
+        "an attach with nothing refused clears the message line"
+    );
+
+    click(cx, "flow-new-run-create");
+    settle(cx);
+
+    let issue = repo.join(".scratch/probe-the-attached-request");
+    assert_eq!(
+        fs::read(issue.join("attachments/notes.txt")).expect("notes bytes"),
+        b"the failing log\n",
+        "the text file is copied byte for byte"
+    );
+    assert_eq!(
+        fs::read(issue.join("attachments/shot.png")).expect("png bytes"),
+        TINY_PNG,
+        "the image is copied byte for byte"
+    );
+    assert!(
+        !issue.join("attachments/folder").exists(),
+        "the folder never reached the issue folder"
+    );
+    assert_eq!(
+        fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
+        "# Probe the attached request\n\nCreate a run with attachments.\n\n## Attachments\n\n- `attachments/shot.png` — image/png\n- `attachments/notes.txt` — text/plain\n"
     );
 
     let _ = fs::remove_dir_all(&home);

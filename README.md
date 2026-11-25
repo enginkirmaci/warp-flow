@@ -58,6 +58,8 @@ The runs list's **New run** is the one screen action that creates an issue
 folder: the request becomes `.scratch/<slug>/spec.md`, its first line is the
 run's title, and a folder already in use gets `-2`, `-3`, …. The next scan
 lands the run in Triage, and the window opens it with **Start run** in reach.
+Files attached to the request are copied into the folder's `attachments/` and
+named in `spec.md`, so the step sessions read them where the request lives.
 
 The run's head offers one verb at a time, decided from the record's own state:
 **Start run** for a run with no record, **Resume** for a paused, failed or
