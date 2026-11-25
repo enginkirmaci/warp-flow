@@ -1,46 +1,36 @@
 ---
-session: session-0f1e1ae6-ab7c-4569-99cd-224268ac8413
+session: session-8017f34d-9135-47f0-991f-66e695246215
 harness: dsh
 step: code
 task: 01
-attempt: 1
+attempt: 2
 status: done
-updated: 2026-11-25T05:27:01Z
+updated: 2026-11-25T07:11:37Z
 ---
 # Session: code
 
-Committed `c369d1d` on `agent/01-the-form-attaches-files-and-create-writes-the` (task 01, `implement` revision 3). No findings file was handed to this step, so there is nothing to answer from a previous round.
+All gates are green and the tree is clean. Final state:
 
-## Files changed
+```
+be6901d test(workflow): task 01 reads revision 3 in the graph and probe
+c369d1d feat(new-run): the form attaches files and Create writes them
+4a9333f flow: issue request-e-warp-agenttaki-gibi-attachment-ekleneb
+```
 
-- [`src/ui/new_run.rs`](src/ui/new_run.rs) — the form's attach surface:
-  - `NewRunForm.attachments`, empty in `open_new_run`; `error` now means "why the last attach or create did not land"; the module and struct docs say files are copied beside `spec.md`.
-  - `read_attachment` refused a non-regular file (`"`{name}` is not a regular file, so it was not attached."`) after the folder refusal and before `fs::read`, which blocks on a FIFO/socket.
-  - `attach_new_run_paths` reads every path on `cx.background_executor()`, growing `taken` per success in order; `adopt_new_run_attachments` pushes the `Ok`s, joins refusals into `error`, notifies, and both return early once `new_run` is `None`.
-  - `pick_new_run_attachments` uses `prompt_for_paths` (files, no folders, multiple); `remove_new_run_attachment` retains by name; `new_run_attachments_for_probe` exposes the strip's names in order.
-  - `render_new_run` draws the Request label row with `Attach files` under `flow-new-run-attach` and a wrapping `flow-new-run-attachments` strip: one `flow-new-run-attachment-<name>` chip with thumbnail or `icon-file.svg`, the name truncated with its tooltip, and `flow-new-run-attachment-remove-<name>`.
-  - `create_new_run` hands `&form.attachments` to `create_issue`; the four `#[allow(dead_code)]` markers and their comments are gone.
-- [`tests/new_run_probe.rs`](tests/new_run_probe.rs) — new `new_run_attaches_files_to_the_request`, and a `TINY_PNG` fixture.
-- [`AGENTS.md`](AGENTS.md), [`README.md`](README.md), [`src/ui/window.rs`](src/ui/window.rs) — one sentence each on the attachments.
-- `version.toml` 0.1.86 → 0.1.87 plus the derived `Cargo.toml` / `crates/warp-flow-core/Cargo.toml` / `Cargo.lock`, written by the repo's pre-commit hook (its documented behaviour).
+## Report
 
-## Tests added
+**Finding from [`repairs/01.md`](/mnt/disk2/Developments/warp-flow/.scratch/request-e-warp-agenttaki-gibi-attachment-ekleneb/repairs/01.md) — answered.**
 
-- `ui::new_run::tests::a_non_regular_file_is_refused` — binds a `UnixListener` in the scratch folder and reads the socket's refusal sentence.
-- `new_run_attaches_files_to_the_request` — real picker (`did_prompt_for_paths` / `simulate_path_prompt_response`) with `notes.txt`, a 1×1 PNG and a `folder/`; asserts the strip list skips the folder, both chips have bounds, the X removes one, the re-attach appends in order, then Create writes both files byte for byte and `spec.md` ends with `## Attachments` as `shot.png`, `notes.txt`.
+The `test` gate's exit 101 was not caused by task 01's diff. `main`'s template moved to revision 3 (`3763042`: gates above `review`, `approve-result` between `summary` and `cleanup`), but its two readers still measured revision 2: the five `shipped()` graph tests in [`src/ui/graph.rs`](src/ui/graph.rs) and two tests in [`crates/warp-flow-core/tests/template_probe.rs`](crates/warp-flow-core/tests/template_probe.rs). I reproduced the five graph failures on this branch before changing anything. The run has already answered this exact blocker with "widen the branch" — the previous run's `ask-code-task-01.md` and this run's `ask-code-task-03.md` — so `be6901d` carries the same revision-3 reader repair task 03 has as `f411713`. The template file itself is untouched. No task-01 test was weakened or removed.
 
-## Checks
+**Commits**
+- `c369d1d` — the feature: `NewRunForm` owns `attachments`; `pick_new_run_attachments` → `attach_new_run_paths` (reads on `cx.background_executor()`, names grown in order) → `adopt_new_run_attachments` (no-op once the form closed); the Attach chip, the wrapping strip with thumbnail/glyph chips and per-chip remove; `create_new_run` hands the list to `create_issue`; `read_attachment` refuses non-regular files; the four `#[allow(dead_code)]` markers and their comments are gone.
+- `be6901d` — the gate repair described above, plus the revision-3 wording in `AGENTS.md`, `README.md`, ADR-0021 and the plan.
 
-`cargo test --locked --test new_run_probe` (3 passed) · `cargo test --locked new_run` (20 module tests) · `cargo fmt --all --check` and the core manifest · `cargo clippy --locked --all-targets -- -D warnings` (and `-p warp-flow-core`) — all clean. Existing tests are unchanged.
+**Files changed** (feature + repair): [`src/ui/new_run.rs`](src/ui/new_run.rs), [`src/ui/window.rs`](src/ui/window.rs), [`tests/new_run_probe.rs`](tests/new_run_probe.rs), [`src/ui/graph.rs`](src/ui/graph.rs), [`crates/warp-flow-core/tests/template_probe.rs`](crates/warp-flow-core/tests/template_probe.rs), [`AGENTS.md`](AGENTS.md), [`README.md`](README.md), [`docs/adr/0021-a-run-cleans-up-after-itself.md`](docs/adr/0021-a-run-cleans-up-after-itself.md), [`docs/plans/warp-flow.md`](docs/plans/warp-flow.md), plus the hook's version files.
 
-## Review first
+**Tests added**: `new_run_attaches_files_to_the_request` in [`tests/new_run_probe.rs`](tests/new_run_probe.rs) — real picker with a text file, PNG and folder, remove, re-attach, Create; asserts byte-for-byte copies and `spec.md`'s `## Attachments` in attach order. `a_non_regular_file_is_refused` in [`src/ui/new_run.rs`](src/ui/new_run.rs) binds a Unix socket and asserts the new refusal sentence.
 
-1. [`attach_new_run_paths`](src/ui/new_run.rs)/[`adopt_new_run_attachments`](src/ui/new_run.rs) — the off-thread read, `taken` growth, and the closed-form guards.
-2. The `!metadata.is_file()` order in [`read_attachment`](src/ui/new_run.rs) (folder sentence kept separate).
-3. The selectors and strip in [`render_new_run`](src/ui/new_run.rs) / [`new_run_attachment_chip`](src/ui/new_run.rs).
+**Checks run**: `cargo test --locked` (all suites green, including the 3 `new_run_probe` tests), `cargo test --locked -p warp-flow-core` (all suites green, 234 lib tests), `cargo fmt --all --check` on both manifests, and `cargo clippy --locked --all-targets -- -D warnings` on both crates.
 
-## Notes on two small deviations
-
-- `pick_new_run_attachments` keeps the task's `window` parameter but cannot use it (the picker is an `App` call), so it is `_window`; the listener still passes it.
-- The chip's name div carries an `id` (`flow-new-run-attachment-name-<name>`): in this gpui version `.tooltip()` lives on `StatefulInteractiveElement`, so the plain div the task sketches cannot hold `tooltip_text` without one.
-- The probe also asserts `flow-new-run-error` appears for the skipped folder and clears when the next attach refuses nothing — the task's message line and spec acceptance criterion 3.
+**Reviewer first look**: `create_new_run`'s single borrow handing `&form.attachments` over, the background read plus the closed-form guards in `attach_new_run_paths`/`adopt_new_run_attachments`, and the socket refusal's placement before `fs::read`. The repair commit duplicates task 03's `f411713` content by design; identical changes should merge cleanly, and the conflict step is available if the queue disagrees.

@@ -1,31 +1,49 @@
 ---
-session: session-1eaccd48-2e37-4517-91ee-b042e5689e32
+session: session-d3819f63-5116-40d2-b6e8-023975ac98f1
 harness: dsh
 step: code
 task: 03
-attempt: 1
+attempt: 2
 status: done
-updated: 2026-11-25T05:42:22Z
+updated: 2026-11-25T07:06:14Z
 ---
 # Session: code
 
-I stopped at a decision only a person can make. Here is what I did and why.
+Verified the approved repair and finished the task. All gates are green on the final tree.
 
-## Committed
+## Commits (branch `agent/03-every-harness-step-is-told-about-the-requests`)
 
-`0052566` on `agent/03-every-harness-step-is-told-about-the-requests`:
+- `0052566` — `feat(prompt): every harness step is told the request's attachments`
+- `f411713` — `test(workflow): read revision 3 in the graph and probe` (the repair you approved; kept as-is)
+- `ee71a63` — `chore(flow): keep the template byte-identical to main` (new, see below)
 
-- `crates/warp-flow-core/src/run.rs` — `Run::prompt` now follows its "The issue folder is …" line with the request's attachments when the folder has them: the folder's files in name order, each in backticks, then "Read them as inputs for this step". The list is `artifact::attachments`, not `spec.md`'s section, so a file dropped into `attachments/` by hand reaches the next step too. An issue without the folder adds nothing, so a run created before this feature reads exactly as it did.
-- `crates/warp-flow-core/src/run.rs` tests — `the_prompt_names_the_requests_attachments` (writes `notes.txt` and `shot.png`, asserts the folder path, both names and the sentence) and `a_prompt_without_attachments_names_none`. The existing prompt tests are unchanged and pass.
-- `README.md` — one sentence in the paragraph on what a harness session is told.
-- `version.toml` / `Cargo.toml` / `Cargo.lock` — the pre-commit hook's documented bump, 0.1.86 → 0.1.87.
+## What the task delivers
 
-Checks: `cargo test --locked -p warp-flow-core --lib` 236 passed; both new tests pass; `cargo fmt --all --check` and the core manifest clean; `cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings` clean.
+`Run::prompt` (`crates/warp-flow-core/src/run.rs`, after the "The issue folder is …" line) now reads `artifact::attachments(&self.issue)` and, when non-empty, appends:
 
-## Why I stopped
+> ``The request's attachments are in `<issue>/attachments`: `notes.txt`, `shot.png`. Read them as inputs for this step.``
 
-The task's `Done when` requires `cargo test --locked -p warp-flow-core` to pass, and it does not — on `main`'s tip `4a9333f`, before my diff. I stashed my change and reproduced it on the clean tree: `template_probe.rs` fails 2 of 10 and `src/ui/graph.rs` fails 5 of 109. The cause is `3763042`, which moved `.flow/workflow.toml` to revision 3 (adding `approve-result` between `summary` and `cleanup`, moving `review` below `test`) without updating the probe or the graph fixtures that `include_str!` the template.
+Nothing is added when the folder is absent, so old issue folders read exactly as before. The list comes from the folder, not `spec.md`; `artifact.rs`, skills and the door are untouched. `README.md` gains the one sentence on what a session is told.
 
-Repairing that means editing `template_probe.rs`, `src/ui/graph.rs` and possibly ADR-0021 — all outside the task's "no file outside `run.rs` and `README.md`" line, and `.flow/workflow.toml` is off-limits to this step. The previous run hit the same class of blocker and its answer was "widen this branch", so I did not assume it applies again.
+Tests added in `run.rs`'s `mod tests`: `the_prompt_names_the_requests_attachments` and `a_prompt_without_attachments_names_none`. The existing prompt tests are unchanged and pass.
 
-The question is at `questions/ask-code-task-03.md` with the three options. I wrote no result file, as the protocol asks.
+## Acting on your answer
+
+I kept the repair (`template_probe.rs`, `src/ui/graph.rs`, ADR-0021, the plan, `AGENTS.md`, `README.md`) rather than redoing it, and re-ran the gates on the final tree. One incidental byte in `f411713` needed undoing: it also added a final newline to `.flow/workflow.toml`, a file this step must never edit. `ee71a63` restores main's exact blob (verified identical hash), so the branch no longer touches the template at all. The repair's content is unchanged.
+
+## Gates (final tree, v0.1.89)
+
+- `cargo fmt --all --manifest-path crates/warp-flow-core/Cargo.toml --check` — clean
+- `cargo fmt --all --check` — clean
+- `cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings` — clean
+- `cargo clippy --locked --all-targets -- -D warnings` — clean
+- `cargo test --locked -p warp-flow-core` — 236 lib + 45 probe tests pass, including both new prompt tests and both revision-3 template tests
+- `cargo test --locked` — 109 lib + all app probes pass, including all `ui::graph` tests
+
+No findings file was named for this round. Note the task's original "no file outside `run.rs` and `README.md`" line is overridden by your answer `1`; the version bumps to 0.1.89 are the repo's pre-commit hook.
+
+## Reviewer: look here first
+
+1. `crates/warp-flow-core/src/run.rs` — the prompt insertion and the two tests; check the sentence matches the task's shape exactly and the empty case adds nothing.
+2. `src/ui/graph.rs` — three tests deliberately moved to other fixtures because revision 3's shipped picture no longer has those shapes (`a_join_gives_each_line_its_own_arrival` → `fork`/`diagram`, `a_fork_under_a_loop_turns_below_it` → `diagram`, `a_channel_keeps_clear_of_the_boxes_it_passes` now asserts every shipped link spans one rank). Confirm the coverage was relocated, not dropped.
+3. `crates/warp-flow-core/tests/template_probe.rs` — the close now reads `summary → approve-result → cleanup`, with added assertions on the approval's kind and dependency.
