@@ -318,6 +318,86 @@ fn new_run_attaches_files_to_the_request(cx: &mut TestAppContext) {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// A clipboard image pasted into the request becomes `paste-1.png` in the strip
+/// without typing anything into the field; Create writes those exact bytes
+/// under the issue folder's `attachments/`.
+#[gpui_kit::gpui::test]
+fn new_run_pastes_an_image_into_the_request(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("paste");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    let mut page = None;
+    let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        let app = FlowApp::new(
+            Launch {
+                repos: vec![repo.clone()],
+            },
+            window,
+            cx,
+        );
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    click(cx, "flow-runs-new");
+    assert!(
+        cx.debug_bounds("flow-new-run-request").is_some(),
+        "the form seats the request area"
+    );
+
+    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui::Image {
+        format: gpui::ImageFormat::Png,
+        bytes: TINY_PNG.to_vec(),
+        id: 1,
+    }));
+    cx.update(|window, cx| window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx));
+    settle(cx);
+
+    assert_eq!(
+        page.read_with(cx, |page, _| page.new_run_attachments_for_probe()),
+        vec!["paste-1.png".to_owned()],
+        "the pasted image is the strip's one file"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-attachment-paste-1.png")
+            .is_some(),
+        "the pasted image has a chip"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.new_run_request_for_probe(cx)),
+        Some(String::new()),
+        "the image paste inserts no text into the request"
+    );
+
+    cx.simulate_input("Paste the screenshot");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("The image explains the ask.");
+    settle(cx);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+
+    let issue = repo.join(".scratch/paste-the-screenshot");
+    assert_eq!(
+        fs::read(issue.join("attachments/paste-1.png")).expect("the pasted bytes"),
+        TINY_PNG,
+        "Create writes the pasted image byte for byte"
+    );
+    assert!(
+        fs::read_to_string(issue.join("spec.md"))
+            .expect("spec.md")
+            .contains("`attachments/paste-1.png` — image/png"),
+        "spec.md names the pasted image"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// Over every repository New run is still live: the form offers one chip per
 /// repository, and the picked one decides whose `.scratch/` is written.
 #[gpui_kit::gpui::test]
