@@ -1,6 +1,6 @@
 # 02: Dropping or pasting a file attaches it too
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 01
 **Branch:** agent/02-dropping-or-pasting-a-file-attaches-it-too
