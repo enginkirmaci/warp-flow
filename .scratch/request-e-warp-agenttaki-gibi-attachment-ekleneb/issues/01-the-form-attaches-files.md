@@ -1,6 +1,6 @@
 # 01: The form attaches files and Create writes them
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** None
 **Branch:** agent/01-the-form-attaches-files-and-create-writes-the
