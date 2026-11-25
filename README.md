@@ -2,7 +2,7 @@
 
 Takes a request — a feature, a bug, a change — and drives it to merged code:
 distil it into an issue and the tasks it needs, write each task in its own
-worktree, review it, run the repository's gates, bump the version, merge it,
+worktree, run the repository's gates, review it, bump the version, merge it,
 and write the report a person reads afterwards.
 
 Every step that needs judgement is a coding-agent session on
