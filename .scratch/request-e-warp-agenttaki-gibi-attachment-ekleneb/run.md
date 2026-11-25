@@ -2,10 +2,9 @@
 issue: request-e-warp-agenttaki-gibi-attachment-ekleneb
 workflow: implement
 revision: 3
-status: running
-running: merge@02
+status: done
 started: 2026-11-24T21:58:16Z
-updated: 2026-11-25T07:45:36Z
+updated: 2026-11-25T10:46:31Z
 ---
 # Run: implement
 
@@ -45,3 +44,7 @@ updated: 2026-11-25T07:45:36Z
 | test | 02 | 1 | passed | 2026-11-25T07:37:17Z |
 | review | 02 | 1 | done | 2026-11-25T07:44:31Z |
 | merge | 02 | 1 | merged | 2026-11-25T07:45:36Z |
+| summary | - | 1 | done | 2026-11-25T07:46:51Z |
+| approve-result | - | 1 | waiting | 2026-11-25T07:46:51Z |
+| approve-result | - | 1 | done | 2026-11-25T10:46:29Z |
+| cleanup | - | 1 | done | 2026-11-25T10:46:31Z |
