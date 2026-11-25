@@ -1,6 +1,6 @@
 # 03: Every harness step is told about the request's attachments
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** None
 **Branch:** agent/03-every-harness-step-is-told-about-the-requests
