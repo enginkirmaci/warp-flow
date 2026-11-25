@@ -6,6 +6,10 @@
 //! and the window is handed the run's key; the next scan lands the run in
 //! Triage and the window opens it, with Start run one click away.
 //!
+//! The request may carry files: every one attached in the form is copied into
+//! the folder beside `spec.md`, under `attachments/`, so a step session reads
+//! the screenshot or the log where the request lives.
+//!
 //! The slug is derived, not typed: the request's first line becomes the run's
 //! heading and an ASCII folder name, and a name the checkout already uses gets
 //! `-2`, `-3`, … so a second run never overwrites the first. The folder is
@@ -22,23 +26,27 @@ use gpui::{
 };
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use warpui_kit_core::tooltip::tooltip_text;
-use warpui_kit_core::{controls, field};
+use warpui_kit_core::{controls, field, icon};
 
 use crate::store::{self, RunKey};
 use crate::theme;
 use crate::ui::window::{FlowApp, repo_label};
 
 /// The form a New run is filled in: the repository it lands in, the request —
-/// the only field — and the folder the request currently resolves to.
+/// the only field — the files attached to it, and the folder the request
+/// currently resolves to.
 pub(crate) struct NewRunForm {
     /// The repository whose `.scratch/` receives the issue folder.
     pub(crate) repo: PathBuf,
     /// The request itself: its first line becomes `spec.md`'s heading and the
     /// rest of the document its body.
     pub(crate) request: Entity<TextareaState>,
+    /// The files attached to the request, in attach order. Each holds copies of
+    /// its bytes, so the source may move or vanish before Create writes them.
+    pub(crate) attachments: Vec<Attachment>,
     /// The folder name the request resolves to right now, unique in the checkout.
     pub(crate) slug: String,
-    /// Why the last create did not write a folder, in the filesystem's words.
+    /// Why the last attach or create did not land, in the filesystem's words.
     pub(crate) error: Option<String>,
 }
 
@@ -52,9 +60,6 @@ pub(crate) struct Attachment {
     /// The bytes exactly as they were read, shared with the write and the chip.
     pub(crate) bytes: Arc<Vec<u8>>,
     /// The decoded image when the bytes are a PNG, never decoded per frame.
-    // The attach surface that draws it lands in the next task; until then only
-    // this module's tests read it.
-    #[allow(dead_code)]
     pub(crate) image: Option<Arc<gpui::RenderImage>>,
 }
 
@@ -63,9 +68,6 @@ pub(crate) struct Attachment {
 /// with every attempt. It is far larger than warp-agent's 512 KB because there
 /// the bytes travel base64 through the door, while here they are written to
 /// disk once.
-// The attach surface that calls the reader lands in the next task; until then
-// only this module's tests exercise it.
-#[allow(dead_code)]
 const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 
 /// The folder name a title becomes: lowercase ASCII words joined by `-`.
@@ -184,7 +186,6 @@ pub(crate) fn folder_for(scratch: &Path, request: &str) -> String {
 /// The number goes before the extension (`shot.png` → `shot-2.png`), so the
 /// mime still follows the name a person sees. A name with no extension — a
 /// dotfile included — gets the number appended.
-#[allow(dead_code)]
 fn unique_attachment_name(taken: &[String], name: &str) -> String {
     if !taken.iter().any(|seen| seen == name) {
         return name.to_owned();
@@ -213,8 +214,9 @@ fn unique_attachment_name(taken: &[String], name: &str) -> String {
 /// The file is a copy's source, not a reference: a folder, a path that cannot
 /// be read and a file over [`MAX_ATTACHMENT_BYTES`] are refused with a
 /// sentence naming the file, and the size is checked from the metadata before
-/// anything is allocated.
-#[allow(dead_code)]
+/// anything is allocated. Anything that is neither a folder nor a regular file
+/// — a socket, a FIFO, a device node — is refused too: `fs::read` on one blocks
+/// instead of failing, so the picker must not be allowed to hand it on.
 fn read_attachment(path: &Path, taken: &[String]) -> Result<Attachment, String> {
     let name = path
         .file_name()
@@ -229,6 +231,11 @@ fn read_attachment(path: &Path, taken: &[String]) -> Result<Attachment, String> 
         fs::metadata(path).map_err(|error| format!("`{name}` could not be read: {error}."))?;
     if metadata.is_dir() {
         return Err(format!("`{name}` is a folder, so it was not attached."));
+    }
+    if !metadata.is_file() {
+        return Err(format!(
+            "`{name}` is not a regular file, so it was not attached."
+        ));
     }
     if metadata.len() > MAX_ATTACHMENT_BYTES {
         return Err(format!("`{name}` is over 10 MB, so it was not attached."));
@@ -491,6 +498,7 @@ impl FlowApp {
         self.new_run = Some(NewRunForm {
             repo,
             request: request.clone(),
+            attachments: Vec::new(),
             slug,
             error: None,
         });
@@ -519,6 +527,110 @@ impl FlowApp {
         }
     }
 
+    /// Attach `paths` to the open request, reading each one off the UI thread.
+    ///
+    /// The names already on the form go into the read, so two files with the
+    /// same base name land as `shot.png` and `shot-2.png` in the order they
+    /// were attached. A 10 MiB file must not stall a frame, so the reads run on
+    /// the background executor and only the outcomes come back to the form; the
+    /// form may have closed by then, and then nothing is adopted.
+    pub(crate) fn attach_new_run_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_ref() else {
+            return;
+        };
+        let mut taken: Vec<String> = form
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let outcomes = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut outcomes = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let outcome = read_attachment(&path, &taken);
+                        if let Ok(attachment) = &outcome {
+                            taken.push(attachment.name.clone());
+                        }
+                        outcomes.push(outcome);
+                    }
+                    outcomes
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| this.adopt_new_run_attachments(outcomes, cx));
+        })
+        .detach();
+    }
+
+    /// Take the reads [`attach_new_run_paths`] finished: the files that landed
+    /// join the strip in order, and the refusals become the form's message.
+    ///
+    /// A closed form adopts nothing — the reads were started for a request that
+    /// no longer exists, and Create is what writes a folder.
+    fn adopt_new_run_attachments(
+        &mut self,
+        outcomes: Vec<Result<Attachment, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.new_run.as_mut() else {
+            return;
+        };
+        let mut refusals = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                Ok(attachment) => form.attachments.push(attachment),
+                Err(refusal) => refusals.push(refusal),
+            }
+        }
+        form.error = (!refusals.is_empty()).then(|| refusals.join(" "));
+        cx.notify();
+    }
+
+    /// Open the platform's file picker and attach what it returns.
+    pub(crate) fn pick_new_run_attachments(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = task.await {
+                let _ = this.update(cx, |this, cx| this.attach_new_run_paths(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Take one file back out of the request.
+    fn remove_new_run_attachment(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_mut() else {
+            return;
+        };
+        form.attachments
+            .retain(|attachment| attachment.name != name);
+        cx.notify();
+    }
+
+    /// The strip's file names in order, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_attachments_for_probe(&self) -> Vec<String> {
+        self.new_run
+            .as_ref()
+            .map(|form| {
+                form.attachments
+                    .iter()
+                    .map(|attachment| attachment.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Write the issue folder, then ask for the scan that lands it on the
     /// board. The window opens the new run when that scan adopts it, so the
     /// person sees the row and its Start run rather than a form that vanished.
@@ -528,7 +640,7 @@ impl FlowApp {
         };
         let repo = form.repo.clone();
         let request = form.request.read(cx).value().to_string();
-        match create_issue(&repo, &request, &[]) {
+        match create_issue(&repo, &request, &form.attachments) {
             Ok(key) => {
                 self.pending_run = Some(key);
                 self.new_run = None;
@@ -565,7 +677,7 @@ impl FlowApp {
             format!(".scratch/{slug}")
         };
 
-        let body = div()
+        let mut body = div()
             .id("flow-new-run-body")
             .flex_1()
             .min_h_0()
@@ -577,20 +689,51 @@ impl FlowApp {
             .py(px(14.))
             .child(label("Repository"))
             .child(self.new_run_repositories(&repo, cx))
-            .child(label("Request"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(label("Request"))
+                    .child(div().flex_1())
+                    .child(div().debug_selector(|| "flow-new-run-attach".into()).child(
+                        controls::button(
+                            "flow-new-run-attach-btn",
+                            "Attach files",
+                            controls::BtnKind::Chip,
+                            theme::accent(),
+                            theme::font_control(),
+                            true,
+                            cx.listener(|this, _, window, cx| {
+                                this.pick_new_run_attachments(window, cx)
+                            }),
+                        ),
+                    )),
+            )
             .child(
                 field::area("flow-new-run-request", &request, window, cx)
                     .h(px(theme::scaled(140.)))
                     .min_h(px(0.)),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "flow-new-run-folder".into())
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_muted())
-                    .child(folder),
             );
+        if !form.attachments.is_empty() {
+            let mut strip = div()
+                .debug_selector(|| "flow-new-run-attachments".into())
+                .flex()
+                .flex_wrap()
+                .gap(px(6.));
+            for attachment in &form.attachments {
+                strip = strip.child(self.new_run_attachment_chip(attachment, cx));
+            }
+            body = body.child(strip);
+        }
+        let body = body.child(
+            div()
+                .debug_selector(|| "flow-new-run-folder".into())
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_mono_meta()))
+                .text_color(theme::text_muted())
+                .child(folder),
+        );
         let body = match error {
             Some(error) => body.child(
                 div()
@@ -712,6 +855,76 @@ impl FlowApp {
                                 ),
                             )),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// One file in the request's strip: the thumbnail when the bytes decode as
+    /// an image, a document glyph otherwise, the name cut to 200 px with the
+    /// whole of it as a tooltip, and the X that takes the file back out.
+    fn new_run_attachment_chip(
+        &self,
+        attachment: &Attachment,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = attachment.name.clone();
+        let selector = format!("flow-new-run-attachment-{name}");
+        let remove = format!("flow-new-run-attachment-remove-{name}");
+        let glyph = match &attachment.image {
+            Some(image) => gpui::img(image.clone())
+                .size(px(20.))
+                .rounded(px(3.))
+                .object_fit(gpui::ObjectFit::Cover)
+                .into_any_element(),
+            None => icon(
+                "icons/icon-file.svg",
+                px(theme::icon_tiny()),
+                theme::text_muted(),
+            )
+            .into_any_element(),
+        };
+        let remove_name = name.clone();
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(28.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .bg(theme::well())
+            .border_1()
+            .border_color(theme::hairline())
+            .child(glyph)
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "flow-new-run-attachment-name-{name}"
+                    )))
+                    .max_w(px(200.))
+                    .truncate()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .tooltip(tooltip_text(name.clone()))
+                    .child(name.clone()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(remove.clone()))
+                    .debug_selector(move || remove.clone())
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Remove attachment {name}"))
+                    .cursor_pointer()
+                    .p(px(2.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remove_new_run_attachment(&remove_name, cx)
+                    }))
+                    .child(icon(
+                        "icons/icon-close.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    )),
             )
             .into_any_element()
     }
@@ -1033,6 +1246,25 @@ mod tests {
             .err()
             .expect("a path with no file name is refused");
         assert_eq!(error, ".. has no file name, so it was not attached.");
+    }
+
+    /// A socket is the non-regular file a test can make without an external
+    /// command, and `fs::metadata` reports it without blocking — which is the
+    /// point of the refusal: `fs::read` on one would hang the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_regular_file_is_refused() {
+        let dir = scratch("non-regular");
+        let socket = dir.join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("socket");
+        let error = read_attachment(&socket, &[])
+            .err()
+            .expect("a socket is refused");
+        assert_eq!(
+            error,
+            "`agent.sock` is not a regular file, so it was not attached."
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

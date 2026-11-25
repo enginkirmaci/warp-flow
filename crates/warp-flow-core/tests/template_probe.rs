@@ -110,7 +110,9 @@ fn the_repositorys_own_template_names_the_step_that_fixes_a_failed_gate() {
 fn the_repositorys_own_template_reads_downwards() {
     // The template is written as a pipeline (ADR-0018): a step that names
     // nothing waits for every step above it, so the order in the file is the
-    // order of the run and only the fork names its parent.
+    // order of the run. The task lane also states its own chain, because a
+    // gate names the step it measures rather than leaning on the file's order;
+    // `bump` names nothing, which is what makes it the join under the lane.
     let graph = template();
     let ids: Vec<&str> = graph.steps.iter().map(|step| step.id.as_str()).collect();
     assert_eq!(
@@ -119,15 +121,16 @@ fn the_repositorys_own_template_reads_downwards() {
             "analyze",
             "approve-plan",
             "code",
-            "review",
             "fmt",
             "clippy",
             "test",
+            "review",
             "bump",
             "merge",
             "resolve-conflict",
             "fix-gates",
             "summary",
+            "approve-result",
             "cleanup"
         ],
         "the file is the pipeline, in the order a run walks it"
@@ -142,10 +145,12 @@ fn the_repositorys_own_template_reads_downwards() {
             "`bump` waits for `{id}`: {waits_for:?}"
         );
     }
-    // the fork is the only place that names a parent, because it is the only
-    // step that must not wait for its sibling
+    // The first gate names the step it measures, so the lane hangs off `code`
+    // rather than off the whole header above it. `fmt` is the step that used
+    // to be the fork's left sibling under `review`; the chain is the only
+    // shape the lane has now.
     let fmt = graph.step("fmt").expect("fmt is in the template");
-    assert_eq!(fmt.depends_on.as_deref(), Some(&["review".to_owned()][..]));
+    assert_eq!(fmt.depends_on.as_deref(), Some(&["code".to_owned()][..]));
 }
 
 #[test]
@@ -230,9 +235,10 @@ fn the_repositorys_own_template_names_its_conflict_step() {
 
 #[test]
 fn the_repositorys_own_template_cleans_up_after_the_merge() {
-    // The run closes with the summary, then the cleanup (ADR-0021): the
-    // cleanup names both `merge` and `summary`, so the report about each
-    // landed task's branch is written before the branch is removed.
+    // The run closes with the summary, then the person's result approval, then
+    // the cleanup (ADR-0021): the cleanup names the approval, which names the
+    // summary, so the report about each landed task's branch is written — and
+    // read — while the branch still exists.
     let graph = template();
     let cleanup = graph
         .step("cleanup")
@@ -241,8 +247,22 @@ fn the_repositorys_own_template_cleans_up_after_the_merge() {
     assert!(!cleanup.per_task, "one cleanup belongs to the run");
     assert_eq!(
         cleanup.depends_on.as_deref(),
-        Some(&["merge".to_owned(), "summary".to_owned()][..]),
-        "the cleanup names the summary it runs after"
+        Some(&["approve-result".to_owned()][..]),
+        "the cleanup names the result approval it runs after"
+    );
+
+    let approve = graph
+        .step("approve-result")
+        .expect("the result approval is in the template");
+    assert_eq!(
+        approve.kind,
+        StepKind::Question,
+        "a person reads the summary and decides before the branches go"
+    );
+    assert_eq!(
+        approve.depends_on.as_deref(),
+        Some(&["summary".to_owned()][..]),
+        "the approval names the summary it shows"
     );
 
     let summary = graph.step("summary").expect("summary is in the template");
@@ -253,10 +273,14 @@ fn the_repositorys_own_template_cleans_up_after_the_merge() {
     );
     let ids: Vec<&str> = graph.steps.iter().map(|step| step.id.as_str()).collect();
     let summary_at = ids.iter().position(|id| *id == "summary").expect("summary");
+    let approve_at = ids
+        .iter()
+        .position(|id| *id == "approve-result")
+        .expect("approve-result");
     let cleanup_at = ids.iter().position(|id| *id == "cleanup").expect("cleanup");
     assert!(
-        cleanup_at > summary_at,
-        "the cleanup is declared after the summary it waits for"
+        summary_at < approve_at && approve_at < cleanup_at,
+        "the close is declared in the order it runs: summary, approval, cleanup"
     );
 }
 

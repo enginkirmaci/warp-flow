@@ -7,8 +7,8 @@ conflict step, the cleanup step and one analyze step that writes the plan
 `apps/warp-flow` and pins it in `suite.toml`._
 
 Takes a request — a feature, a bug, a change — and drives it to merged code:
-distil it into an issue and its tasks, write each task in its own worktree,
-review it, run the repository's gates, and merge it into the main branch. Every
+distil it into an issue and its tasks, write each task in its own worktree, run
+the repository's gates, review it, and merge it into the main branch. Every
 step that needs judgement is a harness session; the engine itself never calls a
 model. When the run needs a person it writes a question and waits.
 
@@ -40,8 +40,9 @@ artifact, question, approval, repair.
    **merged**, because its worktree branches from `main`. Ready tasks run in
    parallel up to a per-repo budget (2 today); the merge queue is strictly
    serial.
-6. **A lane is serial.** `code → review → gate` per task: review may ask for
-   changes, so the gate must measure the code that will actually merge.
+6. **A lane is serial.** `code → gate → review` per task: the gates measure
+   the branch first, a review asks for changes on a green one, and a changes
+   verdict sends the work back to `code`, so the gates measure the fix too.
    Parallelism is across ready tasks, not inside one.
 7. **Gates are discovered, then approved.** An agent reads the repository
    (markers, build files, CI if there is any) and proposes commands; a person
@@ -193,7 +194,7 @@ command = "cargo test -p warp-notes"
 cwd = "."           # relative to the worktree root
 timeout_secs = 900  # default 900
 per_task = true
-depends_on = ["review"]
+depends_on = ["code"]
 
 [[step]]
 id = "merge"
@@ -225,19 +226,20 @@ run (ADR-0021); both are declared in this one file like every other step.
 
 ## The graph
 
-`analyze → approve-plan → [ready tasks: code → review → fmt → clippy → test] →
-bump → merge → [resolve-conflict] → summary → cleanup`, with two node kinds the
-engine may still insert: `research` (when `analyze` finds an open question) and
-`repair` (after a failed attempt). The conflict step is declared and named by
-its merge, not inserted (ADR-0020); the cleanup is a step like any other
-(ADR-0021). A run's state lives in `run.md`; the live view is the graph itself.
+`analyze → approve-plan → [ready tasks: code → fmt → clippy → test → review] →
+bump → merge → [resolve-conflict] → summary → approve-result → cleanup`, with
+two node kinds the engine may still insert: `research` (when `analyze` finds an
+open question) and `repair` (after a failed attempt). The conflict step is
+declared and named by its merge, not inserted (ADR-0020); the cleanup is a step
+like any other (ADR-0021). A run's state lives in `run.md`; the live view is the
+graph itself.
 
-`bump`, `summary` and `cleanup` are not per task: they wait for a per-task step,
-which means they run once, after every task has it. `bump` moves the version
-before the queue lands anything; `summary` writes the run's closing report;
-`cleanup` removes the working debris after it — it names both `merge` and
-`summary`, so the report is written before the branches it describes are
-deleted.
+`bump`, `summary`, `approve-result` and `cleanup` are not per task: they wait
+for a per-task step, which means they run once, after every task has it. `bump`
+moves the version before the queue lands anything; `summary` writes the run's
+closing report; `approve-result` asks a person to accept it; `cleanup` removes
+the working debris after that — it names the approval, which names the summary,
+so the report is written and read before the branches it describes are deleted.
 
 The engine runs a wave at once, bounded by the workflow's `max_parallel`, with
 two rules that are not choices: two steps that would run in the same folder
@@ -245,8 +247,9 @@ never run together, and a merge step is a barrier — it waits for everything in
 flight and starts nothing while it runs, because the merge queue refuses a
 checkout with uncommitted work. The cleanup is engine work that never touches
 the checkout, so the one-folder rule alone would let it run beside the summary;
-the template names the summary so the report is written first. A harness cannot
-serve two sessions, so each dispatched step gets its own door connection.
+the template puts the result approval between the two, so the report is written
+and read first. A harness cannot serve two sessions, so each dispatched step
+gets its own door connection.
 
 ## The UI
 

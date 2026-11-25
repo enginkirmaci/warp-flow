@@ -79,8 +79,10 @@ rules that still matter move into `README.md` or this file.
   band per non-empty `store::Column`, Waiting on you in `CHANGES`, Blocked in
   `DANGER`, the rest quiet. `new_run.rs` is the runs list's one filled primary: it
   asks only for the request, names the run from its first line, writes
-  `.scratch/<slug>/spec.md`, and hands the window the run key to open once the
-  next scan holds it.
+  `.scratch/<slug>/spec.md`, copies the files attached to the request into
+  `.scratch/<slug>/attachments/` and lists them in `spec.md` under
+  `## Attachments`, and hands the window the run key to open once the next scan
+  holds it.
 - `src/ui/actions.rs` — **the one answer to "what may this run be asked to do
   now"**: `plan(run, phase)` returns the one filled verb (`Start`, `Resume`,
   `Retry`), its reason when it has none, and whether Pause or Abandon apply.
@@ -217,10 +219,10 @@ process: the kit ties its `gsettings monitor` to the app's lifetime
   turn, reads the merge's newest repair, and the merge's attempt budget bounds
   the rounds (ADR-0024).
 - **A run cleans up after itself.** A `cleanup` step, not per task and declared
-  after the summary, names the merge like the summary does: it removes each
-  merged task's worktree, deletes its branch and prunes. `main`, the issue
-  folder and unresolved tasks are untouched; a cleanup that cannot finish blocks
-  the run, and it is idempotent (ADR-0021).
+  after the result approval, names that approval: it removes each merged task's
+  worktree, deletes its branch and prunes. `main`, the issue folder and
+  unresolved tasks are untouched; a cleanup that cannot finish blocks the run,
+  and it is idempotent (ADR-0021).
 - **One harness per dispatched step.** A door client's event stream is a single
   queue, so one client cannot serve two sessions — `await_idle` drops frames
   that belong to another session. The engine asks a `HarnessFactory` for one per
@@ -236,14 +238,15 @@ process: the kit ties its `gsettings monitor` to the app's lifetime
   belongs to a budget window: a person's retry of a blocked run opens a new
   window and `run.md` records the retry, so the log may say `attempt 1` twice
   and the record says why.
-- A step after the task lanes (`bump`, `summary`, `cleanup`) is not per task:
-  it waits for a per-task step, and a per-task dependency resolves for the graph
-  as "every task has it". The one exception is a step **above the merge queue**:
+- A step after the task lanes (`bump`, `summary`, `approve-result`, `cleanup`)
+  is not per task: it waits for a per-task step, and a per-task dependency
+  resolves for the graph as "every task has it". The one exception is a step
+  **above the merge queue**:
   a task `Blocked by:` another starts only after that blocker's merge resolves
   it, so counting the blocked task would ask the join to wait for the merge that
   waits for the join. `Runner::graph_done_before_merge` is that reading, and
   `Workflow::precedes_merge` is what names the step; a step below the queue
-  (`summary`, `cleanup`) keeps the strict one.
+  (`summary`, `approve-result`, `cleanup`) keeps the strict one.
 - **The file is read downwards.** `depends_on` has three states (ADR-0018):
   omitted is every step declared before it, `[]` is a root, a list is exactly
   those. `Workflow::dependencies` is the one resolver — the scheduler, the cycle

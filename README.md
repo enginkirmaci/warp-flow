@@ -2,7 +2,7 @@
 
 Takes a request — a feature, a bug, a change — and drives it to merged code:
 distil it into an issue and the tasks it needs, write each task in its own
-worktree, review it, run the repository's gates, bump the version, merge it,
+worktree, run the repository's gates, review it, bump the version, merge it,
 and write the report a person reads afterwards.
 
 Every step that needs judgement is a coding-agent session on
@@ -58,6 +58,8 @@ The runs list's **New run** is the one screen action that creates an issue
 folder: the request becomes `.scratch/<slug>/spec.md`, its first line is the
 run's title, and a folder already in use gets `-2`, `-3`, …. The next scan
 lands the run in Triage, and the window opens it with **Start run** in reach.
+Files attached to the request are copied into the folder's `attachments/` and
+named in `spec.md`, so the step sessions read them where the request lives.
 
 The run's head offers one verb at a time, decided from the record's own state:
 **Start run** for a run with no record, **Resume** for a paused, failed or
@@ -123,10 +125,11 @@ that step in the task's worktree when the rebase conflicts, and the merge
 retries. It can also name the step that repairs a failed per-task gate
 (`on_gate_failed`): the gate measured the rebased branch, so retrying the same
 merge cannot help until that branch changes (ADR-0024). The run closes with
-`summary`, which writes the report, then `cleanup`, which names both the merge
-and the summary and removes each merged task's worktree and branch — so the
-report is written while those branches still exist, and the issue folder
-outlives the run while the working debris does not (ADR-0020, ADR-0021).
+`summary`, which writes the report, then `approve-result`, which asks a person
+to accept it, then `cleanup`, which names that approval and removes each
+merged task's worktree and branch — so the report is written and read while
+those branches still exist, and the issue folder outlives the run while the
+working debris does not (ADR-0020, ADR-0021).
 
 The engine owns an issue folder while it drives a run: Artifacts refuses an
 edit then (one line says why), while the repository's Workflow template may
