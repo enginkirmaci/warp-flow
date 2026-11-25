@@ -3,6 +3,7 @@
 **Status:** ready-for-agent
 **Category:** enhancement
 **Blocked by:** 01
+**Branch:** agent/02-dropping-or-pasting-a-file-attaches-it-too
 
 ## What to build
 
