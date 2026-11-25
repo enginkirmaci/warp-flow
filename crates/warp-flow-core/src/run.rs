@@ -2724,6 +2724,23 @@ impl<H: Harness + Send + 'static> Runner<H> {
             self.issue_name(),
             self.issue.display()
         );
+        // The request's attachments are declared inputs, not something a
+        // session has to discover. The list is the folder's files, so a file a
+        // person drops into `attachments/` by hand is named too, and an issue
+        // without the folder reads exactly as it did before the feature.
+        let attachments = crate::artifact::attachments(&self.issue);
+        if !attachments.is_empty() {
+            let names: Vec<String> = attachments
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| format!("`{}`", name.to_string_lossy()))
+                .collect();
+            prompt.push_str(&format!(
+                "The request's attachments are in `{}`: {}. Read them as inputs for this step.\n",
+                self.issue.join(crate::artifact::ATTACHMENTS_DIR).display(),
+                names.join(", ")
+            ));
+        }
         if let Some(skill) = &step.skill {
             let document = skill::document(skill).ok_or_else(|| {
                 Error::Run(format!(
@@ -3652,6 +3669,92 @@ produces = "spec.md"
         assert!(
             prompt.contains(document.trim_end()),
             "the prompt must carry the whole `analyze` document, not only its name: {prompt}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_names_the_requests_attachments() {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let folder = issue.join(crate::artifact::ATTACHMENTS_DIR);
+        fs::create_dir_all(&folder).expect("attachments folder");
+        fs::write(folder.join("notes.txt"), b"notes").expect("notes");
+        fs::write(folder.join("shot.png"), b"png").expect("png");
+        let mut harness = FakeHarness::new();
+        harness.script(
+            "analyze",
+            Scripted::Done {
+                files: vec![(issue.join("spec.md"), "# Spec\n".to_owned())],
+                text: "distilled".to_owned(),
+            },
+        );
+        let workflow = workflow(
+            r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+"#,
+        );
+        let mut config = RunnerConfig::new(&issue, workflow, harness);
+        config.workdir = dir.path().to_path_buf();
+        let mut runner = Runner::new(config).expect("runner");
+        assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+        let prompt = &runner.harness().calls()[0].prompt;
+        assert!(
+            prompt.contains(&folder.display().to_string()),
+            "the prompt must name the attachments folder: {prompt}"
+        );
+        assert!(
+            prompt.contains("`notes.txt`") && prompt.contains("`shot.png`"),
+            "the prompt must name every attachment file: {prompt}"
+        );
+        assert!(
+            prompt.contains("Read them as inputs for this step"),
+            "the prompt must say the attachments are inputs: {prompt}"
+        );
+    }
+
+    #[test]
+    fn a_prompt_without_attachments_names_none() {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let mut harness = FakeHarness::new();
+        harness.script(
+            "analyze",
+            Scripted::Done {
+                files: vec![(issue.join("spec.md"), "# Spec\n".to_owned())],
+                text: "distilled".to_owned(),
+            },
+        );
+        let workflow = workflow(
+            r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+"#,
+        );
+        let mut config = RunnerConfig::new(&issue, workflow, harness);
+        config.workdir = dir.path().to_path_buf();
+        let mut runner = Runner::new(config).expect("runner");
+        assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+        let prompt = &runner.harness().calls()[0].prompt;
+        assert!(
+            !prompt.contains("The request's attachments"),
+            "a run without attachments must read as it did before the feature: {prompt}"
         );
     }
 
