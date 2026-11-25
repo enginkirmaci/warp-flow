@@ -118,7 +118,10 @@ session the shape of a question file, and a session that meets a decision only
 a person can make writes one and stops instead of guessing. The engine records
 a `waiting` row, starts no second session, and on the answer starts the step
 again with the question and answer as inputs. The answer lives in the file, so
-the run survives the app restarting.
+the run survives the app restarting. The prompt also names the request's
+attachments when the issue folder has them: the files under
+`.scratch/<slug>/attachments/`, read from the folder rather than from
+`spec.md`, so a file a person drops there by hand reaches the next step too.
 
 A merge step can name the step that resolves its conflict: `on_conflict` runs
 that step in the task's worktree when the rebase conflicts, and the merge
