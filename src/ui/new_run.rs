@@ -607,6 +607,35 @@ impl FlowApp {
         .detach();
     }
 
+    /// Attach an image pasted into the request.
+    ///
+    /// The bytes are kept as they arrived — a pasted PNG is written into the
+    /// issue folder exactly as the clipboard held it — and the name counts the
+    /// strip, so a second paste lands as `paste-2.png` even after one was
+    /// removed. A closed form adopts nothing: the paste was for a request that
+    /// no longer exists.
+    fn attach_new_run_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_mut() else {
+            return;
+        };
+        let taken: Vec<String> = form
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect();
+        let name =
+            unique_attachment_name(&taken, &format!("paste-{}.png", form.attachments.len() + 1));
+        let image = warpui_kit_core::decode_png_render(&bytes);
+        form.attachments.push(Attachment {
+            name,
+            mime: "image/png",
+            bytes: Arc::new(bytes),
+            image,
+        });
+        form.error = None;
+        cx.notify();
+    }
+
     /// Take one file back out of the request.
     fn remove_new_run_attachment(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(form) = self.new_run.as_mut() else {
@@ -629,6 +658,15 @@ impl FlowApp {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The request's text, for the paste probe: a pasted image must not land in
+    /// the field as text.
+    #[doc(hidden)]
+    pub fn new_run_request_for_probe(&self, cx: &gpui::App) -> Option<String> {
+        self.new_run
+            .as_ref()
+            .map(|form| form.request.read(cx).value().to_string())
     }
 
     /// Write the issue folder, then ask for the scan that lands it on the
@@ -711,9 +749,51 @@ impl FlowApp {
                     )),
             )
             .child(
-                field::area("flow-new-run-request", &request, window, cx)
-                    .h(px(theme::scaled(140.)))
-                    .min_h(px(0.)),
+                // `field::area` seats its Textarea internally and exposes no
+                // paste hook, so the request is built from the same public
+                // pieces: `field::boxed` for the design's box and `bare_area`
+                // for the chrome-less editor. The 9/10 padding mirrors
+                // `field::area`; the paste hook is the one thing that function
+                // cannot give.
+                {
+                    let focus = request.read(cx).focus_handle(cx);
+                    let flow = cx.entity();
+                    field::boxed(
+                        "flow-new-run-request",
+                        &focus,
+                        window,
+                        px(theme::scaled(140.)),
+                    )
+                    .min_h(px(0.))
+                    .flex_col()
+                    .pt(px(theme::scaled(9.)))
+                    .pb(px(theme::scaled(9.)))
+                    .px(px(theme::scaled(6.)))
+                    .child(field::bare_area(&request).h_full().on_paste(
+                        move |item: &gpui::ClipboardItem, _, cx| {
+                            for entry in item.entries() {
+                                match entry {
+                                    gpui::ClipboardEntry::Image(image) => {
+                                        let bytes = image.bytes.clone();
+                                        flow.update(cx, |this, cx| {
+                                            this.attach_new_run_image(bytes, cx)
+                                        });
+                                        return true;
+                                    }
+                                    gpui::ClipboardEntry::ExternalPaths(paths) => {
+                                        let paths = paths.paths().to_vec();
+                                        flow.update(cx, |this, cx| {
+                                            this.attach_new_run_paths(paths, cx)
+                                        });
+                                        return true;
+                                    }
+                                    gpui::ClipboardEntry::String(_) => {}
+                                }
+                            }
+                            false
+                        },
+                    ))
+                },
             );
         if !form.attachments.is_empty() {
             let mut strip = div()
@@ -768,6 +848,15 @@ impl FlowApp {
                     .debug_selector(|| "flow-new-run-card".into())
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // the card is the drop target, so the field, the strip and
+                    // the folder line all accept a file dragged from the file
+                    // manager; the scrim outside still closes the form
+                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                        style.border_color(theme::accent())
+                    })
+                    .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                        this.attach_new_run_paths(paths.paths().to_vec(), cx)
+                    }))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
                             this.close_new_run(cx);
