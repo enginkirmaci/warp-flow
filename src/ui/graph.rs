@@ -525,10 +525,11 @@ pub fn layout_at(workflow: &Workflow, metrics: Metrics) -> Layout {
     //    whole of it: a step's `depends_on` is omitted almost everywhere, so it
     //    names every step above it, and most of those are reached through
     //    another one anyway. Drawing them all turns a pipeline into a circuit
-    //    — the shipped template resolves to 29 links, 16 of them implied. A
-    //    line that another line already implies says nothing a reader needs,
-    //    so an implied dependency is left out of the *picture* only: the
-    //    scheduler still waits on everything `dependencies()` returns.
+    //    — the shipped template resolves to 27 dependencies, 14 of them
+    //    implied. A line that another line already implies says nothing a
+    //    reader needs, so an implied dependency is left out of the *picture*
+    //    only: the scheduler still waits on everything `dependencies()`
+    //    returns.
     let mut ancestor_memo: Vec<Option<BTreeSet<usize>>> = vec![None; count];
     let mut links: Vec<Link> = Vec::new();
     // `placed` is in rank order, so a step's declaration index is not its
@@ -1541,10 +1542,12 @@ depends_on = ["left", "middle", "right"]
         )
     }
 
-    /// The pipeline this repository ships: a chain, a fork into two gates and
-    /// the join under them, two loops, and the three siblings after the merge
-    /// with the cleanup under them. It is the picture the run screen draws for
-    /// this repository's own runs.
+    /// The pipeline this repository ships: a chain, five loops — the rejected
+    /// plan's way back to `analyze` and each gate's and the review's way back
+    /// to `code` — the merge's fork into the conflict step, the gate fixer and
+    /// the summary, and the close under the fork: the result approval and the
+    /// cleanup it names. It is the picture the run screen draws for this
+    /// repository's own runs.
     fn shipped() -> Workflow {
         graph(include_str!("../../.flow/workflow.toml"))
     }
@@ -1950,8 +1953,9 @@ skill = "a"
     #[test]
     fn a_fork_shares_one_stem() {
         // The merge forks into the conflict step, the gate fixer and the
-        // summary. The cleanup names the summary as well as the merge, so it
-        // sits one rank below the fork instead of joining its bar.
+        // summary. The summary hands to the person's result approval and the
+        // cleanup names that approval, so the close sits in a chain below the
+        // fork instead of joining its bar.
         let layout = layout(&shipped());
         let merge = layout.node("merge").unwrap();
         let mut bars = Vec::new();
@@ -1994,10 +1998,15 @@ skill = "a"
             bars[0], bars[1],
             "the two turning runs are one bar: {bars:?}"
         );
-        let to_cleanup = link(&layout, "summary", "cleanup");
+        let to_approval = link(&layout, "summary", "approve-result");
+        assert!(
+            !to_approval.back && !to_approval.long,
+            "the result approval waits for the summary: one rank, no skipped line"
+        );
+        let to_cleanup = link(&layout, "approve-result", "cleanup");
         assert!(
             !to_cleanup.back && !to_cleanup.long,
-            "the cleanup waits for the summary: one rank, no skipped line"
+            "the cleanup waits for the approval: one rank, no skipped line"
         );
     }
 
@@ -2005,23 +2014,22 @@ skill = "a"
     fn a_join_gives_each_line_its_own_arrival() {
         // Two lines into one step used to meet at the same point, and one
         // arrowhead was drawn on top of the other.
-        let layout = layout(&shipped());
-        let bump = layout.node("bump").unwrap();
-        let tips: Vec<(f32, f32)> = ["fmt", "test"]
+        let layout = layout(&fork());
+        let join = layout.node("join").unwrap();
+        let tips: Vec<(f32, f32)> = ["left", "middle", "right"]
             .iter()
-            .map(|from| stroke(&layout, link(&layout, from, "bump")).arrow.0)
+            .map(|from| stroke(&layout, link(&layout, from, "join")).arrow.0)
             .collect();
-        assert_ne!(tips[0], tips[1], "two lines into `bump` are two arrowheads");
         for &(x, y) in &tips {
-            assert_eq!(y, bump.y, "each arrives on the top edge");
+            assert_eq!(y, join.y, "each arrives on the top edge");
             assert!(
-                x > bump.x && x < bump.x + NODE_W,
+                x > join.x && x < join.x + NODE_W,
                 "inside the box it enters: {x}"
             );
         }
         assert!(
-            tips[0].0 < tips[1].0,
-            "`fmt` sits left of `test`, so it arrives left of it"
+            tips[0].0 < tips[1].0 && tips[1].0 < tips[2].0,
+            "the three arrive in the order they sit: {tips:?}"
         );
 
         let joined = picture(&diagram());
@@ -2223,40 +2231,48 @@ depends_on = ["one"]
 
     #[test]
     fn a_loop_takes_the_nearest_lane_inside_the_picture() {
-        // The widest rank is the three siblings at the bottom. A loop used to
-        // run out past it whatever it passed, which put the chain's three
-        // loops 400 points from the chain and each in a lane of its own.
+        // The widest rank is the three siblings under the merge. A loop used to
+        // run out past it whatever it passed, which put the chain's loops 400
+        // points from the chain and each in a lane of its own.
         let layout = layout(&shipped());
         let right = |id: &str| layout.node(id).unwrap().x + NODE_W;
-        let (to_analyze, to_code, from_test) = (
-            link(&layout, "approve-plan", "analyze"),
-            link(&layout, "review", "code"),
-            link(&layout, "test", "code"),
-        );
+        let to_analyze = link(&layout, "approve-plan", "analyze");
         assert_eq!(
             to_analyze.lane,
             right("analyze") + LOOP_CLEAR,
             "the loop to `analyze` passes nothing wider than the chain"
         );
+        // `fmt`'s loop climbs a stretch of the same lane and never meets the
+        // plan's, so it stays in it rather than taking one of its own.
+        let from_fmt = link(&layout, "fmt", "code");
         assert_eq!(
-            to_code.lane, to_analyze.lane,
-            "and so does the loop to `code`: the two line up"
+            from_fmt.lane, to_analyze.lane,
+            "and the loop from `fmt` shares it: the two line up"
         );
-        assert_eq!(
-            from_test.lane,
-            right("clippy") + LOOP_CLEAR,
-            "the loop from `test` has to clear `clippy`"
-        );
+        // The three gates below `fmt` are all busy over the gap under `code`,
+        // so each one's loop takes the next lane out rather than running along
+        // its neighbour's line.
+        let mut lanes = vec![from_fmt.lane];
+        for from in ["clippy", "test", "review"] {
+            lanes.push(link(&layout, from, "code").lane);
+        }
+        for pair in lanes.windows(2) {
+            assert_eq!(
+                pair[1],
+                pair[0] + LANE_STEP,
+                "a lane busy over the same stretch takes the next one out: {lanes:?}"
+            );
+        }
         assert_eq!(
             layout.width,
             3. * NODE_W + 2. * GAP_X,
             "no lane is outside the picture, so no room is charged"
         );
-        for link in [to_analyze, to_code, from_test] {
+        for lane in lanes.into_iter().chain([to_analyze.lane]) {
             assert!(
-                link.lane < layout.width - LANE_MARGIN,
+                lane < layout.width - LANE_MARGIN,
                 "the lane is inside the picture: {}",
-                link.lane
+                lane
             );
         }
     }
@@ -2418,38 +2434,39 @@ edges = [{ to = "code", when = "gate_failed" }]
 
     #[test]
     fn a_fork_under_a_loop_turns_below_it() {
-        // `review` loops back to `code` and also forks to `clippy`, on its
-        // right. The loop keeps the middle of its gap, as every loop does; the
-        // fork's bar turns below it with a half-gap of air between, and the gap
-        // is that much taller.
-        let layout = layout(&shipped());
-        let (review, code, fmt) = (
-            layout.node("review").unwrap(),
-            layout.node("code").unwrap(),
-            layout.node("fmt").unwrap(),
-        );
-        let [out, back] = link(&layout, "review", "code").runs;
-        for (run, under) in [(out, review), (back, code)] {
+        // `g` loops back to `d` and also forks to `h` and `i`, on its right.
+        // The loop keeps the middle of its gap, as every loop does; the fork's
+        // bar turns below it with a half-gap of air between, and the gap is
+        // that much taller.
+        //
+        // The shipped template used to have this shape at `review`, which forked
+        // to `clippy` while looping to `code`. Revision 3 puts the review after
+        // the gates, so the shipped picture no longer draws a fork under a
+        // loop; the rule is measured on the fixture that still has one.
+        let layout = layout(&diagram());
+        let (g, d) = (layout.node("g").unwrap(), layout.node("d").unwrap());
+        let [out, back] = link(&layout, "g", "d").runs;
+        for (run, under) in [(out, g), (back, d)] {
             assert_eq!(
                 run,
                 under.y + NODE_H + GAP_Y / 2.,
                 "a loop turns in the middle of the gap"
             );
         }
-        let bar = link(&layout, "review", "clippy").runs[0];
+        let bar = link(&layout, "g", "h").runs[0];
         assert_eq!(
             bar,
             out + GAP_Y / 2.,
             "the fork's bar is a half-gap below the loop's run"
         );
         assert_eq!(
-            fmt.y,
-            review.y + NODE_H + GAP_Y * 3. / 2.,
+            layout.node("h").unwrap().y,
+            g.y + NODE_H + GAP_Y * 3. / 2.,
             "and the gap grew by the room between them"
         );
         assert_eq!(
-            review.y,
-            code.y + NODE_H + GAP_Y,
+            g.y,
+            layout.node("f").unwrap().y + NODE_H + GAP_Y,
             "a gap the loop crosses with no run in it keeps its height"
         );
     }
@@ -2500,24 +2517,14 @@ edges = [{ to = "code", when = "gate_failed" }]
             "a channel inside the picture is free"
         );
 
-        // In the shipped pipeline `bump` waits for `fmt` two ranks down, and
-        // `test` sits between them: `fmt`'s own middle is clear of `test`, so
-        // its stem simply continues down beside it.
+        // The shipped pipeline is a chain with one fork now, so no dependency
+        // of its skips a rank and the picture has no channel to find. A skip
+        // is measured on the fixtures above; this says the shipped picture is
+        // the shape the rest of these tests measure.
         let pipeline = picture(&shipped());
-        let (fmt, test) = (
-            pipeline.node("fmt").unwrap(),
-            pipeline.node("test").unwrap(),
-        );
-        let lane = link(&pipeline, "fmt", "bump").lane;
-        assert_eq!(
-            lane,
-            fmt.x + NODE_W / 2.,
-            "the channel is `fmt`'s own middle"
-        );
         assert!(
-            test.x - lane >= CHANNEL_CLEAR,
-            "and no closer to `test` than a channel keeps: {} vs {lane}",
-            test.x
+            pipeline.links.iter().all(|link| !link.long),
+            "every dependency in the shipped template spans one rank"
         );
     }
 
