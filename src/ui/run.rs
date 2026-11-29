@@ -3030,6 +3030,11 @@ mod tests {
     /// icon would otherwise draw nothing where the word belongs.
     #[test]
     fn every_step_state_has_a_glyph_that_ships() {
+        // Ask the source a caller asks, not this app's own embed table: the
+        // shared 24-grid glyphs (`icon-check` among them) live in
+        // `warpui-kit-platform` now, and a lookup against `Assets::get` alone
+        // would fail while the UI rendered them fine.
+        let source = crate::assets::EmbedAssets::new();
         for state in [
             StepState::Done,
             StepState::Running,
@@ -3040,7 +3045,10 @@ mod tests {
         ] {
             let path = state_icon(state);
             assert!(
-                crate::assets::Assets::get(path).is_some(),
+                gpui::AssetSource::load(&source, path)
+                    .ok()
+                    .flatten()
+                    .is_some(),
                 "{path} ships for {state:?}"
             );
         }
