@@ -127,12 +127,20 @@ A merge step can name the step that resolves its conflict: `on_conflict` runs
 that step in the task's worktree when the rebase conflicts, and the merge
 retries. It can also name the step that repairs a failed per-task gate
 (`on_gate_failed`): the gate measured the rebased branch, so retrying the same
-merge cannot help until that branch changes (ADR-0024). The run closes with
-`summary`, which writes the report, then `approve-result`, which asks a person
-to accept it, then `cleanup`, which names that approval and removes each
-merged task's worktree and branch — so the report is written and read while
-those branches still exist, and the issue folder outlives the run while the
-working debris does not (ADR-0020, ADR-0021).
+merge cannot help until that branch changes (ADR-0024).
+
+The run has two human gates, and they are both `question` steps. The first is
+`approve-plan`, right after `analyze`: a person reads the plan and the tasks it
+cut, and a `no` sends the work back to `analyze` with the answer for another
+round — the plan is rewritten, not parked (ADR-0022). The second is
+`approve-result`, right after `summary`: a person reads the closing report and
+accepts it, and only then does `cleanup` run. The cleanup names the approval
+(not the merge and not the summary), so the chain is `summary` →
+`approve-result` → `cleanup`: the report is written and read while each landed
+task's branch still exists, the cleanup removes those worktrees and branches
+afterwards, and the issue folder outlives the run while the working debris does
+not (ADR-0020, ADR-0021). Neither gate carries a skill: a question is the
+engine's pause, not a session.
 
 The engine owns an issue folder while it drives a run: Artifacts refuses an
 edit then (one line says why), while the repository's Workflow template may

@@ -349,14 +349,13 @@ filled primary per surface.
 
 The documents ship **inside `warp-flow-core`** (`crates/warp-flow-core/skills/`,
 embedded with `include_str!`), because a workflow names a skill and every
-repository warp-flow drives would otherwise have to carry the same text. Six
-are shipped: `analyze`, `code`, `review`, `bump`, `summary` and
-`merge-conflict`. `analyze` writes the spec and the task files, because split's
-work was the same discovery in a second session (ADR-0022); the `split` document
-is gone, and a graph naming it is refused during preparation. `bump` stays
-shipped only because warp-suite's template and a run's pinned copy still name
-it: the graph runs the bump as a gate, `python3 scripts/bump.py`, now
-(ADR-0019). `summary` closes the run: it reads the whole issue folder and writes
+repository warp-flow drives would otherwise have to carry the same text. Five
+are shipped: `analyze`, `code`, `review`, `summary` and `merge-conflict`.
+`analyze` writes the spec and the task files, because split's work was the same
+discovery in a second session (ADR-0022); the `split` document is gone, and a
+graph naming it is refused during preparation. `bump` is gone too: it is a gate,
+a gate carries no skill, so no graph could name it (ADR-0019).
+`summary` closes the run: it reads the whole issue folder and writes
 `summary.md`, the report a person who did not watch the run needs.
 `merge-conflict` is the step a merge names for its conflict (ADR-0020).
 `analyze-gates`, `merge` and `repair` are documents too, but only once a graph

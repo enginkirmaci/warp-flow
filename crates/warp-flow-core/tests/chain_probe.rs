@@ -60,9 +60,9 @@ mode = "local"
 depends_on = ["test"]
 "#;
 
-/// The shipped shape's ordering: a run-wide `bump` above the queue, naming
-/// nothing so it joins the whole lane, and a `merge` that names nothing so it
-/// waits for the join as well.
+/// The shipped shape's ordering: a run-wide `bump` gate above the queue,
+/// naming nothing so it joins the whole lane, and a `merge` that names nothing
+/// so it waits for the join as well.
 const WORKFLOW_WITH_JOIN: &str = r#"
 schema = 3
 name = "chain"
@@ -92,8 +92,10 @@ depends_on = ["code"]
 
 [[step]]
 id = "bump"
-kind = "harness"
-skill = "bump"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
 
 [[step]]
 id = "merge"
@@ -405,10 +407,10 @@ fn the_chain_merges_both_tasks_and_resolves_them() {
     }
 }
 
-/// The shipped shape puts a run-wide `bump` above the queue. A task blocked by
-/// another starts only after that blocker's merge, so the join must not also
-/// wait for the blocked task: that is a cycle, and the run would stop with the
-/// work done but nothing left able to land it.
+/// The shipped shape puts a run-wide `bump` gate above the queue. A task
+/// blocked by another starts only after that blocker's merge, so the join must
+/// not also wait for the blocked task: that is a cycle, and the run would stop
+/// with the work done but nothing left able to land it.
 #[test]
 fn a_join_above_the_queue_does_not_wait_for_the_task_the_queue_unblocks() {
     let fixture = Fixture::new();
@@ -434,13 +436,6 @@ fn a_join_above_the_queue_does_not_wait_for_the_task_the_queue_unblocks() {
         },
     );
     harness.script(
-        "bump",
-        Scripted::Done {
-            files: Vec::new(),
-            text: "bumped".to_owned(),
-        },
-    );
-    harness.script(
         "code",
         Scripted::Done {
             files: Vec::new(),
@@ -451,10 +446,11 @@ fn a_join_above_the_queue_does_not_wait_for_the_task_the_queue_unblocks() {
     let mut runner = fixture.runner(harness, 3);
     assert_eq!(runner.run().expect("the chain runs"), RunStatus::Done);
 
-    // The join ran once, before the first merge; 02 followed its blocker.
+    // The join gate ran once, before the first merge, and it is not a session:
+    // 02 followed its blocker.
     let calls = runner.harness().calls();
     let steps: Vec<&str> = calls.iter().map(|call| call.step.id.as_str()).collect();
-    assert_eq!(steps, vec!["analyze", "code", "bump", "code"]);
+    assert_eq!(steps, vec!["analyze", "code", "code"]);
 
     let run = fixture.run_md();
     assert_eq!(run.front.get("status"), Some("done"));
@@ -463,7 +459,7 @@ fn a_join_above_the_queue_does_not_wait_for_the_task_the_queue_unblocks() {
         "| analyze | - | 1 | done |",
         "| code | 01 | 1 | done |",
         "| test | 01 | 1 | passed |",
-        "| bump | - | 1 | done |",
+        "| bump | - | 1 | passed |",
         "| merge | 01 | 1 | merged |",
         "| code | 02 | 1 | done |",
         "| test | 02 | 1 | passed |",

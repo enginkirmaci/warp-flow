@@ -144,9 +144,6 @@ const VALUE_ROW_HEIGHT: f32 = 34.;
 /// The head of a card.
 const CARD_HEAD_HEIGHT: f32 = 44.;
 
-/// The glyph an empty state draws.
-const EMPTY_GLYPH: f32 = 28.;
-
 /// One revision a save appended, as the Revisions card lists it.
 struct Revision {
     /// The revision number the file carries.
@@ -3214,6 +3211,10 @@ fn quiet_word(text: &str) -> AnyElement {
 }
 
 /// A centred empty state: the glyph, the word and the next step.
+///
+/// The glyph is the ladder's largest step, so it grows with the text factor
+/// like everything beside it: a hand-sized 28 sat off the `icon_*` steps and
+/// stayed put when the reader moved the text size.
 fn empty_state(glyph: &str, title: &str, line: &str) -> AnyElement {
     div()
         .flex()
@@ -3222,7 +3223,7 @@ fn empty_state(glyph: &str, title: &str, line: &str) -> AnyElement {
         .justify_center()
         .gap(px(6.))
         .p(px(20.))
-        .child(icon(glyph, px(EMPTY_GLYPH), theme::text_muted()))
+        .child(icon(glyph, px(theme::icon_large()), theme::text_muted()))
         .child(
             div()
                 .text_size(px(theme::font_heading()))

@@ -318,6 +318,9 @@ impl HostSnapshot {
 
     /// The window-title and activity-chip phrase: `Driving 001-demo`, or
     /// `Driving 2 runs` when several are moving.
+    ///
+    /// Both cases carry the word: a bare count reads as an unfinished sentence,
+    /// and the design's activity phrases are always count (or name) plus word.
     pub fn driving_label(&self) -> Option<String> {
         let mut driving = self.driving();
         let first = driving.next()?;
@@ -330,7 +333,7 @@ impl HostSnapshot {
         Some(if more == 0 {
             format!("Driving {name}")
         } else {
-            format!("Driving {}", more + 1)
+            format!("Driving {} runs", more + 1)
         })
     }
 }
@@ -894,6 +897,46 @@ mod tests {
         assert_eq!(snapshot.schema_version, SCHEMA_VERSION);
         assert!(snapshot.runs.is_empty());
         assert_eq!(snapshot.driving_label(), None);
+    }
+
+    /// One run, as the snapshot holds it: the fields the label reads.
+    fn driving_run(issue: &str, phase: Phase) -> RunSnapshot {
+        RunSnapshot {
+            issue: PathBuf::from(format!("/repos/demo/.scratch/{issue}")),
+            repo: PathBuf::from("/repos/demo"),
+            title: issue.to_owned(),
+            phase,
+            status: None,
+            started: String::new(),
+            finished: None,
+            error: None,
+            log: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn one_driving_run_is_named_and_several_are_counted_with_the_word() {
+        // The design's activity phrase is a count or a name plus a word; a
+        // bare "Driving 2" reads as an unfinished sentence in the title bar
+        // and in the OS title.
+        let mut snapshot = HostSnapshot::default();
+        snapshot.runs.push(driving_run("001-demo", Phase::Running));
+        assert_eq!(
+            snapshot.driving_label().as_deref(),
+            Some("Driving 001-demo")
+        );
+
+        snapshot
+            .runs
+            .push(driving_run("002-other", Phase::Starting));
+        assert_eq!(snapshot.driving_label().as_deref(), Some("Driving 2 runs"));
+
+        snapshot.runs.push(driving_run("003-third", Phase::Pausing));
+        assert_eq!(snapshot.driving_label().as_deref(), Some("Driving 3 runs"));
+
+        // A finished run is not driving, so it is not counted.
+        snapshot.runs.push(driving_run("004-done", Phase::Done));
+        assert_eq!(snapshot.driving_label().as_deref(), Some("Driving 3 runs"));
     }
 
     #[test]

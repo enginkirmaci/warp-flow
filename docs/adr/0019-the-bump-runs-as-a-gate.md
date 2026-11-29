@@ -1,6 +1,9 @@
 # The bump runs as a gate
 
-_Status: accepted. 2026-11-23. Supersedes
+_Status: accepted. 2026-11-23. Amended 2026-11-29: the shipped `bump` skill is
+gone. Nothing can name it — `bump` is a gate, a gate carries no skill, and this
+repository's template and warp-suite's both run it as `kind = "gate"` — so the
+document was dead weight in the shipped set. Supersedes
 [ADR-0015](0015-a-gate-is-a-step.md) in one respect: a merge re-runs only the
 gate steps that measure a task._
 
@@ -44,9 +47,9 @@ path or branch; it prints `bump: <old> -> <new> (<hash>)` once the commit
 exists, and it never tags or pushes. `Runner::merge_gates` filters the graph's
 gate ancestors to `per_task` steps, while `Workflow::gate_ancestors` still
 returns every enabled gate ancestor and leaves the narrowing to the merge
-queue. The shipped `bump` skill stays for now, because warp-suite's template
-and a run's pinned copy still name it, and preparation refuses a graph naming a
-document this build does not ship. A gate that must measure the rebased branch
+queue. The `bump` skill document ships no longer: with the bump a gate, no graph
+can carry `skill = "bump"`, so the document had no reachable reader and its
+`NAMES` entry went with it. A gate that must measure the rebased branch
 is marked `per_task`; a gate that acts once is left unmarked and runs once,
 before the queue lands anything. The consequences ADR-0015 drew for the
 two-file split stand; only its claim that the merge re-runs every gate step it

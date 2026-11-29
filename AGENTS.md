@@ -218,11 +218,20 @@ process: the kit ties its `gsettings monitor` to the app's lifetime
   the same branch until that step commits a fix. It runs inside the merge's
   turn, reads the merge's newest repair, and the merge's attempt budget bounds
   the rounds (ADR-0024).
-- **A run cleans up after itself.** A `cleanup` step, not per task and declared
-  after the result approval, names that approval: it removes each merged task's
-  worktree, deletes its branch and prunes. `main`, the issue folder and
-  unresolved tasks are untouched; a cleanup that cannot finish blocks the run,
-  and it is idempotent (ADR-0021).
+- **A run cleans up after itself.** A `cleanup` step, not per task, names
+  `approve-result` — the result approval, which itself names `summary` — and so
+  never runs beside the summary: it removes each merged task's worktree, deletes
+  its branch and prunes, after the report about those branches has been written
+  and read. `main`, the issue folder and unresolved tasks are untouched; a
+  cleanup that cannot finish blocks the run, and it is idempotent (ADR-0021).
+- **Two steps ask a person.** The shipped workflow has two `question` steps and
+  they are the only two: `approve-plan` reads the plan `analyze` wrote and
+  returns to `analyze` on a `no` (an `answer_no` edge, two rounds), and
+  `approve-result` reads the `summary` before the cleanup removes the branches
+  that report describes. The `cleanup` step names `approve-result`, not the
+  merge and not the summary: the chain is `summary` → `approve-result` →
+  `cleanup`, and every step in it names the one above. Neither gate carries a
+  skill — a `question` step is the engine's pause, not a session.
 - **One harness per dispatched step.** A door client's event stream is a single
   queue, so one client cannot serve two sessions — `await_idle` drops frames
   that belong to another session. The engine asks a `HarnessFactory` for one per

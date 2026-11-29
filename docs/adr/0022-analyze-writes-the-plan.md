@@ -1,7 +1,9 @@
 # Analyze writes the plan
 
 _Status: accepted. 2026-11-23. Removes the shipped `split` document: a hard
-cutover in content, not in schema._
+cutover in content, not in schema. Amended 2026-11-29: the set is five, not
+six — `bump`'s document is gone because the bump is a gate and a gate carries
+no skill (ADR-0019)._
 
 The `analyze` step writes both artifacts: `spec.md`, as it does today, and every
 task file under `issues/`. Its skill document absorbs the `split` document's
@@ -31,16 +33,16 @@ a separate survey step (a third session and the same handoff); keep `split` as a
 checkpoint between the spec and the tasks (there is no such checkpoint today —
 the approval is after the plan, and it still is).
 
-Consequences: the shipped set stays six — `analyze`, `code`, `review`, `bump`,
-`summary` and the new `merge-conflict` — and five of them are the skills the
-`implement` graph names (`bump` is a gate). `split` is gone from the set. The
-cutover is hard like the schema-2 one but the schema stays 2: a workflow that
-names `split` still parses and is refused at preparation, naming the step and
-the shipped set, because this build no longer ships the document. A run pinned
-before the change cannot be resumed by the new build, and a repository whose
-`.flow/workflow.toml` names `split` must delete the step before its next run.
-The task example the `artifact` tests parse moves into `analyze`'s document, and
-AGENTS.md's note follows it. `analyze` is longer, and the run's hardest thinking
-is already there (`effort = "max"`); the plan it writes is what the code step
-acts on, and the person's approval is the one checkpoint between the request and
-the code.
+Consequences: the shipped set is five — `analyze`, `code`, `review`, `summary`
+and the new `merge-conflict` — and all five are skills a graph may name (`bump`
+is a gate, and carries no skill, so its document left the set). `split` is gone
+from the set. The cutover is hard like the schema-2 one but the schema stays 2:
+a workflow that names `split` still parses and is refused at preparation,
+naming the step and the shipped set, because this build no longer ships the
+document. A run pinned before the change cannot be resumed by the new build,
+and a repository whose `.flow/workflow.toml` names `split` must delete the step
+before its next run. The task example the `artifact` tests parse moves into
+`analyze`'s document, and AGENTS.md's note follows it. `analyze` is longer, and
+the run's hardest thinking is already there (`effort = "max"`); the plan it
+writes is what the code step acts on, and the person's approval is the one
+checkpoint between the request and the code.

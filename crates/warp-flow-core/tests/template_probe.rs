@@ -303,3 +303,91 @@ fn every_harness_step_names_what_it_runs_on() {
         assert!(step.effort.is_some(), "step `{}` names no effort", step.id);
     }
 }
+
+/// The documents that describe the shipped workflow, as this checkout has them.
+///
+/// The three are read as sources, not through markdown: what this probe needs
+/// is that an id the template uses is named in the prose, and a paragraph of
+/// that prose is a string.
+const DOCS: [(&str, &str); 3] = [
+    ("AGENTS.md", include_str!("../../../AGENTS.md")),
+    ("GLOSSARY.md", include_str!("../../../GLOSSARY.md")),
+    ("README.md", include_str!("../../../README.md")),
+];
+
+/// The paragraph a markdown bullet starts, continuation lines included: a
+/// wrapped bullet is one paragraph, and a scan that read one line would miss
+/// half of every sentence in these files.
+fn bullet(source: &str, start: &str) -> String {
+    let mut lines = source.lines().skip_while(|line| !line.starts_with(start));
+    let mut paragraph = lines.next().unwrap_or_default().to_owned();
+    for line in lines {
+        if line.trim().is_empty() || !line.starts_with(char::is_whitespace) {
+            break;
+        }
+        paragraph.push('\n');
+        paragraph.push_str(line);
+    }
+    paragraph
+}
+
+#[test]
+fn the_docs_name_the_approval_steps_the_template_ships() {
+    // FL6/FL11: a document is a pointer to the shipped shape, and it fails
+    // silently — the prose stays readable while it names a step the graph no
+    // longer has, or omits one a person must answer. This scan holds the two
+    // together: every `question` step the template enables is named in each
+    // document, so a gate added to the graph or dropped from the prose fails
+    // the suite instead of a reader.
+    let graph = template();
+    let gates: Vec<&str> = graph
+        .enabled_steps()
+        .filter(|step| step.kind == StepKind::Question)
+        .map(|step| step.id.as_str())
+        .collect();
+    assert_eq!(
+        gates,
+        ["approve-plan", "approve-result"],
+        "the shipped template's human gates, in the order a run meets them"
+    );
+    for (file, source) in DOCS {
+        for gate in &gates {
+            assert!(
+                source.contains(&format!("`{gate}`")),
+                "{file} does not name the gate `{gate}`, which the shipped template asks"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_docs_name_the_cleanups_real_dependency() {
+    // FL6: the cleanup does not run beside the summary. It names
+    // `approve-result`, which names the summary, so the report is read before
+    // the branches it describes are removed. AGENTS.md said "names the merge
+    // like the summary does" while the file said `approve-result`; the prose
+    // is what a session reads before it edits the graph, so it has to agree.
+    let graph = template();
+    let cleanup = graph.step("cleanup").expect("cleanup is in the template");
+    let dependency = cleanup
+        .depends_on
+        .as_deref()
+        .and_then(|dependencies| dependencies.first())
+        .expect("the cleanup names the step it waits for");
+
+    let agents = DOCS
+        .into_iter()
+        .find(|(file, _)| *file == "AGENTS.md")
+        .map(|(_, source)| source)
+        .expect("AGENTS.md is one of the documents");
+    let invariant = bullet(agents, "- **A run cleans up after itself.**");
+    assert!(
+        invariant.contains(&format!("`{dependency}`")),
+        "AGENTS.md's cleanup invariant does not name `{dependency}`, the step the \
+         template's cleanup waits for:\n{invariant}"
+    );
+    assert!(
+        !agents.contains("names the merge like the summary"),
+        "AGENTS.md still describes the old cleanup, which ran beside the summary"
+    );
+}
