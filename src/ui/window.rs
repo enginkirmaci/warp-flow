@@ -314,6 +314,9 @@ pub struct FlowApp {
     /// Whether the window is maximized, read in `render` so the zoom button's
     /// glyph follows the compositor.
     pub(crate) maximized: bool,
+    /// Whether the zoom control is drawn at all: a floating Wayland surface
+    /// has no maximize state, so the button would be a dead control there.
+    pub(crate) zoom_available: bool,
     /// Set by a press on the title bar and cleared by the first motion: the
     /// press that starts a window drag must never look like a click.
     pub(crate) titlebar_should_move: bool,
@@ -468,6 +471,7 @@ impl FlowApp {
             rail_scroll: ScrollHandle::new(),
             screen: None,
             maximized: false,
+            zoom_available: true,
             titlebar_should_move: false,
             screens,
             run_focus,
@@ -1459,7 +1463,10 @@ impl Render for FlowApp {
         self.pane_nav.begin_frame();
         // read in the frame, so the title bar's zoom glyph follows the
         // compositor without a control having to tell it
-        self.maximized = window.is_maximized();
+        self.maximized = warpui_kit_core::shell::is_window_maximized(window, cx);
+        // read in the frame like the state above, so a window that becomes
+        // floating (the user floats it) drops the control on the next paint
+        self.zoom_available = warpui_kit_core::shell::zoom_control_available(window);
         let detail = match self.section {
             Section::Runs => self.render_runs_detail(window, cx),
             Section::Repos => self.render_repos_detail(window, cx),

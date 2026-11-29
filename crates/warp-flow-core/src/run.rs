@@ -2176,9 +2176,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
     fn newest_row(&self, step: &str, task: Option<u32>) -> Option<LogRow> {
         self.rows
             .iter()
+            .rev()
             .filter_map(|line| LogRow::parse(line))
-            .filter(|row| row.step == step && row.task == task)
-            .last()
+            .find(|row| row.step == step && row.task == task)
     }
 
     /// The newest question for this step and task whose `state:` is `state`.

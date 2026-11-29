@@ -146,17 +146,20 @@ impl FlowApp {
                         "Minimize",
                         |_, window, _| window.minimize_window(),
                     ))
-                    .child(window_button_glyph(
-                        "zoom",
-                        "Maximize",
-                        cx.listener(|_, _, window, cx| {
-                            window.zoom_window();
-                            // the compositor toggles asynchronously — nudge a
-                            // repaint so the maximize/restore glyph keeps up
-                            cx.notify();
-                        }),
-                        shell::zoom_glyph(self.maximized, theme::text_muted()),
-                    ))
+                    .when(self.zoom_available, |row| {
+                        row.child(window_button_glyph(
+                            "zoom",
+                            shell::zoom_label(self.maximized),
+                            cx.listener(|_, _, window, cx| {
+                                window.zoom_window();
+                                // the compositor toggles asynchronously —
+                                // nudge a repaint so the maximize/restore
+                                // glyph keeps up
+                                cx.notify();
+                            }),
+                            shell::zoom_glyph(self.maximized, theme::text_muted()),
+                        ))
+                    })
                     .child(window_button(
                         "close-window",
                         "icons/icon-window-close.svg",

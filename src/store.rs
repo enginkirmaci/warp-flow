@@ -397,13 +397,23 @@ impl Column {
         matches!(self, Self::Waiting | Self::Blocked)
     }
 
-    /// The word a run row's state pill uses, when a surface has no lane band to
-    /// read the state from.
+    /// The lane's word when the state is named inside a sentence rather than
+    /// as a heading: a stat line's `2 waiting on you`, or a run row's pill.
+    ///
+    /// [`Column::label`] is the heading (`Waiting on you`, capitalised); this
+    /// is the same concept in running text, so it is lower case and looser —
+    /// `triage` reads as a count, `in triage` only as a phrase. A column is one
+    /// concept, so its word lives here and only here: a surface that spells a
+    /// lane itself is a second vocabulary, and the two drift (`waiting` beside
+    /// `waiting on you`).
     pub fn state_word(self) -> &'static str {
         match self {
+            Self::Triage => "triage",
+            Self::Ready => "ready",
+            Self::Running => "running",
             Self::Waiting => "waiting on you",
+            Self::Blocked => "blocked",
             Self::Merged => "landed",
-            other => other.label(),
         }
     }
 
@@ -2171,6 +2181,30 @@ mod tests {
         assert_eq!(
             keys,
             ["triage", "ready", "running", "waiting", "blocked", "merged"]
+        );
+        assert_eq!(Column::Waiting.label(), "Waiting on you");
+    }
+
+    #[test]
+    fn the_columns_share_one_vocabulary() {
+        // A column's short word is what a stat line and a run row's pill both
+        // read, so the table is the whole vocabulary: a surface that spells a
+        // lane itself is a second copy that drifts. The head keeps its
+        // capitalised label, which is a different surface, not a second word.
+        let words: Vec<(&str, &str)> = Column::ALL
+            .iter()
+            .map(|column| (column.key(), column.state_word()))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                ("triage", "triage"),
+                ("ready", "ready"),
+                ("running", "running"),
+                ("waiting", "waiting on you"),
+                ("blocked", "blocked"),
+                ("merged", "landed"),
+            ]
         );
         assert_eq!(Column::Waiting.label(), "Waiting on you");
     }

@@ -526,22 +526,10 @@ fn stats_line(counts: Vec<(Column, usize)>) -> AnyElement {
                 .gap(px(4.))
                 .text_color(hue)
                 .child(icon(state_icon(column), px(theme::icon_tiny()), hue))
-                .child(format!("{count} {}", state_word(column))),
+                .child(format!("{count} {}", column.state_word())),
         );
     }
     line.into_any_element()
-}
-
-/// The word a stat uses: the lane's own short word.
-fn state_word(column: Column) -> &'static str {
-    match column {
-        Column::Triage => "in triage",
-        Column::Ready => "ready",
-        Column::Running => "running",
-        Column::Waiting => "waiting",
-        Column::Blocked => "blocked",
-        Column::Merged => "landed",
-    }
 }
 
 /// One band over a group of rows: its word and its count.

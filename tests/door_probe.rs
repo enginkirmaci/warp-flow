@@ -338,6 +338,30 @@ impl Client {
         client
     }
 
+    /// A welcomed client, retrying while the door says it is full. A closed
+    /// client's place is freed when its handler and writer notice the EOF,
+    /// which is the next scheduler tick, not the instant the socket closes;
+    /// "the door serves again" is the honest assertion, not "the same frame".
+    fn connect_when_served(port: u16, token: &str) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut client = Self::open(port);
+            client.send(&json!({"auth": token}));
+            let answer = client
+                .heard_within(Duration::from_secs(5))
+                .expect("the door answers a handshake");
+            if answer == json!({"ok": true}) {
+                return client;
+            }
+            assert_eq!(answer["ok"], false, "{answer}");
+            assert!(
+                Instant::now() < deadline,
+                "a freed place was never served: {answer}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn send(&mut self, frame: &Value) {
         self.send_raw(&frame.to_string());
     }
@@ -436,6 +460,83 @@ fn wait_for_run_phase(client: &mut Client, phase: &str, within: Duration) -> Val
             return frame;
         }
     }
+}
+
+#[test]
+fn a_client_that_never_sends_its_auth_line_is_refused_at_the_handshake_deadline() {
+    let scratch = ScratchDir::new("handshake");
+    let publish = scratch.path().join("publish");
+    let host = Arc::new(Host::new());
+    let server = Door::start_in(publish.clone(), Arc::clone(&host), SharedBoard::new())
+        .expect("the door binds");
+
+    // Connected and silent: no auth line, so the handshake read is the only
+    // thing that can end this connection. The door must not park it forever.
+    let mut idle = Client::open(server.port());
+    let opened = Instant::now();
+    idle.silence(Duration::from_millis(200));
+    idle.expect_eof();
+    let waited = opened.elapsed();
+    assert!(
+        waited >= door::HANDSHAKE_TIMEOUT,
+        "the connection lasted {waited:?}, shorter than the handshake deadline"
+    );
+    assert!(
+        waited < door::HANDSHAKE_TIMEOUT + Duration::from_secs(5),
+        "the handshake deadline took {waited:?} to fire"
+    );
+
+    // The refusal is the silent client's, not the door's: a real client still
+    // authenticates and asks a verb.
+    let mut client = Client::connect(&publish);
+    let ping = client.request(door::cmd::PING, json!({}));
+    assert_eq!(ping["ok"], true, "{ping}");
+
+    drop(client);
+    server.close();
+    server.unpublish();
+}
+
+#[test]
+fn the_door_refuses_a_connection_past_its_cap_and_serves_the_ones_beneath_it() {
+    let scratch = ScratchDir::new("cap");
+    let publish = scratch.path().join("publish");
+    let host = Arc::new(Host::new());
+    let server = Door::start_in(publish.clone(), Arc::clone(&host), SharedBoard::new())
+        .expect("the door binds");
+
+    // Hold every place with an authenticated, silent connection: a client that
+    // stays connected and sends nothing keeps its handler alive.
+    let mut holding = Vec::new();
+    for _ in 0..door::MAX_CONNECTIONS {
+        let mut client = Client::connect(&publish);
+        // Prove the slot is really serving before the cap is measured.
+        let ping = client.request(door::cmd::PING, json!({}));
+        assert_eq!(ping["ok"], true, "{ping}");
+        holding.push(client);
+    }
+
+    // The next one is answered, not silently dropped, and it ends there.
+    let mut over = Client::open(server.port());
+    let refusal = over
+        .heard_within(Duration::from_secs(5))
+        .expect("the door answers a full desk");
+    assert_eq!(refusal["ok"], false, "{refusal}");
+    let error = refusal["error"].as_str().expect("a refusal sentence");
+    assert!(error.contains("connections"), "{error}");
+    over.expect_eof();
+
+    // A place that leaves frees its slot: the door is not wedged.
+    holding.pop();
+    let (port, token) = kit::read_endpoint_in(&publish).expect("the endpoint is published");
+    let mut client = Client::connect_when_served(port, &token);
+    let ping = client.request(door::cmd::PING, json!({}));
+    assert_eq!(ping["ok"], true, "{ping}");
+
+    drop(client);
+    drop(holding);
+    server.close();
+    server.unpublish();
 }
 
 #[test]

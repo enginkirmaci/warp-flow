@@ -22,6 +22,7 @@ use gpui::{
     Anchor, AnyElement, ClipboardItem, Context, FontWeight, KeyDownEvent, MouseButton,
     SharedString, Window, anchored, deferred, div, point, px,
 };
+use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::list_nav::{self, ListKey};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, controls, icon, motion, shell};
@@ -35,6 +36,29 @@ use crate::ui::window::{FlowApp, PAGE};
 /// The name a run row's group gets, so the age (and the busy tag) can hand the
 /// row's right edge to the ⋯ while the row is hovered.
 const ROW_GROUP: &str = "flow-run-row";
+
+/// The id of a run row's status span: the same element whether the row is
+/// driving (spinner and word) or quiet (age), so a looked-up row keeps its
+/// identity when its run starts or stops.
+fn status_id(key: &RunKey) -> String {
+    format!(
+        "flow-run-status-{}-{}",
+        crate::ui::window::repo_label(&key.repo),
+        key.id
+    )
+}
+
+/// The spinner's animation id inside that span. It names the run, not the
+/// row's position: a constant would make every driving row in one frame share
+/// an animated node, and a probe or an accessibility lookup could not tell two
+/// of them apart.
+fn spinner_id(key: &RunKey) -> String {
+    format!(
+        "flow-run-row-spinner-{}-{}",
+        crate::ui::window::repo_label(&key.repo),
+        key.id
+    )
+}
 
 /// The `rowact` hit area over the age: 26×22, the design's row action.
 const ROWACT_WIDTH: f32 = 26.;
@@ -512,12 +536,26 @@ impl FlowApp {
         // Over every repository the second line names the run's repository;
         // the slug only repeats the title, so it stays for the detail's head.
         let scoped = self.selected_repo.is_some() || self.snapshot.repos.len() < 2;
-        let mut status = if self.driving(&run.key) {
+        // One element for both branches, so the status span keeps its identity
+        // wherever the row's state goes.
+        let status = if self.driving(&run.key) {
             div()
+                .id(SharedString::from(status_id(&run.key)))
                 .debug_selector({
                     let selector = format!("flow-driving-{}", run.key.id);
                     move || selector.clone()
                 })
+                // The spinner beside it is the row's only motion and the word
+                // is a sibling, so the animated node itself would be unnamed:
+                // the name goes on the container, the way the title bar's and
+                // the diff screen's driving pills do.
+                .role(gpui::Role::Status)
+                .aria_label("Running")
+                // Registers the span with the suite's observation API, so a
+                // probe reads that name instead of guessing from pixels. Inert
+                // outside test builds, like the rail's items; the quiet branch
+                // registers too, because the two are one element here.
+                .test_support()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -526,7 +564,7 @@ impl FlowApp {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::BEHIND)
                 .child(motion::spinner(
-                    "flow-run-row-spinner",
+                    SharedString::from(spinner_id(&run.key)),
                     "icons/icon-spinner.svg",
                     px(theme::icon_tiny()),
                     theme::BEHIND,
@@ -534,14 +572,21 @@ impl FlowApp {
                 .child("Running")
         } else {
             div()
+                // The same id as the driving branch: the two are one place in
+                // the row, so an id that changed with the branch would make a
+                // looked-up row vanish the moment its run started.
+                .id(SharedString::from(status_id(&run.key)))
+                .test_support()
                 .flex_shrink_0()
                 .text_size(px(theme::font_row_meta()))
                 .text_color(theme::text_muted())
                 .child(age)
         };
         // the ⋯ takes the age's place exactly while the row is hovered; an open
-        // menu keeps it showing after the pointer has moved into the popover
-        status = if menu_open {
+        // menu keeps it showing after the pointer has moved into the popover.
+        // The opacity rides the span's own wrapper, so both branches fade the
+        // same way whichever element they are.
+        let status = if menu_open {
             status.opacity(0.)
         } else {
             status.group_hover(ROW_GROUP, |style| style.opacity(0.))
@@ -1195,5 +1240,47 @@ impl RunFilter {
             Self::Running => "icons/icon-arc.svg",
             Self::Landed => "icons/icon-check.svg",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn key(repo: &str, id: &str) -> RunKey {
+        RunKey {
+            repo: PathBuf::from(repo),
+            id: id.to_owned(),
+        }
+    }
+
+    /// Two driving rows in one frame used to animate under one id, so only the
+    /// first was a node of its own and no probe could address the second. The
+    /// id now names the run.
+    #[test]
+    fn two_running_rows_do_not_share_a_spinner_id() {
+        let first = spinner_id(&key("/tmp/repo-a", "demo"));
+        let second = spinner_id(&key("/tmp/repo-a", "other"));
+        let elsewhere = spinner_id(&key("/tmp/repo-b", "demo"));
+        assert_ne!(first, second);
+        assert_ne!(first, elsewhere);
+        assert_ne!(second, elsewhere);
+        assert_eq!(first, spinner_id(&key("/tmp/repo-a", "demo")));
+        assert!(first.starts_with("flow-run-row-spinner-"), "{first}");
+    }
+
+    /// The status span is one element across both branches, so its id must not
+    /// carry the branch either.
+    #[test]
+    fn the_status_span_is_named_for_the_run_and_not_its_branch() {
+        assert_eq!(
+            status_id(&key("/tmp/repo-a", "demo")),
+            "flow-run-status-repo-a-demo"
+        );
+        assert_ne!(
+            status_id(&key("/tmp/repo-a", "demo")),
+            status_id(&key("/tmp/repo-a", "other"))
+        );
     }
 }

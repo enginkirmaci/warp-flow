@@ -34,6 +34,14 @@
 //! adopted into a [`SharedBoard`], so the door answers what the window shows
 //! and never runs a scan of its own: one source of truth.
 //!
+//! A connection costs threads, so both of the door's resources are bounded:
+//! [`MAX_CONNECTIONS`] at once (a connection past it gets one refusal frame
+//! and ends, and the registry is pruned as connections finish) and
+//! [`HANDSHAKE_TIMEOUT`] to send the auth line, so a peer that connects and
+//! says nothing is refused instead of parking a thread for the process's life.
+//! The bound is on the handshake only; an authenticated connection may sit
+//! quiet for as long as its client needs.
+//!
 //! The door is never a reason for the app to fail: [`Door::start`] returns a
 //! bind/publish error for the caller to log, the window keeps working with the
 //! door down, and the endpoint files are the client's problem. The token is
@@ -74,6 +82,23 @@ const WATCH_INTERVAL: Duration = host::POLL_INTERVAL;
 /// child is not the door's to kill; a bounded wait keeps the app's quit path
 /// moving.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How many connections the door serves at once. Each one costs a thread, a
+/// writer thread and two descriptors, and this app has no async runtime to
+/// multiplex them: an unbounded accept loop turns a client that keeps
+/// connecting into unbounded threads. A healthy client opens one or two - the
+/// window's own door client and warp-agent's Flow page - so this is far above
+/// what the desktop holds. A connection past it is answered, not dropped, so
+/// the caller can say what happened.
+pub const MAX_CONNECTIONS: usize = 64;
+
+/// How long an accepted connection has to send its auth line. A peer that
+/// connects and never speaks owns a thread and a writer for as long as the
+/// process lives, because the handshake read blocks with no other way out;
+/// the deadline is what makes that a refused connection instead of a leak.
+/// It is generous for a loopback client that already knows the token, and it
+/// applies to the handshake only: see [`handle_connection`].
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long a door thread sleeps between checks of its stop flag. Short enough
 /// that [`Door::close`] joins a sleeping watcher promptly, because the quit
@@ -163,9 +188,58 @@ struct Inner {
     board: SharedBoard,
     running: AtomicBool,
     subscribers: Mutex<Vec<Subscriber>>,
-    writers: Mutex<Vec<JoinHandle<()>>>,
+    /// One handle per served connection, the writer thread's handle included.
+    /// It is the live count the accept loop checks against
+    /// [`MAX_CONNECTIONS`] and the list [`Door::close`] joins, so it is pruned
+    /// as connections finish instead of only being drained at close.
+    connections: Mutex<Vec<Connection>>,
+    /// The id the next admitted connection takes. A thread names its own slot
+    /// with it, because pruning can move every slot while it starts.
+    next_connection: AtomicU64,
     accept: Mutex<Option<JoinHandle<()>>>,
     watch: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// One served connection: the handler thread, which owns the read half and
+/// the auth handshake, and the writer thread it feeds.
+///
+/// A connection is registered as a bare [`Connection::slot`] when the accept
+/// loop admits it, and its threads are recorded as they are spawned. A slot
+/// with no threads is a connection that is about to start; the `Option`s are
+/// what let the accept loop hold its capacity before the handler thread
+/// exists, so two accepts can never both take the last place. The id is how a
+/// thread finds its own slot again: the registry is ordered by admission, but
+/// a connection may finish and be pruned while another is still starting, so
+/// "the last slot" is not this connection's.
+struct Connection {
+    id: u64,
+    handler: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl Connection {
+    /// A place held for a connection whose threads are not spawned yet.
+    fn slot(id: u64) -> Self {
+        Self {
+            id,
+            handler: None,
+            writer: None,
+        }
+    }
+
+    /// Both threads have left, so the connection holds nothing. A finished
+    /// handle is still a finished connection: `is_finished` is what the count
+    /// and the prune read, and joining is only how the process reclaims the
+    /// thread's last bookkeeping.
+    fn finished(&self) -> bool {
+        self.handler
+            .as_ref()
+            .is_none_or(|handle| handle.is_finished())
+            && self
+                .writer
+                .as_ref()
+                .is_none_or(|handle| handle.is_finished())
+    }
 }
 
 impl Door {
@@ -191,7 +265,8 @@ impl Door {
             board,
             running: AtomicBool::new(true),
             subscribers: Mutex::new(Vec::new()),
-            writers: Mutex::new(Vec::new()),
+            connections: Mutex::new(Vec::new()),
+            next_connection: AtomicU64::new(1),
             accept: Mutex::new(None),
             watch: Mutex::new(None),
         });
@@ -263,9 +338,17 @@ impl Door {
         if let Some(handle) = lock(&inner.watch).take() {
             join_within(handle, deadline);
         }
-        let writers: Vec<JoinHandle<()>> = lock(&inner.writers).drain(..).collect();
-        for handle in writers {
-            join_within(handle, deadline);
+        // A connection's writer channel closes when its handler drops the
+        // sender in `handle_connection`; a handler blocked on a read sees the
+        // peer's EOF or its own handshake deadline and leaves.
+        let connections: Vec<Connection> = lock(&inner.connections).drain(..).collect();
+        for connection in connections {
+            if let Some(handle) = connection.handler {
+                join_within(handle, deadline);
+            }
+            if let Some(handle) = connection.writer {
+                join_within(handle, deadline);
+            }
         }
     }
 
@@ -321,12 +404,23 @@ fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
                 if !inner.running.load(Ordering::SeqCst) {
                     break;
                 }
+                // The registry is pruned before it is counted, so a client that
+                // opened a hundred short-lived connections is not refused for
+                // connections that have already left.
+                let Some(id) = admit(&inner) else {
+                    refuse_connection(stream);
+                    continue;
+                };
                 let connection = Arc::clone(&inner);
-                if let Err(error) = thread::Builder::new()
+                let handler = thread::Builder::new()
                     .name("warp-flow-door-conn".to_owned())
-                    .spawn(move || handle_connection(connection, stream))
-                {
-                    tracing::warn!("warp-flow's door could not serve a connection: {error}");
+                    .spawn(move || handle_connection(connection, id, stream));
+                match handler {
+                    Ok(handler) => own_handler(&inner, id, handler),
+                    Err(error) => {
+                        release(&inner, id);
+                        tracing::warn!("warp-flow's door could not serve a connection: {error}");
+                    }
                 }
             }
             Err(error) => {
@@ -337,6 +431,69 @@ fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
             }
         }
     }
+}
+
+/// Take a slot for one connection, or say that the door is full. The count is
+/// the live connections' slots, so a slot is given back the moment the
+/// connection's threads have both left.
+fn admit(inner: &Inner) -> Option<u64> {
+    let mut connections = lock(&inner.connections);
+    connections.retain(|connection| !connection.finished());
+    if connections.len() >= MAX_CONNECTIONS {
+        return None;
+    }
+    let id = inner.next_connection.fetch_add(1, Ordering::SeqCst);
+    connections.push(Connection::slot(id));
+    Some(id)
+}
+
+/// Record the handler thread against the slot `admit` took for `id`. The slot
+/// may already be gone - a door closing drains the registry - in which case
+/// the thread still runs out its connection and no one joins it, which is the
+/// same bargain [`join_within`] makes.
+fn own_handler(inner: &Inner, id: u64, handle: JoinHandle<()>) {
+    if let Some(slot) = lock(&inner.connections)
+        .iter_mut()
+        .find(|connection| connection.id == id)
+    {
+        slot.handler = Some(handle);
+    }
+}
+
+/// The same for the writer half, spawned by the handler once it has a write
+/// socket.
+fn own_writer(inner: &Inner, id: u64, handle: JoinHandle<()>) {
+    if let Some(slot) = lock(&inner.connections)
+        .iter_mut()
+        .find(|connection| connection.id == id)
+    {
+        slot.writer = Some(handle);
+    }
+}
+
+/// Give back the slot `id` held when no thread came to own it: the handler
+/// thread could not be spawned, or its writer could not be.
+fn release(inner: &Inner, id: u64) {
+    lock(&inner.connections).retain(|connection| connection.id != id);
+}
+
+/// Refuse a connection the door has no capacity for: one error frame naming
+/// the limit, then EOF. It is a frame, not a silent close, because a client
+/// that cannot tell "full" from "crashed" would retry the wrong thing. It is
+/// not authenticated yet, so it carries no `id`: the same shape as the auth
+/// refusal, which is the family's answer to a frame with no request behind it.
+fn refuse_connection(mut stream: TcpStream) {
+    let frame = json!({
+        "ok": false,
+        "error": format!("warp-flow's door is serving its {MAX_CONNECTIONS} connections; try again"),
+    });
+    // The client may never read this: a bounded write keeps the accept loop
+    // from parking on a peer that connected and stopped reading.
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+    if stream.write_all(frame.to_string().as_bytes()).is_ok() {
+        let _ = stream.write_all(b"\n");
+    }
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// The watcher: the door learns that a run or the board changed on its own,
@@ -409,9 +566,10 @@ fn fan_out(inner: &Inner, issue: Option<&Path>, frame: &str) {
 
 /// One connection: an auth line, then one request at a time until the client
 /// leaves (or, after `subscribe`, until the connection closes).
-fn handle_connection(inner: Arc<Inner>, stream: TcpStream) {
+fn handle_connection(inner: Arc<Inner>, id: u64, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let Ok(write_half) = stream.try_clone() else {
+        release(&inner, id);
         return;
     };
     let (lines, incoming) = mpsc::channel::<String>();
@@ -419,11 +577,24 @@ fn handle_connection(inner: Arc<Inner>, stream: TcpStream) {
         .name("warp-flow-door-writer".to_owned())
         .spawn(move || write_loop(write_half, incoming));
     let Ok(writer) = writer else {
+        release(&inner, id);
         return;
     };
-    lock(&inner.writers).push(writer);
+    own_writer(&inner, id, writer);
 
     let mut reader = BufReader::new(stream);
+    // The handshake is the one read with a deadline. A client that connects
+    // and never sends its auth line would otherwise hold this thread, the
+    // writer and two descriptors for the process's whole life. After the
+    // welcome the connection is a request/answer stream whose quiet periods
+    // are the client's business: a subscriber waits minutes between pushes.
+    if reader
+        .get_ref()
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+        .is_err()
+    {
+        return;
+    }
     let first = read_frame(&mut reader);
     if matches!(first, Frame::Eof) {
         return;
@@ -439,6 +610,11 @@ fn handle_connection(inner: Arc<Inner>, stream: TcpStream) {
         // The kit's compare is length-checked and byte-folded; the refusal is
         // the family's one frame and the connection then ends.
         let _ = lines.send(json!({"ok": false, "error": "auth"}).to_string());
+        return;
+    }
+    // The handshake is over: an authenticated connection may sit silent
+    // between requests, and a subscriber's stream is idle by design.
+    if reader.get_ref().set_read_timeout(None).is_err() {
         return;
     }
     if lines.send(json!({"ok": true}).to_string()).is_err() {
@@ -522,6 +698,9 @@ enum Frame {
 /// line is drained to its newline instead of being buffered without bound, so
 /// a hostile client cannot allocate the door's memory and the connection stays
 /// usable.
+///
+/// A read timeout is the handshake deadline having passed: it is no line, so
+/// it ends the connection the way a gone client does.
 fn read_frame(reader: &mut BufReader<TcpStream>) -> Frame {
     let mut line = Vec::new();
     let mut over = false;
@@ -529,6 +708,14 @@ fn read_frame(reader: &mut BufReader<TcpStream>) -> Frame {
         let (newline, len) = {
             let chunk = match reader.fill_buf() {
                 Ok(chunk) => chunk,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Frame::Eof;
+                }
                 Err(_) => return Frame::Eof,
             };
             if chunk.is_empty() {

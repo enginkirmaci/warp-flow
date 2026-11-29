@@ -29,6 +29,14 @@ fn main() {
     // One window per user. A second launch would publish over the running
     // instance's door endpoint and the two would disagree about the records
     // they drive. The kernel releases this lock when the process ends.
+    //
+    // A lock error must not be survivable. The lock has two answers — "mine"
+    // and "someone else's" — and a filesystem error is the failure to know
+    // which; booting anyway turns it into a third, two windows behind one door
+    // writing two sets of records into the same issue folders, with no window
+    // of the running instance on screen to explain the split. A transient
+    // error costs one launch, so it exits like "already running" does, with
+    // the error named so the cause is visible.
     let _instance = match instance::InstanceLock::acquire() {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => {
@@ -36,8 +44,11 @@ fn main() {
             return;
         }
         Err(error) => {
-            eprintln!("warp-flow could not take its instance lock: {error}");
-            None
+            eprintln!(
+                "warp-flow could not take its instance lock, so it cannot tell whether its \
+                 window is already running; not starting: {error}"
+            );
+            return;
         }
     };
     // The logging guard stays alive for the process lifetime.

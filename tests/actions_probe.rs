@@ -527,3 +527,67 @@ fn a_paused_record_this_window_did_not_start_offers_resume(cx: &mut TestAppConte
 
     cleanup(home);
 }
+
+#[gpui_kit::gpui::test]
+fn a_driving_row_names_its_motion_and_two_driving_rows_do_not_collide(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let _guard = hold_home();
+    let home = scratch_home("row-a11y");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    // The host drives one run per repository, so two rows in flight at once
+    // are two repositories; the board shows both when no scope is picked.
+    let (first_repo, first_issue) = seed_repo(&home, "repo-a", true);
+    let (second_repo, second_issue) = seed_repo(&home, "repo-b", true);
+    let (handle, page) = open_app(cx, vec![first_repo, second_repo], fake_host());
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_run_screen(cx);
+    click(cx, "flow-run-start");
+    pump_until_phase(
+        cx,
+        &page,
+        &first_issue,
+        "the first run to be driven",
+        Phase::is_driving,
+    );
+    click(cx, "flow-run-back");
+
+    click(cx, "flow-card-repo-b-demo");
+    click(cx, "flow-run-start");
+    pump_until_phase(
+        cx,
+        &page,
+        &second_issue,
+        "the second run to be driven",
+        Phase::is_driving,
+    );
+    click(cx, "flow-run-back");
+
+    // Both rows carry the word and the running state, and each is its own
+    // span: with the constant spinner id the two rows animated as one node
+    // and no probe could address the second.
+    let labels = cx.update(|window, _| {
+        window
+            .find_all_by_role(gpui::Role::Status)
+            .into_iter()
+            .filter(|element| element.label() == Some("Running"))
+            .map(|element| element.bounds())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        labels.len(),
+        2,
+        "each driving row carries its own named status span: {labels:?}"
+    );
+    assert_ne!(
+        labels[0], labels[1],
+        "the two named spans are two places in the frame"
+    );
+
+    stop_host(cx, &page);
+    cleanup(home);
+}
