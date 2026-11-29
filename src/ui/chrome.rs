@@ -8,7 +8,7 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea, div, px,
+    AnyElement, Context, FontWeight, MouseButton, SharedString, WindowControlArea, div, px,
 };
 
 use gpui_kit::TestSupportExt as _;
@@ -140,16 +140,24 @@ impl FlowApp {
                     .flex()
                     .flex_shrink_0()
                     .items_center()
-                    .child(window_button(
+                    .child(shell::window_button(
                         "minimize-window",
-                        "icons/icon-window-minimize.svg",
                         "Minimize",
+                        true,
+                        icon(
+                            "icons/icon-window-minimize.svg",
+                            px(theme::icon_medium()),
+                            theme::text_muted(),
+                        )
+                        .into_any_element(),
                         |_, window, _| window.minimize_window(),
                     ))
                     .when(self.zoom_available, |row| {
-                        row.child(window_button_glyph(
+                        row.child(shell::window_button(
                             "zoom",
                             shell::zoom_label(self.maximized),
+                            true,
+                            shell::zoom_glyph(self.maximized, theme::text_muted()),
                             cx.listener(|_, _, window, cx| {
                                 window.zoom_window();
                                 // the compositor toggles asynchronously —
@@ -157,13 +165,17 @@ impl FlowApp {
                                 // glyph keeps up
                                 cx.notify();
                             }),
-                            shell::zoom_glyph(self.maximized, theme::text_muted()),
                         ))
                     })
-                    .child(window_button(
+                    .child(shell::window_close_button(
                         "close-window",
-                        "icons/icon-window-close.svg",
-                        "Close",
+                        true,
+                        icon(
+                            "icons/icon-window-close.svg",
+                            px(theme::icon_medium()),
+                            theme::text_muted(),
+                        )
+                        .into_any_element(),
                         |_, window, _| window.remove_window(),
                     )),
             );
@@ -297,47 +309,4 @@ fn title_icon(
             px(theme::icon_medium()),
             theme::text_muted(),
         ))
-}
-
-/// One window button: the bar's own control, a little wider than the icons
-/// beside it and with the danger wash on close.
-fn window_button(
-    id: &'static str,
-    icon_path: &'static str,
-    label: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    window_button_glyph(
-        id,
-        label,
-        on_click,
-        icon(icon_path, px(theme::icon_medium()), theme::text_muted()).into_any_element(),
-    )
-}
-
-/// [`window_button`] carrying a prepared glyph: the zoom button passes the kit's
-/// window-state glyph so the family's maximize/restore reads alike.
-fn window_button_glyph(
-    id: &'static str,
-    label: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    glyph: AnyElement,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .a11y_button(label)
-        .cursor_pointer()
-        .occlude()
-        .flex_shrink_0()
-        .w(px(36.))
-        .h(px(theme::TITLEBAR_H))
-        .flex()
-        .items_center()
-        .justify_center()
-        .hover(|style| style.bg(theme::raised()))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(on_click)
-        .tooltip(tooltip_text(label))
-        .child(glyph)
 }
