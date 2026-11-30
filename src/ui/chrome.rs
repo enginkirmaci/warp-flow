@@ -130,7 +130,6 @@ impl FlowApp {
         // open the sheet, and the bar keeps its right side for what the window
         // does. The text size and palette live in Settings for the same reason.
         bar = bar
-            .child(shell::bar_separator())
             .child(self.list_toggle(cx))
             .child(shell::bar_separator())
             .child(
