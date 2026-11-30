@@ -236,6 +236,14 @@ pub struct FlowApp {
     /// The first scan only seeds `announced`: the runs it finds were already
     /// there, and greeting a person with their whole board is noise.
     announce_ready: bool,
+    /// Whether this window was active at the last scan, for the desktop gate:
+    /// a bubble for something the window already shows is duplication. `None`
+    /// before the first poll, which the gate reads as focused so a launch does
+    /// not open with a wall of them.
+    window_focused: Option<bool>,
+    /// Identical desktop notices inside five seconds collapse, so a burst of
+    /// one event is one bubble.
+    notice_dedup: warpui_kit_platform::desktop_notify::Dedup,
     /// The in-app notices, oldest first. The desktop channel is `notify`.
     pub(crate) notices: Vec<Notice>,
     next_notice: u64,
@@ -442,6 +450,8 @@ impl FlowApp {
             scanning: false,
             announced: std::collections::HashMap::new(),
             announce_ready: false,
+            window_focused: None,
+            notice_dedup: warpui_kit_platform::desktop_notify::Dedup::default(),
             notices: Vec::new(),
             next_notice: 0,
             scan_generation: 0,
@@ -556,6 +566,13 @@ impl FlowApp {
     pub(crate) fn adopt_snapshot(&mut self, next: Snapshot, cx: &mut Context<Self>) {
         let changed = self.snapshot != next;
         let was_scanning = std::mem::replace(&mut self.scanning, false);
+        // Poll the window's focus on the same beat as the scan, before the
+        // announcement that reads it: a run that finished while the person was
+        // looking at the window must not raise a bubble over it, and one that
+        // finished while they were away must. Recomputed on every poll, not
+        // only on a change, so the answer is not stale on the frame that needs
+        // it.
+        self.window_focused = Some(Self::any_window_active(cx));
         if !changed {
             if was_scanning {
                 cx.notify();
@@ -581,6 +598,16 @@ impl FlowApp {
     /// that, a change is news — a run that asks a question, blocks or finishes
     /// — and the settings document says which of those to announce and whether
     /// the desktop is told as well.
+    /// Whether any of this app's windows is active. Any one counts, so moving
+    /// between the main window and a dialog is not a focus loss.
+    fn any_window_active(cx: &mut gpui::App) -> bool {
+        cx.windows().into_iter().any(|handle| {
+            handle
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap_or(false)
+        })
+    }
+
     fn announce(&mut self, next: &Snapshot, cx: &mut Context<Self>) {
         if !self.announce_ready {
             self.announce_ready = true;
@@ -620,12 +647,16 @@ impl FlowApp {
                     .unwrap_or_else(|| format!("stopped at `{}`", run.step)),
                 NoticeKind::Finished => "The run finished.".to_owned(),
             };
-            if preferences.desktop {
-                notify::desktop(
-                    format!("warp-flow · {}", kind.label()),
-                    format!("{} — {}", run.title, body),
-                );
-            }
+            // The gate decides whether this is worth a bubble: the app's own
+            // `desktop` switch, the window's focus, and the dedup window.
+            notify::desktop(
+                kind,
+                &run.title,
+                &body,
+                self.window_focused,
+                &preferences,
+                &mut self.notice_dedup,
+            );
             fresh.push(Notice {
                 id: 0,
                 kind,

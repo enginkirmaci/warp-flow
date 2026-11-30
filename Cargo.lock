@@ -7832,13 +7832,12 @@ dependencies = [
 
 [[package]]
 name = "warp-flow"
-version = "0.1.98"
+version = "0.1.99"
 dependencies = [
  "anyhow",
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-platform",
- "notify-rust",
  "rust-embed",
  "serde",
  "serde_json",
@@ -7854,7 +7853,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow-core"
-version = "0.1.98"
+version = "0.1.99"
 dependencies = [
  "serde",
  "serde_json",
