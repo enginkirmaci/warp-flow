@@ -15,7 +15,7 @@ use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::A11y as _;
 use warpui_kit_core::about::AppId;
 use warpui_kit_core::tooltip::tooltip_text;
-use warpui_kit_core::{controls, icon, motion, shell};
+use warpui_kit_core::{icon, motion, shell};
 
 use crate::theme;
 use crate::ui::window::{FlowApp, Section};
@@ -26,7 +26,6 @@ impl FlowApp {
     pub(crate) fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = shell::title_bar()
             .debug_selector(|| "flow-titlebar".into())
-            .px(px(14.))
             // Windows turns this hitbox into HTCAPTION; the controls on the bar
             // occlude and stop the press, so they stay clickable. Linux starts
             // the move on the first motion, so a plain click never drags.
@@ -53,30 +52,47 @@ impl FlowApp {
                 }),
             )
             .on_mouse_down_out(cx.listener(|this, _, _, _| this.titlebar_should_move = false))
-            .child(brand())
-            // the family: the sibling windows this one can open
+            // the left column carries the bar's inset and the brand, so the
+            // right side can run flush to the window edge — see the kit's
+            // `title_bar` for why that split is not cosmetic
             .child(
-                shell::app_links()
+                shell::title_bar_left()
+                    .debug_selector(|| "flow-titlebar-left".into())
+                    .child(brand())
+                    .child(shell::bar_separator())
+                    // the family: the sibling windows this one can open
                     .child(
-                        shell::app_link("launch-station", AppId::Station, "Open Warp Station")
-                            .tooltip(tooltip_text("Open Warp Station"))
-                            .on_click(cx.listener(|_, _, _, _| {
-                                if let Err(error) =
-                                    warpui_kit_platform::sibling::open("warp-station")
-                                {
-                                    tracing::warn!("could not launch warp-station: {error}");
-                                }
-                            })),
-                    )
-                    .child(
-                        shell::app_link("launch-agent", AppId::Agent, "Open Warp Agent")
-                            .tooltip(tooltip_text("Open Warp Agent"))
-                            .on_click(cx.listener(|_, _, _, _| {
-                                if let Err(error) = warpui_kit_platform::sibling::open("warp-agent")
-                                {
-                                    tracing::warn!("could not launch warp-agent: {error}");
-                                }
-                            })),
+                        shell::app_links()
+                            .child(
+                                shell::app_link(
+                                    "launch-station",
+                                    AppId::Station,
+                                    "Open Warp Station",
+                                )
+                                .tooltip(tooltip_text("Open Warp Station"))
+                                .on_click(cx.listener(
+                                    |_, _, _, _| {
+                                        if let Err(error) =
+                                            warpui_kit_platform::sibling::open("warp-station")
+                                        {
+                                            tracing::warn!(
+                                                "could not launch warp-station: {error}"
+                                            );
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                shell::app_link("launch-agent", AppId::Agent, "Open Warp Agent")
+                                    .tooltip(tooltip_text("Open Warp Agent"))
+                                    .on_click(cx.listener(|_, _, _, _| {
+                                        if let Err(error) =
+                                            warpui_kit_platform::sibling::open("warp-agent")
+                                        {
+                                            tracing::warn!("could not launch warp-agent: {error}");
+                                        }
+                                    })),
+                            ),
                     ),
             )
             .child(div().flex_1());
@@ -110,48 +126,29 @@ impl FlowApp {
                     .child(activity),
             );
         }
-        // The text size and the palette live in Settings: the title bar carries
-        // only what the window does, not how big or which colour the app draws.
+        // The keyboard-shortcuts control is not on the bar: `?` and `Ctrl+/`
+        // open the sheet, and the bar keeps its right side for what the window
+        // does. The text size and palette live in Settings for the same reason.
         bar = bar
+            .child(shell::bar_separator())
+            .child(self.list_toggle(cx))
+            .child(shell::bar_separator())
             .child(
-                controls::icon_button("flow-shortcuts-button", "Keyboard shortcuts")
-                    .debug_selector(|| "flow-shortcuts-button".into())
-                    // the title bar is the window's drag hitbox: a control on
-                    // it occludes the drag and stops the press, or the
-                    // compositor turns the click into a window move
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .tooltip(tooltip_text("Keyboard shortcuts"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_shortcuts(window, cx);
-                    }))
-                    .child(icon(
-                        "icons/icon-help.svg",
-                        px(theme::icon_small()),
-                        theme::text_muted(),
-                    )),
-            )
-            .child(self.list_toggle(cx));
-        bar = bar
-            .child(div().mx_1().h(px(20.)).w(px(1.)).bg(theme::hairline()))
-            .child(
-                // box to box: the row's gap belongs to the buttons before them
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .child(shell::window_button(
-                        "minimize-window",
-                        "Minimize",
-                        true,
-                        icon(
-                            "icons/icon-window-minimize.svg",
-                            px(theme::icon_medium()),
-                            theme::text_muted(),
-                        )
-                        .into_any_element(),
-                        |_, window, _| window.minimize_window(),
-                    ))
+                shell::window_cluster()
+                    .when(shell::minimize_control_visible(), |row| {
+                        row.child(shell::window_button(
+                            "minimize-window",
+                            "Minimize",
+                            true,
+                            icon(
+                                "icons/icon-window-minimize.svg",
+                                px(theme::icon_medium()),
+                                theme::text_muted(),
+                            )
+                            .into_any_element(),
+                            |_, window, _| window.minimize_window(),
+                        ))
+                    })
                     .when(self.zoom_available, |row| {
                         row.child(shell::window_button(
                             "zoom",
@@ -257,28 +254,21 @@ impl FlowApp {
     }
 }
 
-/// The app's mark and name: a glyph, then the family's two-tone wordmark.
+/// The app's mark and name: the bare accent glyph, then the kit's two-voice
+/// wordmark. Both come from `AppId::Flow`, so the bar cannot name an app it is
+/// not — the word is derived from the id, not typed here.
 fn brand() -> AnyElement {
     div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(icon(
-            "icons/icon-app-flow.svg",
+        .child(warpui_kit_core::about::glyph(
+            AppId::Flow,
             px(theme::icon_large()),
             theme::accent_ink(),
         ))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_0p5()
-                .text_size(px(theme::font_brand()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(div().text_color(theme::text()).child("warp"))
-                .child(div().text_color(theme::accent_ink()).child("-flow")),
-        )
+        .child(shell::wordmark(AppId::Flow))
         .into_any_element()
 }
 

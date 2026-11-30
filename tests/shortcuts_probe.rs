@@ -1,13 +1,15 @@
-//! Headless probe for the keyboard-reference sheet: the title bar's `?` button
-//! and the `?`/`Ctrl+/` action both open it, and a second press closes it.
+//! Headless probe for the keyboard-reference sheet: the `?`/`Ctrl+/` action
+//! opens it.
 //!
-//! The sheet is the one surface with no other way in, so this probe is what
-//! keeps the button from being a tooltip with a click that never lands.
+//! The bar used to carry a `?` button as a second way in. Rule R2 of the
+//! family title bars removed it — the chord is the way in, and the bar keeps
+//! its right side for what the window does — so this probe now asserts the
+//! control is gone and the chord still works.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use gpui::{Modifiers, Point, TestAppContext, VisualTestContext, px, size};
+use gpui::{TestAppContext, VisualTestContext, px, size};
 use warp_flow::app::Launch;
 use warp_flow::theme;
 use warp_flow::ui::window::{FlowApp, ShowShortcuts};
@@ -39,22 +41,6 @@ fn settle(cx: &mut VisualTestContext) {
     }
 }
 
-fn selector(name: &str) -> &'static str {
-    Box::leak(name.to_string().into_boxed_str())
-}
-
-fn click(cx: &mut VisualTestContext, name: &str) {
-    let bounds = cx
-        .debug_bounds(selector(name))
-        .unwrap_or_else(|| panic!("{name} is missing from the frame"));
-    let center = Point {
-        x: bounds.origin.x + bounds.size.width / 2.,
-        y: bounds.origin.y + bounds.size.height / 2.,
-    };
-    cx.simulate_click(center, Modifiers::default());
-    settle(cx);
-}
-
 #[gpui_kit::gpui::test]
 fn the_help_button_and_the_action_open_the_sheet(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -71,27 +57,17 @@ fn the_help_button_and_the_action_open_the_sheet(cx: &mut TestAppContext) {
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
 
+    // Rule R2 (family title bars): the bar no longer carries a keyboard-
+    // shortcuts control. `?` and `Ctrl+/` are the way in, so the pointer path
+    // that used to be asserted here is gone on purpose — the keyboard and the
+    // action paths below are the ones that must keep working.
     assert!(
-        cx.debug_bounds("flow-shortcuts-button").is_some(),
-        "the title bar carries the ? button"
+        cx.debug_bounds("flow-shortcuts-button").is_none(),
+        "the title bar carries no shortcuts control"
     );
     assert!(
         cx.debug_bounds("flow-shortcuts").is_none(),
         "the sheet is closed until it is asked for"
-    );
-
-    // The button is on the title bar, which is the window's drag hitbox: the
-    // click has to land on the control, not become a window move.
-    click(cx, "flow-shortcuts-button");
-    assert!(
-        cx.debug_bounds("flow-shortcuts").is_some(),
-        "the ? button opens the sheet"
-    );
-
-    click(cx, "flow-shortcuts-button");
-    assert!(
-        cx.debug_bounds("flow-shortcuts").is_none(),
-        "a second press closes it"
     );
 
     // The key table answers to the same action.
