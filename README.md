@@ -13,22 +13,8 @@ markdown under `.scratch/<feature-slug>/`.
 Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Rust and
 GPUI.
 
-## Install
-
-The normal way is the suite bundle, which installs every warp app at once:
-
-- **Linux** — download `warp-suite-<version>-linux.tar.gz` from the
-  [suite release](https://github.com/enginkirmaci/warp-suite/releases), extract
-  it, and run `./install.sh`. Binaries go to `~/.local/bin`, desktop entries
-  and icons to `~/.local/share`; everything is per-user, no root needed.
-- **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it,
-  and run `install.cmd`. It installs under
-  `%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP
-  is portable: run the executables under `apps\` without installing.
-
-warp-flow also ships on its own: the Linux tarball and the Windows portable zip
-and installer are on
-[this repository's releases](https://github.com/enginkirmaci/warp-flow/releases).
+The install bundle, the per-app release assets and the app table are in
+[warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
 ## Run
 
@@ -200,33 +186,11 @@ and Warp Agent's Flow surface is its first client.
 | `<repo>/.flow/` | the repository's workflow template |
 | `<repo>/.scratch/<slug>/` | one run's record |
 
-## Siblings
-
-| App | What it adds |
-| --- | --- |
-| [warp-agent](https://github.com/enginkirmaci/warp-agent) | the harness every step runs on |
-| [warp-station](https://github.com/enginkirmaci/warp-station) | the repository workbench |
-| [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
-| [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer |
-| [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | the Windows zone snapper |
-
 ## Design
 
-The design, its decisions and the build order are in
-[`docs/plans/warp-flow.md`](docs/plans/warp-flow.md); the engine's ADRs are in
-[`docs/adr/`](docs/adr/), and the family's contract decisions stay in
+The design decisions are the engine's [`docs/adr/`](docs/adr/) — one record per
+decision, from ADR-0008 to ADR-0025; the family's contract decisions stay in
 [warp-suite](https://github.com/enginkirmaci/warp-suite/tree/main/docs/adr).
-
-## Build and package
-
-```sh
-cargo build --release
-```
-
-The `release` workflow packages this repository alone: on Linux it stages the
-binary, the desktop entry and the hicolor icons into a tarball; on Windows it
-writes the portable zip and the Inno Setup installer. The assets stay here
-under `packaging/`.
 
 ## License
 
