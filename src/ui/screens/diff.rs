@@ -1595,6 +1595,7 @@ impl DiffScreen {
                 DiffOptions {
                     mode: self.mode,
                     wrap: self.wrap,
+                    search: None,
                 },
                 &self.diff_scroll,
                 theme::font_mono_meta(),

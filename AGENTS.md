@@ -32,6 +32,20 @@ a two-second deadline.
 - **A merge is a barrier**: it waits for everything in flight and starts
   nothing. Do not relax the dirty check to make the queue faster — the barrier
   is what makes it correct. Only a merge that lands a commit resolves a task.
+- **A run cleans up after itself.** The engine owns the debris, so the template
+  ends with a `cleanup` step rather than a repository script: it
+  removes each merged task's worktree, deletes the branch and prunes. It names
+  `approve-result`, which names `summary` — not the merge — so the closing
+  report is written and read while the branches it describes still exist, and
+  the branches go only after a person accepted the report (ADR-0021). Do not
+  make it a sibling of the summary again.
+- **The two human gates are `approve-plan` and `approve-result`.** Both are
+  `question` steps with no skill. `approve-plan` carries an `answer_no` edge
+  back to `analyze`, so a rejected plan is rewritten rather than parked.
+  `approve-result` deliberately carries none: the work is already on `main`,
+  so a `no` there blocks the run — and with it the cleanup — for a person to
+  look at, which is why the engine reads a `no` with no edge as a block and
+  never as permission (ADR-0023).
 - **One step is one folder**: two sessions in one checkout would fight over the
   index, so only `per_task` steps overlap.
 - **A task's branch is recorded, not guessed**: the engine writes it on the
