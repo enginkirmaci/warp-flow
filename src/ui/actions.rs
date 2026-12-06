@@ -276,6 +276,7 @@ mod tests {
             step: "analyze".to_owned(),
             workflow: "implement@1".to_owned(),
             attempts: 1,
+            attempt_budget: None,
             tasks_total: 0,
             tasks_done: 0,
             task_rows: Vec::new(),

@@ -863,7 +863,9 @@ fn serve_answer(inner: &Inner, request: &Value) -> Result<Value, String> {
     let (_, issue) = issue_param(request)?;
     let question = text_param(request, "question")?;
     let text = text_param(request, "text")?;
-    let question = question_path(&issue, question);
+    // The host owns the one resolver: the door and the run screen must not be
+    // able to disagree about which file an answer lands in.
+    let question = host::resolve_question(&issue, Path::new(question))?;
     let outcome = inner.host.answer(&issue, &question, text)?;
     let outcome = match outcome {
         AnswerOutcome::Resumed => "resumed",
@@ -902,21 +904,6 @@ fn text_param<'a>(request: &'a Value, name: &str) -> Result<&'a str, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("{name} is required"))
-}
-
-/// Resolve the `question` parameter inside the issue folder. A client may send
-/// the absolute path the board carries, `questions/01.md` as the folder spells
-/// it, or just the file name.
-fn question_path(issue: &Path, question: &str) -> PathBuf {
-    let question = Path::new(question);
-    if question.is_absolute() {
-        return question.to_path_buf();
-    }
-    if question.components().count() > 1 {
-        issue.join(question)
-    } else {
-        issue.join("questions").join(question)
-    }
 }
 
 /// A path with its symlinks resolved when possible, so two spellings of one
@@ -965,21 +952,93 @@ mod tests {
         assert_eq!(board.read(), Some(Snapshot::default()));
     }
 
+    /// A scratch issue folder with a `questions/` folder inside it.
+    fn issue_folder(tag: &str) -> PathBuf {
+        let issue = scratch_dir(tag).join("issue");
+        std::fs::create_dir_all(issue.join("questions")).expect("questions folder");
+        issue
+    }
+
     #[test]
     fn a_question_name_resolves_both_ways() {
-        let issue = Path::new("/repo/.scratch/demo");
+        // The two legitimate spellings are joined and canonicalized; the
+        // resolver is the host's, so the door and the run screen share it.
+        let issue = issue_folder("resolve-forms");
+        let named = issue.join("questions/01.md");
+        std::fs::write(&named, "---\nstate: open\n---\n# Question\n").expect("question");
+        let resolved = issue.canonicalize().expect("canonical issue");
+        let expected = named.canonicalize().expect("canonical question");
+
         assert_eq!(
-            question_path(issue, "01.md"),
-            PathBuf::from("/repo/.scratch/demo/questions/01.md")
+            host::resolve_question(&issue, Path::new("01.md")).expect("bare name"),
+            expected
         );
         assert_eq!(
-            question_path(issue, "questions/01.md"),
-            PathBuf::from("/repo/.scratch/demo/questions/01.md")
+            host::resolve_question(&issue, Path::new("questions/01.md")).expect("folder-relative"),
+            expected
         );
         assert_eq!(
-            question_path(issue, "/elsewhere/01.md"),
-            PathBuf::from("/elsewhere/01.md")
+            host::resolve_question(&issue, &named).expect("absolute inside"),
+            expected
         );
+        let _ = std::fs::remove_dir_all(resolved.parent().unwrap_or(&resolved));
+    }
+
+    #[test]
+    fn an_absolute_path_outside_the_issue_folder_is_refused() {
+        // This used to pass an absolute path through untouched, which let a
+        // door client rewrite any `.md` file on the machine.
+        let issue = issue_folder("resolve-absolute");
+        let elsewhere = scratch_dir("resolve-absolute-elsewhere").join("01.md");
+        std::fs::write(&elsewhere, "---\nstate: open\n---\n# Elsewhere\n").expect("elsewhere");
+
+        let error = host::resolve_question(&issue, &elsewhere)
+            .expect_err("an absolute path outside the folder is refused");
+        assert!(error.contains("is not a question in"), "{error}");
+    }
+
+    #[test]
+    fn a_climbing_relative_path_is_refused() {
+        let issue = issue_folder("resolve-climb");
+        // `../../etc/passwd` is the shape the old `starts_with` guard accepted:
+        // the join kept the `..` components, and component comparison read the
+        // prefix as containment.
+        let error = host::resolve_question(&issue, Path::new("../../etc/passwd"))
+            .expect_err("a climbing path is refused");
+        assert!(error.contains("is not a question in"), "{error}");
+
+        let error = host::resolve_question(&issue, Path::new("questions/../../etc/passwd"))
+            .expect_err("a climb out of questions/ is refused");
+        assert!(error.contains("is not a question in"), "{error}");
+    }
+
+    #[test]
+    fn a_symlink_pointing_outside_the_issue_folder_is_refused() {
+        let issue = issue_folder("resolve-symlink");
+        let outside = scratch_dir("resolve-symlink-target").join("secret.md");
+        std::fs::write(&outside, "---\nstate: open\n---\n# Outside\n").expect("outside file");
+        let link = issue.join("questions/01.md");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+
+        let error = host::resolve_question(&issue, Path::new("questions/01.md"))
+            .expect_err("a symlink out of the folder is refused");
+        assert!(error.contains("is not a question in"), "{error}");
+    }
+
+    #[test]
+    fn a_question_must_be_a_regular_markdown_file() {
+        let issue = issue_folder("resolve-shape");
+        // A directory named like a question is not a question.
+        std::fs::create_dir_all(issue.join("questions/02.md")).expect("directory");
+        let error =
+            host::resolve_question(&issue, Path::new("02.md")).expect_err("a directory is refused");
+        assert!(error.contains("regular .md file"), "{error}");
+
+        // Neither is a file that is not markdown.
+        std::fs::write(issue.join("questions/03.txt"), "no\n").expect("text file");
+        let error = host::resolve_question(&issue, Path::new("03.txt"))
+            .expect_err("a non-markdown file is refused");
+        assert!(error.contains("regular .md file"), "{error}");
     }
 
     #[test]

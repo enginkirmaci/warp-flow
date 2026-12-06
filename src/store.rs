@@ -620,6 +620,14 @@ pub struct Run {
     pub workflow: String,
     /// How many attempts the log table records.
     pub attempts: usize,
+    /// The attempt budget the run's repairs were written against, from the
+    /// newest repair's `of:` front matter.
+    ///
+    /// `None` when the run has written no repair, so a card never invents a
+    /// budget before anything spent one. This is the run's own `--max-attempts`,
+    /// not the compile-time default: a run started with five attempts and three
+    /// spent must not read "3 of 3".
+    pub attempt_budget: Option<u32>,
     pub tasks_total: usize,
     pub tasks_done: usize,
     /// The tasks with their blockers, in task-number order.
@@ -1088,6 +1096,26 @@ fn fingerprint_into(dir: &Path, state: &mut impl Hasher) {
     }
 }
 
+/// Whether one log row is an attempt the engine actually spent.
+///
+/// An "attempt" is work the engine tried, not every log row: a `sent-back` row
+/// records the edge a step took, a `waiting` row says a question was asked, and
+/// a `skipped` row is a disabled step that never ran. Counting those made a
+/// three-round rework read as six attempts. This is the one rule the scan and
+/// the run screen's blocked card share, so the two cannot disagree about how
+/// much of a budget is spent.
+pub fn is_attempt_row(row: &RunRow) -> bool {
+    !row.outcome.starts_with("sent-back:") && row.outcome != "skipped" && row.outcome != "waiting"
+}
+
+/// How many attempts one step has recorded in `run`.
+pub fn step_attempts(run: &Run, step: &str) -> usize {
+    run.rows
+        .iter()
+        .filter(|row| row.step == step && is_attempt_row(row))
+        .count()
+}
+
 /// A `.scratch/` child is an issue folder when it holds one of the protocol's
 /// files or its task directory. Other scratch folders are not runs.
 fn is_issue_folder(dir: &Path) -> bool {
@@ -1132,14 +1160,7 @@ fn scan_run(
     // row records the edge a step took, a `waiting` row says a question was
     // asked, and a `skipped` row is a disabled step that never ran. Counting
     // those made a three-round rework read as six attempts.
-    let attempts = rows
-        .iter()
-        .filter(|row| {
-            !row.outcome.starts_with("sent-back:")
-                && row.outcome != "skipped"
-                && row.outcome != "waiting"
-        })
-        .count();
+    let attempts = rows.iter().filter(|row| is_attempt_row(row)).count();
     let stop_reason = run_body
         .lines()
         .find_map(|line| line.trim().strip_prefix("**Run stopped:**"))
@@ -1177,6 +1198,15 @@ fn scan_run(
     let task_levels = task_levels(&task_rows);
     let sessions = read_sessions(&dir.join("sessions"), &mut note);
     let repairs = read_repairs(&dir.join("repairs"), &mut note);
+    // The budget is the run's own, not a compile-time default: a repair records
+    // the `of:` it was written against, so the newest one states the budget a
+    // retry will spend. `None` before anything failed, which is what stops a
+    // card from reading "3 of 3" before the budget was touched.
+    let attempt_budget = repairs
+        .iter()
+        .max_by(|left, right| left.at.cmp(&right.at))
+        .and_then(|repair| repair.of.trim().parse::<u32>().ok())
+        .filter(|budget| *budget > 0);
     let steps = match &graph {
         Some(graph) => step_views(graph, &rows, &task_rows, &open_questions, status, &step),
         None => log_steps(&rows, &open_questions),
@@ -1195,6 +1225,7 @@ fn scan_run(
         step,
         workflow,
         attempts,
+        attempt_budget,
         tasks_total,
         tasks_done,
         task_rows,
@@ -2448,6 +2479,95 @@ depends_on = []
             run.attempts, 2,
             "the done and blocked rows are the attempts; an edge round, a \
              question and a disabled step are not"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_runs_attempt_budget_is_the_one_its_repairs_record() {
+        // The blocked card used the compile-time `DEFAULT_MAX_ATTEMPTS`, so a
+        // run started with `--max-attempts 5` read "3 of 3" before its budget
+        // was touched. The repairs carry the run's own `of:`, and the newest
+        // one is where a retry's card reads it.
+        let dir = scratch_dir("attempt-budget");
+        let issue = dir.join(".scratch/demo");
+        fs::create_dir_all(issue.join("repairs")).expect("issue folder");
+        fs::write(issue.join("spec.md"), "# Demo\n").expect("spec");
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+             started: 2026-01-01T00:00:00Z\n---\n\n# Run\n",
+        )
+        .expect("run.md");
+        // No repair yet: the card must not invent a budget.
+        let snapshot = scan(std::slice::from_ref(&dir));
+        assert_eq!(
+            snapshot.repos[0].runs[0].attempt_budget, None,
+            "nothing spent a budget, so nothing states one"
+        );
+
+        let repair = |number: u32, of: u32, at: &str| {
+            format!(
+                "---\nstep: code\nattempt: {number}\nof: {of}\n\
+                 outcome: blocked\nat: {at}\n---\n\n# Repair\n\nreason\n"
+            )
+        };
+        fs::write(
+            issue.join("repairs/01.md"),
+            repair(1, 3, "2026-01-01T00:01:00Z"),
+        )
+        .expect("repair 01");
+        fs::write(
+            issue.join("repairs/02.md"),
+            repair(2, 5, "2026-01-01T00:02:00Z"),
+        )
+        .expect("repair 02");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        assert_eq!(
+            snapshot.repos[0].runs[0].attempt_budget,
+            Some(5),
+            "the newest repair states the budget the next retry spends"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rework_round_is_not_an_attempt() {
+        // A `sent-back` row records the edge a step took, not an attempt it
+        // spent. The blocked card counted every row for the step, so a
+        // three-round rework read as six attempts and showed "6 of 3".
+        let dir = scratch_dir("rework-attempts");
+        let issue = dir.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::write(issue.join("spec.md"), "# Demo\n").expect("spec");
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+             started: 2026-01-01T00:00:00Z\n---\n\n# Run\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | code | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+             | review | - | 1 | sent-back:code:verdict_changes | 2026-01-01T00:02:00Z |\n\
+             | code | - | 2 | done | 2026-01-01T00:03:00Z |\n\
+             | review | - | 2 | sent-back:code:verdict_changes | 2026-01-01T00:04:00Z |\n\
+             | code | - | 3 | blocked | 2026-01-01T00:05:00Z |\n",
+        )
+        .expect("run.md");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let run = &snapshot.repos[0].runs[0];
+        assert_eq!(
+            step_attempts(run, "code"),
+            3,
+            "three real attempts, not the two edges it was sent back by"
+        );
+        assert_eq!(
+            step_attempts(run, "review"),
+            0,
+            "a step that only sent work back spent no attempt"
         );
 
         let _ = fs::remove_dir_all(dir);

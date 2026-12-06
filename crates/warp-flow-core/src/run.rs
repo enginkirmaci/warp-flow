@@ -187,6 +187,16 @@ pub struct RunnerConfig<H> {
     pub control: Box<dyn Control>,
     /// Where the engine writes its log lines.
     pub log: Box<dyn LogSink>,
+    /// Whether the runner refuses to start on a working tree that is dirty
+    /// outside the engine's own `.scratch/` area (AGENTS.md, decision 13).
+    ///
+    /// This is the engine's invariant, not a driver's: a merge queue refuses a
+    /// dirty checkout, so a run that starts over someone else's uncommitted
+    /// work would only fail mid-run with `DirtyMain`, after its sessions have
+    /// run. [`RunnerConfig::new`] and [`RunnerConfig::with_factory`] default it
+    /// to `true`; a probe that deliberately drives a synthetic tree turns it
+    /// off rather than assembling a `Runner` around the check.
+    pub require_clean: bool,
 }
 
 impl<H: Harness> RunnerConfig<H> {
@@ -206,6 +216,7 @@ impl<H: Harness> RunnerConfig<H> {
             repo: None,
             control: Box::new(KeepGoing),
             log: Box::new(NullLog),
+            require_clean: true,
         }
     }
 
@@ -225,6 +236,7 @@ impl<H: Harness> RunnerConfig<H> {
             repo: None,
             control: Box::new(KeepGoing),
             log: Box::new(NullLog),
+            require_clean: true,
         }
     }
 }
@@ -386,6 +398,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             repo,
             control,
             log,
+            require_clean,
         } = config;
 
         if max_attempts == 0 {
@@ -414,6 +427,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
             ));
         }
         Issue::open(&issue)?;
+
+        // The dirty-tree rule is the engine's, not a driver's (AGENTS.md,
+        // decision 13). It was enforced by the two drivers before this, so a
+        // future driver could assemble a `Runner` by hand, start on someone
+        // else's uncommitted work, spend its sessions, and only learn at the
+        // merge, where `DirtyMain` refuses a checkout the run cannot clean.
+        if require_clean && let Some(repo) = &repo {
+            crate::prepare::require_clean_tree(&repo.root)?;
+        }
 
         let Some(factory) = factory else {
             return Err(Error::Run(
@@ -639,7 +661,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     }
                     match self.run_step(&step, task.as_ref())? {
                         StepRun::Done => {}
-                        StepRun::Waiting(_) => {
+                        StepRun::Waiting(question) => {
+                            // The merge's named step asked a person: the repair
+                            // already names the question, and the record says
+                            // `waiting` so the answer reaches the next merge
+                            // attempt (ADR-0025).
+                            self.note = Some(format!("waiting on {}", question.display()));
                             self.status = RunStatus::Waiting;
                             self.write_run()?;
                             self.log_line("run waiting on a question");
@@ -1097,19 +1124,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
         // The verdict is read only where a step declares a verdict edge: it is
         // the one place a session's own judgement moves the run, and it moves
-        // it through a declared file, never through the report's prose.
-        let verdict_edges = step
-            .edges
-            .iter()
-            .any(|edge| matches!(edge.when, Trigger::VerdictChanges | Trigger::VerdictReady));
+        // it through a declared file, never through the report's prose. The
+        // reading itself is `verdict_decision`, shared with the inline path a
+        // merge's turn takes, so the two cannot diverge.
         let mut verdict = None;
         let mut refused = None;
-        if matches!(report.result, Ok(StepOutcome::Done { .. })) && verdict_edges {
-            match self.verdict(&step, task.as_ref()) {
-                Verdict::Ready => verdict = Some(Trigger::VerdictReady),
-                Verdict::Changes => verdict = Some(Trigger::VerdictChanges),
-                Verdict::Refused(failure) => refused = Some(failure),
-            }
+        if matches!(report.result, Ok(StepOutcome::Done { .. })) {
+            let decision = self.verdict_decision(&step, task.as_ref());
+            verdict = decision.trigger;
+            refused = decision.failure;
         }
         // A gate's exit code is the other trigger the engine reads from a
         // status rather than prose. A dispatched gate reports a failed command
@@ -1799,11 +1822,29 @@ impl<H: Harness + Send + 'static> Runner<H> {
         loop {
             match self.attempt_harness(step, task, attempt)? {
                 Attempt::Done => {
-                    let outcome = "done";
-                    self.record_row(step, task, attempt, outcome)?;
-                    let line = format!("{label} attempt {attempt}: {outcome}");
-                    self.log_line(&line);
-                    return Ok(StepRun::Done);
+                    // A finished session is not a finished step: a step that
+                    // declares a verdict edge is judged by the artifact it
+                    // wrote, and `changes` sends the work back. This is the
+                    // same decision `apply_report` makes for a dispatched
+                    // step, deliberately, so a merge's inline turn cannot
+                    // drop a verdict the ordinary path honours.
+                    match self.verdict_step(step, task, attempt)? {
+                        VerdictStep::Ready => {
+                            let outcome = "done";
+                            self.record_row(step, task, attempt, outcome)?;
+                            let line = format!("{label} attempt {attempt}: {outcome}");
+                            self.log_line(&line);
+                            return Ok(StepRun::Done);
+                        }
+                        VerdictStep::Looped => return Ok(StepRun::Looped),
+                        VerdictStep::Stopped(status) => return Ok(StepRun::Stopped(status)),
+                        VerdictStep::Retried { blocked } => {
+                            if blocked {
+                                return Ok(StepRun::Blocked);
+                            }
+                            attempt += 1;
+                        }
+                    }
                 }
                 Attempt::Waiting(path) => {
                     self.record_row(step, task, attempt, "waiting")?;
@@ -1865,6 +1906,77 @@ impl<H: Harness + Send + 'static> Runner<H> {
             );
             self.log_line(&line);
             Ok(false)
+        }
+    }
+
+    /// The one decision a finished harness attempt makes: read the verdict the
+    /// step declared, and take its edge if that is what the verdict says.
+    ///
+    /// Both paths that finish a harness attempt call this — the dispatched one
+    /// ([`Runner::apply_report`]) and the inline one a merge's turn runs
+    /// ([`Runner::run_step_inner`]) — so a step that declares `rework_to` (now
+    /// `edges`/`verdict_changes`) cannot be honoured on one path and silently
+    /// ignored on the other. That divergence was a real bug: a `rework_to`
+    /// verdict was read for a dispatched step and dropped for a step the merge
+    /// ran inside its own turn.
+    ///
+    /// A step with no verdict edge has nothing to read: its `Done` is `Done`.
+    /// A step with one is judged by the artifact it wrote, and a verdict that is
+    /// missing, unreadable or outside the vocabulary becomes the failed attempt
+    /// its repair describes.
+    fn verdict_decision(&self, step: &Step, task: Option<&Task>) -> VerdictDecision {
+        // A step that declares no verdict edge has nothing to read: its `Done`
+        // is `Done`, exactly as it was before edges existed.
+        if !step
+            .edges
+            .iter()
+            .any(|edge| matches!(edge.when, Trigger::VerdictChanges | Trigger::VerdictReady))
+        {
+            return VerdictDecision::none();
+        }
+        match self.verdict(step, task) {
+            Verdict::Ready => VerdictDecision {
+                trigger: Some(Trigger::VerdictReady),
+                failure: None,
+            },
+            Verdict::Changes => VerdictDecision {
+                trigger: Some(Trigger::VerdictChanges),
+                failure: None,
+            },
+            // A refused verdict has no edge to take: the attempt fails and its
+            // repair names the file and what was wrong with it.
+            Verdict::Refused(failure) => VerdictDecision {
+                trigger: None,
+                failure: Some(failure),
+            },
+        }
+    }
+
+    /// [`Runner::verdict_decision`] applied by a step that runs inline.
+    ///
+    /// A dispatched step folds the same decision into
+    /// [`Runner::apply_report`]'s trigger table, because a gate has a second
+    /// trigger of its own there; a step the merge runs inside its own turn has
+    /// no such table, so this is the whole of its post-`Done` work.
+    fn verdict_step(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        attempt: u32,
+    ) -> Result<VerdictStep> {
+        let VerdictDecision { trigger, failure } = self.verdict_decision(step, task);
+        if let Some(failure) = failure {
+            let blocked =
+                self.register_failure(step, task, attempt, &failure, Retry::WhileBudget)?;
+            return Ok(VerdictStep::Retried { blocked });
+        }
+        let edge = trigger.and_then(|trigger| step.edges.iter().find(|edge| edge.when == trigger));
+        match edge {
+            None => Ok(VerdictStep::Ready),
+            Some(edge) => match self.take_edge(step, edge, task, attempt)? {
+                Some(status) => Ok(VerdictStep::Stopped(status)),
+                None => Ok(VerdictStep::Looped),
+            },
         }
     }
 
@@ -2488,10 +2600,26 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                     return Ok(StepRun::Blocked);
                                 }
                             }
-                            StepRun::Blocked
-                            | StepRun::Waiting(_)
-                            | StepRun::Stopped(_)
-                            | StepRun::Looped => {
+                            StepRun::Waiting(question) => {
+                                // ADR-0025: a question a merge's named step
+                                // asks is *recorded*, and the merge "blocks with
+                                // a repair naming the question" — it cannot hold
+                                // its turn open for a person. The next merge
+                                // attempt starts the step again with the answer,
+                                // because that is the turn the step belongs to.
+                                // The question file stays `open`, and the run
+                                // reports `waiting` so `resume` can consume it.
+                                crate::merge::abort_rebase(&worktree.path);
+                                self.note_merge_question(
+                                    step,
+                                    Some(task),
+                                    attempt,
+                                    target,
+                                    &question,
+                                )?;
+                                return Ok(StepRun::Waiting(question));
+                            }
+                            StepRun::Blocked | StepRun::Stopped(_) | StepRun::Looped => {
                                 // Whatever the resolver left behind, the next
                                 // attempt must start from a checkout with no
                                 // rebase in progress.
@@ -2541,10 +2669,23 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         self.write_run()?;
                         match outcome? {
                             StepRun::Done => {}
-                            StepRun::Blocked
-                            | StepRun::Waiting(_)
-                            | StepRun::Stopped(_)
-                            | StepRun::Looped => return Ok(StepRun::Blocked),
+                            // The same ADR-0025 rule as the conflict step: a
+                            // question a merge's named step asks is recorded,
+                            // and the merge surfaces the wait instead of
+                            // swallowing it as a block.
+                            StepRun::Waiting(question) => {
+                                self.note_merge_question(
+                                    step,
+                                    Some(task),
+                                    attempt,
+                                    target,
+                                    &question,
+                                )?;
+                                return Ok(StepRun::Waiting(question));
+                            }
+                            StepRun::Blocked | StepRun::Stopped(_) | StepRun::Looped => {
+                                return Ok(StepRun::Blocked);
+                            }
                         }
                     }
                 }
@@ -2985,6 +3126,43 @@ impl<H: Harness + Send + 'static> Runner<H> {
         Ok(path)
     }
 
+    /// Record a merge whose named step asked a person a question.
+    ///
+    /// ADR-0025: the merge cannot hold its turn open for a person, so it leaves
+    /// a repair naming the question and the run reports `waiting`. The question
+    /// file stays `open`; the next merge attempt starts the named step again,
+    /// and [`Runner::attempt_harness`] consumes the answer when it is there.
+    fn note_merge_question(
+        &mut self,
+        merge: &Step,
+        task: Option<&Task>,
+        attempt: u32,
+        asked_by: &str,
+        question: &Path,
+    ) -> Result<()> {
+        let failure = Failure {
+            outcome: FailureOutcome::Blocked,
+            summary: format!(
+                "the merge's `{asked_by}` step asked a question instead of finishing: {}",
+                question.display()
+            ),
+            detail: Some(format!(
+                "The question is open in `{}`. Answer it and resume the run: the next merge \
+                 attempt starts `{asked_by}` again with the answer.",
+                question.display()
+            )),
+        };
+        let repair = self.write_repair(merge, task, attempt, &failure)?;
+        let line = format!(
+            "{} attempt {attempt}: `{asked_by}` is waiting on {} (repair {})",
+            step_label(merge, task),
+            question.display(),
+            repair.display()
+        );
+        self.log_line(&line);
+        Ok(())
+    }
+
     /// Append one attempt to the log table and write `run.md`.
     fn record_row(
         &mut self,
@@ -3196,6 +3374,43 @@ enum Retry {
 }
 
 /// What a step's artifact says about its work.
+struct VerdictDecision {
+    /// Which trigger the step's own artifact raised, if any.
+    trigger: Option<Trigger>,
+    /// Why the artifact could not be read as a verdict.
+    failure: Option<Failure>,
+}
+
+impl VerdictDecision {
+    /// The decision for a step that declares no verdict edge.
+    fn none() -> Self {
+        Self {
+            trigger: None,
+            failure: None,
+        }
+    }
+}
+
+/// What a step that ran inline does with its verdict, once read.
+enum VerdictStep {
+    /// The step finished with nothing sending the work back.
+    Ready,
+    /// The step's `changes` verdict took its edge: the work went back, and the
+    /// step is not done.
+    Looped,
+    /// The step took an edge whose budget was spent with `on_exhausted =
+    /// "block"`: the run stops here.
+    Stopped(RunStatus),
+    /// The artifact was unreadable or outside the vocabulary: the attempt
+    /// failed and its repair names the file. `blocked` is `true` when the
+    /// attempt budget is spent and the run must stop here.
+    Retried {
+        /// Whether the budget is spent, so the caller blocks the run.
+        blocked: bool,
+    },
+}
+
+/// The verdict a step wrote into its artifact, before any edge is taken.
 enum Verdict {
     /// The step finished: `verdict: ready`, a blank value, or no verdict line.
     Ready,
@@ -4172,6 +4387,116 @@ skill = "analyze"
         assert!(error.to_string().contains("at least 1"), "{error}");
     }
 
+    /// A committed repository with one issue folder, for the dirty-tree rule.
+    fn clean_repo_fixture(dir: &TempDir) -> (PathBuf, PathBuf) {
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).expect("repository directory");
+        run_git(&root, &["init", "--initial-branch=main", "--quiet"]);
+        run_git(&root, &["config", "user.email", "engine@example.com"]);
+        run_git(&root, &["config", "user.name", "Engine Probe"]);
+        run_git(&root, &["config", "commit.gpgsign", "false"]);
+        let issue = root.join(".scratch/demo");
+        fs::create_dir_all(issue.join("issues")).expect("issue folder");
+        fs::write(
+            issue.join("issues/01-first.md"),
+            task_text(1, "First task", "ready-for-agent"),
+        )
+        .expect("task file");
+        fs::write(
+            crate::layout::pinned_workflow(&issue),
+            "schema = 3\nname = \"implement\"\nrevision = 1\n\n[[step]]\nid = \"code\"\n\
+             kind = \"harness\"\nskill = \"code\"\n",
+        )
+        .expect("workflow");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "--quiet", "-m", "issue"]);
+        (root, issue)
+    }
+
+    #[test]
+    fn a_dirty_checkout_refuses_to_build_the_runner() {
+        // The invariant belongs to the engine: a driver cannot assemble a
+        // `Runner` on someone else's uncommitted work and only discover it at
+        // the merge, after its sessions have run.
+        let dir = TempDir::new();
+        let (root, issue) = clean_repo_fixture(&dir);
+        // `.scratch/` is the engine's own area; anything else is not.
+        fs::write(root.join("someone-elses.txt"), "unsaved\n").expect("dirty file");
+
+        let graph = workflow(
+            r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+        );
+        let mut config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+        config.workdir = root.clone();
+        config.repo = Some(Repo::open(&root).expect("repo opens"));
+        let error = Runner::new(config)
+            .err()
+            .expect("a dirty checkout does not build a runner");
+        assert!(
+            error.to_string().contains("outside the issue folders"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("someone-elses.txt"), "{error}");
+
+        // A dirty issue folder is the engine's own to commit, so it builds.
+        fs::remove_file(root.join("someone-elses.txt")).expect("the outsider's file goes");
+        fs::write(issue.join("run.md"), "---\nstatus: running\n---\n# Run\n").expect("run.md");
+        let graph = workflow(
+            r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+        );
+        let mut config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+        config.workdir = root.clone();
+        config.repo = Some(Repo::open(&root).expect("repo opens"));
+        Runner::new(config).expect("the issue folder is the engine's own area");
+    }
+
+    #[test]
+    fn a_resumed_run_is_not_re_blocked_by_its_own_record() {
+        // `run.md` is written by the engine on every boundary, so it makes the
+        // checkout dirty under `.scratch/`. A resume must not read its own
+        // record as someone else's work.
+        let dir = TempDir::new();
+        let (root, issue) = clean_repo_fixture(&dir);
+        fs::write(issue.join("run.md"), "---\nstatus: running\n---\n# Run\n").expect("run.md");
+        // The engine's writes are not committed by the probe, exactly as they
+        // are uncommitted when the window restarts mid-run.
+        let graph = workflow(
+            r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+        );
+        let mut config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+        config.workdir = root.clone();
+        config.repo = Some(Repo::open(&root).expect("repo opens"));
+        let runner = Runner::resume(config).expect("a resumed run keeps its own record");
+        assert_eq!(runner.status(), RunStatus::Running);
+    }
+
     #[test]
     fn timestamps_are_rfc3339_utc() {
         assert_eq!(timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
@@ -4743,6 +5068,249 @@ depends_on = ["merge"]
                 document.body
             );
         }
+    }
+
+    /// A harness that writes a question for `resolve-conflict` and finishes,
+    /// the way a real conflict session stops and asks.
+    #[derive(Clone)]
+    struct AskingConflictHarness {
+        issue: PathBuf,
+    }
+
+    impl Harness for AskingConflictHarness {
+        fn run(&mut self, request: &StepRequest) -> Result<StepOutcome> {
+            if request.step.id == "resolve-conflict" {
+                let dir = self.issue.join("questions");
+                fs::create_dir_all(&dir).map_err(|error| crate::Error::io(&dir, error))?;
+                let path = dir.join("01.md");
+                fs::write(
+                    &path,
+                    "---\nkind: approve\nasked_by: resolve-conflict\ntask: 01\n\
+                     state: open\n---\n\n# Question 01: keep both sides?\n\n\
+                     Both sides changed `shared.txt`.\n",
+                )
+                .map_err(|error| crate::Error::io(&path, error))?;
+            }
+            Ok(StepOutcome::Done {
+                wrote: Vec::new(),
+                text: "done".to_owned(),
+            })
+        }
+    }
+
+    /// A conflict workflow whose conflict step declares a `verdict_changes`
+    /// edge back to `code`, so its own artifact can send the work back.
+    const CONFLICT_WITH_VERDICT_WORKFLOW: &str = r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+mode = "local"
+on_conflict = "resolve-conflict"
+
+[[step]]
+id = "resolve-conflict"
+kind = "harness"
+skill = "merge-conflict"
+per_task = true
+produces = "conflict.md"
+depends_on = ["merge"]
+edges = [{ to = "code", when = "verdict_changes", max = 2 }]
+"#;
+
+    /// A harness whose conflict step writes `conflict.md` with a verdict, and
+    /// whose code step records that it ran again.
+    #[derive(Clone)]
+    struct VerdictConflictHarness {
+        issue: PathBuf,
+        verdicts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Harness for VerdictConflictHarness {
+        fn run(&mut self, request: &StepRequest) -> Result<StepOutcome> {
+            if request.step.id == "resolve-conflict" {
+                // The script, in call order; `ready` once it runs out.
+                let verdict = {
+                    let mut verdicts = self.verdicts.lock().expect("verdicts lock");
+                    if verdicts.is_empty() {
+                        "ready".to_owned()
+                    } else {
+                        verdicts.remove(0)
+                    }
+                };
+                // A per-task step's artifact carries its task number, the
+                // same name `artifact_name` gives the reader.
+                let path = self.issue.join("conflict-01.md");
+                fs::write(
+                    &path,
+                    format!("---\nverdict: {verdict}\n---\n\n# Conflict\n\nBoth sides.\n"),
+                )
+                .map_err(|error| crate::Error::io(&path, error))?;
+            }
+            Ok(StepOutcome::Done {
+                wrote: Vec::new(),
+                text: "done".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_verdict_from_a_step_inside_a_merge_turn_takes_its_edge() {
+        // The bug: `apply_report` read a `verdict_changes` artifact and took
+        // the edge, while the inline branch a merge's turn uses turned every
+        // `Done` into `Done` and returned. The two are one function now, so a
+        // named step's `changes` sends the work back exactly as a dispatched
+        // step's does.
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let issue = issue_in(&root);
+        fs::write(
+            crate::layout::pinned_workflow(&issue),
+            CONFLICT_WITH_VERDICT_WORKFLOW,
+        )
+        .expect("workflow");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "--quiet", "-m", "workflow"]);
+
+        let repo = Repo::open(&root).expect("repo opens");
+        let opened = Issue::open(&issue).expect("issue opens");
+        let worktree =
+            TaskWorktree::create(&repo, opened.task(1).expect("task 1")).expect("worktree");
+        record_branch(&issue, 1, &worktree.branch);
+        fs::write(worktree.path.join("shared.txt"), "task\n").expect("task side");
+        run_git(&worktree.path, &["add", "shared.txt"]);
+        run_git(&worktree.path, &["commit", "--quiet", "-m", "task side"]);
+        fs::write(root.join("shared.txt"), "main\n").expect("main side");
+        run_git(&root, &["add", "shared.txt"]);
+        run_git(&root, &["commit", "--quiet", "-m", "main side"]);
+
+        let graph = Workflow::parse(CONFLICT_WITH_VERDICT_WORKFLOW).expect("workflow parses");
+        let mut config = RunnerConfig::new(
+            &issue,
+            graph,
+            VerdictConflictHarness {
+                issue: issue.clone(),
+                // the first conflict sends the work back; after that the
+                // step says it is ready, so the run can finish
+                verdicts: Arc::new(Mutex::new(vec!["changes".to_owned()])),
+            },
+        );
+        config.workdir = root.clone();
+        config.repo = Some(repo);
+        config.max_attempts = 2;
+        config.log = Box::new(MemoryLog::new());
+        let mut runner = Runner::new(config).expect("runner");
+
+        // The verdict edge sends the work back instead of the conflict step
+        // reading `done` and the merge retrying the identical branch.
+        let _ = runner.run();
+        let document = run_md(&issue);
+        assert!(
+            document
+                .body
+                .contains("| resolve-conflict | 01 | 1 | sent-back:code:verdict_changes |"),
+            "the inline verdict took its edge:\n{}",
+            document.body
+        );
+
+        // `code` is un-completed for the task, which is what makes the next
+        // pass run it again: an edge that recorded its row but left the target
+        // done would send nothing back.
+        assert!(
+            document.body.matches("| code | 01 |").count() >= 1,
+            "{}",
+            document.body
+        );
+    }
+
+    #[test]
+    fn a_conflict_step_that_asks_a_question_reports_waiting_and_names_it() {
+        // ADR-0025: a merge cannot hold its turn open for a person. The
+        // question is recorded, a repair names it, and the run reports
+        // `waiting` so `resume` consumes the answer on the next merge attempt.
+        // Before this, the inline turn collapsed `Waiting` into `Blocked`, the
+        // question file stayed `open`, and nothing recorded the wait.
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let issue = issue_in(&root);
+        fs::write(crate::layout::pinned_workflow(&issue), CONFLICT_WORKFLOW).expect("workflow");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "--quiet", "-m", "workflow"]);
+
+        let repo = Repo::open(&root).expect("repo opens");
+        let opened = Issue::open(&issue).expect("issue opens");
+        let worktree =
+            TaskWorktree::create(&repo, opened.task(1).expect("task 1")).expect("worktree");
+        record_branch(&issue, 1, &worktree.branch);
+        fs::write(worktree.path.join("shared.txt"), "task\n").expect("task side");
+        run_git(&worktree.path, &["add", "shared.txt"]);
+        run_git(&worktree.path, &["commit", "--quiet", "-m", "task side"]);
+        fs::write(root.join("shared.txt"), "main\n").expect("main side");
+        run_git(&root, &["add", "shared.txt"]);
+        run_git(&root, &["commit", "--quiet", "-m", "main side"]);
+
+        let graph = Workflow::parse(CONFLICT_WORKFLOW).expect("workflow parses");
+        let mut config = RunnerConfig::new(
+            &issue,
+            graph,
+            AskingConflictHarness {
+                issue: issue.clone(),
+            },
+        );
+        config.workdir = root.clone();
+        config.repo = Some(repo);
+        config.max_attempts = 2;
+        config.log = Box::new(MemoryLog::new());
+        let mut runner = Runner::new(config).expect("runner");
+
+        let status = runner.run().expect("run");
+        assert_eq!(
+            status,
+            RunStatus::Waiting,
+            "the merge surfaces the question instead of blocking on it"
+        );
+
+        // The question file is still open, waiting for a person.
+        let question = issue.join("questions/01.md");
+        let document = Document::read(&question).expect("the question was written");
+        assert_eq!(document.front.get("state"), Some("open"));
+
+        // A repair names the question, so the blocked-looking record still
+        // tells a person what the merge is waiting on.
+        let repairs = fs::read_dir(issue.join("repairs")).expect("repairs folder");
+        let named = repairs
+            .filter_map(|entry| entry.ok())
+            .map(|entry| fs::read_to_string(entry.path()).expect("repair text"))
+            .any(|text| text.contains("questions/01.md") && text.contains("resolve-conflict"));
+        assert!(
+            named,
+            "a repair names the question and the step that asked it"
+        );
+
+        // The record says `waiting`, and it names the question rather than
+        // stopping on a bare block.
+        let document = run_md(&issue);
+        assert_eq!(document.front.get("status"), Some("waiting"));
+        assert!(
+            document.body.contains("questions/01.md"),
+            "the record names what it waits on:\n{}",
+            document.body
+        );
+        assert!(
+            document.body.contains("| merge | 01 | 1 | conflicted |"),
+            "{}",
+            document.body
+        );
     }
 
     #[test]

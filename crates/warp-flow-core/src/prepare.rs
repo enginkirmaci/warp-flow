@@ -220,20 +220,34 @@ impl Prepared {
     /// Returns [`Error::Run`] naming the first dirty path outside the issue
     /// folders, or a git failure when the status cannot be read.
     pub fn require_clean(&self) -> Result<()> {
-        let root = canonical_or_self(&self.repo.root);
-        let status = git(&root, &["status", "--porcelain", "-z"])?;
-        if let Some(path) = dirty_entries(&status)
-            .into_iter()
-            .find(|path| !is_engine_path(path))
-        {
-            return Err(Error::Run(format!(
-                "the working tree has uncommitted changes outside the issue folders under \
-                 `.scratch/`: {}; commit or stash them before a run starts",
-                path.display()
-            )));
-        }
-        Ok(())
+        require_clean_tree(&self.repo.root)
     }
+}
+
+/// Refuse a working tree that is dirty outside the engine's issue folders.
+///
+/// This is the one implementation of the rule: [`Prepared::require_clean`] is
+/// the driver's early reading of it, and [`crate::run::Runner::build`] runs it
+/// again so the engine itself owns the invariant (AGENTS.md, decision 13).
+///
+/// # Errors
+///
+/// Returns [`Error::Run`] naming the first dirty path outside `.scratch/`, or a
+/// git failure when the status cannot be read.
+pub(crate) fn require_clean_tree(repo_root: &Path) -> Result<()> {
+    let root = canonical_or_self(repo_root);
+    let status = git(&root, &["status", "--porcelain", "-z"])?;
+    if let Some(path) = dirty_entries(&status)
+        .into_iter()
+        .find(|path| !is_engine_path(path))
+    {
+        return Err(Error::Run(format!(
+            "the working tree has uncommitted changes outside the issue folders under \
+             `.scratch/`: {}; commit or stash them before a run starts",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Reject a harness step whose skill this build does not ship, before any run.

@@ -22,7 +22,7 @@ use warp_flow_core::artifact::Document;
 use warp_flow_core::control::{SharedControl, Signal};
 use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::prepare::{Prepared, prepare};
-use warp_flow_core::run::{LogSink, RunStatus, Runner, timestamp};
+use warp_flow_core::run::{LogSink, RunStatus, timestamp};
 
 /// The version of the snapshot document S4b publishes on the door.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -174,10 +174,11 @@ impl Driver for EngineDriver {
             Box::new(self.context.log.clone()),
             Box::new(self.context.control.clone()),
         );
-        let mut runner = match self.context.mode {
-            DriveMode::Fresh => Runner::with_factory(config)?,
-            DriveMode::Resume => Runner::resume_with_factory(config)?,
-        };
+        // `Prepared::runner_with_factory` is the pairing the CLI uses: the
+        // engine validates the graph, the issue folder **and the working
+        // tree**, so this driver cannot start a run the engine would refuse.
+        // Assembling a `Runner` by hand here used to skip the last check.
+        let mut runner = self.context.prepared.runner_with_factory(config)?;
         runner.run()
     }
 }
@@ -448,18 +449,7 @@ impl Host {
         text: &str,
     ) -> std::result::Result<AnswerOutcome, String> {
         let issue = canonical_issue(issue);
-        let question = if question.is_absolute() {
-            question.to_path_buf()
-        } else {
-            issue.join(question)
-        };
-        if !question.starts_with(&issue) {
-            return Err(format!(
-                "{} is not a question in {}",
-                question.display(),
-                issue.display()
-            ));
-        }
+        let question = resolve_question(&issue, question)?;
         answer_question(&question, text)?;
         let waiting = {
             let runs = lock(&self.runs);
@@ -607,9 +597,12 @@ impl Host {
             .name(name)
             .spawn(move || {
                 // Preparation is the worker's first job: it reads the issue
-                // and its workflow, pins the graph the run will use, and
-                // refuses a dirty checkout. Every refusal is the run's error
-                // and a failed phase, which the window already draws.
+                // and its workflow and pins the graph the run will use. The
+                // dirty-tree rule is not repeated here on purpose — the engine
+                // owns it in `Runner::build`, so a driver that forgets it
+                // cannot start a run the merge queue would refuse later. Every
+                // refusal is the run's error and a failed phase, which the
+                // window already draws.
                 let prepared = match prepare(&context_issue) {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -618,10 +611,6 @@ impl Host {
                     }
                 };
                 if let Err(error) = prepared.pin_workflow() {
-                    fail_run(&worker, error.to_string());
-                    return;
-                }
-                if let Err(error) = prepared.require_clean() {
                     fail_run(&worker, error.to_string());
                     return;
                 }
@@ -673,6 +662,87 @@ impl Host {
         );
         Ok(())
     }
+}
+
+/// Resolve a caller's `question` spelling to the one file under `issue` it may
+/// name, or refuse it.
+///
+/// This is the **only** resolver: the door's `question` parameter and the run
+/// screen's card both come through here, and both write with
+/// [`answer_question`] afterwards. It is deliberately strict, because the answer
+/// path rewrites the file it is handed as YAML front matter:
+///
+/// - the issue folder is canonicalized first, so a symlinked checkout still
+///   compares as one folder;
+/// - the candidate is joined to the issue folder when relative (`questions/01.md`
+///   and a bare `01.md` — which lives in `questions/` — both work), and then
+///   canonicalized, so `..`, a symlink and an odd spelling all resolve before
+///   containment is judged. `Path::starts_with` is a *component* comparison
+///   and would accept `/repo/.scratch/demo/../../../../home/user/.profile`;
+/// - the canonical result must be **inside** the canonical issue folder, must
+///   be a regular file, and must be named `*.md`.
+///
+/// # Errors
+///
+/// Returns the sentence the door answers with when the path is outside the
+/// folder, does not exist, is not a regular file, or is not a question file.
+pub fn resolve_question(issue: &Path, question: &Path) -> std::result::Result<PathBuf, String> {
+    let folder = issue.canonicalize().map_err(|error| {
+        format!(
+            "{} is not a readable issue folder: {error}",
+            issue.display()
+        )
+    })?;
+    let candidate = if question.is_absolute() {
+        question.to_path_buf()
+    } else if question.components().count() > 1 {
+        folder.join(question)
+    } else {
+        folder.join("questions").join(question)
+    };
+    // Canonicalize *after* the join: `..` and a symlink are resolved here, so
+    // the containment test below sees the file's real location.
+    let resolved = candidate.canonicalize().map_err(|_| {
+        format!(
+            "{} is not a question in {}",
+            candidate.display(),
+            folder.display()
+        )
+    })?;
+    // `Path::starts_with` compares components, so this is now a real
+    // containment test: the resolved path came from canonicalization, and its
+    // components no longer carry `..`.
+    if !resolved.starts_with(&folder) || resolved == folder {
+        return Err(format!(
+            "{} is not a question in {}",
+            candidate.display(),
+            folder.display()
+        ));
+    }
+    let metadata = std::fs::metadata(&resolved).map_err(|error| {
+        format!(
+            "{} is not a question in {}: {error}",
+            candidate.display(),
+            folder.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "{} is not a question file; a question is a regular .md file",
+            resolved.display()
+        ));
+    }
+    if resolved
+        .extension()
+        .and_then(|extension| extension.to_str())
+        != Some("md")
+    {
+        return Err(format!(
+            "{} is not a question file; a question is a regular .md file",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Write an answer into a question file: `answer:` set, `state: answered`,
@@ -878,6 +948,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_question_name_is_the_one_in_questions() {
+        // Both legitimate forms the task requires: `questions/01.md` and a
+        // bare `01.md`, which lives in `questions/`. The door probe covers the
+        // folder-relative one end to end; this pins the bare name to the same
+        // file the run screen's card carries.
+        let dir =
+            std::env::temp_dir().join(format!("warp-flow-host-question-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("questions")).expect("questions folder");
+        let question = dir.join("questions/01.md");
+        std::fs::write(&question, "---\nstate: open\n---\n\n# Question 01\n")
+            .expect("question file");
+
+        let resolved = resolve_question(&dir, Path::new("01.md")).expect("a bare name resolves");
+        assert_eq!(
+            resolved,
+            question.canonicalize().expect("canonical question")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_log_ring_keeps_the_newest_lines_in_order() {

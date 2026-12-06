@@ -7,12 +7,14 @@
 //! change it — the template belongs to the repository, so a running run never
 //! reads a file that changes under it.
 //!
-//! ADR-0010 makes a workflow declarative and revisable: the engine re-reads
-//! `workflow.toml` again at every step boundary, so a change here lands on the
-//! next step and never inside a running session. That is why the editor may
-//! save while a run is driving — and why it validates first: a graph the engine
-//! would refuse must never reach the file. Saving appends a revision and never
-//! rewrites an older one.
+//! ADR-0010 makes a workflow declarative and revisable, but a run reads its
+//! graph **once**: `prepare` reads the file (`prepare.rs`), and `pin_workflow`
+//! copies it into the issue folder so a mid-run edit never reaches a run that
+//! already started. A save here therefore lands on the runs started after it —
+//! the next one, never the one already driving, which keeps reading its pinned
+//! copy (ADR-0015). That is why the editor may save while a run is driving —
+//! and why it validates first: a graph the engine would refuse must never reach
+//! the file. Saving appends a revision and never rewrites an older one.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -882,16 +884,24 @@ impl WorkflowScreen {
                             at: time_of_day(),
                         });
                     }
+                    // A run reads the graph it pinned when it started, so a
+                    // save reaches the runs started after it and never the one
+                    // already driving. The second sentence is the other fact a
+                    // person saving at a desk needs: the queue refuses a dirty
+                    // checkout at the merge.
                     this.status = Some(if appended {
                         format!(
-                            "Saved — revision {}. Commit the file before a run reaches its \
-                             merge: the queue refuses a dirty checkout.",
+                            "Saved — revision {}. A run that is already driving keeps the copy \
+                             it pinned; this revision reaches the next run. Commit the file \
+                             before a run reaches its merge: the queue refuses a dirty checkout.",
                             saved.revision
                         )
                     } else {
                         format!(
-                            "Saved — revision {} (nothing changed). Commit the file before a \
-                             run reaches its merge: the queue refuses a dirty checkout.",
+                            "Saved — revision {} (nothing changed). A run that is already \
+                             driving keeps the copy it pinned; this revision reaches the next \
+                             run. Commit the file before a run reaches its merge: the queue \
+                             refuses a dirty checkout.",
                             saved.revision
                         )
                     });

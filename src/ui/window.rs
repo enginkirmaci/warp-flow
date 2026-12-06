@@ -547,11 +547,14 @@ impl FlowApp {
                     break;
                 }
                 cx.background_executor().timer(store::POLL_INTERVAL).await;
+                // The loop does not re-arm the "reading" flag: it is set once
+                // when the loop starts and cleared by the reading that lands.
+                // Re-arming it every tick made `adopt_snapshot`'s early return
+                // unreachable and repainted the whole window every two seconds
+                // for a board that had not moved. This only checks the window
+                // is still there, so the loop ends when it closes.
                 if this
-                    .update(cx, |this, cx| {
-                        this.scanning = true;
-                        cx.notify();
-                    })
+                    .update(cx, |this, _cx| this.scan_generation == generation)
                     .is_err()
                 {
                     break;
@@ -561,11 +564,34 @@ impl FlowApp {
         .detach();
     }
 
+    /// Set the "reading repositories" flag, notifying only on a transition.
+    ///
+    /// The flag drives two pieces of chrome (the activity chip and the board's
+    /// empty note), so setting it to the value it already has changes nothing
+    /// to draw. The scan loop runs every [`store::POLL_INTERVAL`], and an
+    /// unconditional `notify` there repainted the window forever.
+    pub(crate) fn set_scanning(&mut self, scanning: bool) -> bool {
+        Self::scanning_changed(&mut self.scanning, scanning)
+    }
+
+    /// The rule [`FlowApp::set_scanning`] applies: write the flag, report
+    /// whether it moved.
+    ///
+    /// Split out so the loop's "one arm, one clear, nothing per tick" contract
+    /// is testable without a window.
+    fn scanning_changed(scanning: &mut bool, value: bool) -> bool {
+        let changed = *scanning != value;
+        *scanning = value;
+        changed
+    }
+
     /// Adopt a finished scan. The snapshot is the only data compared: an
     /// unchanged poll keeps the frame, a changed one notifies.
     pub(crate) fn adopt_snapshot(&mut self, next: Snapshot, cx: &mut Context<Self>) {
         let changed = self.snapshot != next;
-        let was_scanning = std::mem::replace(&mut self.scanning, false);
+        // The reading that produced `next` is finished: clearing the flag is a
+        // transition only the first time, and `notify` below covers it.
+        let was_scanning = self.set_scanning(false);
         // Poll the window's focus on the same beat as the scan, before the
         // announcement that reads it: a run that finished while the person was
         // looking at the window must not raise a bubble over it, and one that
@@ -574,6 +600,9 @@ impl FlowApp {
         // it.
         self.window_focused = Some(Self::any_window_active(cx));
         if !changed {
+            // The snapshot is the only data compared, so an unchanged poll
+            // keeps the frame — but the first reading still has to drop the
+            // "reading repositories" chrome it was armed with.
             if was_scanning {
                 cx.notify();
             }
@@ -897,7 +926,9 @@ impl FlowApp {
     /// one reading early.
     pub(crate) fn refresh_now(&mut self, cx: &mut Context<Self>) {
         let repos = self.settings.repos.clone();
-        self.scanning = true;
+        if self.set_scanning(true) {
+            cx.notify();
+        }
         cx.spawn(async move |this, cx| {
             let next = cx
                 .background_executor()
@@ -906,7 +937,6 @@ impl FlowApp {
             let _ = this.update(cx, |this, cx| this.adopt_snapshot(next, cx));
         })
         .detach();
-        cx.notify();
     }
 
     /// Hand the open screen the current reading of its run. Only the screen on
@@ -1955,4 +1985,37 @@ pub(crate) fn ensure_document(
         });
     }
     slot.as_ref().map(|slot| slot.editor.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_poll_keeps_the_frame() {
+        // The scan loop used to set the "reading" flag and `notify` on every
+        // two-second tick. That made `adopt_snapshot`'s early return
+        // unreachable, so the whole window repainted forever for a board that
+        // had not moved. Only a transition may ask for a frame: arming once and
+        // clearing once per reading is two notifies, not one every tick.
+        let mut scanning = false;
+        let mut notifies = 0;
+        // The loop arms the flag once, when it starts.
+        if FlowApp::scanning_changed(&mut scanning, true) {
+            notifies += 1;
+        }
+        for _ in 0..10 {
+            // Ten two-second ticks: the loop no longer touches the flag.
+            assert!(
+                !FlowApp::scanning_changed(&mut scanning, true),
+                "a tick repainted the window"
+            );
+        }
+        // The reading lands and clears it.
+        if FlowApp::scanning_changed(&mut scanning, false) {
+            notifies += 1;
+        }
+        assert_eq!(notifies, 2, "one arm and one clear, not one per tick");
+        assert!(!scanning);
+    }
 }

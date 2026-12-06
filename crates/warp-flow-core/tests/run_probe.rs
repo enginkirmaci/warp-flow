@@ -105,7 +105,36 @@ impl World {
     }
 
     /// A runner whose repository is `repo_root`, with a log to read back.
+    ///
+    /// The engine's own dirty-tree check stays on: a probe that wants to start
+    /// over an uncommitted file must say so with [`World::repo_runner_dirty`],
+    /// which is the same opt-out a real caller would need.
     fn repo_runner<H>(&self, repo_root: &Path, harness: H) -> (Runner<H>, MemoryLog)
+    where
+        H: Harness + Clone + Send + Sync + 'static,
+    {
+        self.repo_runner_with(repo_root, harness, true)
+    }
+
+    /// [`World::repo_runner`] with the engine's dirty-tree check turned off.
+    ///
+    /// `Runner::build` refuses a checkout dirty outside `.scratch/` because a
+    /// merge over it would fail mid-run. A probe proving that merge-time
+    /// `DirtyMain` repair has to reach that state on purpose, so it opts out
+    /// here the way the flag is meant to be used.
+    fn repo_runner_dirty<H>(&self, repo_root: &Path, harness: H) -> (Runner<H>, MemoryLog)
+    where
+        H: Harness + Clone + Send + Sync + 'static,
+    {
+        self.repo_runner_with(repo_root, harness, false)
+    }
+
+    fn repo_runner_with<H>(
+        &self,
+        repo_root: &Path,
+        harness: H,
+        require_clean: bool,
+    ) -> (Runner<H>, MemoryLog)
     where
         H: Harness + Clone + Send + Sync + 'static,
     {
@@ -114,6 +143,7 @@ impl World {
         let mut config = RunnerConfig::new(&self.issue, workflow, harness);
         config.workdir = repo_root.to_path_buf();
         config.repo = Some(Repo::open(repo_root).expect("repo opens"));
+        config.require_clean = require_clean;
         let log = MemoryLog::new();
         config.log = Box::new(log.clone());
         (Runner::new(config).expect("runner"), log)
@@ -560,7 +590,10 @@ fn a_dirty_main_checkout_writes_a_repair_naming_the_dirty_path() {
     fs::write(world.root.join("someone-elses.txt"), "unsaved\n").expect("dirty file");
 
     let root = world.root.clone();
-    let (mut runner, _log) = world.repo_runner(&root, CommittingHarness);
+    // The engine refuses this checkout at build time now; the probe reaches
+    // the merge with it on purpose to prove the queue's own repair, so it
+    // opts out of the early check.
+    let (mut runner, _log) = world.repo_runner_dirty(&root, CommittingHarness);
     assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
 
     // Every other refusal leaves a person a repair; this one used to leave a

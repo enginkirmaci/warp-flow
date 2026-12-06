@@ -731,16 +731,18 @@ impl FlowApp {
                 why
             }
         };
+        // What the retry will spend and what is already recorded for this
+        // step. `spent` must count the same rows the store does — a `sent-back:`
+        // row records the edge a step took, a `waiting` row says a question was
+        // asked, and a `skipped` row is a disabled step that never ran; none of
+        // those is an attempt, and counting them made a three-round rework read
+        // as six attempts. `budget` is the run's own `--max-attempts` from its
+        // repairs, not the compile-time default, so a run with a wider window
+        // does not read "3 of 3" before the budget is touched.
         let spent = failed
-            .map(|step| {
-                run.rows
-                    .iter()
-                    .filter(|row| row.step == step.id)
-                    .count()
-                    .min(DEFAULT_MAX_ATTEMPTS as usize)
-            })
+            .map(|step| store::step_attempts(run, &step.id))
             .unwrap_or(0);
-        let budget = DEFAULT_MAX_ATTEMPTS;
+        let budget = run.attempt_budget.unwrap_or(DEFAULT_MAX_ATTEMPTS);
 
         let mut card = div()
             .id("flow-run-blocked-card")
@@ -1156,7 +1158,12 @@ impl FlowApp {
         let selector = format!("flow-run-log-row-{group_index}-{row_index}");
         let chip_selector = format!("flow-run-attempt-chip-{group_index}-{row_index}");
         let attempt = row.attempt.parse::<u32>().unwrap_or(0);
-        let budget = attempt.max(DEFAULT_MAX_ATTEMPTS).max(1);
+        // The run's own budget when a repair has recorded it, else the one its
+        // own attempt number implies — never a smaller window than the attempt
+        // that was actually spent.
+        let budget = attempt
+            .max(run.attempt_budget.unwrap_or(DEFAULT_MAX_ATTEMPTS))
+            .max(1);
         // A failed attempt's detail is its repair, not the record's one line;
         // "View log" opens the file that actually explains the stop.
         let repair = attempt_repair(run, group, row);
@@ -3069,6 +3076,7 @@ mod tests {
             step: "analyze".to_owned(),
             workflow: "implement@1".to_owned(),
             attempts: 3,
+            attempt_budget: None,
             tasks_total: 0,
             tasks_done: 0,
             task_rows: Vec::new(),

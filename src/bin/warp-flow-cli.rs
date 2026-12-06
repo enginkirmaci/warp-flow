@@ -76,12 +76,15 @@ fn command_run(args: &[String]) -> Result<u8, String> {
     // a run through the same core function.
     let prepared = prepare(&issue).map_err(|error| error.to_string())?;
     if dry_run {
+        // A dry run prints the plan and starts nothing, so it is also the one
+        // path the engine's own `Runner::build` check cannot reach: a person
+        // reading the plan is told about a dirty tree here.
+        prepared
+            .require_clean()
+            .map_err(|error| error.to_string())?;
         print_plan(&prepared, max_attempts);
         return Ok(EXIT_DONE);
     }
-    prepared
-        .require_clean()
-        .map_err(|error| error.to_string())?;
     // the repository's template is pinned into the issue folder, so this run
     // reads the revision it started on
     prepared.pin_workflow().map_err(|error| error.to_string())?;

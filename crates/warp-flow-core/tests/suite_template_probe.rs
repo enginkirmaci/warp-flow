@@ -32,9 +32,7 @@ fn suite_template() -> Option<Workflow> {
         // A resolved link points at the sibling checkout instead.
         app_root.join("../../warp-suite/.flow/workflow.toml"),
     ];
-    let Some(path) = candidates.iter().find(|path| path.is_file()) else {
-        return None;
-    };
+    let path = candidates.iter().find(|path| path.is_file())?;
     Some(Workflow::read(path).expect("the suite's own template parses"))
 }
 
@@ -115,10 +113,7 @@ fn the_suites_own_template_reads_the_report_before_the_cleanup() {
         .expect("the result approval is in the template");
     let cleanup = graph.step("cleanup").expect("cleanup is in the template");
     assert!(
-        graph
-            .dependencies(cleanup)
-            .iter()
-            .any(|dependency| *dependency == approve.id),
+        graph.dependencies(cleanup).contains(&approve.id),
         "the cleanup names the approval, so it cannot run before a person read the report"
     );
     assert_eq!(approve.kind, StepKind::Question);
