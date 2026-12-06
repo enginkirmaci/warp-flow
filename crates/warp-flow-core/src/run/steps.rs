@@ -1,0 +1,1369 @@
+//! One step's attempts: what a worker is handed, and what comes back.
+//!
+//! A dispatched job carries everything the harness call needs and nothing that
+//! touches the issue folder; every write stays on the scheduler thread.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+
+use super::*;
+
+/// One step handed to a worker: everything the harness call needs, and nothing
+/// that touches the issue folder.
+///
+/// The worker does the session and reports back; every write to the issue
+/// folder stays on the scheduler thread. That is what keeps `run.md` a
+/// single-writer document and `questions/` numbering collision-free while
+/// several steps are in flight.
+pub(crate) struct StepJob {
+    /// The step to run.
+    pub(crate) step: Step,
+    /// The task it runs for, when the step is per task.
+    pub(crate) task: Option<Task>,
+    /// Which attempt this is, from 1.
+    pub(crate) attempt: u32,
+    /// The directory the step works in.
+    pub(crate) workdir: PathBuf,
+    /// What the worker does: a harness session, or a gate command.
+    pub(crate) work: StepWork,
+}
+
+/// The work one dispatched step does, decided on the scheduler thread so the
+/// worker needs no access to the runner.
+pub(crate) enum StepWork {
+    /// A harness session, with the prompt it reads.
+    Harness { prompt: String },
+    /// A gate command, with its `cwd` already resolved against the workdir.
+    Gate { gate: crate::gate::Gate },
+    /// The run's closing housekeeping: the resolved tasks whose worktrees and
+    /// branches the worker removes (ADR-0021).
+    Cleanup { repo: Repo, tasks: Vec<Task> },
+}
+
+impl StepWork {
+    /// The outcome a failure of this work records.
+    pub(crate) fn failure_outcome(&self) -> FailureOutcome {
+        match self {
+            Self::Harness { .. } => FailureOutcome::Blocked,
+            Self::Gate { .. } => FailureOutcome::Failed,
+            Self::Cleanup { .. } => FailureOutcome::Failed,
+        }
+    }
+}
+
+/// What a worker reports back for one job.
+pub(crate) struct StepReport {
+    /// The job this answers.
+    pub(crate) step: String,
+    /// The task, when the step is per task.
+    pub(crate) task: Option<u32>,
+    /// Which attempt it was.
+    pub(crate) attempt: u32,
+    /// The outcome a failure records: a gate fails, a session blocks.
+    pub(crate) failure_outcome: FailureOutcome,
+    /// The outcome, or the error that stopped the session.
+    pub(crate) result: Result<StepOutcome>,
+    /// The session the harness ran, for the scheduler to write. `None` for a
+    /// gate, a cleanup, or a harness that failed before it opened a session.
+    pub(crate) session: Option<SessionRecord>,
+}
+
+/// A step's attempt loop outcome.
+pub(crate) enum StepRun {
+    Done,
+    /// The step is waiting on an open question; the path is the file that holds
+    /// it, so the run can name what it waits for without asking again.
+    Waiting(PathBuf),
+    Blocked,
+    /// The step took an edge whose budget was spent with `on_exhausted =
+    /// "block"`: the run stops here, and the status is already recorded.
+    Stopped(RunStatus),
+    /// The step took one of its edges: the work went back to the target, and
+    /// the step itself is not done — the span it cleared includes it.
+    Looped,
+}
+
+/// One harness attempt's result, before the step's loop turns it into a row.
+pub(crate) enum Attempt {
+    /// The session finished and wrote whatever the step asked for.
+    Done,
+    /// The session wrote a question and stopped: the run waits on a person,
+    /// and the step is not done (ADR-0025).
+    Waiting(PathBuf),
+    /// The session could not finish.
+    Failed(Failure),
+}
+
+/// A step and task as a short log label: `code/01`, or `analyze`.
+pub(crate) fn step_label(step: &Step, task: Option<&Task>) -> String {
+    match task {
+        Some(task) => format!("{}/{:02}", step.id, task.number),
+        None => step.id.clone(),
+    }
+}
+
+/// The name of the artifact `step` writes, relative to the issue folder.
+///
+/// A step that runs once per task writes one artifact per task, so `review.md`
+/// becomes `review-01.md` and three tasks never overwrite one file. The prompt
+/// and the verdict read both go through this one helper, so the file a session
+/// is told to write and the file the engine reads cannot disagree.
+pub(crate) fn artifact_name(step: &Step, task: Option<&Task>) -> Option<String> {
+    let produces = step.produces.as_deref()?;
+    Some(match (step.per_task, task) {
+        (true, Some(task)) => with_task_number(produces, task.number),
+        _ => produces.to_owned(),
+    })
+}
+
+/// `review.md` → `review-01.md`, keeping any folder the path already names.
+pub(crate) fn with_task_number(produces: &str, number: u32) -> String {
+    let path = Path::new(produces);
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return produces.to_owned();
+    };
+    let named = match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) => format!("{stem}-{number:02}.{extension}"),
+        None => format!("{stem}-{number:02}"),
+    };
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => parent.join(named).to_string_lossy().into_owned(),
+        None => named,
+    }
+}
+
+/// One job as `run.md`'s `running:` names it: `code@01` for a task's job, the
+/// bare step id for a step that runs once.
+///
+/// The `@task` suffix is not decoration: the store's reader splits every entry
+/// on `@` to find the step it names, so two tasks' jobs of one step are two
+/// distinct entries instead of the literal `code, code`.
+pub(crate) fn running_label(step: &str, task: Option<u32>) -> String {
+    match task {
+        Some(number) => format!("{step}@{number:02}"),
+        None => step.to_owned(),
+    }
+}
+
+impl<H: Harness + Send + 'static> Runner<H> {
+    /// The run loop proper, without the fresh-run reset.
+    pub(crate) fn drive(&mut self) -> Result<RunStatus> {
+        loop {
+            let mut issue = Issue::open(&self.issue)?;
+            let mut ran = false;
+
+            // One pass over the ready steps. A step that needs the scheduler
+            // itself — a question, a merge — runs inline and may end the run; a
+            // harness or gate step is dispatched, and its report is applied
+            // before the next pass.
+            // A per-task step is done for the graph once every task has it, and
+            // a step after the task lanes waits for exactly that. Folding it in
+            // here, before the candidates are computed, is what lets `bump` and
+            // `summary` run once at the end instead of never.
+            self.done = self.graph_done(&issue);
+            self.premerge_done = self.graph_done_before_merge(&issue);
+            let candidates = self.candidate_ids();
+            let mut jobs: Vec<StepJob> = Vec::new();
+            let mut busy: BTreeSet<PathBuf> = BTreeSet::new();
+            // A per-task step is one candidate but many jobs: one per ready
+            // task it has not run for. That is what lets two tasks' work be in
+            // flight at once.
+            let mut work: Vec<(Step, Option<Task>)> = Vec::new();
+            for id in candidates {
+                let Some(step) = self.workflow.step(&id).cloned() else {
+                    continue;
+                };
+                if step.per_task {
+                    let tasks: Vec<Task> = issue
+                        .ready_tasks()
+                        .into_iter()
+                        .filter(|task| {
+                            !self
+                                .completed
+                                .get(&step.id)
+                                .is_some_and(|numbers| numbers.contains(&task.number))
+                                && self.deps_met(&step, Some(task.number))
+                        })
+                        .cloned()
+                        .collect();
+                    for task in tasks {
+                        work.push((step.clone(), Some(task)));
+                    }
+                } else if self.deps_met(&step, None) {
+                    work.push((step, None));
+                }
+            }
+            // A harness step that asked a question is not dispatched again: the
+            // session stopped for a person, and the next session starts only
+            // once the answer is in the file (ADR-0025). The `waiting` row is
+            // what tells this run's ask from a stale file an older run left.
+            let mut runnable = Vec::with_capacity(work.len());
+            for (step, task) in work {
+                if self.session_waiting(&step, task.as_ref())?.is_none() {
+                    runnable.push((step, task));
+                }
+            }
+            let work = runnable;
+            for (step, task) in work {
+                // The one control read of this boundary: before the step runs,
+                // never inside it. A pause therefore stops between two steps and
+                // leaves `run.md` saying what happened, not what was requested.
+                if let Some(status) = self.control_at_boundary(&step, task.as_ref())? {
+                    return Ok(status);
+                }
+
+                // A question stops its own dependents and nothing else. It is
+                // asked alone — there is no session to put beside it — and a
+                // later pass that finds its file still open does not ask again:
+                // the answer arrives in that file, not in `run.md`. Steps that
+                // depend on it never become candidates while it is open, which
+                // is all the blocking it needs.
+                if step.kind == StepKind::Question {
+                    let key = (step.id.clone(), task.as_ref().map(|task| task.number));
+                    if self.pending_questions.contains_key(&key) {
+                        // An answer may have arrived while other work ran; if
+                        // it did not, there is nothing to do in this pass.
+                        if self.answered_question(&step, task.as_ref())?.is_none() {
+                            continue;
+                        }
+                        self.pending_questions.remove(&key);
+                    }
+                    // Work already collected in this pass is dispatched before
+                    // the question is asked, so the record's rows and the
+                    // question's arrival stay in the order they happened.
+                    if !jobs.is_empty() {
+                        break;
+                    }
+                    match self.run_step(&step, task.as_ref())? {
+                        StepRun::Done => {
+                            ran = true;
+                            self.mark_done(&step, task.as_ref());
+                            issue = Issue::open(&self.issue)?;
+                        }
+                        StepRun::Waiting(path) => {
+                            self.pending_questions.insert(key, path);
+                            ran = true;
+                        }
+                        // The answer sent the work back: the step is not done
+                        // and must not be marked so, because the span it
+                        // cleared includes it.
+                        StepRun::Looped => {
+                            ran = true;
+                            issue = Issue::open(&self.issue)?;
+                        }
+                        StepRun::Blocked => {
+                            self.status = RunStatus::Blocked;
+                            self.write_run()?;
+                            self.log_line("run blocked");
+                            return Ok(RunStatus::Blocked);
+                        }
+                        // An edge whose budget was spent with `on_exhausted =
+                        // "block"` has already recorded the run's status.
+                        StepRun::Stopped(status) => return Ok(status),
+                    }
+                    continue;
+                }
+
+                // A merge step is a barrier: it runs alone, and nothing starts
+                // while it does. The merge queue refuses a dirty checkout, and
+                // every step writes `run.md` into it.
+                if step.kind == StepKind::Merge {
+                    if !jobs.is_empty() {
+                        break;
+                    }
+                    match self.run_step(&step, task.as_ref())? {
+                        StepRun::Done => {}
+                        StepRun::Waiting(question) => {
+                            // The merge's named step asked a person: the repair
+                            // already names the question, and the record says
+                            // `waiting` so the answer reaches the next merge
+                            // attempt (ADR-0025).
+                            self.note = Some(format!("waiting on {}", question.display()));
+                            self.status = RunStatus::Waiting;
+                            self.write_run()?;
+                            self.log_line("run waiting on a question");
+                            return Ok(RunStatus::Waiting);
+                        }
+                        StepRun::Blocked => {
+                            self.status = RunStatus::Blocked;
+                            self.write_run()?;
+                            self.log_line("run blocked");
+                            return Ok(RunStatus::Blocked);
+                        }
+                        StepRun::Stopped(status) => return Ok(status),
+                        // A merge cannot loop (`validate` refuses it), so this
+                        // arm exists only to keep the match exhaustive.
+                        StepRun::Looped => {}
+                    }
+                    ran = true;
+                    self.mark_done(&step, task.as_ref());
+                    issue = Issue::open(&self.issue)?;
+                    continue;
+                }
+
+                // Two steps that would run in the same folder never run
+                // together: a non-per-task step measures the repository root,
+                // and two sessions in one checkout would fight over the index.
+                //
+                // The cleanup is the one engine step that does not run in the
+                // checkout at all: it takes the worktrees folder as its place,
+                // which is what lets it run in the same wave as the summary.
+                // Capacity before place: `step_workdir` creates a worktree,
+                // and a pass that built one for every ready task before
+                // checking `max_parallel` spent a `git worktree add` on work
+                // that was not going to start this wave.
+                if jobs.len() >= self.max_parallel() {
+                    continue;
+                }
+                let workdir = if step.kind == StepKind::Cleanup {
+                    self.workdir.join(".worktrees")
+                } else {
+                    self.step_workdir(&step, task.as_ref())?
+                };
+                if busy.contains(&workdir) {
+                    continue;
+                }
+                busy.insert(workdir.clone());
+                let key = (step.id.clone(), task.as_ref().map(|task| task.number));
+                let attempt = self.attempts.get(&key).copied().unwrap_or(0) + 1;
+                let work = match step.kind {
+                    StepKind::Gate => {
+                        // A gate step carries its own command (ADR-0015); its
+                        // `cwd` is relative to the tree the step measures, so it
+                        // is resolved here, where that tree is known.
+                        let mut gate = step.gate()?;
+                        if gate.cwd.is_relative() {
+                            gate.cwd = workdir.join(&gate.cwd);
+                        }
+                        StepWork::Gate { gate }
+                    }
+                    StepKind::Cleanup => {
+                        // Only a task that landed is a task to clean up: a task
+                        // the run did not resolve still has work in it.
+                        let tasks: Vec<Task> = issue
+                            .tasks()
+                            .iter()
+                            .filter(|task| task.status.is_resolved())
+                            .cloned()
+                            .collect();
+                        StepWork::Cleanup {
+                            repo: self.repo.clone().ok_or_else(|| {
+                                Error::Run(format!(
+                                    "cleanup step `{}` needs a repository in the runner config",
+                                    step.id
+                                ))
+                            })?,
+                            tasks,
+                        }
+                    }
+                    _ => {
+                        // A session that asked on an earlier pass reads the
+                        // answer through its prompt; consuming it first is
+                        // what makes the prompt's input block find it.
+                        self.consume_answer(&step, task.as_ref())?;
+                        StepWork::Harness {
+                            prompt: self.prompt(&step, task.as_ref())?,
+                        }
+                    }
+                };
+                jobs.push(StepJob {
+                    step,
+                    task,
+                    attempt,
+                    workdir,
+                    work,
+                });
+            }
+
+            if !jobs.is_empty() {
+                ran = true;
+                if let Some(status) = self.dispatch(jobs)? {
+                    return Ok(status);
+                }
+                issue = Issue::open(&self.issue)?;
+            }
+
+            let finished = self.graph_done(&issue);
+            // A disabled step never runs, so it is never finished: only the
+            // enabled steps decide whether the run is over.
+            if self
+                .workflow
+                .steps
+                .iter()
+                .filter(|step| step.enabled)
+                .all(|step| finished.contains(&step.id))
+            {
+                self.status = RunStatus::Done;
+                self.note = None;
+                self.write_run()?;
+                self.log_line("run done");
+                // The closing record — the last `run.md`, the summary and the
+                // cleanup's own notes — is part of the run, not a leftover for
+                // the next one to commit. Only the issue folder is staged, as
+                // at every other engine commit.
+                self.commit_issue(&format!("flow: done {}", self.issue_name()))?;
+                return Ok(RunStatus::Done);
+            }
+            if !ran {
+                // An open question is a person's turn, not a stall: report
+                // `waiting` — and write it — once nothing else in the graph
+                // can advance.
+                if let Some(path) = self.pending_questions.values().next().cloned() {
+                    self.note = Some(format!("waiting on {}", path.display()));
+                    self.status = RunStatus::Waiting;
+                    self.write_run()?;
+                    self.log_line("run waiting on a question");
+                    return Ok(RunStatus::Waiting);
+                }
+                // A harness session's question is the same turn: no step
+                // dispatched, no question step in `pending_questions`, and the
+                // person still owes an answer.
+                if let Some(path) = self.waiting_session_question(&issue)? {
+                    self.note = Some(format!("waiting on {}", path.display()));
+                    self.status = RunStatus::Waiting;
+                    self.write_run()?;
+                    self.log_line("run waiting on a question");
+                    return Ok(RunStatus::Waiting);
+                }
+                let reason = self.stall_reason(&issue);
+                self.note = Some(reason.clone());
+                self.status = RunStatus::Blocked;
+                self.write_run()?;
+                self.log_line(&format!("run blocked: {reason}"));
+                return Ok(RunStatus::Blocked);
+            }
+        }
+    }
+
+    /// Run `jobs` at once, each on its own thread with its own harness, and
+    /// apply each report on this thread the moment its worker sends it.
+    ///
+    /// The worker does the session and nothing else: it writes no issue-folder
+    /// file, so the scheduler stays the only writer. A harness that cannot be
+    /// built or a session that fails comes back as a report, not as an error
+    /// that would abandon the other steps in flight.
+    ///
+    /// A report is applied when it lands, not when the slowest job of the pass
+    /// lands. Two tasks' sessions run beside each other and finish minutes
+    /// apart, so a pass that waited for both would keep `run.md` silent about
+    /// the one that is done — and keep naming it in `running:` — for as long
+    /// as its sibling worked. The row, the `mark_done` and the shortened
+    /// `running:` are what a screen reads; each must arrive with the report.
+    ///
+    /// Every report is applied even when an earlier one stops the run: a step
+    /// that finished beside the failing one still gets its row and its
+    /// `mark_done`, and the first stopping status is what comes back once every
+    /// worker has been joined.
+    ///
+    /// A worker that could not be started, or one that panicked, is still an
+    /// error — but only after every handle already spawned has been joined: a
+    /// dropped `JoinHandle` detaches its thread, and a detached worker keeps
+    /// writing into the checkout after the run has reported the failure.
+    pub(crate) fn dispatch(&mut self, jobs: Vec<StepJob>) -> Result<Option<RunStatus>> {
+        let factory = self.harness_factory.clone();
+        let (sender, receiver) = mpsc::channel();
+        // Name the steps that are about to run before they start, so `run.md`
+        // says what the engine is doing while a session works — a step can run
+        // for minutes, and the record otherwise only changes when it finishes.
+        // A per-task job names its task (`code@01`): two tasks' jobs of one
+        // step sit in the same list, and a bare id would say "code, code".
+        self.current_step = Some(
+            jobs.iter()
+                .map(|job| running_label(&job.step.id, job.task.as_ref().map(|task| task.number)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        self.write_run()?;
+        let mut handles = Vec::with_capacity(jobs.len());
+        let mut spawn_error = None;
+        for job in jobs {
+            let factory = Arc::clone(&factory);
+            let issue = self.issue.clone();
+            let sender = sender.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("warp-flow-step-{}", job.step.id))
+                .spawn(move || {
+                    let failure_outcome = job.work.failure_outcome();
+                    let (result, session) = match job.work {
+                        StepWork::Gate { gate } => (
+                            gate.run().map(|outcome| match outcome {
+                                GateOutcome::Passed { .. } => StepOutcome::Done {
+                                    wrote: Vec::new(),
+                                    text: "passed".to_owned(),
+                                },
+                                GateOutcome::Failed { code, tail, .. } => StepOutcome::Blocked {
+                                    reason: format!(
+                                        "gate `{}` exited with code {code}\n{tail}",
+                                        gate.name
+                                    ),
+                                },
+                                GateOutcome::TimedOut { took } => StepOutcome::Blocked {
+                                    reason: format!(
+                                        "gate `{}` timed out after {took:?}",
+                                        gate.name
+                                    ),
+                                },
+                            }),
+                            None,
+                        ),
+                        StepWork::Harness { prompt } => {
+                            // The harness leaves its session here; the scheduler
+                            // writes the file, because it is the issue folder's
+                            // only writer.
+                            let slot = Arc::new(Mutex::new(None));
+                            let result = match factory.build() {
+                                Ok(mut harness) => harness.run(&StepRequest {
+                                    step: job.step.clone(),
+                                    issue,
+                                    workdir: job.workdir.clone(),
+                                    prompt,
+                                    task: job.task.as_ref().map(|task| task.number),
+                                    attempt: job.attempt,
+                                    session: Arc::clone(&slot),
+                                }),
+                                Err(error) => Err(error),
+                            };
+                            let record = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take();
+                            (result, record)
+                        }
+                        StepWork::Cleanup { repo, tasks } => (run_cleanup(&repo, &tasks), None),
+                    };
+                    // The scheduler thread is the only writer, so a worker
+                    // hands its report over rather than recording it. A closed
+                    // channel means the scheduler has already stopped
+                    // listening and there is nobody left to tell.
+                    let _ = sender.send(StepReport {
+                        step: job.step.id.clone(),
+                        task: job.task.as_ref().map(|task| task.number),
+                        attempt: job.attempt,
+                        failure_outcome,
+                        result,
+                        session,
+                    });
+                });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    spawn_error = Some(Error::Run(format!("cannot start a step worker: {error}")));
+                    break;
+                }
+            }
+        }
+        // Every worker holds a clone; dropping the scheduler's own handle is
+        // what lets `recv` see the last worker finish instead of waiting for a
+        // report no thread will send.
+        drop(sender);
+
+        let expected = handles.len();
+        let mut applied = 0;
+        let mut stopped = None;
+        let mut apply_error = None;
+        while applied < expected {
+            let Ok(report) = receiver.recv() else {
+                // A worker died without reporting: a panic, caught below when
+                // its handle is joined.
+                break;
+            };
+            applied += 1;
+            // The job leaves `running:` before its row is written, so the
+            // write that records it as done is the one that stops naming it.
+            self.clear_running(&report.step, report.task);
+            if apply_error.is_some() {
+                // Keep draining: the remaining workers still have to be joined
+                // before the error can leave this function.
+                continue;
+            }
+            match self.apply_report(report) {
+                Ok(Some(status)) => {
+                    stopped.get_or_insert(status);
+                }
+                Ok(None) => {}
+                Err(error) => apply_error = Some(error),
+            }
+        }
+        let mut panicked = applied < expected;
+        for handle in handles {
+            if handle.join().is_err() {
+                panicked = true;
+            }
+        }
+        if let Some(error) = spawn_error {
+            // `running:` names what is in flight. A pass that is abandoned
+            // leaves nothing there, and a record naming a dead worker outlives
+            // the run that started it.
+            self.current_step = None;
+            return Err(error);
+        }
+        if let Some(error) = apply_error {
+            self.current_step = None;
+            return Err(error);
+        }
+        if panicked {
+            self.current_step = None;
+            return Err(Error::Run("a step worker panicked".to_owned()));
+        }
+        Ok(stopped)
+    }
+
+    /// Apply one worker's report on the scheduler thread.
+    ///
+    /// `Some(status)` means the run stops here: a failure that spent its
+    /// attempt budget blocks the run, and everything still in flight has
+    /// already been joined by [`Runner::dispatch`], so nothing is left running.
+    ///
+    /// A step that declares a rework edge is judged by its artifact before its
+    /// report is applied (ADR-0016): `done` alone does not mean the work is
+    /// ready, because the session may have sent it back to an earlier step.
+    pub(crate) fn apply_report(&mut self, report: StepReport) -> Result<Option<RunStatus>> {
+        let Some(step) = self.workflow.step(&report.step).cloned() else {
+            return Ok(None);
+        };
+        // A session's transcript is written here, on the scheduler thread,
+        // before the report moves the record: the worker may not have been
+        // able to open a session at all, and a failed attempt's transcript is
+        // what the next one reads.
+        if let Some(session) = &report.session {
+            self.write_session(&step, report.task, report.attempt, session);
+        }
+        // A per-task report that names no task, or names one whose file has
+        // gone, cannot be applied to the graph: marking the step done without
+        // a task would open every join above it. The report blocks instead.
+        if step.per_task && report.task.is_none() {
+            let failure = Failure {
+                outcome: FailureOutcome::Blocked,
+                summary: format!(
+                    "step `{}` is per task, but its report names no task",
+                    step.id
+                ),
+                detail: None,
+            };
+            return self.block_report(&step, None, report.attempt, failure);
+        }
+        let task = match report.task {
+            None => None,
+            Some(number) => {
+                let opened = Issue::open(&self.issue).and_then(|issue| {
+                    issue.task(number).cloned().ok_or_else(|| {
+                        Error::Run(format!(
+                            "task {number:02} is not in `{}`",
+                            self.issue.display()
+                        ))
+                    })
+                });
+                match opened {
+                    Ok(task) => Some(task),
+                    Err(error) => {
+                        let failure = Failure {
+                            outcome: FailureOutcome::Blocked,
+                            summary: format!(
+                                "step `{}` reported on task {number:02}, but its task file \
+                                 cannot be read: {error}",
+                                step.id
+                            ),
+                            detail: None,
+                        };
+                        return self.block_report(&step, None, report.attempt, failure);
+                    }
+                }
+            }
+        };
+        // A dispatched session that wrote a question is waiting, not done: the
+        // answer arrives in the file, and the step is not marked (ADR-0025).
+        // Only a report that claims Done can have asked — a blocked session is
+        // a failure its repair describes.
+        if step.kind == StepKind::Harness && matches!(report.result, Ok(StepOutcome::Done { .. })) {
+            match self.open_question(&step, task.as_ref()) {
+                Ok(Some(path)) => {
+                    self.record_row(&step, task.as_ref(), report.attempt, "waiting")?;
+                    self.note = Some(format!("waiting on {}", path.display()));
+                    self.status = RunStatus::Waiting;
+                    self.write_run()?;
+                    let line = format!(
+                        "{} attempt {}: waiting on {}",
+                        step_label(&step, task.as_ref()),
+                        report.attempt,
+                        path.display()
+                    );
+                    self.log_line(&line);
+                    return Ok(Some(RunStatus::Waiting));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let failure = Failure {
+                        outcome: FailureOutcome::Blocked,
+                        summary: format!(
+                            "a question written by `{}` could not be read: {error}",
+                            step.id
+                        ),
+                        detail: None,
+                    };
+                    return self.block_report(&step, task.as_ref(), report.attempt, failure);
+                }
+            }
+        }
+        // The verdict is read only where a step declares a verdict edge: it is
+        // the one place a session's own judgement moves the run, and it moves
+        // it through a declared file, never through the report's prose. The
+        // reading itself is `verdict_decision`, shared with the inline path a
+        // merge's turn takes, so the two cannot diverge.
+        let mut verdict = None;
+        let mut refused = None;
+        if matches!(report.result, Ok(StepOutcome::Done { .. })) {
+            let decision = self.verdict_decision(&step, task.as_ref());
+            verdict = decision.trigger;
+            refused = decision.failure;
+        }
+        // A gate's exit code is the other trigger the engine reads from a
+        // status rather than prose. A dispatched gate reports a failed command
+        // as `Blocked`, so the step's kind is what says which trigger that is:
+        // for a gate it is the exit code, for a harness it is the session's own
+        // admission that it could not finish. A gate that exits zero raises
+        // `gate_passed`, its other half.
+        let raised = match &report.result {
+            Ok(StepOutcome::Done { .. }) => {
+                if step.kind == StepKind::Gate {
+                    Some(Trigger::GatePassed)
+                } else {
+                    verdict
+                }
+            }
+            Ok(StepOutcome::Blocked { .. }) | Err(_) => Some(if step.kind == StepKind::Gate {
+                Trigger::GateFailed
+            } else {
+                Trigger::Blocked
+            }),
+        };
+        let failure = match report.result {
+            Ok(StepOutcome::Done { .. }) => refused,
+            Ok(StepOutcome::Blocked { reason }) => Some(Failure {
+                outcome: report.failure_outcome,
+                summary: reason,
+                detail: None,
+            }),
+            Err(error) => Some(Failure {
+                outcome: report.failure_outcome,
+                summary: error.to_string(),
+                detail: None,
+            }),
+        };
+        if let Some(trigger) = raised
+            && let Some(edge) = step.edges.iter().find(|edge| edge.when == trigger)
+        {
+            // A gate's tail, or a session's reason for blocking, is the
+            // findings the target needs. The repair keeps it before the
+            // `sent-back` row moves the work, because the report's prose is
+            // gone once this function returns.
+            if let Some(failure) = &failure {
+                self.write_repair(&step, task.as_ref(), report.attempt, failure)?;
+            }
+            return self.take_edge(&step, edge, task.as_ref(), report.attempt);
+        }
+        let key = (step.id.clone(), report.task);
+        self.attempts.insert(key, report.attempt);
+        match failure {
+            None => {
+                let outcome = if step.kind == StepKind::Gate {
+                    "passed"
+                } else {
+                    "done"
+                };
+                self.record_row(&step, task.as_ref(), report.attempt, outcome)?;
+                let label = step_label(&step, task.as_ref());
+                self.log_line(&format!("{label} attempt {}: {outcome}", report.attempt));
+                self.mark_done(&step, task.as_ref());
+                Ok(None)
+            }
+            Some(failure) => {
+                if self.register_failure(
+                    &step,
+                    task.as_ref(),
+                    report.attempt,
+                    &failure,
+                    Retry::WhileBudget,
+                )? {
+                    self.status = RunStatus::Blocked;
+                    self.write_run()?;
+                    self.log_line("run blocked");
+                    return Ok(Some(RunStatus::Blocked));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Register a report the engine cannot apply and stop the run there.
+    ///
+    /// The failure is written like any other: a repair a person can read and a
+    /// `blocked` row in `run.md`. It is never retried inside the run, because
+    /// the report is already gone.
+    pub(crate) fn block_report(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        attempt: u32,
+        failure: Failure,
+    ) -> Result<Option<RunStatus>> {
+        self.register_failure(step, task, attempt, &failure, Retry::Never)?;
+        self.status = RunStatus::Blocked;
+        self.write_run()?;
+        self.log_line("run blocked");
+        Ok(Some(RunStatus::Blocked))
+    }
+
+    /// Run one step's attempts, writing rows and repairs, until it passes.
+    pub(crate) fn run_step(&mut self, step: &Step, task: Option<&Task>) -> Result<StepRun> {
+        let label = step_label(step, task);
+        // Record which step is running before the first attempt, so the run
+        // strip names it while its session works — a step can run for minutes
+        // and `run.md` otherwise only changes when it finishes.
+        self.current_step = Some(running_label(&step.id, task.map(|task| task.number)));
+        self.write_run()?;
+        let outcome = self.run_step_inner(step, task, &label);
+        // The step has returned, whatever it said: nothing of it is in flight,
+        // and a record that kept naming it would describe a run that is not
+        // the one on disk.
+        self.clear_running(&step.id, task.map(|task| task.number));
+        if outcome.is_ok() {
+            self.write_run()?;
+        }
+        outcome
+    }
+
+    /// Run one step's attempts with `running:` already naming it.
+    pub(crate) fn run_step_inner(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        label: &str,
+    ) -> Result<StepRun> {
+        match step.kind {
+            StepKind::Question => {
+                // A resumed run must not ask again what a person already
+                // answered; the answer is in the question file, not in run.md.
+                if let Some(path) = self.answered_question(step, task)? {
+                    // The answer is read, not only noticed: an `answer_no` edge
+                    // is what lets a rejected plan send the work back to the
+                    // step that wrote it (ADR-0023).
+                    let answer = self.answer_of(step, task)?;
+                    let word = answer.as_deref().map(Self::answer_word);
+                    let raised = match word {
+                        Some(AnswerWord::Yes) => Some(Trigger::AnswerYes),
+                        Some(AnswerWord::No) => Some(Trigger::AnswerNo),
+                        Some(AnswerWord::Other) | None => None,
+                    };
+                    if let Some(trigger) = raised
+                        && let Some(edge) = step.edges.iter().find(|edge| edge.when == trigger)
+                    {
+                        let line = format!(
+                            "{label}: answered `{}` by {}",
+                            answer.as_deref().unwrap_or(""),
+                            path.display()
+                        );
+                        self.log_line(&line);
+                        return match self.take_edge(step, edge, task, 1)? {
+                            Some(status) => Ok(StepRun::Stopped(status)),
+                            None => Ok(StepRun::Looped),
+                        };
+                    }
+                    // Only a yes may fall through to approval. A no with no
+                    // `answer_no` edge used to be recorded as `done`, which
+                    // read a rejection as permission; a word the engine does
+                    // not recognise is not permission either. Both stop the
+                    // run with a repair that says what the graph is missing.
+                    if word == Some(AnswerWord::Yes) {
+                        self.record_row(step, task, 1, "done")?;
+                        let line = format!("{label}: answered by {}", path.display());
+                        self.log_line(&line);
+                        return Ok(StepRun::Done);
+                    }
+                    let (summary, detail) = match (word, answer.as_deref()) {
+                        (Some(AnswerWord::No), _) => (
+                            format!(
+                                "question `{}` was answered `no`, but the graph has no \
+                                 `answer_no` edge saying where the rejected work goes",
+                                step.id
+                            ),
+                            "Add an `edges = [{ to = \"<step>\", when = \"answer_no\" }]` \
+                             entry to the question step, then resume the run."
+                                .to_owned(),
+                        ),
+                        (Some(AnswerWord::Other), Some(answer)) => (
+                            format!(
+                                "question `{}` was answered `{answer}`, which is neither yes \
+                                 nor no",
+                                step.id
+                            ),
+                            "Answer with `yes` or `no`; an approval question does not let an \
+                             unrecognised word stand in for permission."
+                                .to_owned(),
+                        ),
+                        _ => (
+                            format!(
+                                "question `{}` is marked answered but carries no `answer:` value",
+                                step.id
+                            ),
+                            format!("Write the answer into `{}`.", path.display()),
+                        ),
+                    };
+                    let failure = Failure {
+                        outcome: FailureOutcome::Blocked,
+                        summary,
+                        detail: Some(detail),
+                    };
+                    self.register_failure(step, task, 1, &failure, Retry::Never)?;
+                    return Ok(StepRun::Blocked);
+                }
+                // An open question is the same decision still waiting: asking
+                // again would write a second file for one answer, so the run
+                // waits on the file it already has.
+                if let Some(path) = self.open_question(step, task)? {
+                    let line = format!("{label}: still waiting on {}", path.display());
+                    self.log_line(&line);
+                    return Ok(StepRun::Waiting(path));
+                }
+                let path = self.write_question(step, task)?;
+                self.record_row(step, task, 1, "waiting")?;
+                self.note = Some(format!("waiting on {}", path.display()));
+                let line = format!(
+                    "{label}: question written to {}; waiting for an answer",
+                    path.display()
+                );
+                self.log_line(&line);
+                return Ok(StepRun::Waiting(path));
+            }
+            StepKind::Merge => return self.run_merge_step(step, task),
+            StepKind::Cleanup => {
+                return Err(Error::Run(
+                    "a cleanup step is engine work and is dispatched, not run through the \
+                     attempt loop"
+                        .to_owned(),
+                ));
+            }
+            // A gate never reaches this loop: it is dispatched as its own
+            // worker (`StepWork::Gate`), and the only steps run inline are the
+            // question, the merge and the merge's conflict step, which
+            // `Workflow::validate` holds to a harness step.
+            StepKind::Gate => {
+                return Err(Error::Run(format!(
+                    "gate step `{}` is dispatched, not run through the attempt loop",
+                    step.id
+                )));
+            }
+            StepKind::Harness => {}
+        }
+
+        let mut attempt = 1;
+        loop {
+            match self.attempt_harness(step, task, attempt)? {
+                Attempt::Done => {
+                    // A finished session is not a finished step: a step that
+                    // declares a verdict edge is judged by the artifact it
+                    // wrote, and `changes` sends the work back. This is the
+                    // same decision `apply_report` makes for a dispatched
+                    // step, deliberately, so a merge's inline turn cannot
+                    // drop a verdict the ordinary path honours.
+                    match self.verdict_step(step, task, attempt)? {
+                        VerdictStep::Ready => {
+                            let outcome = "done";
+                            self.record_row(step, task, attempt, outcome)?;
+                            let line = format!("{label} attempt {attempt}: {outcome}");
+                            self.log_line(&line);
+                            return Ok(StepRun::Done);
+                        }
+                        VerdictStep::Looped => return Ok(StepRun::Looped),
+                        VerdictStep::Stopped(status) => return Ok(StepRun::Stopped(status)),
+                        VerdictStep::Retried { blocked } => {
+                            if blocked {
+                                return Ok(StepRun::Blocked);
+                            }
+                            attempt += 1;
+                        }
+                    }
+                }
+                Attempt::Waiting(path) => {
+                    self.record_row(step, task, attempt, "waiting")?;
+                    self.note = Some(format!("waiting on {}", path.display()));
+                    let line = format!("{label} attempt {attempt}: waiting on {}", path.display());
+                    self.log_line(&line);
+                    return Ok(StepRun::Waiting(path));
+                }
+                Attempt::Failed(failure) => {
+                    if self.register_failure(step, task, attempt, &failure, Retry::WhileBudget)? {
+                        return Ok(StepRun::Blocked);
+                    }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    /// Record a failed attempt and its repair; say whether the budget is spent.
+    ///
+    /// `retry` is the one thing the attempt budget cannot see: a step whose
+    /// rework rounds are exhausted fails whatever its attempt budget still says.
+    pub(crate) fn register_failure(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        attempt: u32,
+        failure: &Failure,
+        retry: Retry,
+    ) -> Result<bool> {
+        let label = step_label(step, task);
+        self.record_row(step, task, attempt, failure.outcome.as_str())?;
+        let repair = self.write_repair(step, task, attempt, failure)?;
+        if retry == Retry::Never || attempt >= self.max_attempts {
+            self.note = Some(format!(
+                "step `{}` failed after {attempt} attempt(s); last repair is {}",
+                step.id,
+                repair.display()
+            ));
+            let line = match retry {
+                Retry::WhileBudget => format!(
+                    "{label} attempt {attempt}: {}; attempt budget spent, repair {} written",
+                    failure.summary,
+                    repair.display()
+                ),
+                Retry::Never => format!(
+                    "{label} attempt {attempt}: {}; repair {} written, stopping the run",
+                    failure.summary,
+                    repair.display()
+                ),
+            };
+            self.log_line(&line);
+            Ok(true)
+        } else {
+            let line = format!(
+                "{label} attempt {attempt}: {}; repair {} written, retrying",
+                failure.summary,
+                repair.display()
+            );
+            self.log_line(&line);
+            Ok(false)
+        }
+    }
+
+    /// Hand a harness step to the harness.
+    ///
+    /// A harness that cannot be built, or a session that errors, is a blocked
+    /// attempt rather than a run error: that is what the dispatched path does
+    /// with a worker's report, and a step the merge runs inline (its conflict
+    /// step) must fail the same way.
+    pub(crate) fn attempt_harness(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        attempt: u32,
+    ) -> Result<Attempt> {
+        let workdir = self.step_workdir(step, task)?;
+        // A session that asked on an earlier pass reads the answer now. The
+        // question is consumed so the same answer cannot be read twice, and
+        // the prompt below names it (ADR-0025).
+        self.consume_answer(step, task)?;
+        let session = Arc::new(Mutex::new(None));
+        let request = StepRequest {
+            step: step.clone(),
+            issue: self.issue.clone(),
+            workdir,
+            prompt: self.prompt(step, task)?,
+            task: task.map(|task| task.number),
+            attempt,
+            session: Arc::clone(&session),
+        };
+        let mut harness = match self.harness_factory.build() {
+            Ok(harness) => harness,
+            Err(error) => {
+                return Ok(Attempt::Failed(Failure {
+                    outcome: FailureOutcome::Blocked,
+                    summary: error.to_string(),
+                    detail: None,
+                }));
+            }
+        };
+        let outcome = match harness.run(&request) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Ok(Attempt::Failed(Failure {
+                    outcome: FailureOutcome::Blocked,
+                    summary: error.to_string(),
+                    detail: None,
+                }));
+            }
+        };
+        let record = session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(record) = &record {
+            self.write_session(step, task.map(|task| task.number), attempt, record);
+        }
+        // A session that could not decide writes a question and stops. That is
+        // a wait, not a failure and not a done: the step is not marked, and
+        // the answer arrives in the file rather than in `run.md` (ADR-0025).
+        match self.open_question(step, task) {
+            Ok(Some(path)) => return Ok(Attempt::Waiting(path)),
+            Ok(None) => {}
+            Err(error) => {
+                return Ok(Attempt::Failed(Failure {
+                    outcome: FailureOutcome::Blocked,
+                    summary: format!(
+                        "a question written by `{}` could not be read: {error}",
+                        step.id
+                    ),
+                    detail: None,
+                }));
+            }
+        }
+        match outcome {
+            StepOutcome::Done { .. } => Ok(Attempt::Done),
+            StepOutcome::Blocked { reason } => Ok(Attempt::Failed(Failure {
+                outcome: FailureOutcome::Blocked,
+                summary: format!("harness blocked: {reason}"),
+                detail: None,
+            })),
+        }
+    }
+
+    /// The prompt an engine session receives for one step.
+    ///
+    /// ADR-0008: the engine composes the step's **skill document** and its
+    /// inputs into the prompt. The document travels in the text because the
+    /// door has no system-prompt channel; a name alone would send the session
+    /// looking for a document nobody shipped.
+    pub(crate) fn prompt(&self, step: &Step, task: Option<&Task>) -> Result<String> {
+        let mut prompt = format!(
+            "Run step `{}` of workflow `{}` (revision {}) for issue `{}`.\n\
+             The issue folder is {}.\n",
+            step.id,
+            self.workflow.name,
+            self.workflow.revision,
+            self.issue_name(),
+            self.issue.display()
+        );
+        // The request's attachments are declared inputs, not something a
+        // session has to discover. The list is the folder's files, so a file a
+        // person drops into `attachments/` by hand is named too, and an issue
+        // without the folder reads exactly as it did before the feature.
+        let attachments = crate::artifact::attachments(&self.issue);
+        if !attachments.is_empty() {
+            let names: Vec<String> = attachments
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| format!("`{}`", name.to_string_lossy()))
+                .collect();
+            prompt.push_str(&format!(
+                "The request's attachments are in `{}`: {}. Read them as inputs for this step.\n",
+                self.issue.join(crate::artifact::ATTACHMENTS_DIR).display(),
+                names.join(", ")
+            ));
+        }
+        if let Some(skill) = &step.skill {
+            let document = skill::document(skill).ok_or_else(|| {
+                Error::Run(format!(
+                    "step `{}` names the skill `{skill}`, which this build does not ship; \
+                     it ships: {}",
+                    step.id,
+                    skill::shipped()
+                ))
+            })?;
+            prompt.push_str(&format!("Follow the `{skill}` skill below.\n"));
+            prompt.push('\n');
+            prompt.push_str(document.trim_end());
+            prompt.push('\n');
+        }
+        if let Some(produces) = artifact_name(step, task) {
+            prompt.push_str(&format!(
+                "Write the result to `{produces}` in the issue folder.\n"
+            ));
+        }
+        if let Some(task) = task {
+            prompt.push_str(&format!(
+                "\nWork on task {:02}: {}.\nIts file is {}.\n",
+                task.number,
+                task.title,
+                task.path.display()
+            ));
+        }
+        if step.kind == StepKind::Harness {
+            // A session may stop and ask instead of guessing. The protocol is
+            // the same question file a question step writes, and the engine
+            // waits on it exactly as it waits on a question step's (ADR-0025).
+            let name = match task {
+                Some(task) => format!("ask-{}-task-{:02}.md", step.id, task.number),
+                None => format!("ask-{}.md", step.id),
+            };
+            let task_line = match task {
+                Some(task) => format!("task: {:02}\n", task.number),
+                None => String::new(),
+            };
+            prompt.push_str(&format!(
+                "\nIf only a person can decide something you cannot, write one question and \
+                 stop instead of guessing. The file is `{}` and its front matter is:\n\n\
+                 ---\nkind: question\nasked_by: {}\nstate: open\n{task_line}---\n\n\
+                 # Question: <what you need decided>\n\n<why it matters and the options you \
+                 see>\n\nThen stop without writing {}; the run waits for the answer and starts \
+                 this step again with it. Do not ask and keep working in the same session.\n",
+                self.issue.join("questions").join(&name).display(),
+                step.id,
+                step.produces.as_deref().unwrap_or("your result"),
+            ));
+            // A session that asked before reads its answer as an input.
+            if let Some(path) = self.question_in_state(step, task, "consumed")? {
+                let document = Document::read(&path)?;
+                let title = document
+                    .body
+                    .lines()
+                    .find(|line| line.trim_start().starts_with('#'))
+                    .map(|line| line.trim_start_matches('#').trim().to_owned())
+                    .unwrap_or_else(|| "your earlier question".to_owned());
+                let answer = document
+                    .front
+                    .get("answer")
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if !answer.is_empty() {
+                    prompt.push_str(&format!(
+                        "\nOn an earlier attempt you asked the person: {title}\nThey answered: \
+                         {answer}\nThe question and answer are in `{}`. Act on the answer.\n",
+                        path.strip_prefix(&self.issue).unwrap_or(&path).display()
+                    ));
+                }
+            }
+        }
+        // A step that is the target of an edge reads the findings of the step
+        // that sent its work back. The paragraph appears only after a return —
+        // naming a file no step had written would send the session looking for
+        // it — and the path is the one the returning step was told to write,
+        // per task and all.
+        for sender in &self.workflow.steps {
+            if !sender.edges.iter().any(|edge| edge.to == step.id) {
+                continue;
+            }
+            if !self.has_sent_back(&sender.id, &step.id, task) {
+                continue;
+            }
+            if let Some(findings) = artifact_name(sender, task) {
+                prompt.push_str(&format!(
+                    "\n`{}` sent this work back with findings. Read `{findings}` and address \
+                     every finding before you finish.\n",
+                    sender.id
+                ));
+            }
+            if let Some(repair) = self.latest_repair(&sender.id, task) {
+                let name = repair
+                    .strip_prefix(&self.issue)
+                    .unwrap_or(&repair)
+                    .display();
+                prompt.push_str(&format!(
+                    "\n`{}` recorded why it sent this work back in `{name}`. Read it and \
+                     address what it names before you finish.\n",
+                    sender.id
+                ));
+            }
+            // A question's answer is the finding: a rejection carries the
+            // detail the person wrote after `no`, and the target re-plans from
+            // it. Taking the edge moved the file to `consumed`, which is the
+            // state it holds once the engine has acted on the answer.
+            if sender.kind == StepKind::Question
+                && let Some(path) = self.question_in_state(sender, task, "consumed")?
+            {
+                let document = Document::read(&path)?;
+                let answer = document
+                    .front
+                    .get("answer")
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if !answer.is_empty() {
+                    let name = path.strip_prefix(&self.issue).unwrap_or(&path).display();
+                    prompt.push_str(&format!(
+                        "\n`{}` asked the person and they answered: {answer}\nThe question \
+                         and the answer are in `{name}`. Address the answer: it is what this \
+                         round must change.\n",
+                        sender.id
+                    ));
+                }
+            }
+        }
+        // A step a merge names runs inside the merge's turn (ADR-0020,
+        // ADR-0024), so it reads the repair of the attempt that sent it there:
+        // the conflicted files, or the failing gate's output.
+        for merger in &self.workflow.steps {
+            if merger.kind != StepKind::Merge {
+                continue;
+            }
+            let named = merger.on_conflict.as_deref() == Some(step.id.as_str())
+                || merger.on_gate_failed.as_deref() == Some(step.id.as_str());
+            if !named {
+                continue;
+            }
+            if let Some(repair) = self.latest_repair(&merger.id, task) {
+                let name = repair
+                    .strip_prefix(&self.issue)
+                    .unwrap_or(&repair)
+                    .display();
+                prompt.push_str(&format!(
+                    "\n`{}` handed this work here because the merge needed it. Read `{name}` \
+                     for what the failed attempt measured, and fix what it names before you \
+                     finish.\n",
+                    merger.id
+                ));
+            }
+        }
+        prompt.push_str("\nWrite your files and report what you did.\n");
+        Ok(prompt)
+    }
+
+    /// The directory a step runs in: the task's worktree for a per-task step
+    /// once a repository is configured, the configured workdir otherwise.
+    pub(crate) fn step_workdir(&mut self, step: &Step, task: Option<&Task>) -> Result<PathBuf> {
+        match (step.per_task, task) {
+            (true, Some(task)) if self.repo.is_some() => Ok(self.worktree(task)?.path),
+            _ => Ok(self.workdir.clone()),
+        }
+    }
+
+    /// The task's worktree, created on first use and recorded on the task
+    /// file.
+    ///
+    /// The record is what makes the second call — a later step, a retry, or a
+    /// run resumed after a restart — find the same worktree. Without it the
+    /// engine would have to re-derive the branch from the title, and a title
+    /// that changed (or a worktree another issue folder left behind) would
+    /// move the task's work somewhere it never ran.
+    pub(crate) fn worktree(&mut self, task: &Task) -> Result<TaskWorktree> {
+        if let Some(existing) = self.worktrees.get(&task.number) {
+            return Ok(existing.clone());
+        }
+        let repo = self.repo.as_ref().ok_or_else(|| {
+            Error::Run("no repository is configured for task worktrees".to_owned())
+        })?;
+        let worktree = TaskWorktree::create(repo, task)?;
+        self.record_branch(task, &worktree.branch)?;
+        self.worktrees.insert(task.number, worktree.clone());
+        Ok(worktree)
+    }
+
+    /// Record the branch the worktree lives on, before a session can use it.
+    ///
+    /// The scheduler thread is the only writer of the issue folder, and this
+    /// runs on it, so the `**Branch:**` line lands before the step starts; a
+    /// write that fails fails the step rather than leaving work unpinned.
+    pub(crate) fn record_branch(&mut self, task: &Task, branch: &str) -> Result<()> {
+        if task.branch.as_deref() == Some(branch) {
+            return Ok(());
+        }
+        let mut issue = Issue::open(&self.issue)?;
+        issue.set_branch(task.number, branch)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

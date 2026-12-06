@@ -1,0 +1,479 @@
+//! Questions, repairs, sessions and the `run.md` record.
+//!
+//! The engine is the only producer of `questions/<NN>.md` and the only writer
+//! of `run.md`; both are written here, on the scheduler thread.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::*;
+
+/// What a person's answer to an approval question means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnswerWord {
+    Yes,
+    No,
+    /// A word outside the approval vocabulary; the run stops rather than
+    /// guessing which way it points.
+    Other,
+}
+
+/// The next free `NN.md` number in a questions or repairs directory.
+pub(crate) fn next_number(dir: &Path) -> Result<u32> {
+    let mut next = 1;
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| Error::io(dir, error))?;
+                let path = entry.path();
+                if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
+                    continue;
+                }
+                let number = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.parse::<u32>().ok());
+                if let Some(number) = number {
+                    next = next.max(number.saturating_add(1));
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::io(dir, error)),
+    }
+    Ok(next)
+}
+
+/// One row of `run.md`'s log table.
+pub(crate) fn row_line(
+    step: &str,
+    task: Option<u32>,
+    attempt: u32,
+    outcome: &str,
+    at: &str,
+) -> String {
+    let task_cell = task.map_or_else(|| "-".to_owned(), |number| format!("{number:02}"));
+    format!("| {step} | {task_cell} | {attempt} | {outcome} | {at} |\n")
+}
+
+/// An RFC 3339 UTC timestamp with second precision, with no date dependency.
+///
+/// The app's host records when a run started and finished with it, so the app
+/// and `run.md` speak the same timestamp dialect.
+pub fn timestamp(now: SystemTime) -> String {
+    let seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// The civil date for a count of days since 1970-01-01 (Howard Hinnant's
+/// `civil_from_days`).
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = (shifted - era * 146_097) as u32;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+impl<H: Harness + Send + 'static> Runner<H> {
+    /// The newest answered question for this step and task, if one exists.
+    pub(crate) fn answered_question(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+    ) -> Result<Option<PathBuf>> {
+        self.question_in_state(step, task, "answered")
+    }
+
+    /// Mark the newest answered question for this step consumed.
+    ///
+    /// The prompt reads a `consumed` question back as one of the step's inputs;
+    /// the state is also what stops the same answer steering a second session.
+    pub(crate) fn consume_answer(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+    ) -> Result<Option<PathBuf>> {
+        let Some(path) = self.answered_question(step, task)? else {
+            return Ok(None);
+        };
+        let mut document = Document::read(&path)?;
+        document.front.set("state", "consumed");
+        document.write_atomic(&path)?;
+        Ok(Some(path))
+    }
+
+    /// The newest question for this step and task that is still open.
+    ///
+    /// This is how a run that found an unanswered question waits on it instead
+    /// of asking it again.
+    pub(crate) fn open_question(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+    ) -> Result<Option<PathBuf>> {
+        self.question_in_state(step, task, "open")
+    }
+
+    /// The question a harness session stopped on, if this run recorded the
+    /// wait.
+    ///
+    /// The `waiting` row is the guard against a stale question file: an older
+    /// run may have left one open, and it must not stop a run that never asked
+    /// it. A question step has its own `pending_questions` set; this is the
+    /// harness step's equivalent (ADR-0025).
+    pub(crate) fn session_waiting(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+    ) -> Result<Option<PathBuf>> {
+        if step.kind != StepKind::Harness {
+            return Ok(None);
+        }
+        let Some(row) = self.newest_row(&step.id, task.map(|task| task.number)) else {
+            return Ok(None);
+        };
+        if row.outcome != "waiting" {
+            return Ok(None);
+        }
+        self.open_question(step, task)
+    }
+
+    /// The first question any harness session of this run is waiting on.
+    pub(crate) fn waiting_session_question(&self, issue: &Issue) -> Result<Option<PathBuf>> {
+        for step in self
+            .workflow
+            .enabled_steps()
+            .filter(|step| step.kind == StepKind::Harness)
+        {
+            if step.per_task {
+                for task in issue.tasks() {
+                    if task.status.is_resolved() {
+                        continue;
+                    }
+                    if let Some(path) = self.session_waiting(step, Some(task))? {
+                        return Ok(Some(path));
+                    }
+                }
+            } else if let Some(path) = self.session_waiting(step, None)? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The newest log row for one step and task.
+    pub(crate) fn newest_row(&self, step: &str, task: Option<u32>) -> Option<LogRow> {
+        self.rows
+            .iter()
+            .rev()
+            .filter_map(|line| LogRow::parse(line))
+            .find(|row| row.step == step && row.task == task)
+    }
+
+    /// The newest question for this step and task whose `state:` is `state`.
+    ///
+    /// A question file names the step that asked it; a per-task question also
+    /// names its task, so two tasks' answers never stand in for one another.
+    pub(crate) fn question_in_state(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+        state: &str,
+    ) -> Result<Option<PathBuf>> {
+        let dir = self.issue.join("questions");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::io(&dir, error)),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| Error::io(&dir, error))?;
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) == Some("md") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        paths.reverse();
+
+        for path in paths {
+            let document = Document::read(&path)?;
+            if document.front.get("state") != Some(state) {
+                continue;
+            }
+            if document.front.get("asked_by") != Some(step.id.as_str()) {
+                continue;
+            }
+            if let Some(task) = task {
+                let number = format!("{:02}", task.number);
+                let names_task = document.front.get("task") == Some(number.as_str())
+                    || document.body.contains(&format!("task {number}"));
+                if !names_task {
+                    continue;
+                }
+            }
+            return Ok(Some(path));
+        }
+        Ok(None)
+    }
+
+    /// The answer a question step's newest answered question carries.
+    ///
+    /// A question is the one step whose result is a person's word, and until
+    /// this existed the engine only ever learned *that* it was answered, never
+    /// what the answer was — so a question could stop a run but never steer it
+    /// (ADR-0023). The answer is read from the file's `answer:` front matter,
+    /// which is the field the CLI and the app's host both write.
+    ///
+    /// `None` means the step has not been answered yet, or the file carries no
+    /// answer at all; either way no `answer_*` edge can fire.
+    pub(crate) fn answer_of(&self, step: &Step, task: Option<&Task>) -> Result<Option<String>> {
+        let Some(path) = self.answered_question(step, task)? else {
+            return Ok(None);
+        };
+        let document = Document::read(&path)?;
+        Ok(document
+            .front
+            .get("answer")
+            .map(str::trim)
+            .filter(|answer| !answer.is_empty())
+            .map(str::to_owned))
+    }
+
+    /// What an answer to an approval question means.
+    ///
+    /// An approval's options are `yes, no`, and a person may type either word
+    /// with any capitalisation or a trailing full stop, and may write a
+    /// sentence around it (`yes, go ahead`). The first word is the answer; a
+    /// word outside both vocabularies is not folded into "no": the run stops
+    /// and names it, because letting it read as either approval or rejection
+    /// would guess at the one decision a person was asked to make.
+    pub(crate) fn answer_word(answer: &str) -> AnswerWord {
+        let word = answer.trim().to_lowercase();
+        // A rejection carries its detail after the word (`no: the API should
+        // be async`). Punctuation is not part of the answer, so `no:`, `no,`
+        // and `no.` all read as `no` and the words after it stay in the file
+        // for the step the edge sends the work back to.
+        let head = word
+            .split(|character: char| {
+                character.is_whitespace() || character == ',' || character == ';'
+            })
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(|character: char| !character.is_alphanumeric());
+        match head {
+            "yes" | "y" | "true" | "approve" | "approved" => AnswerWord::Yes,
+            "no" | "n" | "false" | "reject" | "rejected" => AnswerWord::No,
+            _ => AnswerWord::Other,
+        }
+    }
+
+    /// Write an open question and return its path.
+    pub(crate) fn write_question(&self, step: &Step, task: Option<&Task>) -> Result<PathBuf> {
+        let dir = self.issue.join("questions");
+        let number = next_number(&dir)?;
+        let path = dir.join(format!("{number:02}.md"));
+
+        let mut front = FrontMatter::new();
+        front.set("kind", QUESTION_KIND);
+        front.set("options", "yes, no");
+        front.set("asked_by", step.id.clone());
+        if let Some(task) = task {
+            front.set("task", format!("{:02}", task.number));
+        }
+        front.set("state", "open");
+
+        let mut body = format!(
+            "# Question {number:02}: {}\n\n\
+             Step `{}` of workflow `{}` needs an answer before this run continues.\n",
+            step.id, step.id, self.workflow.name
+        );
+        if let Some(task) = task {
+            body.push_str(&format!(
+                "\nIt concerns task {:02}: {}.\n",
+                task.number, task.title
+            ));
+        }
+        body.push_str("\nAn answer is written back into this file by warp-flow.\n");
+
+        Document::new(front, body).write_atomic(&path)?;
+        Ok(path)
+    }
+
+    /// Write one repair record and return its path.
+    /// Write one harness session's record, best effort.
+    ///
+    /// A run must not fail because a finished session's transcript could not
+    /// be stored; the record line is how a person finds out it was not.
+    pub(crate) fn write_session(
+        &mut self,
+        step: &Step,
+        task: Option<u32>,
+        attempt: u32,
+        record: &SessionRecord,
+    ) {
+        if let Err(error) = crate::session::write(&self.issue, &step.id, task, attempt, record) {
+            let line = format!(
+                "session `{}` for `{}` could not be written: {error}",
+                record.session, step.id
+            );
+            self.log_line(&line);
+        }
+    }
+
+    pub(crate) fn write_repair(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+        attempt: u32,
+        failure: &Failure,
+    ) -> Result<PathBuf> {
+        let dir = self.issue.join("repairs");
+        let number = next_number(&dir)?;
+        let path = dir.join(format!("{number:02}.md"));
+
+        let mut front = FrontMatter::new();
+        front.set("step", step.id.clone());
+        if let Some(task) = task {
+            front.set("task", format!("{:02}", task.number));
+        }
+        front.set("attempt", attempt.to_string());
+        front.set("of", self.max_attempts.to_string());
+        front.set("outcome", failure.outcome.as_str());
+        front.set("at", timestamp(SystemTime::now()));
+
+        let mut body = format!(
+            "# Repair {number:02}: {} (attempt {attempt} of {})\n\n{}\n",
+            step.id, self.max_attempts, failure.summary
+        );
+        if let Some(detail) = failure.detail.as_deref().filter(|line| !line.is_empty()) {
+            body.push_str("\n~~~\n");
+            body.push_str(detail);
+            body.push_str("\n~~~\n");
+        }
+
+        Document::new(front, body).write_atomic(&path)?;
+        Ok(path)
+    }
+
+    /// Append one attempt to the log table and write `run.md`.
+    pub(crate) fn record_row(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        attempt: u32,
+        outcome: &str,
+    ) -> Result<()> {
+        let at = timestamp(SystemTime::now());
+        self.rows.push(row_line(
+            &step.id,
+            task.map(|task| task.number),
+            attempt,
+            outcome,
+            &at,
+        ));
+        self.write_run()
+    }
+
+    /// Drop one job from `run.md`'s `running:` list, once its report landed.
+    ///
+    /// `running:` is the record of what is *in flight*, so a job leaves it the
+    /// moment it reports — not when the last job of the pass does. A per-task
+    /// step with five tasks would otherwise keep naming four finished ones
+    /// while the fifth worked, which is the opposite of what the field means.
+    ///
+    /// The list keeps its dispatch order, so the jobs still working read in the
+    /// order they were started.
+    pub(crate) fn clear_running(&mut self, step: &str, task: Option<u32>) {
+        let label = running_label(step, task);
+        let Some(list) = self.current_step.clone() else {
+            return;
+        };
+        let kept: Vec<&str> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| *entry != label)
+            .collect();
+        self.current_step = (!kept.is_empty()).then(|| kept.join(", "));
+    }
+
+    /// Write `run.md` from the front matter, the log table and the stop note.
+    pub(crate) fn write_run(&self) -> Result<()> {
+        let mut front = FrontMatter::new();
+        front.set("issue", self.issue_name());
+        front.set("workflow", self.workflow.name.clone());
+        front.set("revision", self.workflow.revision.to_string());
+        front.set("status", self.status.as_str());
+        // `running:` names every step in flight, comma separated. It replaced
+        // `step:` when a run could have more than one: a single field could
+        // only ever name one of them, and a screen reading it would show a
+        // parallel run as if it were serial.
+        if let Some(step) = &self.current_step {
+            front.set("running", step.clone());
+        }
+        if !self.retried.is_empty() {
+            front.set("retried", self.retried.join(", "));
+        }
+        front.set("started", self.started.clone());
+        front.set("updated", timestamp(SystemTime::now()));
+
+        let mut body = format!("# Run: {}\n\n", self.workflow.name);
+        body.push_str(&format!("**Issue:** `{}`\n", self.issue.display()));
+        body.push_str(&format!(
+            "**Workflow:** `{}` revision {}\n",
+            self.workflow.name, self.workflow.revision
+        ));
+        // A record note outlives the step that wrote it: it says something
+        // about this run's record itself (the issue folder is outside the
+        // repository, so `main` never receives it), not about the step's work.
+        for note in &self.record {
+            body.push_str(&format!("**Record:** {note}\n"));
+        }
+        body.push('\n');
+        body.push_str("## Log\n\n| Step | Task | Attempt | Outcome | At |\n");
+        body.push_str("| --- | --- | --- | --- | --- |\n");
+        for row in &self.rows {
+            body.push_str(row);
+        }
+        if let Some(note) = &self.note {
+            body.push_str(&format!("\n**Run stopped:** {note}\n"));
+        }
+
+        Document::new(front, body).write_atomic(self.issue.join("run.md"))
+    }
+
+    /// The issue folder's last path segment, for `run.md`.
+    pub(crate) fn issue_name(&self) -> String {
+        self.issue.file_name().map_or_else(
+            || self.issue.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

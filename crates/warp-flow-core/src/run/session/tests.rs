@@ -1,0 +1,459 @@
+use super::*;
+
+use crate::graph::Workflow;
+use crate::harness::FakeHarness;
+use crate::test_support::TempDir;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use std::time::Duration;
+
+fn workflow(text: &str) -> Workflow {
+    let workflow = Workflow::parse(text).expect("workflow parses");
+    workflow.validate().expect("workflow validates");
+    workflow
+}
+
+fn issue(dir: &TempDir) -> PathBuf {
+    let issue = dir.path().join(".scratch/demo");
+    fs::create_dir_all(issue.join("issues")).expect("issue folder");
+    issue
+}
+
+fn task_text(number: u32, title: &str, status: &str) -> String {
+    format!(
+        "# {number:02}: {title}\n\n\
+             **What to build:** a thing.\n\
+             **Blocked by:** None\n\
+             **Status:** {status}\n\
+             **Category:** feature\n\n\
+             - [ ] done\n"
+    )
+}
+
+fn run_md(issue: &Path) -> Document {
+    Document::read(issue.join("run.md")).expect("run.md parses")
+}
+
+use crate::run::graph::tests::writes;
+
+#[test]
+fn a_question_pauses_the_run_and_writes_its_file() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    assert_eq!(runner.status(), RunStatus::Waiting);
+
+    let question = Document::read(issue.join("questions/01.md")).expect("question parses");
+    assert_eq!(question.front.get("kind"), Some("approve"));
+    assert_eq!(question.front.get("asked_by"), Some("approve-plan"));
+    assert_eq!(question.front.get("state"), Some("open"));
+    assert!(question.front.get("options").is_some());
+
+    let document = run_md(&issue);
+    assert_eq!(document.front.get("status"), Some("waiting"));
+    assert!(
+        document.body.contains("| approve-plan | - | 1 | waiting |"),
+        "{}",
+        document.body
+    );
+    assert!(document.body.contains("Run stopped:"), "{}", document.body);
+}
+
+#[test]
+fn a_per_task_question_names_its_task() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "ask"
+kind = "question"
+per_task = true
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let question = Document::read(issue.join("questions/01.md")).expect("question parses");
+    assert!(question.body.contains("task 01"), "{}", question.body);
+}
+
+#[test]
+fn a_harness_session_may_stop_and_ask_and_reads_the_answer_when_it_resumes() {
+    // ADR-0025: a harness step may write a question and stop instead of
+    // guessing. The run waits like a question step, the step is not marked
+    // done, and the next session reads the answer in its prompt.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let question = issue.join("questions/ask-code.md");
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        writes(
+            &issue,
+            "questions/ask-code.md",
+            "---\nkind: question\nasked_by: code\nstate: open\n---\n\n\
+                 # Question: How should the API behave?\n\n\
+                 The spec does not say whether the call may block.\n"
+                .to_owned(),
+        ),
+    );
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+produces = "code.md"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+    let document = run_md(&issue);
+    assert!(
+        document.body.contains("| code | - | 1 | waiting |"),
+        "{}",
+        document.body
+    );
+    assert!(question.is_file(), "the session wrote the question");
+    let first = runner.harness().calls();
+    assert_eq!(first.len(), 1);
+    assert!(
+        first[0].prompt.contains("ask-code.md"),
+        "the protocol names the file: {}",
+        first[0].prompt
+    );
+
+    // An open question keeps the step from starting a second session when
+    // the record is resumed as it stands.
+    drop(runner);
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut still = Runner::resume(config).expect("resume");
+    assert_eq!(still.run().expect("still waiting"), RunStatus::Waiting);
+    assert!(
+        still.harness().calls().is_empty(),
+        "no second session while the question is open"
+    );
+    drop(still);
+
+    // What the CLI's `answer` command writes into the question file.
+    let mut asked = Document::read(&question).expect("question parses");
+    asked.front.set("answer", "it may block");
+    asked.front.set("state", "answered");
+    asked.write_atomic(&question).expect("answer is written");
+
+    let mut harness = FakeHarness::new();
+    harness.script("code", writes(&issue, "code.md", "# Code\n".to_owned()));
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Done);
+    let calls = resumed.harness().calls();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].prompt.contains("They answered: it may block"),
+        "the answer is an input to the next session: {}",
+        calls[0].prompt
+    );
+    let asked = Document::read(&question).expect("question parses");
+    assert_eq!(
+        asked.front.get("state"),
+        Some("consumed"),
+        "the answer was acted on, so it is not read twice"
+    );
+    assert!(
+        run_md(&issue).body.contains("| code | - | 2 | done |"),
+        "{}",
+        run_md(&issue).body
+    );
+}
+
+#[test]
+fn timestamps_are_rfc3339_utc() {
+    assert_eq!(timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+    let later = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    assert_eq!(timestamp(later), "2023-11-14T22:13:20Z");
+}
+
+#[test]
+fn resume_continues_past_an_answered_question() {
+    const QUESTION_WORKFLOW: &str = r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+"#;
+
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(QUESTION_WORKFLOW);
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+
+    // What the CLI's `answer` command writes into the question file.
+    let path = issue.join("questions/01.md");
+    let mut question = Document::read(&path).expect("question parses");
+    question.front.set("answer", "yes, go ahead");
+    question.front.set("state", "answered");
+    question.write_atomic(&path).expect("answer is written");
+
+    drop(runner);
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Done);
+    assert!(
+        resumed.harness().calls().is_empty(),
+        "a question step opens no harness session"
+    );
+
+    let document = run_md(&issue);
+    assert_eq!(document.front.get("status"), Some("done"));
+    assert!(
+        document.body.contains("| approve-plan | - | 1 | done |"),
+        "{}",
+        document.body
+    );
+    assert!(
+        !issue.join("questions/02.md").exists(),
+        "no second question"
+    );
+}
+
+#[test]
+fn a_no_without_an_answer_no_edge_blocks_instead_of_approving() {
+    // The default approval question has no edge. A `no` used to be recorded
+    // as `done`, which read a rejection as permission; the run now stops
+    // and says what the graph is missing.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+
+    let path = issue.join("questions/01.md");
+    let mut question = Document::read(&path).expect("question parses");
+    question.front.set("answer", "no");
+    question.front.set("state", "answered");
+    question.write_atomic(&path).expect("answer is written");
+
+    drop(runner);
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Blocked);
+
+    let document = run_md(&issue);
+    assert!(
+        !document.body.contains("| approve-plan | - | 1 | done |"),
+        "a no must not approve the plan: {}",
+        document.body
+    );
+    assert!(
+        document.body.contains("| approve-plan | - | 1 | blocked |"),
+        "{}",
+        document.body
+    );
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("answer_no"), "{repair}");
+}
+
+#[test]
+fn a_rejection_with_details_sends_the_plan_back_and_names_them() {
+    // `no: <detail>` is one answer with two halves: the word is the
+    // trigger, and the detail is what the plan is rewritten from. The
+    // engine names both in the target's prompt, so the re-plan is not a
+    // blind retry of the plan the person rejected.
+    const PLAN_WORKFLOW: &str = r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+edges = [{ to = "analyze", when = "answer_no", max = 2 }]
+"#;
+
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let mut harness = FakeHarness::new();
+    harness.script("analyze", writes(&issue, "spec.md", "# Plan\n".to_owned()));
+    let mut config = RunnerConfig::new(&issue, workflow(PLAN_WORKFLOW), harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+
+    let path = issue.join("questions/01.md");
+    let mut question = Document::read(&path).expect("question parses");
+    question
+        .front
+        .set("answer", "no: the API should stay synchronous");
+    question.front.set("state", "answered");
+    question.write_atomic(&path).expect("answer is written");
+
+    drop(runner);
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "analyze",
+        writes(&issue, "spec.md", "# Plan 2\n".to_owned()),
+    );
+    let mut config = RunnerConfig::new(&issue, workflow(PLAN_WORKFLOW), harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Waiting);
+
+    let calls = resumed.harness().calls();
+    assert_eq!(calls.len(), 1, "the plan is written once more");
+    assert!(
+        calls[0]
+            .prompt
+            .contains("they answered: no: the API should stay synchronous"),
+        "{}",
+        calls[0].prompt
+    );
+    assert!(
+        calls[0].prompt.contains("questions/01.md"),
+        "the question file is named: {}",
+        calls[0].prompt
+    );
+
+    let document = run_md(&issue);
+    assert!(
+        document.body.contains("| analyze | - | 1 | done |")
+            && document.body.contains("| analyze | - | 2 | done |"),
+        "the plan was written, rejected, and written again: {}",
+        document.body
+    );
+    assert!(
+        document
+            .body
+            .contains("| approve-plan | - | 1 | sent-back:analyze:answer_no |"),
+        "{}",
+        document.body
+    );
+    let first = Document::read(&path).expect("first question parses");
+    assert_eq!(
+        first.front.get("state"),
+        Some("consumed"),
+        "the answer was acted on, so it is not read twice"
+    );
+    let second = Document::read(issue.join("questions/02.md")).expect("second question");
+    assert_eq!(second.front.get("state"), Some("open"));
+}
+
+#[test]
+fn an_unrecognised_answer_does_not_stand_in_for_permission() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+"#,
+    );
+    fs::create_dir_all(issue.join("questions")).expect("questions folder");
+    fs::write(
+        issue.join("questions/01.md"),
+        r#"---
+kind: approve
+options: yes, no
+asked_by: approve-plan
+state: answered
+answer: maybe
+---
+
+# Question 01: approve-plan
+"#,
+    )
+    .expect("question");
+    fs::write(
+        issue.join("run.md"),
+        r#"---
+issue: demo
+workflow: implement
+revision: 1
+status: waiting
+started: 2026-11-23T10:00:00Z
+---
+
+# Run: implement
+
+## Log
+
+| Step | Task | Attempt | Outcome | At |
+| --- | --- | --- | --- | --- |
+| approve-plan | - | 1 | waiting | 2026-11-23T10:00:01Z |
+"#,
+    )
+    .expect("run.md");
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::resume(config).expect("resume");
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("neither yes"), "{repair}");
+}
