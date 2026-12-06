@@ -886,6 +886,50 @@ const DIRTY_TTL: Duration = Duration::from_secs(10);
 /// The metadata of one file, as the cache compares it.
 type FileStamp = Option<(u64, Option<SystemTime>)>;
 
+/// The filesystem facts that decide what `Repo::open` would answer, without
+/// running git to ask it.
+///
+/// A folder is inside a checkout when it or one of its ancestors holds a
+/// `.git` entry, and which root git reports depends on the highest such
+/// ancestor (a worktree's `.git` is a file naming a git dir, a checkout's is a
+/// directory). `Repo::open` answers both with one `git rev-parse`, but running
+/// it per repository per two-second poll is still a process per repository
+/// every poll for an answer that only moves with the checkout's topology, so
+/// this stamp reads the same facts more cheaply: the folder's own identity and
+/// the identity of the `.git` entry the nearest ancestor holds.
+///
+/// A `.git` entry that appears, disappears or is replaced moves the stamp, so
+/// the cached root is dropped exactly when it could be wrong. Nothing inside
+/// `.git/` is inspected: its own files change constantly and none of them
+/// changes the root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RepoStamp {
+    /// The configured folder's own identity, so a replaced folder re-opens.
+    folder: FileStamp,
+    /// The nearest ancestor holding `.git`, with that entry's identity.
+    marker: Option<(PathBuf, FileStamp)>,
+}
+
+impl RepoStamp {
+    /// The stamp for `folder` as the filesystem has it now.
+    fn of(folder: &Path) -> Self {
+        Self {
+            folder: fs::metadata(folder)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok())),
+            marker: folder
+                .ancestors()
+                .find(|dir| dir.join(".git").exists())
+                .map(|dir| {
+                    let stamp = fs::metadata(dir.join(".git"))
+                        .ok()
+                        .map(|meta| (meta.len(), meta.modified().ok()));
+                    (dir.to_path_buf(), stamp)
+                }),
+        }
+    }
+}
+
 /// One issue folder's last reading, and the fingerprint it was read from.
 struct CachedRun {
     fingerprint: u64,
@@ -896,6 +940,22 @@ struct CachedRun {
 /// One repository's slow answers: its dirty mark and its gate count.
 #[derive(Default)]
 struct CachedRepo {
+    /// The root `Repo::open` resolved for this configured folder, and the
+    /// folder's git topology it was resolved from.
+    ///
+    /// Opening a repository is two `git rev-parse` children — the kit's
+    /// `toplevel` call failing into the `is_repository` fallback — and the
+    /// answer only changes when the folder stops or starts being a checkout,
+    /// which is exactly what [`RepoStamp`] observes.
+    opened: Option<(RepoStamp, PathBuf)>,
+    /// Why the folder did not open as a repository, with the topology it was
+    /// asked under and when.
+    ///
+    /// A refusal is also cached, but only for [`DIRTY_TTL`]: "not a git
+    /// repository" is a fact the next poll can reach with local metadata, while
+    /// "git could not run" is transient and must not stick until someone runs
+    /// `git init`.
+    open_failed: Option<(RepoStamp, Instant, String)>,
     dirty: Option<(Instant, bool)>,
     gates: Option<(FileStamp, usize)>,
 }
@@ -936,11 +996,11 @@ impl Scanner {
 
     fn scan_repo(&mut self, path: &Path) -> RepoView {
         let name = folder_name(path);
-        let (root, mut note) = match Repo::open(path) {
-            Ok(repo) => (Some(repo.root), None),
-            // A configured folder that is not a git repository is still shown: it
-            // is the owner's configuration, and hiding it would explain nothing.
-            Err(error) => (None, Some(error.to_string())),
+        // A configured folder that is not a git repository is still shown: it
+        // is the owner's configuration, and hiding it would explain nothing.
+        let (root, mut note) = match self.open_repo(path) {
+            Ok(root) => (Some(root), None),
+            Err(error) => (None, Some(error)),
         };
         let scan_root = root.clone().unwrap_or_else(|| path.to_path_buf());
         let dirty = root.as_deref().is_some_and(|root| self.dirty(root));
@@ -1025,6 +1085,56 @@ impl Scanner {
         let dirty = git_dirty(root);
         entry.dirty = Some((Instant::now(), dirty));
         dirty
+    }
+
+    /// Git's top level for `folder`, resolved at most once per poll.
+    ///
+    /// `Repo::open` shells a `git rev-parse` per repository per scan, so a
+    /// board polled every two seconds pays a process a repository per poll to
+    /// learn something that only changes when a checkout appears or goes away.
+    /// The resolved root is kept per folder and dropped when [`RepoStamp`]
+    /// moves, which is the same event that invalidates the folder's own
+    /// fingerprint: the folder list, the `.git` marker and the folder's
+    /// identity.
+    ///
+    /// A refusal is cached too, because a folder that is not a checkout costs
+    /// the same children to say so and says it every poll. The refusal is held
+    /// only for [`DIRTY_TTL`] and only while the topology says the same thing:
+    /// an absent `.git` is cheap to notice, but "git could not run" (a missing
+    /// binary, a lock timeout) must not outlive the moment it was true, so the
+    /// short timeout re-asks and the board recovers on its own.
+    fn open_repo(&mut self, folder: &Path) -> std::result::Result<PathBuf, String> {
+        let stamp = RepoStamp::of(folder);
+        let entry = self.repos.entry(folder.to_path_buf()).or_default();
+
+        if let Some((known, root)) = &entry.opened
+            && *known == stamp
+        {
+            return Ok(root.clone());
+        }
+        if let Some((known, at, error)) = &entry.open_failed
+            && *known == stamp
+            && at.elapsed() < DIRTY_TTL
+        {
+            return Err(error.clone());
+        }
+
+        match Repo::open(folder) {
+            Ok(repo) => {
+                entry.opened = Some((stamp, repo.root.clone()));
+                entry.open_failed = None;
+                Ok(repo.root)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                // a changed topology already dropped the old answer; a
+                // different folder under the same key cannot happen, because
+                // the key is the folder
+                entry.opened = None;
+                entry.open_failed = Some((stamp, Instant::now(), message.clone()));
+                Err(message)
+            }
+        }
     }
 
     /// How many gate steps the repository's template declares.
@@ -2600,6 +2710,94 @@ depends_on = []
         fs::write(issue.join("run.md"), format!("{} \n", record("blocked"))).expect("run.md");
         let changed = scanner.scan(std::slice::from_ref(&dir));
         assert_eq!(changed.repos[0].runs[0].status, RunState::Blocked);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The repository a configured folder belongs to is resolved once and
+    /// reused, not re-opened on every poll — and the cache is dropped exactly
+    /// when the folder stops being a checkout.
+    ///
+    /// `Repo::open` shells `git rev-parse`, so a two-second poll over N
+    /// repositories paid N children per poll for a fact that only moves with
+    /// the checkout's topology. The assertion is on the resolved root surviving
+    /// a re-poll of an unchanged folder, and on the cache being dropped once
+    /// the `.git` entry goes — the topology change the stamp watches.
+    #[test]
+    fn a_scanner_resolves_a_repository_once_and_re_reads_when_it_moves() {
+        let dir = scratch_dir("scanner-repo");
+        let root = dir.join("repo");
+        fs::create_dir_all(root.join(".scratch")).expect("scratch");
+        fs::create_dir_all(warp_flow_core::layout::dir(&root)).expect("the .flow folder");
+        fs::write(
+            warp_flow_core::layout::workflow_file(&root),
+            "schema = 3\nname = \"implement\"\nrevision = 1\n\n\
+             [[step]]\nid = \"fmt\"\nkind = \"gate\"\ncommand = \"true\"\n",
+        )
+        .expect("workflow.toml");
+        for args in [
+            vec!["init", "--initial-branch=main", "--quiet"],
+            vec!["config", "user.email", "probe@example.com"],
+            vec!["config", "user.name", "Probe"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let mut scanner = Scanner::new();
+        let first = scanner.scan(std::slice::from_ref(&root));
+        assert_eq!(
+            first.repos[0].root.as_deref(),
+            Some(root.as_path()),
+            "the folder opens as the repository it is"
+        );
+        assert_eq!(
+            scanner
+                .repos
+                .get(&root)
+                .and_then(|cached| cached.opened.clone()),
+            Some((RepoStamp::of(&root), root.clone())),
+            "the resolved root is kept against the topology it came from"
+        );
+
+        // A second poll of the same folder answers from the cache: the stamp
+        // still matches, so nothing is asked again.
+        let again = scanner.scan(std::slice::from_ref(&root));
+        assert_eq!(first.repos, again.repos);
+        assert!(
+            scanner
+                .repos
+                .get(&root)
+                .is_some_and(|cached| cached.opened.is_some()),
+            "the cache is still populated"
+        );
+
+        // The checkout goes away: the stamp moves because the `.git` entry
+        // did, and the next poll re-answers instead of serving a stale root.
+        fs::remove_dir_all(root.join(".git")).expect("remove .git");
+        let gone = scanner.scan(std::slice::from_ref(&root));
+        assert_eq!(gone.repos[0].root, None, "the folder is no longer a repo");
+        assert!(
+            gone.repos[0]
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("not a git repository")),
+            "{:?}",
+            gone.repos[0].note
+        );
+        assert!(
+            scanner
+                .repos
+                .get(&root)
+                .is_some_and(|cached| cached.opened.is_none()),
+            "the stale root was dropped with the checkout"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

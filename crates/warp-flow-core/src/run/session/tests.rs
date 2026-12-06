@@ -210,6 +210,73 @@ fn timestamps_are_rfc3339_utc() {
     assert_eq!(timestamp(later), "2023-11-14T22:13:20Z");
 }
 
+/// [`civil_from_days`]'s era arithmetic, pinned where a mistake would hide:
+/// a leap year, a century that skips its leap day, and a 400-year leap.
+///
+/// The epoch itself is first: `1970-01-01` is the one date the function's
+/// `month <= 2` branch must get right, and it is where an off-by-one in the
+/// year correction shows as `1969`. The leap cases are the ones a hand-rolled
+/// day count gets wrong — 2000-02-29 exists, 1900-02-29 does not — and a
+/// month-end either side of each pins the day arithmetic as well as the year.
+#[test]
+fn civil_from_days_holds_across_a_leap_year_and_a_century_boundary() {
+    /// The days since 1970-01-01 for a civil date, by the same era arithmetic
+    /// run backwards — an independent direction, so a bug in one does not hide
+    /// in the other.
+    fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+        let year = if month <= 2 { year - 1 } else { year };
+        let era = if year >= 0 { year } else { year - 399 }.div_euclid(400);
+        let year_of_era = year - era * 400;
+        let month_prime = if month > 2 { month - 3 } else { month + 9 } as i64;
+        let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        era * 146_097 + day_of_era - 719_468
+    }
+
+    // the epoch, and the last day of 1969 (where the year correction bites)
+    assert_eq!(civil_from_days(0), (1970, 1, 1));
+    assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    assert_eq!(civil_from_days(1), (1970, 1, 2));
+
+    for (year, month, day) in [
+        // a leap year's own extra day, and the day after it
+        (2024, 2, 28),
+        (2024, 2, 29),
+        (2024, 3, 1),
+        // a century that skips the leap day, and the year after it
+        (1900, 2, 28),
+        (1900, 3, 1),
+        (1901, 1, 1),
+        // a 400-year leap year, which a plain "divisible by 4" rule loses
+        (2000, 2, 28),
+        (2000, 2, 29),
+        (2000, 3, 1),
+        // a year boundary inside the `month <= 2` branch
+        (2023, 12, 31),
+        (2024, 1, 1),
+        // and one far from the epoch, before it
+        (1850, 7, 4),
+    ] {
+        let days = days_from_civil(year, month, day);
+        assert_eq!(
+            civil_from_days(days),
+            (year, month, day),
+            "{year:04}-{month:02}-{day:02} is day {days}"
+        );
+    }
+
+    // The timestamp the engine actually writes reads the same day back. Only
+    // a post-epoch day can: `timestamp` measures with `duration_since`, whose
+    // own fallback is the epoch, so a pre-1970 instant renders as 1970-01-01
+    // by construction — the civil conversion above is what covers 1900.
+    let leap_seconds = days_from_civil(2024, 2, 29) * 86_400;
+    assert!(leap_seconds > 0);
+    assert_eq!(
+        timestamp(UNIX_EPOCH + Duration::from_secs(leap_seconds as u64)),
+        "2024-02-29T00:00:00Z"
+    );
+}
+
 #[test]
 fn resume_continues_past_an_answered_question() {
     const QUESTION_WORKFLOW: &str = r#"

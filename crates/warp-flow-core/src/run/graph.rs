@@ -399,11 +399,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
         // A person's retry of a blocked run opens a new attempt window: the
         // numbers start again at 1, and this line is the record that says why.
-        // A run resumed from any other status keeps its budgets: a pause, a
-        // question and a takeover are not retries, and resetting the numbers
-        // there would let a step that keeps failing out of its budget every
-        // time the window is restarted.
-        if document.front.get("status") == Some("blocked")
+        // Only the caller's [`ResumeReason::Retry`] reaches this: every other
+        // resume of a `status: blocked` record — a crash restart, the host's
+        // synthetic resume that records an abandon — keeps the budgets it
+        // already spent, or a step that keeps failing would leave them every
+        // time something continued the record. The status alone cannot tell
+        // those apart, which is why the reason is carried and not read.
+        if self.resume == ResumeReason::Retry
+            && document.front.get("status") == Some("blocked")
             && let Some(step) = self
                 .rows
                 .last()

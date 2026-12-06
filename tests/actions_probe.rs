@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Modifiers, Point, TestAppContext, VisualTestContext, WindowHandle, px, size};
 use warp_flow::app::Launch;
-use warp_flow::host::{self, DriveMode, Driver, DriverContext, Host, Phase};
+use warp_flow::host::{self, Driver, DriverContext, Host, Phase};
 use warp_flow::theme;
 use warp_flow::ui::window::FlowApp;
 use warp_flow_core::control::{Control, Signal};
@@ -121,9 +121,10 @@ impl Driver for UiDriver {
     fn run(&mut self) -> warp_flow_core::Result<RunStatus> {
         self.record("running");
         self.context.log.push("ui probe: the engine is driving");
-        let budget = match self.context.mode {
-            DriveMode::Fresh => Duration::from_secs(5),
-            DriveMode::Resume => Duration::from_millis(20),
+        let budget = if self.context.mode.is_resume() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_secs(5)
         };
         let deadline = Instant::now() + budget;
         loop {

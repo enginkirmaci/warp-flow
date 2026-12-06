@@ -75,11 +75,33 @@ pub fn timestamp(now: SystemTime) -> String {
 
 /// The civil date for a count of days since 1970-01-01 (Howard Hinnant's
 /// `civil_from_days`).
+///
+/// `shifted` moves the epoch to 0000-03-01, the start of a 400-year era of
+/// 146 097 days; `era` is which era the day lands in, rounded down — which for
+/// a negative `shifted` is why the branch subtracts one less than a full era
+/// (`146_096`, not `146_097`) before dividing: Rust's integer division
+/// truncates toward zero, so a negative quotient needs that nudge to floor.
+/// The subtraction is not a stray `+ 1`: it is `-(146_097 - 1)`, and dropping
+/// the one would make `era` round the wrong way for a `shifted` of
+/// `-146_098` — the first day of the era before the epoch — where the answer
+/// is `-2` and truncation alone says `-1`. (Guarding `day_of_era` instead
+/// would push the correction into the month arithmetic, where February's
+/// length depends on the year.) `day_of_era` is then always in `0..146_097`.
+///
+/// The era's months start in March, which is what lets February — the month
+/// whose length is the leap rule — sit at the *end* of the year and need no
+/// special case in the arithmetic. `month_prime` therefore counts from March,
+/// and the final branch shifts the year forward for January and February: an
+/// era year that began in March reaches its January in the *next* civil year,
+/// so those two months need `year + 1`. That `+ 1` is the era layout's own
+/// consequence, not a correction for a mistake: without it, day 0 would
+/// render as 1969-01-01 instead of 1970-01-01.
 pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let shifted = days + 719_468;
     let era = if shifted >= 0 {
         shifted
     } else {
+        // -( (-shifted).div_euclid(146_097) )
         shifted - 146_096
     } / 146_097;
     let day_of_era = (shifted - era * 146_097) as u32;
@@ -324,7 +346,6 @@ impl<H: Harness + Send + 'static> Runner<H> {
         Ok(path)
     }
 
-    /// Write one repair record and return its path.
     /// Write one harness session's record, best effort.
     ///
     /// A run must not fail because a finished session's transcript could not
@@ -345,6 +366,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
     }
 
+    /// Write one repair record and return its path.
+    ///
+    /// A repair is the bounded reaction to a failed attempt: the step, the
+    /// task, the attempt number and the word for how it failed, with the
+    /// failure's summary in the body and its detail in a fenced block. Its
+    /// number is the folder's next free one, so repairs read in the order a
+    /// person would want them.
     pub(crate) fn write_repair(
         &self,
         step: &Step,

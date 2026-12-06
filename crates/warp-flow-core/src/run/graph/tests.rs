@@ -284,6 +284,9 @@ started: 2026-11-23T10:00:00Z
     let mut config = RunnerConfig::new(&issue, workflow, harness);
     config.workdir = dir.path().to_path_buf();
     config.log = Box::new(MemoryLog::new());
+    // a person pressed Retry: the resume that reopens the attempt and edge
+    // windows alike
+    config.resume = ResumeReason::Retry;
     let mut runner = Runner::resume(config).expect("resume");
 
     assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
@@ -297,12 +300,12 @@ started: 2026-11-23T10:00:00Z
 }
 
 /// A control that hands out scripted signals, then keeps going.
-struct ScriptedControl {
+pub(crate) struct ScriptedControl {
     signals: std::collections::VecDeque<Signal>,
 }
 
 impl ScriptedControl {
-    fn new(signals: impl IntoIterator<Item = Signal>) -> Self {
+    pub(crate) fn new(signals: impl IntoIterator<Item = Signal>) -> Self {
         Self {
             signals: signals.into_iter().collect(),
         }

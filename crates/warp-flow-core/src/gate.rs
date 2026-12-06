@@ -19,6 +19,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How many lines of a gate's combined output are kept.
 const TAIL_LINES: usize = 20;
 
+/// How many bytes of a gate's captured output are read back.
+///
+/// Only the last [`TAIL_LINES`] lines are ever kept, so reading the whole
+/// capture would load a command's entire output — a build log, a test run —
+/// into memory to throw all but its end away. 64 KiB is far more than 20 lines
+/// of anything a person can read (a 3 KiB single line still leaves room for
+/// nineteen more), and it bounds the read whatever the command printed.
+const TAIL_BYTES: u64 = 64 * 1024;
+
 /// The shell a gate's command runs through, named for error messages.
 #[cfg(unix)]
 const SHELL_NAME: &str = "sh -c";
@@ -241,16 +250,51 @@ fn execute(gate: &Gate, cwd: &Path) -> Result<Executed> {
     };
     let took = started.elapsed();
 
-    let text = fs::read(&capture)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
+    // The capture is already a file, so the tail is a seek and a bounded read:
+    // a command that printed a hundred megabytes costs one 64 KiB read, and a
+    // read that fails is reported instead of reading as "the command said
+    // nothing". The file stays until the tail has been read; a failed cleanup
+    // is not worth failing the gate over.
+    let output = read_tail(&capture, TAIL_BYTES);
     let _ = fs::remove_file(&capture);
 
     Ok(Executed {
         status,
         took,
-        output: text,
+        output,
     })
+}
+
+/// The last `limit` bytes of `path`, as text.
+///
+/// Reading starts at `len - limit` and runs to the end, so the cost is the cap
+/// and never the file's size. A seek can land in the middle of a character
+/// (`from_utf8_lossy` replaces the split bytes) and on a line boundary it may
+/// land mid-line; the caller keeps the last [`TAIL_LINES`] lines either way, and
+/// a partial first line changes nothing it would have shown.
+///
+/// A read failure is text, not silence: it reaches the gate's own report as a
+/// sentence naming the file, because an empty tail would read like a command
+/// that printed nothing.
+fn read_tail(path: &Path, limit: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let read = (|| -> std::io::Result<String> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let start = len.saturating_sub(limit);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::with_capacity((len - start) as usize);
+        file.read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })();
+    match read {
+        Ok(text) => text,
+        Err(error) => format!(
+            "[gate output could not be read back from {}: {error}]",
+            path.display()
+        ),
+    }
 }
 
 /// Run a gate's shell command in `cwd`, capturing both output streams.
@@ -468,6 +512,72 @@ mod tests {
         let report = run_once(&gate, dir.path()).expect("run once");
         assert_eq!(report.tail.lines().count(), TAIL_LINES);
         assert!(report.tail.ends_with("line 40"), "{}", report.tail);
+    }
+
+    /// A gate that prints far more than [`TAIL_BYTES`] still reports the right
+    /// end of it, and the read back is bounded by the cap rather than the
+    /// file's size.
+    ///
+    /// The check is structural, not timed: a capture written by hand is read
+    /// through [`read_tail`] with the production cap, and the answer is the
+    /// last 20 lines of a file the cap could not have held whole. The proof
+    /// that nothing larger is read is the cap itself — `read_tail` seeks to
+    /// `len - limit` — so the assertion is that the head of the output is
+    /// absent from the tail while the end is exact.
+    #[test]
+    fn a_tail_read_is_bounded_by_the_cap_and_still_right() {
+        let dir = TempDir::new();
+        let capture = dir.path().join("capture.log");
+        // ~1 MiB of numbered lines, sixteen times the read cap: line 1 is far
+        // outside any 64 KiB tail, line 20000 is the last one.
+        let mut text = String::with_capacity(1_100_000);
+        for number in 1..=20_000 {
+            text.push_str(&format!("line {number} padding padding padding\n"));
+        }
+        std::fs::write(&capture, &text).expect("capture");
+        assert!(
+            text.len() as u64 > TAIL_BYTES * 8,
+            "the fixture must dwarf the cap to prove the read is bounded: {}",
+            text.len()
+        );
+
+        let tail = read_tail(&capture, TAIL_BYTES);
+        assert!(
+            tail.len() as u64 <= TAIL_BYTES,
+            "the read is capped at {TAIL_BYTES} bytes, got {}",
+            tail.len()
+        );
+        let lines: Vec<&str> = tail.lines().collect();
+        assert!(
+            lines.len() > TAIL_LINES,
+            "the cap leaves room for far more than {TAIL_LINES} lines, got {}",
+            lines.len()
+        );
+        assert_eq!(tail_lines(&tail, TAIL_LINES), tail_lines(&text, TAIL_LINES));
+        assert!(
+            tail.trim_end()
+                .ends_with("line 20000 padding padding padding"),
+            "the end of the output survives: {:?}",
+            &tail[tail.len().saturating_sub(60)..]
+        );
+        assert!(
+            !tail.contains("line 1 padding"),
+            "the head of a 1 MiB capture is not read back"
+        );
+    }
+
+    /// A capture that cannot be opened is a sentence in the report, never an
+    /// empty tail that reads like a silent command.
+    #[test]
+    fn an_unreadable_capture_is_a_message_not_silence() {
+        let dir = TempDir::new();
+        let missing = dir.path().join("gone.log");
+        let tail = read_tail(&missing, TAIL_BYTES);
+        assert!(
+            tail.contains("could not be read back") && tail.contains("gone.log"),
+            "the failure names itself and the file: {tail}"
+        );
+        assert!(!tail.is_empty());
     }
 
     #[test]

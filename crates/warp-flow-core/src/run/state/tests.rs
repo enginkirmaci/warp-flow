@@ -38,7 +38,7 @@ fn run_md(issue: &Path) -> Document {
     Document::read(issue.join("run.md")).expect("run.md parses")
 }
 
-use crate::run::graph::tests::TWO_GATES;
+use crate::run::graph::tests::{ScriptedControl, TWO_GATES};
 
 use crate::run::merge::tests::issue_in;
 use crate::run::merge::tests::repository;
@@ -165,6 +165,8 @@ started: 2026-11-23T10:00:00Z
     let mut config = RunnerConfig::new(&issue, workflow, harness);
     config.workdir = dir.path().to_path_buf();
     config.log = Box::new(MemoryLog::new());
+    // a person pressed Retry, which is the one resume that may open a window
+    config.resume = ResumeReason::Retry;
     let mut runner = Runner::resume(config).expect("resume");
 
     assert_eq!(runner.run().expect("run"), RunStatus::Done);
@@ -179,6 +181,76 @@ started: 2026-11-23T10:00:00Z
         document.body.contains("| analyze | - | 1 | done |"),
         "{}",
         document.body
+    );
+}
+
+#[test]
+fn a_blocked_record_resumed_without_a_person_s_retry_keeps_its_budget() {
+    // The host's abandon writes its status through a *resume*: a worker that is
+    // gone has nobody to ask, so the host starts one whose control value is
+    // already `Abandon`. That resume must not read as a retry, or abandoning a
+    // blocked run would quietly open a fresh attempt window — three spent
+    // attempts would become a step that can fail three more times without
+    // anybody deciding to try again. The reason is carried from the caller
+    // because the record cannot tell the two apart: both say `status: blocked`.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+"#,
+    );
+    fs::write(
+        issue.join("run.md"),
+        r#"---
+issue: demo
+workflow: implement
+revision: 1
+status: blocked
+started: 2026-11-23T10:00:00Z
+---
+# Run: implement
+
+## Log
+
+| Step | Task | Attempt | Outcome | At |
+| --- | --- | --- | --- | --- |
+| analyze | - | 3 | blocked | 2026-11-23T10:01:00Z |
+"#,
+    )
+    .expect("run.md");
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.workdir = dir.path().to_path_buf();
+    config.log = Box::new(MemoryLog::new());
+    // the host's synthetic abandon: a control that reads `Abandon` first
+    config.control = Box::new(ScriptedControl::new([Signal::Abandon]));
+    config.max_attempts = 3;
+    let mut runner = Runner::resume(config).expect("resume");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Abandoned);
+
+    let document = run_md(&issue);
+    assert_eq!(
+        document.front.get("retried"),
+        None,
+        "nobody retried the run, so the record must not claim one: {}",
+        document.body
+    );
+    assert!(
+        document.body.contains("| analyze | - | 3 | blocked |"),
+        "the spent attempts stay in the stopped step's own window: {}",
+        document.body
+    );
+    assert!(
+        runner.harness().calls().is_empty(),
+        "the abandon is recorded before any step runs"
     );
 }
 

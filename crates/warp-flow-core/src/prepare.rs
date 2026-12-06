@@ -31,7 +31,7 @@ use crate::control::Control;
 use crate::graph::Workflow;
 use crate::harness::Harness;
 use crate::layout;
-use crate::run::{LogSink, Runner, RunnerConfig};
+use crate::run::{LogSink, ResumeReason, Runner, RunnerConfig};
 use crate::worktree::Repo;
 use crate::{Error, Result, skill};
 
@@ -142,11 +142,17 @@ impl Prepared {
     /// Every field the CLI used to assemble by hand is set here: the issue
     /// folder and the repository work directory. The gates and the merge policy
     /// are the graph's own now, so they travel with `self.workflow`.
+    ///
+    /// `resume` is what the driver knows and the record does not: whether this
+    /// run is continued because a person retried a blocked one, or for any
+    /// other reason. Only [`ResumeReason::Retry`] opens a new attempt window,
+    /// when the runner loads the record.
     pub fn config<H>(
         &self,
         harness: H,
         log: Box<dyn LogSink>,
         control: Box<dyn Control>,
+        resume: ResumeReason,
     ) -> RunnerConfig<H>
     where
         H: Harness + Clone + Send + Sync + 'static,
@@ -156,6 +162,7 @@ impl Prepared {
         config.repo = Some(self.repo.clone());
         config.control = control;
         config.log = log;
+        config.resume = resume;
         config
     }
 
@@ -169,6 +176,7 @@ impl Prepared {
         factory: F,
         log: Box<dyn LogSink>,
         control: Box<dyn Control>,
+        resume: ResumeReason,
     ) -> RunnerConfig<F::Harness>
     where
         F: crate::harness::HarnessFactory + Send + Sync + 'static,
@@ -179,6 +187,7 @@ impl Prepared {
         config.repo = Some(self.repo.clone());
         config.control = control;
         config.log = log;
+        config.resume = resume;
         config
     }
 
@@ -447,6 +456,7 @@ depends_on = ["check"]
             crate::harness::FakeHarness::new(),
             Box::new(crate::run::NullLog),
             Box::new(crate::control::KeepGoing),
+            ResumeReason::Continue,
         );
         assert_eq!(config.workdir, root);
         assert_eq!(config.repo.map(|repo| repo.root), Some(root));

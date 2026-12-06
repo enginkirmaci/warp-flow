@@ -43,7 +43,7 @@ pub use gate::{Gate, GateOutcome};
 pub use graph::{Step, StepKind, Workflow};
 pub use harness::{FakeHarness, Harness, Scripted, StepOutcome, StepRequest};
 pub use prepare::{Prepared, prepare};
-pub use run::{LogSink, MemoryLog, NullLog, RunStatus, Runner, RunnerConfig};
+pub use run::{LogSink, MemoryLog, NullLog, ResumeReason, RunStatus, Runner, RunnerConfig};
 
 /// The engine version, for the CLI and for `run.md`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

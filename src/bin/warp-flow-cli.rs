@@ -14,7 +14,7 @@
 //! There is no argument-parsing crate: the surface is three commands and two
 //! flags, and the parser below rejects unknown flags instead of guessing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use warp_flow_core::artifact::Document;
@@ -22,7 +22,7 @@ use warp_flow_core::control::KeepGoing;
 use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::graph::StepKind;
 use warp_flow_core::prepare::{Prepared, prepare};
-use warp_flow_core::run::{DEFAULT_MAX_ATTEMPTS, LogSink, RunStatus};
+use warp_flow_core::run::{DEFAULT_MAX_ATTEMPTS, LogSink, ResumeReason, RunStatus};
 
 /// The run finished every step.
 const EXIT_DONE: u8 = 0;
@@ -89,11 +89,20 @@ fn command_run(args: &[String]) -> Result<u8, String> {
     // reads the revision it started on
     prepared.pin_workflow().map_err(|error| error.to_string())?;
 
+    // `run` is a person asking for this issue to go on. A record that blocked
+    // is continued the way the window's Retry continues it — a new attempt
+    // window, recorded in `run.md` — and every other record (paused, waiting on
+    // an answered question, a takeover) keeps the budgets it already spent.
+    let resume = if prepared.resume() && record_is_blocked(&issue) {
+        ResumeReason::Retry
+    } else {
+        ResumeReason::Continue
+    };
     // one door connection per dispatched step: a run may have several steps in
     // flight, and one client's event stream cannot serve two sessions
     let factory = DoorHarnessFactory::local();
     let mut config =
-        prepared.config_with_factory(factory, Box::new(StderrLog), Box::new(KeepGoing));
+        prepared.config_with_factory(factory, Box::new(StderrLog), Box::new(KeepGoing), resume);
     config.max_attempts = max_attempts;
     let mut runner = prepared
         .runner_with_factory(config)
@@ -114,6 +123,19 @@ fn exit_code(status: RunStatus) -> u8 {
         RunStatus::Blocked | RunStatus::Paused | RunStatus::Abandoned => EXIT_BLOCKED,
         RunStatus::Running => EXIT_ERROR,
     }
+}
+
+/// Whether `run.md` records this issue as blocked.
+///
+/// The CLI's `run` is the terminal's Retry, so it is the one headless verb that
+/// asks the engine for a new attempt window. The status is read from the record
+/// the engine owns rather than guessed: a folder with no record is a first run,
+/// and every other status is a continue.
+fn record_is_blocked(issue: &Path) -> bool {
+    Document::read(issue.join("run.md"))
+        .ok()
+        .and_then(|document| document.front.get("status").map(str::to_owned))
+        .is_some_and(|status| status == "blocked")
 }
 
 /// `warp-flow-cli status <issue-dir>`: the front matter and the last five rows.
@@ -388,6 +410,42 @@ mod tests {
                     | --- | --- | --- | --- | --- |\n\
                     | analyze | - | 1 | done | now |\n";
         assert_eq!(table_rows(body), vec!["| analyze | - | 1 | done | now |"]);
+    }
+
+    /// `run` is the terminal's Retry: only a record the engine blocked is
+    /// continued with a fresh attempt window. A paused or waiting one is a
+    /// continue, and a folder with no record is a first run.
+    #[test]
+    fn only_a_blocked_record_is_continued_as_a_retry() {
+        let dir = std::env::temp_dir().join(format!("warp-flow-cli-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("issue folder");
+
+        assert!(!record_is_blocked(&dir), "no record is not a blocked one");
+
+        let write = |status: &str| {
+            std::fs::write(
+                dir.join("run.md"),
+                format!("---\nstatus: {status}\n---\n\n# Run\n"),
+            )
+            .expect("run.md");
+        };
+        write("blocked");
+        assert!(record_is_blocked(&dir), "a blocked record is a retry");
+        for status in ["paused", "waiting", "running", "done", "abandoned"] {
+            write(status);
+            assert!(
+                !record_is_blocked(&dir),
+                "`{status}` is a continue, not a retry"
+            );
+        }
+
+        // a record that does not parse is not a retry either: guessing would
+        // widen a budget on a file the engine did not write
+        std::fs::write(dir.join("run.md"), "not a record\n").expect("garbage");
+        assert!(!record_is_blocked(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

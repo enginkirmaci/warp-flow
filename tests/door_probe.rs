@@ -228,10 +228,12 @@ impl Driver for ProbeDriver {
             },
             Box::new(self.context.log.clone()),
             Box::new(self.context.control.clone()),
+            self.context.mode.resume_reason(),
         );
-        let mut runner = match self.context.mode {
-            warp_flow::host::DriveMode::Fresh => Runner::new(config)?,
-            warp_flow::host::DriveMode::Resume => Runner::resume(config)?,
+        let mut runner = if self.context.mode.is_resume() {
+            Runner::resume(config)?
+        } else {
+            Runner::new(config)?
         };
         runner.run()
     }

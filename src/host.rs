@@ -22,7 +22,7 @@ use warp_flow_core::artifact::Document;
 use warp_flow_core::control::{SharedControl, Signal};
 use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::prepare::{Prepared, prepare};
-use warp_flow_core::run::{LogSink, RunStatus, timestamp};
+use warp_flow_core::run::{LogSink, ResumeReason, RunStatus, timestamp};
 
 /// The version of the snapshot document S4b publishes on the door.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -113,8 +113,25 @@ impl fmt::Display for Phase {
 pub enum DriveMode {
     /// A fresh run: `Runner::new`.
     Fresh,
-    /// A run resumed from its record: `Runner::resume`.
-    Resume,
+    /// A run resumed from its record: `Runner::resume`, continuing the
+    /// budgets the record already spent unless the caller says otherwise.
+    Resume(ResumeReason),
+}
+
+impl DriveMode {
+    /// Whether this worker continues a record rather than starting one.
+    pub fn is_resume(self) -> bool {
+        matches!(self, Self::Resume(_))
+    }
+
+    /// The reason the engine is handed for a resume; a fresh run has none, so
+    /// it gets the answer that never widens a budget.
+    pub fn resume_reason(self) -> ResumeReason {
+        match self {
+            Self::Fresh => ResumeReason::Continue,
+            Self::Resume(reason) => reason,
+        }
+    }
 }
 
 /// What [`Host::answer`] did once the answer was written.
@@ -173,6 +190,7 @@ impl Driver for EngineDriver {
             factory,
             Box::new(self.context.log.clone()),
             Box::new(self.context.control.clone()),
+            self.context.mode.resume_reason(),
         );
         // `Prepared::runner_with_factory` is the pairing the CLI uses: the
         // engine validates the graph, the issue folder **and the working
@@ -387,7 +405,18 @@ impl Host {
 
     /// Continue `issue`'s run from `run.md`, on a worker thread.
     pub fn resume(&self, issue: &Path) -> std::result::Result<(), String> {
-        self.begin(issue, DriveMode::Resume, None)
+        self.begin(issue, DriveMode::Resume(ResumeReason::Continue), None)
+    }
+
+    /// Continue a blocked run because a person pressed Retry.
+    ///
+    /// This is the one resume that opens a new attempt window, and the only
+    /// caller that may ask for it: the engine reads the reason and clears the
+    /// budgets, recording the retry in `run.md`. Every other resume — a pause
+    /// continued, a question answered, a takeover, an abandon being recorded —
+    /// goes through [`Host::resume`] and keeps the budgets already spent.
+    pub fn retry(&self, issue: &Path) -> std::result::Result<(), String> {
+        self.begin(issue, DriveMode::Resume(ResumeReason::Retry), None)
     }
 
     /// Ask a driven run to pause at its next step boundary.
@@ -427,7 +456,13 @@ impl Host {
             // run this window never drove — a paused record opened after a
             // restart — takes the same path: the engine writes the status and
             // runs no step before it reads the signal.
-            _ => self.begin(&issue, DriveMode::Resume, Some(Signal::Abandon)),
+            // The abandon is recorded, never a retry: resuming to write the
+            // status must not open the attempt window a person did not open.
+            _ => self.begin(
+                &issue,
+                DriveMode::Resume(ResumeReason::Continue),
+                Some(Signal::Abandon),
+            ),
         }
     }
 
@@ -549,7 +584,7 @@ impl Host {
                 "`{id}` is already done; there is nothing to start."
             ));
         }
-        if mode == DriveMode::Resume && !issue.join("run.md").is_file() {
+        if mode.is_resume() && !issue.join("run.md").is_file() {
             return Err(format!(
                 "`{id}` has no run record to resume; start it instead."
             ));
@@ -575,7 +610,7 @@ impl Host {
         }
 
         let state = match (mode, runs.get(&issue)) {
-            (DriveMode::Resume, Some(slot)) if !slot.shared.phase().is_driving() => {
+            (DriveMode::Resume(_), Some(slot)) if !slot.shared.phase().is_driving() => {
                 slot.shared.restart();
                 Arc::clone(&slot.shared)
             }

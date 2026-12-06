@@ -117,6 +117,26 @@ impl fmt::Display for RunStatus {
     }
 }
 
+/// Why a caller is continuing a record that already exists.
+///
+/// Only a person's retry of a blocked run opens a new attempt window, and
+/// `run.md` records it as a `retried:` row. Every other resume — a pause
+/// continued, a question answered, a crash restart, an abandon being recorded —
+/// keeps the budgets the record has already spent. The engine cannot read the
+/// reason off the record's status, because these paths all resume through the
+/// same `status: blocked` or `status: paused` document; the caller is the only
+/// one that knows what it is doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ResumeReason {
+    /// Continue the run as it stands: the attempts and edge rounds already
+    /// spent still count.
+    #[default]
+    Continue,
+    /// A person's retry of a blocked run: the attempt budgets start again at
+    /// 1, and `run.md` says who retried what and when.
+    Retry,
+}
+
 /// What a [`Runner`] needs to drive a workflow.
 pub struct RunnerConfig<H> {
     /// The issue folder (`.scratch/<feature-slug>`).
@@ -156,6 +176,14 @@ pub struct RunnerConfig<H> {
     /// to `true`; a probe that deliberately drives a synthetic tree turns it
     /// off rather than assembling a `Runner` around the check.
     pub require_clean: bool,
+    /// Why this config continues an existing record, when it does.
+    ///
+    /// Both constructors default it to [`ResumeReason::Continue`], which is the
+    /// answer that cannot widen a budget by accident. A caller that resumes a
+    /// blocked record because a person pressed Retry states
+    /// [`ResumeReason::Retry`] here; a resumed record is then the one place the
+    /// engine opens a new attempt window.
+    pub resume: ResumeReason,
 }
 
 impl<H: Harness> RunnerConfig<H> {
@@ -176,6 +204,7 @@ impl<H: Harness> RunnerConfig<H> {
             control: Box::new(KeepGoing),
             log: Box::new(NullLog),
             require_clean: true,
+            resume: ResumeReason::Continue,
         }
     }
 
@@ -196,6 +225,7 @@ impl<H: Harness> RunnerConfig<H> {
             control: Box::new(KeepGoing),
             log: Box::new(NullLog),
             require_clean: true,
+            resume: ResumeReason::Continue,
         }
     }
 }
@@ -265,6 +295,8 @@ pub struct Runner<H> {
     /// A retry opens a new attempt window, so the log's attempt numbers start
     /// again at 1; this list is the record that says why (AGENTS.md).
     pub(crate) retried: Vec<String>,
+    /// Why this runner continues an existing record; see [`ResumeReason`].
+    pub(crate) resume: ResumeReason,
     /// Rows before this index belong to an earlier attempt window: a person's
     /// retry of a blocked run resets the rework edge budgets with the attempt
     /// budgets, and this is where the new window starts.
@@ -425,6 +457,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             control,
             log,
             require_clean,
+            resume,
         } = config;
 
         if max_attempts == 0 {
@@ -504,6 +537,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             note: None,
             resumed: false,
             retried: Vec::new(),
+            resume,
             edge_floor: 0,
             _run_lock: run_lock,
         })

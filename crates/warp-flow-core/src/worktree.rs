@@ -43,21 +43,31 @@ impl Repo {
     /// The root is git's own top level, so a subdirectory works as well as the
     /// repository folder itself.
     ///
+    /// One `git rev-parse --show-toplevel` answers both questions this needs:
+    /// whether `path` is inside a checkout, and which root that is. The kit's
+    /// [`kit::toplevel`] is that call — it fails for a folder git does not see
+    /// a checkout in, and returns the root otherwise — so the successful path
+    /// pays one child. `is_repository` used to be asked first, which made every
+    /// open two children of the same command for one answer; it is kept only
+    /// on the failure path, where the extra child is what restores the precise
+    /// "is not a git repository" words a person reads on the board.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Run`] when `path` is not inside a git repository or
     /// when git cannot report the top level.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if !kit::is_repository(path) {
-            return Err(Error::Run(format!(
+        match kit::toplevel(path) {
+            Ok(root) => Ok(Self { root }),
+            // A folder that is not a checkout says so in its own words; only a
+            // real failure (git missing, a timeout) gets the wrapper.
+            Err(_) if !kit::is_repository(path) => Err(Error::Run(format!(
                 "{} is not a git repository",
                 path.display()
-            )));
+            ))),
+            Err(error) => Err(kit_error("find the repository root", error)),
         }
-        let root =
-            kit::toplevel(path).map_err(|error| kit_error("find the repository root", error))?;
-        Ok(Self { root })
     }
 }
 
@@ -314,6 +324,31 @@ mod tests {
         run_git(path, &["add", name]);
         run_git(path, &["commit", "--quiet", "-m", "task work"]);
         run_git(path, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    #[test]
+    fn opening_a_folder_outside_a_repository_names_it_and_a_subfolder_opens() {
+        // One `git rev-parse --show-toplevel` answers both of `Repo::open`'s
+        // questions on the success path; the refusal keeps the words a person
+        // reads on the board, because the fallback asks `is_repository` only
+        // once `toplevel` has already failed.
+        let dir = TempDir::new();
+        let outside = dir.path().join("no-repo");
+        fs::create_dir(&outside).expect("a plain folder");
+        let error = Repo::open(&outside).expect_err("not a repository");
+        assert!(
+            error.to_string().contains("is not a git repository"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("no-repo"), "{error}");
+
+        // A subfolder of a checkout opens at the repository root, which is the
+        // answer `toplevel` gave the same call.
+        let root = repository(&dir);
+        let nested = root.join("crates/inner");
+        fs::create_dir_all(&nested).expect("nested folder");
+        let repo = Repo::open(&nested).expect("a subfolder opens");
+        assert_eq!(repo.root, root);
     }
 
     #[test]

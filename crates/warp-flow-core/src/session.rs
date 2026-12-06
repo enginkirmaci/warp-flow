@@ -20,6 +20,17 @@ use crate::artifact::{Document, FrontMatter};
 use crate::harness::SessionRecord;
 use crate::run::timestamp;
 
+/// How much of a session's transcript is kept, in bytes.
+///
+/// A session file is rewritten on every attempt and committed with the issue
+/// folder at each of the engine's commit points, so an uncapped transcript is a
+/// repository that grows with every retry: one long session plus twenty tasks
+/// is megabytes under `.scratch/` that nobody re-reads. The cap is the gate
+/// capture's own [`crate::gate::TAIL_BYTES`] — the same 64 KiB, for the same
+/// reason: the end of a transcript is what a person (and the next attempt)
+/// reads, and 64 KiB is far more than any step's conclusion needs.
+pub const TRANSCRIPT_BYTES: usize = 64 * 1024;
+
 /// Where a session file lives: `sessions/<step>.md`, or
 /// `sessions/<step>-task-NN.md` for a per-task step.
 pub(crate) fn path(issue: &Path, step: &str, task: Option<u32>) -> PathBuf {
@@ -35,6 +46,11 @@ pub(crate) fn path(issue: &Path, step: &str, task: Option<u32>) -> PathBuf {
 /// The write is atomic, and the file is replaced rather than appended: the
 /// newest attempt is the session the run's log names, and an older transcript
 /// beside it would be read as a second session that never happened.
+///
+/// Only the last [`TRANSCRIPT_BYTES`] of the transcript are kept. The body
+/// opens with a marker saying how much was dropped and naming the harness's own
+/// session id, because that id is where the whole transcript still lives: the
+/// file is the run's readable record, not a second copy of the harness's log.
 pub(crate) fn write(
     issue: &Path,
     step: &str,
@@ -59,11 +75,45 @@ pub(crate) fn write(
     if text.is_empty() {
         body.push_str("_The session reported no text._\n");
     } else {
-        body.push_str(text);
+        let (dropped, kept) = clip_tail(text, TRANSCRIPT_BYTES);
+        if dropped > 0 {
+            body.push_str(&format!(
+                "> Transcript clipped: the first {dropped} bytes were dropped, and the last \
+                 {} bytes are below. The whole transcript is harness session `{}`.\n\n",
+                kept.len(),
+                session_id(record)
+            ));
+        }
+        body.push_str(kept);
         body.push('\n');
     }
     Document::new(front, body).write_atomic(&path)?;
     Ok(path)
+}
+
+/// The harness's own id for the session, or a word saying it gave none.
+fn session_id(record: &SessionRecord) -> &str {
+    let id = record.session.trim();
+    if id.is_empty() { "unknown" } else { id }
+}
+
+/// The tail of `text` that fits in `limit` bytes, and how many bytes were
+/// dropped.
+///
+/// The cut walks forward onto a character boundary, so the kept slice is a
+/// valid `str` even though the limit is in bytes: a transcript is the harness's
+/// own prose, and slicing through a multi-byte character would panic rather
+/// than clip. A text that already fits is returned whole with a zero count, so
+/// a short session writes exactly what it always did.
+fn clip_tail(text: &str, limit: usize) -> (usize, &str) {
+    if text.len() <= limit {
+        return (0, text);
+    }
+    let mut start = text.len() - limit;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (start, &text[start..])
 }
 
 #[cfg(test)]
@@ -129,5 +179,75 @@ mod tests {
             "the old attempt is gone: {text}"
         );
         let _ = std::fs::remove_dir_all(&issue);
+    }
+
+    /// A transcript longer than the cap keeps its end, says how much it
+    /// dropped, and names the harness session that still holds the whole of it.
+    #[test]
+    fn a_long_transcript_is_capped_and_says_what_it_dropped() {
+        let issue = scratch("cap");
+        // 300 KiB: several times the cap, and the head must not reach the file.
+        let mut text = String::with_capacity(300 * 1024);
+        text.push_str("the opening line that must be dropped\n");
+        while text.len() < 300 * 1024 {
+            text.push_str("a middle line that pads the transcript out\n");
+        }
+        text.push_str("the closing line that must survive\n");
+        let path =
+            write(&issue, "code", None, 1, &record("done", &text)).expect("the session is written");
+
+        let written = std::fs::read_to_string(&path).expect("the file");
+        assert!(
+            written.len() <= TRANSCRIPT_BYTES + 1024,
+            "the body is capped at {TRANSCRIPT_BYTES} bytes, got {}",
+            written.len()
+        );
+        assert!(
+            written.contains("Transcript clipped:"),
+            "the file says it was clipped: {}",
+            &written[..written.len().min(400)]
+        );
+        assert!(
+            written.contains("ses_abc"),
+            "the marker names the harness session that holds the whole transcript"
+        );
+        assert!(
+            written.contains("the closing line that must survive"),
+            "the end of the transcript is kept"
+        );
+        assert!(
+            !written.contains("the opening line that must be dropped"),
+            "the head of a 300 KiB transcript is not kept"
+        );
+        let _ = std::fs::remove_dir_all(&issue);
+    }
+
+    /// A transcript that already fits is written whole, with no marker: the cap
+    /// must not make every ordinary session file carry a clipping notice.
+    #[test]
+    fn a_short_transcript_is_written_whole_without_a_marker() {
+        let issue = scratch("short");
+        let path = write(&issue, "code", None, 1, &record("done", "short and sweet"))
+            .expect("the session is written");
+        let written = std::fs::read_to_string(&path).expect("the file");
+        assert!(written.contains("short and sweet"), "{written}");
+        assert!(!written.contains("Transcript clipped:"), "{written}");
+        let _ = std::fs::remove_dir_all(&issue);
+    }
+
+    /// The byte cap never splits a character: a transcript of multi-byte text
+    /// clips onto a boundary instead of panicking.
+    #[test]
+    fn a_clip_lands_on_a_character_boundary() {
+        // four-byte characters, so `len - limit` is almost never a boundary
+        let text = "🦀".repeat(TRANSCRIPT_BYTES);
+        let (dropped, kept) = clip_tail(&text, TRANSCRIPT_BYTES);
+        assert!(dropped > 0, "the fixture must be over the cap");
+        assert!(kept.len() <= TRANSCRIPT_BYTES, "{}", kept.len());
+        assert!(text.is_char_boundary(dropped), "the cut is on a boundary");
+        assert!(
+            kept.starts_with('🦀'),
+            "the tail begins at a whole character"
+        );
     }
 }

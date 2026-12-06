@@ -196,12 +196,15 @@ impl FlowApp {
         cx.notify();
     }
 
-    /// Retry the step a blocked run stopped on. The host has no separate retry
-    /// verb: resuming the record re-enters the blocked step, and the engine
-    /// spends a fresh attempt budget there. The blocked card's footer states
-    /// that in words so `Retry gate` is not a promise the engine cannot keep.
+    /// Retry the step a blocked run stopped on.
+    ///
+    /// The host's retry verb is the one resume that says *why*: the engine opens
+    /// a new attempt window for the blocked step and records it in `run.md`. A
+    /// plain resume would continue the record with the budgets it already spent,
+    /// which is what every other continuation (a pause, an answer, a takeover)
+    /// wants and what a Retry must not have.
     pub(crate) fn retry_run(&mut self, issue: PathBuf, cx: &mut Context<Self>) {
-        match self.host.resume(&issue) {
+        match self.host.retry(&issue) {
             Ok(()) => self.run_ui.action_error = None,
             Err(error) => self.run_ui.action_error = Some(error),
         }

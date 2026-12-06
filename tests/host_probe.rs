@@ -16,9 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use warp_flow::host::{
-    self, AnswerOutcome, DriveMode, Driver, DriverContext, Host, LogRing, Phase,
-};
+use warp_flow::host::{self, AnswerOutcome, Driver, DriverContext, Host, LogRing, Phase};
 use warp_flow_core::harness::{Harness, StepOutcome, StepRequest};
 use warp_flow_core::run::{RunStatus, Runner};
 use warp_flow_core::{Document, Error};
@@ -211,10 +209,12 @@ impl Driver for ProbeDriver {
             },
             Box::new(self.context.log.clone()),
             Box::new(self.context.control.clone()),
+            self.context.mode.resume_reason(),
         );
-        let mut runner = match self.context.mode {
-            DriveMode::Fresh => Runner::with_factory(config)?,
-            DriveMode::Resume => Runner::resume_with_factory(config)?,
+        let mut runner = if self.context.mode.is_resume() {
+            Runner::resume_with_factory(config)?
+        } else {
+            Runner::with_factory(config)?
         };
         runner.run()
     }
@@ -302,6 +302,28 @@ fn run_status(issue: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Replace `run.md` with a blocked record at the end of its attempt budget.
+///
+/// The shape is the engine's own: the attempts column carries the number of
+/// windows this run has spent, and the last row is the failed attempt that
+/// stopped it.
+fn write_blocked_record(issue: &Path, workflow_id: &str) {
+    fs::write(
+        issue.join("run.md"),
+        format!(
+            "---\nissue: demo\nworkflow: {workflow_id}\nrevision: 1\nstatus: blocked\n\
+             started: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:05:00Z\n---\n\n\
+             # Run: {workflow_id}\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | work | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+             | check | - | 1 | failed | 2026-01-01T00:02:00Z |\n\n\
+             **Run stopped:** step `check` failed after 1 attempt(s)\n"
+        ),
+    )
+    .expect("the blocked record");
+}
+
 /// The engine log lines the snapshot currently carries.
 fn log_tail(host: &Host, issue: &Path) -> Vec<String> {
     host.snapshot()
@@ -387,6 +409,50 @@ fn abandon_stops_at_a_boundary_and_records_abandoned() {
             .any(|line| line == "run abandoned at check"),
         "{:?}",
         log_tail(&host, &fixture.issue)
+    );
+
+    host.shutdown_within(Duration::from_secs(1));
+}
+
+#[test]
+fn abandoning_a_blocked_record_does_not_open_a_new_attempt_window() {
+    // An abandon of a blocked run resumes the record only to write the status:
+    // nobody has a worker to ask, so the host starts one whose control value is
+    // already `Abandon`. That resume used to read as a retry — the engine
+    // cleared `attempts` and appended a `retried:` row — so abandoning a run
+    // that had spent its budget silently handed it a fresh one. The probe
+    // writes a blocked record at the budget's end and proves the abandon keeps
+    // both the spent attempts and the absence of a retry.
+    let fixture = Fixture::new("abandon-blocked", WORKFLOW);
+    write_blocked_record(&fixture.issue, "1");
+    let gate = Arc::new(ProbeGate::default());
+    let host = Host::with_factory(probe_factory(Arc::clone(&gate)));
+
+    // Nothing is driving this record: the abandon takes the synthetic-resume
+    // path, and the engine records it at its first step boundary.
+    host.abandon(&fixture.issue).expect("abandon a blocked run");
+    wait_for_phase(&host, &fixture.issue, Phase::Abandoned);
+    assert_eq!(run_status(&fixture.issue).as_deref(), Some("abandoned"));
+
+    let record = Document::read(fixture.issue.join("run.md")).expect("run.md parses");
+    assert_eq!(
+        record.front.get("retried"),
+        None,
+        "nobody pressed Retry, so the record must not claim one: {}",
+        record.body
+    );
+    assert!(
+        record.body.contains("| check | - | 1 | failed |"),
+        "the spent attempt stays in the log: {}",
+        record.body
+    );
+    assert!(
+        !fixture.repo.join("checked.txt").exists(),
+        "the abandon ran no step"
+    );
+    assert!(
+        !gate.started.load(Ordering::SeqCst),
+        "no harness was asked to work"
     );
 
     host.shutdown_within(Duration::from_secs(1));
