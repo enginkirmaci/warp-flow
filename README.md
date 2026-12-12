@@ -16,6 +16,8 @@ GPUI.
 The install bundle, the per-app release assets and the app table are in
 [warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
+![Warp Flow: a running session-refresh run, its step-by-task matrix and the runs board](docs/screenshots/run.png)
+
 ## Run
 
 ```sh
@@ -98,6 +100,8 @@ it back to the analysis (ADR-0023). The graph stays acyclic: the engine
 un-completes the steps between the target and the sender and lets the ordinary
 readiness walk go forward again. A budget spent with no round clearing it fails
 the step and stops the run, unless the edge says `on_exhausted = "continue"`.
+
+![Warp Flow: the repository's workflow graph, with its back-edges and the step inspector](docs/screenshots/workflow.png)
 
 A harness session may stop and ask too (ADR-0025): the prompt tells every
 session the shape of a question file, and a session that meets a decision only
