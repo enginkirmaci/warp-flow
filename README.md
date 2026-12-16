@@ -53,8 +53,8 @@ The run's head offers one verb at a time, decided from the record's own state:
 **Start run** for a run with no record, **Resume** for a paused, failed or
 answered one, **Retry gate** or **Retry step** for a blocked one — the word
 follows what the blocked step is — and nothing at all for a finished one. A run
-this window is not driving shows **Resume**, not a spinner. `Ctrl+/` — or the
-title bar's `?` button — opens the keyboard reference, which lists every key
+this window is not driving shows **Resume**, not a spinner. `Ctrl+/` opens the
+keyboard reference, which lists every key
 the window answers to.
 
 The rail is `Runs`, `Repos`, then `Settings` at its foot. Opening a run puts its
@@ -134,7 +134,8 @@ engine's pause, not a session.
 
 The engine owns an issue folder while it drives a run: Artifacts refuses an
 edit then (one line says why), while the repository's Workflow template may
-save — it is read at step boundaries, and it validates before writing.
+save — it validates before writing, and a run that is already driving keeps the
+copy it pinned when it started, so a save reaches the next run.
 
 `warp-flow-cli` drives the same engine from a terminal (`run`, `status`,
 `answer`, `--dry-run`); it is a second binary of this package, not a separate

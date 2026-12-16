@@ -165,7 +165,7 @@ impl SettingsScreen {
     fn set_reduce_motion(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.reduce_motion = on;
         motion::set_reduced(on || motion::system_prefers_reduced());
-        self.settings.save();
+        store::Settings::update(|saved| saved.reduce_motion = on);
         cx.refresh_windows();
         cx.notify();
     }
@@ -226,7 +226,10 @@ impl SettingsScreen {
             row.first,
             cx.listener(move |this, checked: &bool, _window, cx| {
                 (row.set)(&mut this.settings.notifications, *checked);
-                this.settings.save();
+                let checked = *checked;
+                store::Settings::update(|saved| {
+                    (row.set)(&mut saved.notifications, checked);
+                });
                 cx.notify();
             }),
         )

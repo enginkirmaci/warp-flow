@@ -884,12 +884,9 @@ impl DoorHarness {
         // push. Pushes are live only: a subscription made afterwards misses it.
         let create_subscription = unique_name("warp-flow-create");
         self.client.subscribe(&create_subscription, harness, None)?;
-        let mut known: HashSet<String> = HashSet::new();
-        while let Some(event) = self.client.next_event(Duration::ZERO) {
-            if let Some(session) = event.session() {
-                known.insert(session.to_owned());
-            }
-        }
+        // Drain anything the door pushed before the create so the wait below
+        // sees this create's own updates rather than an older session's tail.
+        while self.client.next_event(Duration::ZERO).is_some() {}
 
         let title = session_title(&request.step.id);
         let mut create = base_params(harness, &directory);
@@ -901,7 +898,7 @@ impl DoorHarness {
             let _ = self.client.unsubscribe(&create_subscription);
             return Err(error);
         }
-        let session = match self.await_session(harness, &title, &mut known) {
+        let session = match self.await_session(harness, &title) {
             Ok(session) => session,
             Err(error) => {
                 let _ = self.client.unsubscribe(&create_subscription);
@@ -1015,12 +1012,7 @@ impl DoorHarness {
     }
 
     /// Wait for the push that names the session `harness create` just made.
-    fn await_session(
-        &self,
-        harness: &str,
-        title: &str,
-        known: &mut HashSet<String>,
-    ) -> Result<String> {
+    fn await_session(&self, harness: &str, title: &str) -> Result<String> {
         let deadline = Instant::now() + self.timeouts.session;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1042,10 +1034,13 @@ impl DoorHarness {
             let Some(session) = event.session() else {
                 continue;
             };
-            if event.title() == Some(title) && !known.contains(session) {
+            // The title is unique to this create. A title-less frame for the
+            // same new session can arrive before its `session-changed` push;
+            // remembering that id as known would reject the titled push that
+            // follows and time the step out.
+            if event.title() == Some(title) {
                 return Ok(session.to_owned());
             }
-            known.insert(session.to_owned());
         }
         Err(Error::Harness(format!(
             "`harness create` was acknowledged but no push named the new session `{title}` within {:?}",

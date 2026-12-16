@@ -55,13 +55,36 @@ impl<H: Harness + Send + 'static> Runner<H> {
         })?;
         let worktree = self.worktree(task)?;
         let label = step_label(step, Some(task));
-        let mut attempt = 1;
+        // A resumed merge continues from the attempts its record already
+        // spent. Starting at 1 again would repeat row numbers and hand a
+        // resumed run a second budget it never opened (a person's retry is the
+        // ResumeReason that clears the map, not a merge loop).
+        let key = (step.id.clone(), Some(task.number));
+        let mut attempt = self.attempts.get(&key).copied().unwrap_or(0) + 1;
+
+        // A named repair step that already asked a question has no answer yet:
+        // the merge waits on that question instead of trying the branch again
+        // and starting a second session over the open file (ADR-0025).
+        for target in [step.on_conflict.as_deref(), step.on_gate_failed.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let Some(target_step) = self.workflow.step(target).cloned() else {
+                continue;
+            };
+            if let Some(path) = self.session_waiting(&target_step, Some(task))? {
+                let line = format!("{label}: still waiting on {}", path.display());
+                self.log_line(&line);
+                return Ok(StepRun::Waiting(path));
+            }
+        }
 
         loop {
             // The engine owns the issue folder, so whatever it wrote since the
             // last merge (spec, tasks, run.md, a repair) is committed before the
             // queue insists on a clean main checkout.
             self.commit_issue(&format!("flow: record {}", self.issue_name()))?;
+            self.attempts.insert(key.clone(), attempt);
 
             // A git failure — an unclean task worktree, a main checkout on
             // another branch, a rebase that could not start — is a failed

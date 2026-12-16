@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::graph::Workflow;
-use crate::harness::FakeHarness;
+use crate::harness::{FakeHarness, Scripted};
 use crate::test_support::TempDir;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,7 @@ fn run_md(issue: &Path) -> Document {
     Document::read(issue.join("run.md")).expect("run.md parses")
 }
 
+use crate::run::graph::tests::ScriptedControl;
 use crate::run::graph::tests::writes;
 
 #[test]
@@ -201,6 +202,160 @@ produces = "code.md"
         "{}",
         run_md(&issue).body
     );
+}
+
+#[test]
+fn a_resume_that_abandons_a_harness_session_waiting_on_a_question_records_it() {
+    // A harness step waiting on its own question is filtered out of the
+    // runnable work before the per-step control check. Abandoning that run
+    // must still record the person's decision and leave the question open;
+    // returning `waiting` again would silently ignore the abandon.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let question = issue.join("questions/ask-code.md");
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        writes(
+            &issue,
+            "questions/ask-code.md",
+            "---\nkind: question\nasked_by: code\nstate: open\n---\n\n\
+                 # Question: Should the call block?\n\n\
+                 The spec does not say.\n"
+                .to_owned(),
+        ),
+    );
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+produces = "code.md"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+    let rows_before = run_md(&issue).body.matches("| ").count();
+    drop(runner);
+
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    config.control = Box::new(ScriptedControl::new([Signal::Abandon]));
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(
+        resumed.run().expect("resume"),
+        RunStatus::Abandoned,
+        "the abandon is recorded even though no session may start"
+    );
+    assert!(
+        resumed.harness().calls().is_empty(),
+        "no second session runs after the abandon"
+    );
+    let document = run_md(&issue);
+    assert_eq!(document.front.get("status"), Some("abandoned"));
+    assert_eq!(
+        document.body.matches("| ").count(),
+        rows_before,
+        "the abandon writes no row: {}",
+        document.body
+    );
+    let question = Document::read(&question).expect("question parses");
+    assert_eq!(
+        question.front.get("state"),
+        Some("open"),
+        "the question stays unanswered: the person gave up rather than approving"
+    );
+}
+
+#[test]
+fn a_stale_open_question_does_not_stop_a_fresh_harness_step() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::create_dir_all(issue.join("questions")).expect("questions folder");
+    fs::write(
+        issue.join("questions/ask-code.md"),
+        "---\nkind: question\nasked_by: code\nstate: open\n---\n\n\
+         # Question: left from an earlier run\n\nold body\n",
+    )
+    .expect("stale question");
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "worked".to_owned(),
+        },
+    );
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+produces = "code.md"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(
+        runner.run().expect("run"),
+        RunStatus::Done,
+        "a file the session did not write is not this attempt's question"
+    );
+    let document = run_md(&issue);
+    assert!(
+        document.body.contains("| code | - | 1 | done |"),
+        "{}",
+        document.body
+    );
+}
+
+#[test]
+fn a_stale_open_question_does_not_stop_a_fresh_question_step() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::create_dir_all(issue.join("questions")).expect("questions folder");
+    fs::write(
+        issue.join("questions/01.md"),
+        "---\nkind: approve\nasked_by: approve-plan\nstate: open\n---\n\n\
+         # Question 01: left from an earlier run\n",
+    )
+    .expect("stale question");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    assert!(
+        issue.join("questions/02.md").is_file(),
+        "the fresh run asks its own question instead of waiting on the stale file"
+    );
+    let asked = Document::read(issue.join("questions/02.md")).expect("question parses");
+    assert_eq!(asked.front.get("state"), Some("open"));
 }
 
 #[test]

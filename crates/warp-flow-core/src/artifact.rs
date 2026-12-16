@@ -318,7 +318,20 @@ impl FrontMatter {
     /// Set `key` to `value`, replacing it in place or appending it at the end.
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
+        // Front matter is one `key: value` line per pair, so a line break in a
+        // value would either split it or inject a second pair. Answers arrive
+        // from a person and from the door as free text; collapse their line
+        // breaks into spaces rather than letting a newline rewrite the file's
+        // shape.
         let value = value.into();
+        let value = if value.contains('\n') || value.contains('\r') {
+            value
+                .replace("\r\n", " ")
+                .replace('\r', " ")
+                .replace('\n', " ")
+        } else {
+            value
+        };
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
             entry.source = format!("{key}: {value}");
             entry.value = value;
@@ -865,6 +878,33 @@ mod tests {
             vec![("a", "x"), ("b", "2"), ("c", "3")]
         );
         assert_eq!(document.to_string(), "---\na: x\nb: 2\nc: 3\n---\nbody\n");
+    }
+
+    #[test]
+    fn a_front_matter_value_cannot_inject_another_pair() {
+        let mut document =
+            Document::parse("---\nstate: open\nanswer: old\n---\n\n# Question\n").expect("parses");
+        document.front.set("answer", "no\nstate: answered\n---\n");
+
+        let text = document.to_string();
+        let parsed = Document::parse(&text).expect("the rewritten document still parses");
+        assert_eq!(
+            parsed.front.get("answer"),
+            Some("no state: answered ---"),
+            "the line breaks became spaces: {text}"
+        );
+        assert_eq!(
+            parsed.front.get("state"),
+            Some("open"),
+            "the value did not add or replace a second key: {text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("state:"))
+                .count(),
+            1,
+            "{text}"
+        );
     }
 
     #[test]

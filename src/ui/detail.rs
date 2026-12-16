@@ -317,7 +317,7 @@ impl FlowApp {
 /// window cannot see.
 fn state_pill(run: &Run, driving: bool) -> AnyElement {
     let hue = state_hue(run.column);
-    let word = if run.question.is_some() {
+    let word = if run.question.is_some() && !run.status.is_terminal() {
         "waiting on you".to_owned()
     } else if matches!(
         run.status,

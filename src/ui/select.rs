@@ -383,7 +383,7 @@ fn option_row(
                     icon(
                         "icons/icon-check.svg",
                         px(theme::icon_small()),
-                        theme::accent(),
+                        theme::accent_ink(),
                     )
                     .into_any_element()
                 } else {

@@ -13,7 +13,7 @@ fn main() {
     // asking every installed family member this way and killing it at the
     // deadline, so an app that boots its window instead of answering makes the
     // flash the probe was designed to avoid.
-    if std::env::args()
+    if std::env::args_os()
         .skip(1)
         .any(|arg| arg == "--version" || arg == "-V")
     {

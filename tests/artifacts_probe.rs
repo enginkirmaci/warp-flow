@@ -326,3 +326,88 @@ fn a_driven_run_refuses_the_edit(cx: &mut TestAppContext) {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[gpui_kit::gpui::test]
+fn a_missing_spec_can_be_created_from_the_artifacts_tab(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("missing-spec");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, issue) = seed_repo(&home);
+    std::fs::remove_file(issue.join("spec.md")).expect("remove spec");
+    let run = screen_run(&repo, false);
+
+    let host = Arc::new(Host::new());
+    let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
+        let screen = cx.new(|cx| ArtifactsScreen::new(Arc::clone(&host), cx));
+        screen.update(cx, |screen, cx| screen.show(run.clone(), cx));
+        ScreenHost(screen)
+    });
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let editor = handle
+        .read_with(cx, |host, cx| host.0.read(cx).editor_for_probe())
+        .expect("the window is open")
+        .expect("the spec tab has an editor");
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value(gpui::SharedString::from("# Created spec\n"), window, cx);
+        });
+    });
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-artifacts-save").is_some(),
+        "typing into a missing spec makes it savable"
+    );
+    click(cx, "flow-artifacts-save");
+    assert_eq!(
+        std::fs::read_to_string(issue.join("spec.md")).expect("the first save creates spec.md"),
+        "# Created spec\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_new_session_on_the_same_run_appears_after_a_refresh(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("refresh");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, issue) = seed_repo(&home);
+    let run = screen_run(&repo, false);
+
+    let host = Arc::new(Host::new());
+    let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
+        let screen = cx.new(|cx| ArtifactsScreen::new(Arc::clone(&host), cx));
+        screen.update(cx, |screen, cx| screen.show(run.clone(), cx));
+        ScreenHost(screen)
+    });
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    std::fs::write(
+        issue.join("sessions/code.md"),
+        "---\nsession: session-2\nharness: dsh\nstep: code\nattempt: 1\nstatus: done\n\
+         updated: 2026-11-22T11:00:00Z\n---\n# Session: code\n\nnew session text\n",
+    )
+    .expect("new session");
+    let refreshed = screen_run(&repo, false);
+    handle
+        .update(cx, |host, _, cx| {
+            host.0
+                .update(cx, |screen, cx| screen.show(refreshed.clone(), cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+    let tabs = handle
+        .read_with(cx, |host, cx| host.0.read(cx).tabs_for_probe())
+        .expect("the window is open");
+    assert!(
+        tabs.contains(&"Session code".to_owned()),
+        "the new session reached the strip: {tabs:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

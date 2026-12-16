@@ -63,7 +63,8 @@ fn seed_repo(home: &Path) -> PathBuf {
     fs::write(
         issue.join("issues/01-demo.md"),
         "# 01: Demo\n\n**What to build:** the first task.\n\
-         **Blocked by:** None\n**Status:** ready-for-agent\n**Category:** feature\n",
+         **Blocked by:** None\n**Status:** ready-for-agent\n**Category:** feature\n\
+         **Branch:** agent/01-demo\n",
     )
     .expect("task 01");
     fs::write(

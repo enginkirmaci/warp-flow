@@ -169,6 +169,8 @@ impl SharedBoard {
 /// One subscriber's stream: the issue it follows (`None` is everything) and
 /// the channel its frames go down.
 struct Subscriber {
+    /// The connection that owns this subscription, so EOF can remove it.
+    id: u64,
     issue: Option<PathBuf>,
     lines: Sender<String>,
 }
@@ -595,7 +597,8 @@ fn handle_connection(inner: Arc<Inner>, id: u64, stream: TcpStream) {
     {
         return;
     }
-    let first = read_frame(&mut reader);
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let first = read_frame_until(&mut reader, Some(deadline));
     if matches!(first, Frame::Eof) {
         return;
     }
@@ -657,13 +660,19 @@ fn handle_connection(inner: Arc<Inner>, id: u64, stream: TcpStream) {
                             break;
                         }
                         lock(&inner.subscribers).push(Subscriber {
+                            id,
                             issue,
                             lines: lines.clone(),
                         });
                         // A subscribed connection is a stream: no more request
-                        // lines are read on it. The client uses a second
-                        // connection for verbs.
-                        break;
+                        // lines are handled on it, but the read half is still
+                        // watched so the peer's EOF removes its subscriber and
+                        // frees the connection slot. Without this a quiet door
+                        // parks dead subscribers until its next fan-out, and
+                        // enough connect-subscribe-close cycles fill the cap.
+                        while !matches!(read_frame(&mut reader), Frame::Eof) {}
+                        lock(&inner.subscribers).retain(|subscriber| subscriber.id != id);
+                        return;
                     }
                 }
             }
@@ -702,9 +711,24 @@ enum Frame {
 /// A read timeout is the handshake deadline having passed: it is no line, so
 /// it ends the connection the way a gone client does.
 fn read_frame(reader: &mut BufReader<TcpStream>) -> Frame {
+    read_frame_until(reader, None)
+}
+
+/// [`read_frame`] with an absolute deadline, used for the handshake: a peer
+/// that trickles bytes must still lose the connection when the deadline
+/// passes, not extend it with every read.
+fn read_frame_until(reader: &mut BufReader<TcpStream>, deadline: Option<Instant>) -> Frame {
     let mut line = Vec::new();
     let mut over = false;
     loop {
+        if let Some(deadline) = deadline {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Frame::Eof;
+            };
+            if remaining.is_zero() || reader.get_ref().set_read_timeout(Some(remaining)).is_err() {
+                return Frame::Eof;
+            }
+        }
         let (newline, len) = {
             let chunk = match reader.fill_buf() {
                 Ok(chunk) => chunk,

@@ -327,9 +327,13 @@ pub(crate) fn is_engine_path(path: &Path) -> bool {
 /// The paths `git status --porcelain -z` reports, in its own order.
 ///
 /// A rename or copy entry carries the destination path first and its source as
-/// a second NUL-separated field; the source is consumed so it is not mistaken
-/// for another dirty entry.
-fn dirty_entries(status: &str) -> Vec<PathBuf> {
+/// a second NUL-separated field. Both fields belong to the one change and the
+/// source is consumed so it is not mistaken for another entry's path, but a
+/// rename's source is itself a dirty path: moving a tracked file from outside
+/// `.scratch/` into the issue area deletes a path outside the engine's own
+/// area, and must still refuse the clean-tree rule. A copy leaves its source
+/// untouched, so only the destination counts for it.
+pub(crate) fn dirty_entries(status: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut fields = status.split('\0').filter(|field| !field.is_empty());
     while let Some(field) = fields.next() {
@@ -338,8 +342,14 @@ fn dirty_entries(status: &str) -> Vec<PathBuf> {
         }
         let (code, path) = field.split_at(3);
         paths.push(PathBuf::from(path));
-        if code.starts_with('R') || code.starts_with('C') {
-            let _ = fields.next();
+        let code = code.chars().take(2);
+        let renamed = code.clone().any(|character| character == 'R');
+        if renamed || code.into_iter().any(|character| character == 'C') {
+            if let Some(source) = fields.next()
+                && renamed
+            {
+                paths.push(PathBuf::from(source));
+            }
         }
     }
     paths
@@ -514,6 +524,32 @@ depends_on = ["check"]
             "{error}"
         );
         assert!(error.to_string().contains("scratch.txt"), "{error}");
+    }
+
+    #[test]
+    fn a_rename_into_the_issue_area_still_dirties_its_source() {
+        let dir = TempDir::new();
+        let (root, issue) = fixture(&dir);
+        fs::write(root.join("outside.txt"), "someone else's work\n").expect("tracked file");
+        run_git(&root, &["add", "outside.txt"]);
+        run_git(&root, &["commit", "--quiet", "-m", "add outside"]);
+        // `git status --porcelain -z` reports the destination first and the
+        // source second. The destination is under `.scratch/`, but the rename
+        // deleted a path outside it, which is still dirty work.
+        run_git(&root, &["mv", "outside.txt", ".scratch/demo/outside.txt"]);
+
+        let prepared = prepare(&issue).expect("prepares");
+        let error = prepared
+            .require_clean()
+            .expect_err("a rename out of the tree is refused");
+        assert!(
+            error.to_string().contains("outside the issue folders"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("outside.txt"),
+            "the refusal names the source path: {error}"
+        );
     }
 
     #[test]

@@ -707,3 +707,68 @@ fn a_run_whose_issue_folder_is_outside_the_repository_says_so() {
     );
     assert!(run.body.contains("outside the repository"), "{}", run.body);
 }
+
+#[test]
+fn a_resumed_record_keeps_the_note_that_its_folder_is_outside_the_repository() {
+    let world = World::new(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+depends_on = ["analyze"]
+"#,
+    );
+    let repo_root = world.root.join("repo");
+    init_repository(&repo_root);
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "analyze",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "analyzed".to_owned(),
+        },
+    );
+    let (mut runner, _log) = world.repo_runner(&repo_root, harness);
+    assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+    let first = world.run_md();
+    assert!(
+        first.body.contains("**Record:**"),
+        "the opening record says the issue folder cannot be committed:\n{}",
+        first.body
+    );
+    assert!(
+        first.body.contains("outside the repository"),
+        "{}",
+        first.body
+    );
+    drop(runner);
+
+    let workflow = Workflow::read(layout::pinned_workflow(&world.issue)).expect("workflow parses");
+    let mut config = RunnerConfig::new(&world.issue, workflow, FakeHarness::new());
+    config.workdir = repo_root.clone();
+    config.repo = Some(Repo::open(&repo_root).expect("repo opens"));
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Waiting);
+
+    let second = world.run_md();
+    assert!(
+        second.body.contains("**Record:**"),
+        "the note survives a resume that rewrites run.md:\n{}",
+        second.body
+    );
+    assert!(
+        second.body.contains("outside the repository"),
+        "{}",
+        second.body
+    );
+}

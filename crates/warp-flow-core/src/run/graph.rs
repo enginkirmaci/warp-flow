@@ -74,18 +74,19 @@ pub(crate) fn run_cleanup(repo: &Repo, tasks: &[Task]) -> Result<StepOutcome> {
     for task in tasks {
         // The task file records the branch the engine created (a clash appends
         // a suffix); with the worktree already gone the same record names the
-        // branch. Only a task the engine never created a worktree for falls
-        // back to the name its title would give.
+        // branch. A task with no recorded branch has no worktree this run may
+        // remove: guessing the name from its title could delete another issue
+        // folder's worktree and branch.
         let branch = match TaskWorktree::find(repo, task)? {
             Some(worktree) => {
                 let branch = worktree.branch.clone();
                 worktree.remove(true)?;
                 branch
             }
-            None => task
-                .branch
-                .clone()
-                .unwrap_or_else(|| crate::worktree::branch_name(task)),
+            None => match task.branch.clone() {
+                Some(branch) => branch,
+                None => continue,
+            },
         };
         let listed = git(&repo.root, &["branch", "--list", &branch])?;
         require_git(&listed, "list the task branch", &repo.root)?;
@@ -168,6 +169,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
             if edge.exhausted() == OnExhausted::Continue {
                 // The loop ran its course and the graph said that is tolerable:
                 // the step finishes as it would have without the edge.
+                if step.kind == StepKind::Question
+                    && let Some(path) = self.answered_question(step, task)?
+                {
+                    self.mark_question_consumed(&path)?;
+                }
                 let outcome = if step.kind == StepKind::Gate {
                     "passed"
                 } else {
@@ -218,9 +224,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if step.kind == StepKind::Question
             && let Some(path) = self.answered_question(step, task)?
         {
-            let mut document = Document::read(&path)?;
-            document.front.set("state", "consumed");
-            document.write_atomic(&path)?;
+            self.mark_question_consumed(&path)?;
         }
         let span = self.workflow.edge_span(&step.id, &target);
         self.uncomplete_span(&span, task.map(|task| task.number));
@@ -244,6 +248,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
         step: &Step,
         task: Option<&Task>,
     ) -> Result<Option<RunStatus>> {
+        self.stop_at_boundary(&step_label(step, task))
+    }
+
+    /// [`Runner::control_at_boundary`] for a boundary that has no single step
+    /// to name: a run waiting on a session, or a stalled graph.
+    pub(crate) fn stop_at_boundary(&mut self, label: &str) -> Result<Option<RunStatus>> {
         let (status, verb) = match self.control.check() {
             Signal::Continue => return Ok(None),
             Signal::Pause => (RunStatus::Paused, "paused"),
@@ -252,7 +262,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.status = status;
         self.note = None;
         self.write_run()?;
-        let line = format!("run {verb} at {}", step_label(step, task));
+        let line = format!("run {verb} at {label}");
         self.log_line(&line);
         Ok(Some(status))
     }
@@ -316,7 +326,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.resumed = true;
+                // No record to continue: this is a fresh run, and `run()` must
+                // call `start()` so the opening row, the skipped lanes and the
+                // issue commit happen exactly as they do for `Runner::new`.
+                self.resumed = false;
                 return Ok(());
             }
             Err(error) => return Err(Error::io(&path, error)),
@@ -325,6 +338,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if let Some(started) = document.front.get("started") {
             self.started = started.to_owned();
         }
+        // A retry opens a new attempt and edge window; the row boundary it
+        // started at is part of the record so a later Continue resume counts
+        // only the rounds since that retry.
+        self.edge_floor = document
+            .front
+            .get("attempt_window")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
         self.done.clear();
         self.premerge_done.clear();
         self.completed.clear();
@@ -332,9 +353,17 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.pending_questions.clear();
         self.record.clear();
         for line in document.body.split_inclusive('\n') {
+            if let Some(note) = line.trim().strip_prefix("**Record:**") {
+                let note = note.trim();
+                if !note.is_empty() {
+                    self.record.push(note.to_owned());
+                }
+                continue;
+            }
             let Some(row) = LogRow::parse(line) else {
                 continue;
             };
+            let index = self.rows.len();
             self.rows.push(row.line);
             if row.outcome == "skipped" {
                 continue;
@@ -356,7 +385,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             // of handing every step a fresh one. A `sent-back` row is not a
             // spent attempt — taking an edge leaves the step's budget whole —
             // so it does not raise the mark.
-            if !row.outcome.starts_with("sent-back") {
+            if !row.outcome.starts_with("sent-back") && index >= self.edge_floor {
                 let key = (row.step.clone(), row.task);
                 let spent = self.attempts.entry(key).or_insert(0);
                 *spent = (*spent).max(row.attempt);
@@ -389,6 +418,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 }
             }
         }
+        self.edge_floor = self.edge_floor.min(self.rows.len());
         if let Some(list) = document.front.get("retried") {
             self.retried = list
                 .split(',')
@@ -631,10 +661,41 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 trigger: Some(Trigger::VerdictReady),
                 failure: None,
             },
-            Verdict::Changes => VerdictDecision {
-                trigger: Some(Trigger::VerdictChanges),
-                failure: None,
-            },
+            Verdict::Changes => {
+                if step
+                    .edges
+                    .iter()
+                    .any(|edge| edge.when == Trigger::VerdictChanges)
+                {
+                    VerdictDecision {
+                        trigger: Some(Trigger::VerdictChanges),
+                        failure: None,
+                    }
+                } else {
+                    // `changes` is a refusal to advance: without an edge that
+                    // says where the work goes, treating the step as done
+                    // would let the very verdict that rejected the work pass
+                    // it.
+                    let name =
+                        artifact_name(step, task).unwrap_or_else(|| "its artifact".to_owned());
+                    VerdictDecision {
+                        trigger: None,
+                        failure: Some(Failure {
+                            outcome: FailureOutcome::Blocked,
+                            summary: format!(
+                                "step `{}` wrote `{name}` with `verdict: changes`, but declares no \
+                                 `verdict_changes` edge saying where the work goes",
+                                step.id
+                            ),
+                            detail: Some(
+                                "Add an edge with `when = \"verdict_changes\"` to the step, or \
+                                 write `verdict: ready` when the work is ready."
+                                    .to_owned(),
+                            ),
+                        }),
+                    }
+                }
+            }
             // A refused verdict has no edge to take: the attempt fails and its
             // repair names the file and what was wrong with it.
             Verdict::Refused(failure) => VerdictDecision {
@@ -658,6 +719,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
     ) -> Result<VerdictStep> {
         let VerdictDecision { trigger, failure } = self.verdict_decision(step, task);
         if let Some(failure) = failure {
+            // A refused verdict is a spent attempt (unlike taking an edge,
+            // which deliberately leaves the sender's budget whole).
+            self.attempts
+                .insert((step.id.clone(), task.map(|task| task.number)), attempt);
             let blocked =
                 self.register_failure(step, task, attempt, &failure, Retry::WhileBudget)?;
             return Ok(VerdictStep::Retried { blocked });

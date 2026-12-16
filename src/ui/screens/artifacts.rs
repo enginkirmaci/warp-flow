@@ -97,6 +97,8 @@ pub struct ArtifactsScreen {
     /// What went wrong, in the engine's or the filesystem's words.
     error: Option<String>,
     loading: bool,
+    /// The newest folder read; an older read that lands late is ignored.
+    generation: u64,
     /// The document a control asked for, while the folder read that will hold
     /// it is still in flight. Cleared once the tab is selected.
     wanted: Option<PathBuf>,
@@ -121,6 +123,7 @@ impl ArtifactsScreen {
             status: None,
             error: None,
             loading: false,
+            generation: 0,
             wanted: None,
             scroll: ScrollHandle::new(),
             rail_scroll: ScrollHandle::new(),
@@ -129,25 +132,35 @@ impl ArtifactsScreen {
     }
 
     /// Show `run`: read the folder when it is a run this screen has not loaded,
-    /// or when the run's driving state changed the permissions.
+    /// when its content changed (a new session, repair or document), or when
+    /// the driving state changed the permissions.
     pub fn show(&mut self, run: ScreenRun, cx: &mut Context<Self>) {
         let same_run = self.run.as_ref().is_some_and(|shown| {
             shown.run.dir == run.run.dir && shown.run.key.repo == run.run.key.repo
         });
+        let content_changed = self
+            .run
+            .as_ref()
+            .is_some_and(|shown| shown.run != run.run || shown.read_only != run.read_only);
         let driving_changed = self
             .run
             .as_ref()
             .is_some_and(|shown| shown.driving != run.driving);
         self.run = Some(run);
-        if same_run && !driving_changed {
+        if same_run && !driving_changed && !content_changed {
             return;
         }
-        self.loaded = Loaded::default();
-        self.shown = None;
-        self.status = None;
-        self.error = None;
-        self.active = 0;
-        self.rail_scroll = ScrollHandle::new();
+        if !same_run {
+            self.loaded = Loaded::default();
+            self.tabs.clear();
+            self.editor = None;
+            self.shown = None;
+            self.wanted = None;
+            self.status = None;
+            self.error = None;
+            self.active = 0;
+            self.rail_scroll = ScrollHandle::new();
+        }
         self.load(cx);
     }
 
@@ -157,6 +170,8 @@ impl ArtifactsScreen {
             return;
         };
         let issue = run.issue().to_path_buf();
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         self.loading = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -164,7 +179,11 @@ impl ArtifactsScreen {
                 .background_executor()
                 .spawn(async move { read_folder(&issue) })
                 .await;
-            let _ = this.update(cx, |this, cx| this.adopt(read, cx));
+            let _ = this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.adopt(read, cx);
+                }
+            });
         })
         .detach();
     }
@@ -172,10 +191,34 @@ impl ArtifactsScreen {
     fn adopt(&mut self, read: ReadFolder, cx: &mut Context<Self>) {
         self.loading = false;
         self.error = read.error.clone();
+        // Preserve a real edit and the active document across a reload of the
+        // same run; a clean editor is rebuilt from the new file so a whitespace
+        // or content change on disk is not mistaken for a draft.
+        let mut drafts = std::mem::take(&mut self.loaded.drafts);
+        if let (Some((_, previous)), Some(editor)) = (self.shown.clone(), self.editor.clone()) {
+            let value = editor.read(cx).value().to_string();
+            match self.loaded.files.get(&previous) {
+                Some(file) if file == &value => {
+                    drafts.remove(&previous);
+                }
+                Some(_) => {
+                    drafts.insert(previous, value);
+                }
+                None if !value.is_empty() => {
+                    drafts.insert(previous, value);
+                }
+                None => {}
+            }
+        }
+        let active_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
         self.loaded.files = read.files.clone();
+        self.loaded.drafts = drafts;
         self.tabs = tabs_for(&read, self.run.as_ref());
-        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.active = active_path
+            .and_then(|path| self.tabs.iter().position(|tab| tab.path == path))
+            .unwrap_or(self.active.min(self.tabs.len().saturating_sub(1)));
         self.shown = None;
+        self.editor = None;
         self.select_wanted(cx);
         cx.notify();
     }
@@ -227,8 +270,17 @@ impl ArtifactsScreen {
         // keep what the person typed in the tab they are leaving
         if let (Some((_, previous)), Some(editor)) = (self.shown.clone(), self.editor.clone()) {
             let value = editor.read(cx).value().to_string();
-            if self.loaded.files.get(&previous) != Some(&value) {
-                self.loaded.drafts.insert(previous, value);
+            match self.loaded.files.get(&previous) {
+                Some(file) if file == &value => {
+                    self.loaded.drafts.remove(&previous);
+                }
+                Some(_) => {
+                    self.loaded.drafts.insert(previous, value);
+                }
+                None if !value.is_empty() => {
+                    self.loaded.drafts.insert(previous, value);
+                }
+                None => {}
             }
         }
         let text = self
@@ -298,6 +350,8 @@ impl ArtifactsScreen {
         };
         let path = tab.path.clone();
         let text = editor.read(cx).value().to_string();
+        let saved_path = path.clone();
+        let run_dir = run.run.dir.clone();
         let store_run = Arc::clone(&run.run);
         let host = Arc::clone(&self.host);
         self.status = None;
@@ -311,9 +365,21 @@ impl ArtifactsScreen {
                 .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(text) => {
-                    if let Some(path) = this.tabs.get(this.active).map(|tab| tab.path.clone()) {
-                        this.loaded.files.insert(path.clone(), text);
-                        this.loaded.drafts.remove(&path);
+                    if this
+                        .run
+                        .as_ref()
+                        .is_none_or(|shown| shown.run.dir != run_dir)
+                    {
+                        return;
+                    }
+                    this.loaded.files.insert(saved_path.clone(), text.clone());
+                    if this
+                        .loaded
+                        .drafts
+                        .get(&saved_path)
+                        .is_some_and(|draft| draft == &text)
+                    {
+                        this.loaded.drafts.remove(&saved_path);
                     }
                     this.status = Some(format!("Saved {}", now_word()));
                     cx.notify();
@@ -337,7 +403,7 @@ impl ArtifactsScreen {
         };
         match self.loaded.files.get(&path) {
             Some(file) => editor.read(cx).value().as_ref() != file,
-            None => false,
+            None => !editor.read(cx).value().is_empty(),
         }
     }
 

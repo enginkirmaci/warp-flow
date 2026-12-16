@@ -149,6 +149,22 @@ impl FileStatus {
 pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
     let root = &repo.root;
     let wanted = wanted_branch(task);
+    // No recorded branch means the engine has not created this task's worktree
+    // yet. A branch that happens to carry the name a title would give is
+    // another issue folder's work (a task number is a position in one plan,
+    // not an identity), so the not-yet-there state is the answer.
+    let Some(recorded) = task.branch.as_deref() else {
+        return Ok(TaskDiff {
+            task: task.number,
+            branch: wanted,
+            exists: false,
+            worktree: None,
+            base: BASE_BRANCH.to_owned(),
+            commits: 0,
+            files: Vec::new(),
+            patch: String::new(),
+        });
+    };
     let worktrees = kit::list(root).map_err(|error| {
         Error::Run(format!(
             "diff: could not list the worktrees in {}: {error}",
@@ -156,7 +172,7 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
         ))
     })?;
     let branches = branches(root)?;
-    let branch = resolve_branch(&worktrees, &branches, &wanted);
+    let branch = resolve_branch(&worktrees, &branches, recorded);
     let Some(branch) = branch else {
         return Ok(TaskDiff {
             task: task.number,
@@ -620,7 +636,7 @@ mod tests {
         branch_with_commit(&root, "agent/01-demo-task", "src/lib.rs", "fn main() {}\n");
 
         let repo = Repo::open(&root).expect("repo opens");
-        let diff = task_diff(&repo, &task(1, "Demo task")).expect("diff");
+        let diff = task_diff(&repo, &recorded(task(1, "Demo task"))).expect("diff");
 
         assert_eq!(diff.task, 1);
         assert_eq!(diff.branch, "agent/01-demo-task");
@@ -679,6 +695,26 @@ mod tests {
     }
 
     #[test]
+    fn another_issue_folders_branch_with_the_same_title_is_not_shown() {
+        // A branch named from the title is still not this task's until the
+        // task file records it: another issue folder's task 01 can carry the
+        // same title and the same guessed branch name.
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        branch_with_commit(&root, "agent/01-demo-task", "work.txt", "work\n");
+        let repo = Repo::open(&root).expect("repo opens");
+
+        let diff = task_diff(&repo, &task(1, "Demo task")).expect("diff");
+
+        assert!(
+            !diff.exists,
+            "an unrecorded task does not adopt a same-title branch"
+        );
+        assert_eq!(diff.branch, "agent/01-demo-task");
+        assert!(diff.files.is_empty());
+    }
+
+    #[test]
     fn a_recorded_branch_is_read_even_when_the_title_changed() {
         let dir = TempDir::new();
         let root = repository(&dir);
@@ -699,8 +735,9 @@ mod tests {
         let dir = TempDir::new();
         let root = repository(&dir);
         let repo = Repo::open(&root).expect("repo opens");
-        let task = task(1, "Demo task");
+        let mut task = task(1, "Demo task");
         let worktree = TaskWorktree::create(&repo, &task).expect("the worktree is created");
+        task.branch = Some(worktree.branch.clone());
         fs::write(worktree.path.join("feature.txt"), "landed\n").expect("feature file");
         run_git(&worktree.path, &["add", "feature.txt"]);
         run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
@@ -723,7 +760,7 @@ mod tests {
         run_git(&root, &["branch", "agent/01-demo-task"]);
         let repo = Repo::open(&root).expect("repo opens");
 
-        let diff = task_diff(&repo, &task(1, "Demo task")).expect("diff");
+        let diff = task_diff(&repo, &recorded(task(1, "Demo task"))).expect("diff");
 
         assert!(diff.exists);
         assert_eq!(diff.commits, 0);
@@ -742,7 +779,7 @@ mod tests {
         run_git(&root, &["checkout", "main"]);
         let repo = Repo::open(&root).expect("repo opens");
 
-        let diff = task_diff(&repo, &task(1, "Demo task")).expect("diff");
+        let diff = task_diff(&repo, &recorded(task(1, "Demo task"))).expect("diff");
 
         assert_eq!(diff.files.len(), 1);
         assert!(diff.files[0].binary, "the file is binary");
@@ -766,7 +803,7 @@ mod tests {
         branch_with_commit(&root, "agent/01-demo-task", "big.txt", &big);
         let repo = Repo::open(&root).expect("repo opens");
 
-        let diff = task_diff(&repo, &task(1, "Demo task")).expect("diff");
+        let diff = task_diff(&repo, &recorded(task(1, "Demo task"))).expect("diff");
 
         assert!(
             diff.patch.ends_with("… (patch truncated)\n"),
@@ -802,7 +839,7 @@ mod tests {
         run_git(&root, &["checkout", "trunk"]);
         let repo = Repo::open(&root).expect("repo opens");
 
-        let error = task_diff(&repo, &task(1, "Demo task")).expect_err("main is missing");
+        let error = task_diff(&repo, &recorded(task(1, "Demo task"))).expect_err("main is missing");
 
         let message = error.to_string();
         assert!(message.contains("main"), "{message}");
@@ -852,6 +889,13 @@ mod tests {
             blocked_by: Vec::new(),
             branch: None,
         }
+    }
+
+    /// A task whose branch the engine has recorded, the only kind whose diff
+    /// resolves a branch. The name follows the worktree rules for its title.
+    fn recorded(mut task: Task) -> Task {
+        task.branch = Some(crate::worktree::branch_name(&task));
+        task
     }
 
     /// Run one git command and return its stdout, failing the test on error.

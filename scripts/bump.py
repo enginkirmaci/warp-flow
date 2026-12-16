@@ -21,6 +21,8 @@ from typing import NoReturn
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT / "version.toml"
 WRITER = ROOT / "scripts" / "version.py"
+# The directories the version writer skips when it looks for manifests.
+SKIP_DIRS = {".git", "target", "out", "dist", ".build", ".worktrees"}
 
 
 def fail(message: str) -> NoReturn:
@@ -55,9 +57,17 @@ def dirty_paths(status: str) -> list[str]:
         if len(field) < 4:
             continue
         paths.append(field[3:])
-        if field[0] in ("R", "C"):
-            # A rename or copy carries its source as a second field.
-            index += 1
+        code = field[:2]
+        if "R" in code or "C" in code:
+            # A rename or copy carries its source as a second field. A rename
+            # also deletes its source, so that path is dirty too: a tracked
+            # file moved out of the tree and into `.scratch/` must still
+            # refuse the clean-tree rule. A copy leaves its source untouched.
+            if index < len(fields):
+                source = fields[index]
+                index += 1
+                if "R" in code:
+                    paths.append(source)
     return paths
 
 
@@ -111,6 +121,19 @@ def read_version() -> str:
     return version
 
 
+def writer_paths() -> list[str]:
+    """The files the version writer owns, relative to the repository root."""
+    manifests = sorted(
+        path
+        for path in ROOT.rglob("Cargo.toml")
+        if SKIP_DIRS.isdisjoint(path.relative_to(ROOT).parts)
+    )
+    paths = [VERSION_FILE, ROOT / "Cargo.lock", *manifests]
+    return [
+        path.relative_to(ROOT).as_posix() for path in paths if path.is_file()
+    ]
+
+
 def main(argv: list[str]) -> int:
     if argv:
         fail("bump.py takes no arguments")
@@ -131,6 +154,10 @@ def main(argv: list[str]) -> int:
         "version.toml, the Cargo manifests and Cargo.lock; --no-verify is\n"
         "deliberate because .githooks/pre-commit would bump PATCH a second time."
     )
+    # Commit only the files the writer owns. A path already staged in the
+    # index (an issue folder's record, say) is not part of this gate's act,
+    # and committing the whole index would put it under a version-bump
+    # message.
     run(
         [
             "git",
@@ -138,10 +165,13 @@ def main(argv: list[str]) -> int:
             "commit.gpgsign=false",
             "commit",
             "--no-verify",
+            "--only",
             "-m",
             f"build: bump to {new}",
             "-m",
             body,
+            "--",
+            *writer_paths(),
         ]
     )
 

@@ -1,5 +1,5 @@
-//! Headless probe for the keyboard-reference sheet: the `?`/`Ctrl+/` action
-//! opens it.
+//! Headless probe for the keyboard-reference sheet: the `Ctrl+/` action opens
+//! it.
 //!
 //! The bar used to carry a `?` button as a second way in. Rule R2 of the
 //! family title bars removed it — the chord is the way in, and the bar keeps
@@ -58,7 +58,7 @@ fn the_help_button_and_the_action_open_the_sheet(cx: &mut TestAppContext) {
     settle(cx);
 
     // Rule R2 (family title bars): the bar no longer carries a keyboard-
-    // shortcuts control. `?` and `Ctrl+/` are the way in, so the pointer path
+    // shortcuts control. `Ctrl+/` is the way in, so the pointer path
     // that used to be asserted here is gone on purpose — the keyboard and the
     // action paths below are the ones that must keep working.
     assert!(
@@ -75,7 +75,7 @@ fn the_help_button_and_the_action_open_the_sheet(cx: &mut TestAppContext) {
     settle(cx);
     assert!(
         cx.debug_bounds("flow-shortcuts").is_some(),
-        "? and Ctrl+/ open the sheet through the action"
+        "Ctrl+/ opens the sheet through the action"
     );
 
     let _ = std::fs::remove_dir_all(&home);

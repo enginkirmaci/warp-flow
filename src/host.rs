@@ -325,9 +325,13 @@ impl HostSnapshot {
     /// The repository may be configured as the root or as a folder inside it,
     /// so a run counts when it lives under the path as well.
     pub fn active_for(&self, repo: &Path) -> Option<&RunSnapshot> {
-        self.runs
-            .iter()
-            .find(|run| run.is_driving() && (run.repo == repo || run.issue.starts_with(repo)))
+        self.runs.iter().find(|run| {
+            run.is_driving()
+                && (run.repo == repo
+                    || run.issue.starts_with(repo)
+                    || run.repo.starts_with(repo)
+                    || repo.starts_with(&run.repo))
+        })
     }
 
     /// Every run a worker is driving right now.
@@ -714,8 +718,10 @@ impl Host {
 ///   canonicalized, so `..`, a symlink and an odd spelling all resolve before
 ///   containment is judged. `Path::starts_with` is a *component* comparison
 ///   and would accept `/repo/.scratch/demo/../../../../home/user/.profile`;
-/// - the canonical result must be **inside** the canonical issue folder, must
-///   be a regular file, and must be named `*.md`.
+/// - the canonical result must be **inside** the canonical issue folder's
+///   `questions/` folder, must be a regular file, and must be named `*.md`.
+///   The answer path rewrites the target's front matter, so a document beside
+///   `questions/` — `spec.md`, `run.md`, a task file — is never a question.
 ///
 /// # Errors
 ///
@@ -744,10 +750,23 @@ pub fn resolve_question(issue: &Path, question: &Path) -> std::result::Result<Pa
             folder.display()
         )
     })?;
+    let questions = folder.join("questions").canonicalize().map_err(|_| {
+        format!(
+            "{} is not a question in {}",
+            candidate.display(),
+            folder.display()
+        )
+    })?;
     // `Path::starts_with` compares components, so this is now a real
     // containment test: the resolved path came from canonicalization, and its
-    // components no longer carry `..`.
-    if !resolved.starts_with(&folder) || resolved == folder {
+    // components no longer carry `..`. The question must also live under the
+    // issue folder's `questions/`, not beside it: answering rewrites the
+    // target's front matter, and `spec.md` or `run.md` is not a question.
+    if !resolved.starts_with(&folder)
+        || resolved == folder
+        || !resolved.starts_with(&questions)
+        || resolved == questions
+    {
         return Err(format!(
             "{} is not a question in {}",
             candidate.display(),
@@ -1003,6 +1022,30 @@ mod tests {
             resolved,
             question.canonicalize().expect("canonical question")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_question_must_live_under_questions() {
+        let dir = std::env::temp_dir().join(format!(
+            "warp-flow-host-question-shape-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("questions")).expect("questions folder");
+        std::fs::write(dir.join("spec.md"), "# Spec\n").expect("spec");
+        std::fs::write(dir.join("run.md"), "---\nstatus: running\n---\n# Run\n").expect("run.md");
+
+        for spelling in [
+            PathBuf::from("../spec.md"),
+            PathBuf::from("../run.md"),
+            dir.join("spec.md"),
+        ] {
+            let error = resolve_question(&dir, &spelling)
+                .expect_err("a document outside questions/ is not a question");
+            assert!(error.contains("is not a question in"), "{error}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

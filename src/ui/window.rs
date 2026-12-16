@@ -425,7 +425,8 @@ impl FlowApp {
     ) -> Self {
         let mut settings = store::Settings::load();
         if settings.remember(&launch.repos) {
-            settings.save();
+            let repos = settings.repos.clone();
+            store::Settings::update(|saved| saved.repos = repos);
         }
         let board_focus = cx.focus_handle();
         let run_focus = cx.focus_handle();
@@ -906,7 +907,8 @@ impl FlowApp {
     /// frame, and the choice survives a restart.
     pub(crate) fn toggle_favorite(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.settings.toggle_favorite(&path);
-        self.settings.save();
+        let favorites = self.settings.favorites.clone();
+        store::Settings::update(|saved| saved.favorites = favorites);
         cx.notify();
     }
 
@@ -1158,7 +1160,12 @@ impl FlowApp {
             ),
         });
         self.settings.repos.push(path.clone());
-        self.settings.save();
+        let added = path.clone();
+        store::Settings::update(|saved| {
+            if !saved.repos.contains(&added) {
+                saved.repos.push(added);
+            }
+        });
         field.update(cx, |state, cx| state.set_value("", window, cx));
         self.add_repo_open = false;
         // the in-memory list already holds the new folder, so a reload would
@@ -1179,7 +1186,9 @@ impl FlowApp {
             return;
         };
         let removed = self.settings.repos.remove(index);
-        self.settings.save();
+        self.settings.forget(&removed);
+        let forgotten = removed.clone();
+        store::Settings::update(|saved| saved.forget(&forgotten));
         self.add_repo_note = Some(format!(
             "Removed {} from this window; the folder is untouched.",
             store::display_path(&removed)
@@ -1492,7 +1501,12 @@ impl FlowApp {
             ));
         }
         self.settings.repos.push(path.clone());
-        self.settings.save();
+        let added = path.clone();
+        store::Settings::update(|saved| {
+            if !saved.repos.contains(&added) {
+                saved.repos.push(added);
+            }
+        });
         self.start_scan(cx);
         self.adopt_repo(Some(path), cx);
         Ok(())
@@ -1600,7 +1614,8 @@ impl Render for FlowApp {
                     if this.list_resizing {
                         this.list_resizing = false;
                         this.settings.list_width = Some(this.list_width);
-                        this.settings.save();
+                        let width = this.list_width;
+                        store::Settings::update(|saved| saved.list_width = Some(width));
                         cx.notify();
                     }
                 }),

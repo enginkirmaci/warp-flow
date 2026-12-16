@@ -1,7 +1,7 @@
 //! The keyboard-reference sheet: every key this window answers to, from the
 //! same map the handlers use.
 //!
-//! The family's habit is `?` or `Ctrl+/`; the sheet is
+//! The family's chord is `Ctrl+/`; the sheet is
 //! [`warpui_kit_core::shortcuts::dialog`], and the card takes the focus while
 //! it is up so a list cannot move its cursor underneath it.
 
@@ -48,10 +48,6 @@ impl FlowApp {
                         SharedString::from("Fold the list pane away, or bring it back"),
                     ),
                     (
-                        SharedString::from("?"),
-                        SharedString::from("Show this sheet"),
-                    ),
-                    (
                         SharedString::from("Ctrl+/"),
                         SharedString::from("Show this sheet"),
                     ),
@@ -92,16 +88,10 @@ impl FlowApp {
             ),
             Group::new(
                 "Run",
-                vec![
-                    (
-                        SharedString::from("Esc"),
-                        SharedString::from("Close the run and go back to the list"),
-                    ),
-                    (
-                        SharedString::from("Enter"),
-                        SharedString::from("Answer a focused option"),
-                    ),
-                ],
+                vec![(
+                    SharedString::from("Esc"),
+                    SharedString::from("Close the run and go back to the list"),
+                )],
             ),
         ];
         let on_close = cx.listener(|this, _, window, cx| this.close_shortcuts(window, cx));

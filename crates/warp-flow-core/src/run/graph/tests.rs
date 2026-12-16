@@ -988,6 +988,151 @@ fn a_rework_round_is_not_charged_to_the_reworking_steps_attempts() {
 }
 
 #[test]
+fn an_approved_question_is_consumed_and_asked_again_after_a_rewind() {
+    // A rework edge that clears the human gate must make the next round ask
+    // the person again. Reusing the same `state: answered` yes file would let
+    // the gate pass silently on the second round.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+depends_on = ["analyze"]
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+produces = "code.md"
+depends_on = ["approve-plan"]
+edges = [{ to = "analyze", when = "verdict_changes", max = 1 }]
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    for _ in 0..2 {
+        harness.script(
+            "analyze",
+            Scripted::Done {
+                files: Vec::new(),
+                text: "analyzed".to_owned(),
+            },
+        );
+    }
+    harness.script(
+        "code",
+        writes(&issue, "code.md", verdict_document("changes")),
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+
+    let first = issue.join("questions/01.md");
+    let mut question = Document::read(&first).expect("question parses");
+    question.front.set("answer", "yes");
+    question.front.set("state", "answered");
+    question.write_atomic(&first).expect("answer is written");
+    drop(runner);
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "analyze",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "analyzed again".to_owned(),
+        },
+    );
+    harness.script(
+        "code",
+        writes(&issue, "code.md", verdict_document("changes")),
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(
+        resumed.run().expect("rework run"),
+        RunStatus::Waiting,
+        "the rework round asks the person again"
+    );
+    assert!(
+        issue.join("questions/02.md").is_file(),
+        "a fresh question file was written after the rewind"
+    );
+    assert_eq!(
+        Document::read(&first)
+            .expect("first question")
+            .front
+            .get("state"),
+        Some("consumed"),
+        "the approved file is not reusable"
+    );
+}
+
+#[test]
+fn a_changes_verdict_without_a_matching_edge_blocks_instead_of_passing() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+produces = "review.md"
+depends_on = ["code"]
+edges = [{ to = "code", when = "verdict_ready", max = 1 }]
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script("code", done("coded"));
+    harness.script(
+        "review",
+        writes(&issue, "review.md", verdict_document("changes")),
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let document = run_md(&issue);
+    assert_eq!(document.front.get("status"), Some("blocked"));
+    assert!(
+        !document.body.contains("| review | - | 1 | done |"),
+        "a changes verdict cannot pass without an edge:\n{}",
+        document.body
+    );
+    let repair = Document::read(issue.join("repairs/01.md")).expect("repair parses");
+    assert!(
+        repair.body.contains("no `verdict_changes` edge"),
+        "{}",
+        repair.body
+    );
+}
+
+#[test]
 fn the_third_changes_blocks_the_run_with_the_rework_budget() {
     let dir = TempDir::new();
     let issue = issue(&dir);

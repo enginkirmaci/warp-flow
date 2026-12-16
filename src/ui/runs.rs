@@ -653,15 +653,18 @@ impl FlowApp {
                             .text_color(theme::text_muted())
                             .child(step),
                     )
-                    .when(run.question.is_some(), |line| {
-                        line.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(theme::font_row_meta()))
-                                .text_color(theme::CHANGES)
-                                .child("· asking you"),
-                        )
-                    }),
+                    .when(
+                        run.question.is_some() && !run.status.is_terminal(),
+                        |line| {
+                            line.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(theme::font_row_meta()))
+                                    .text_color(theme::CHANGES)
+                                    .child("· asking you"),
+                            )
+                        },
+                    ),
             );
         // The open run keeps the accent edge. The keyboard cursor is only a
         // wash, and only while the list is focused, so two rows never look

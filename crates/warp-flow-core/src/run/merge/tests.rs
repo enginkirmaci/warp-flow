@@ -449,6 +449,9 @@ fn a_cleanup_step_removes_merged_worktrees_and_branches() {
     let mut worktrees = Vec::new();
     for task in opened.tasks() {
         let worktree = TaskWorktree::create(&repo, task).expect("worktree created");
+        // The engine records the branch on the task file before a session
+        // starts; cleanup removes only a recorded branch, never a title guess.
+        record_branch(&issue, task.number, &worktree.branch);
         let name = format!("{}.txt", task.number);
         fs::write(worktree.path.join(&name), "work\n").expect("work file");
         run_git(&worktree.path, &["add", name.as_str()]);
@@ -748,14 +751,14 @@ fn a_conflict_step_that_asks_a_question_reports_waiting_and_names_it() {
     let graph = Workflow::parse(CONFLICT_WORKFLOW).expect("workflow parses");
     let mut config = RunnerConfig::new(
         &issue,
-        graph,
+        graph.clone(),
         AskingConflictHarness {
             issue: issue.clone(),
         },
     );
     config.workdir = root.clone();
-    config.repo = Some(repo);
-    config.max_attempts = 2;
+    config.repo = Some(repo.clone());
+    config.max_attempts = 3;
     config.log = Box::new(MemoryLog::new());
     let mut runner = Runner::new(config).expect("runner");
 
@@ -795,6 +798,66 @@ fn a_conflict_step_that_asks_a_question_reports_waiting_and_names_it() {
     assert!(
         document.body.contains("| merge | 01 | 1 | conflicted |"),
         "{}",
+        document.body
+    );
+
+    // Resuming while the question is still open must not start another
+    // session or spend a merge attempt: the merge's named step is waiting on
+    // the person, not on the branch.
+    drop(runner);
+    let mut config = RunnerConfig::new(&issue, graph.clone(), FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo.clone());
+    config.max_attempts = 3;
+    config.log = Box::new(MemoryLog::new());
+    let mut still = Runner::resume(config).expect("resume");
+    assert_eq!(still.run().expect("still waiting"), RunStatus::Waiting);
+    assert!(
+        still.harness().calls().is_empty(),
+        "an open question stops the merge's named step from starting again"
+    );
+    let document = run_md(&issue);
+    assert!(
+        !document.body.contains("| merge | 01 | 2 |"),
+        "the merge did not spend another attempt while its question was open:\n{}",
+        document.body
+    );
+    drop(still);
+
+    // Answer it: the next merge attempt runs, and continues the attempt
+    // numbers the record already spent. Starting again at 1 would repeat the
+    // conflicted row and give the merge a second budget it never opened; the
+    // named resolver's own waiting row is an attempt too, so its next session
+    // is attempt 2.
+    let question = issue.join("questions/01.md");
+    let mut answered = Document::read(&question).expect("question parses");
+    answered.front.set("answer", "yes");
+    answered.front.set("state", "answered");
+    answered.write_atomic(&question).expect("answer is written");
+    let mut config = RunnerConfig::new(
+        &issue,
+        graph,
+        AskingConflictHarness {
+            issue: issue.clone(),
+        },
+    );
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.max_attempts = 3;
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Waiting);
+    let document = run_md(&issue);
+    assert!(
+        document.body.contains("| merge | 01 | 2 | conflicted |"),
+        "the resumed merge is attempt 2, not attempt 1 again:\n{}",
+        document.body
+    );
+    assert!(
+        document
+            .body
+            .contains("| resolve-conflict | 01 | 2 | waiting |"),
+        "the named resolver resumes at its own next attempt:\n{}",
         document.body
     );
 }

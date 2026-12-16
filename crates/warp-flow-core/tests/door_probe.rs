@@ -52,6 +52,8 @@ enum Mode {
     Streaming,
     /// Close the connection right after the welcome.
     CloseAfterAuth,
+    /// Push a title-less frame for the new session before its titled push.
+    TitlelessFirst,
 }
 
 /// One request the fake received, in order.
@@ -249,7 +251,7 @@ fn serve(
                 )
             }
             ("harness", Some("create")) => {
-                create(&mut writer, &id, &params, subscription.as_deref())
+                create(&mut writer, &id, &params, subscription.as_deref(), mode)
             }
             ("harness", Some("send_prompt")) => {
                 prompt = params
@@ -355,9 +357,18 @@ fn create(
     id: &Value,
     params: &Value,
     subscription: Option<&str>,
+    mode: Mode,
 ) -> std::io::Result<()> {
     let title = params.get("title").cloned().unwrap_or(Value::Null);
     let directory = params.get("directory").cloned().unwrap_or(Value::Null);
+    if matches!(mode, Mode::TitlelessFirst) {
+        push_event(
+            stream,
+            "session-status",
+            json!({"state": "busy"}),
+            subscription.unwrap_or_default(),
+        )?;
+    }
     push_event(
         stream,
         "session-changed",
@@ -455,7 +466,7 @@ fn pushes(
             )?;
         }
     }
-    if matches!(mode, Mode::RoundTrip) {
+    if matches!(mode, Mode::RoundTrip | Mode::TitlelessFirst) {
         push_event(
             stream,
             "session-status",
@@ -622,6 +633,20 @@ fn a_round_trip_returns_the_assistant_text_only() {
         }
         other => panic!("expected Done, got {other:?}"),
     }
+}
+
+#[test]
+fn a_titleless_frame_before_the_titled_one_does_not_lose_the_session() {
+    let fake = FakeDoor::start(Mode::TitlelessFirst);
+    let mut harness = DoorHarness::connect(fake.port(), TOKEN).expect("connect to the fake door");
+
+    let outcome = harness
+        .run(&step_request(PROMPT))
+        .expect("the titled push still names the session");
+    assert!(
+        matches!(outcome, StepOutcome::Done { ref text, .. } if text == "ok"),
+        "a title-less event for the new session must not hide its titled push: {outcome:?}"
+    );
 }
 
 #[test]

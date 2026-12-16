@@ -379,6 +379,59 @@ fn a_dirty_path_outside_scratch_is_refused() {
 }
 
 #[test]
+fn a_rename_into_the_engine_folder_is_refused() {
+    let fixture = Fixture::new();
+    let before = fixture.head();
+    let version = fixture.version_text();
+    // A staged rename whose destination is under `.scratch/` still deleted a
+    // tracked path outside it; the gate must refuse rather than commit the
+    // bump over the deletion.
+    fixture.git(&["mv", "src/lib.rs", ".scratch/demo/lib.rs"]);
+
+    let output = fixture.bump();
+    let stderr = refusal(&output);
+    assert!(
+        stderr.contains("src/lib.rs"),
+        "the refusal names the source path:\n{stderr}"
+    );
+    assert_eq!(fixture.head(), before, "a refusal must not commit");
+    assert_eq!(fixture.version_text(), version, "a refusal must not bump");
+    assert_eq!(fixture.commits_since(&before), 0);
+}
+
+#[test]
+fn a_pre_staged_path_is_not_committed_by_the_bump() {
+    let fixture = Fixture::new();
+    fixture.git(&["add", ".scratch/demo/run.md"]);
+
+    let output = fixture.bump();
+    success(&output);
+
+    assert_eq!(
+        fixture.head_files(),
+        vec![
+            "Cargo.lock".to_owned(),
+            "Cargo.toml".to_owned(),
+            "version.toml".to_owned()
+        ],
+        "the bump commits only the writer's files"
+    );
+    assert!(
+        fixture
+            .tree_files()
+            .iter()
+            .all(|path| !path.starts_with(".scratch/")),
+        "a staged issue record stays out of the bump commit"
+    );
+    assert!(
+        fixture
+            .git(&["diff", "--cached", "--name-only"])
+            .contains(".scratch/demo/run.md"),
+        "the unrelated staged path is left staged"
+    );
+}
+
+#[test]
 fn a_branch_that_is_not_main_is_refused() {
     let fixture = Fixture::new();
     fixture.git(&["checkout", "--quiet", "-b", "feature/wip"]);

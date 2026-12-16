@@ -105,20 +105,32 @@ pub struct CatalogModelEntry {
 }
 
 impl Settings {
-    /// Read the settings; a missing or unreadable file is the defaults.
-    pub fn load() -> Self {
+    /// The one store over `~/.warp/flow/settings.json`, serialized for writes.
+    fn store() -> Store<Self> {
         Store::<Self>::new(AppPaths::settings_file())
             .preserving_unknown()
-            .load()
-            .unwrap_or_default()
+            .with_lock()
+    }
+
+    /// Read the settings; a missing or unreadable file is the defaults.
+    pub fn load() -> Self {
+        Self::store().load().unwrap_or_default()
     }
 
     /// Write the settings back, best effort. The document is small and this
     /// runs on launch, never in a frame.
     pub fn save(&self) {
-        let _ = Store::<Self>::new(AppPaths::settings_file())
-            .preserving_unknown()
-            .save(self);
+        let _ = Self::store().save(self);
+    }
+
+    /// Change one field against the document on disk, best effort.
+    ///
+    /// Screens keep snapshots for rendering; persisting a whole stale snapshot
+    /// would silently revert another screen's field (the window's repositories
+    /// against Settings' motion switch, for example). Every mutation names the
+    /// field it owns and lets the store read-modify-write the rest.
+    pub fn update(mutate: impl FnOnce(&mut Self)) {
+        let _ = Self::store().update(mutate);
     }
 
     /// Remember the `--repo` arguments, keeping the existing order and adding
@@ -934,6 +946,14 @@ impl RepoStamp {
 struct CachedRun {
     fingerprint: u64,
     note: Option<String>,
+    /// The configured repository path and resolved root this reading came from.
+    /// Two configured spellings of one checkout (root and subfolder) keep their
+    /// own `Run.key.repo` instead of sharing a key.
+    repo_path: PathBuf,
+    repo_root: Option<PathBuf>,
+    /// The repository template's stamp, for a run whose folder carries no pinned
+    /// copy: editing the template changes the graph such a run reads.
+    template: FileStamp,
     run: Run,
 }
 
@@ -970,7 +990,7 @@ struct CachedRepo {
 /// the two answers that cost a process or a parse on every scan, and neither
 /// is a live-updating value on the board.
 pub struct Scanner {
-    runs: HashMap<PathBuf, CachedRun>,
+    runs: HashMap<(PathBuf, PathBuf), CachedRun>,
     repos: HashMap<PathBuf, CachedRepo>,
 }
 
@@ -1032,8 +1052,9 @@ impl Scanner {
         // check is scoped to this repository's `.scratch/`, so forgetting a
         // repository does not evict another one's entries by accident.
         let scratch = canonical_dir(&scratch);
-        self.runs
-            .retain(|dir, _| !dir.starts_with(&scratch) || seen.contains(dir));
+        self.runs.retain(|(repo_path, dir), _| {
+            repo_path.as_path() != path || !dir.starts_with(&scratch) || seen.contains(dir)
+        });
         runs.sort_by(|a, b| a.key.id.cmp(&b.key.id));
 
         RepoView {
@@ -1056,18 +1077,27 @@ impl Scanner {
         note: Option<&str>,
     ) -> Run {
         let fingerprint = fingerprint(dir);
-        if let Some(cached) = self.runs.get(dir)
+        let template = template_stamp(repo_root);
+        let repo_root_owned = repo_root.map(Path::to_path_buf);
+        let cache_key = (repo_path.to_path_buf(), dir.to_path_buf());
+        if let Some(cached) = self.runs.get(&cache_key)
             && cached.fingerprint == fingerprint
             && cached.note.as_deref() == note
+            && cached.repo_path == repo_path
+            && cached.repo_root == repo_root_owned
+            && cached.template == template
         {
             return cached.run.clone();
         }
         let run = scan_run(dir, repo_path, repo_root, note);
         self.runs.insert(
-            dir.to_path_buf(),
+            cache_key,
             CachedRun {
                 fingerprint,
                 note: note.map(str::to_owned),
+                repo_path: repo_path.to_path_buf(),
+                repo_root: repo_root_owned,
+                template,
                 run: run.clone(),
             },
         );
@@ -1194,7 +1224,10 @@ fn fingerprint_into(dir: &Path, state: &mut impl Hasher) {
     let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
     for path in paths {
-        let Ok(metadata) = fs::metadata(&path) else {
+        // Use the entry's own metadata so a directory symlink is hashed but
+        // never followed: `.scratch/<issue>/loop -> .` must not recurse
+        // forever on every scan.
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
         path.hash(state);
@@ -1202,8 +1235,24 @@ fn fingerprint_into(dir: &Path, state: &mut impl Hasher) {
         metadata.modified().ok().hash(state);
         if metadata.is_dir() {
             fingerprint_into(&path, state);
+        } else if metadata.file_type().is_symlink()
+            && let Ok(target) = fs::metadata(&path)
+        {
+            // A symlinked file's target can change without the link moving;
+            // hash its stamp without walking a symlinked directory.
+            if !target.is_dir() {
+                target.len().hash(state);
+                target.modified().ok().hash(state);
+            }
         }
     }
+}
+
+/// The metadata that decides whether a repository's workflow template changed.
+fn template_stamp(repo_root: Option<&Path>) -> FileStamp {
+    repo_root
+        .and_then(|root| fs::metadata(layout::workflow_file(root)).ok())
+        .map(|meta| (meta.len(), meta.modified().ok()))
 }
 
 /// Whether one log row is an attempt the engine actually spent.
@@ -1441,10 +1490,12 @@ fn read_workflow(
         Err(_) => {
             // The screen states this in one line; a TOML error's own text can
             // span several, so it is not carried into the row.
-            *note = Some(if path.is_file() {
-                "workflow.toml could not be read — showing the run log's steps.".to_owned()
-            } else {
-                "workflow.toml is missing — showing the run log's steps.".to_owned()
+            note.get_or_insert_with(|| {
+                if path.is_file() {
+                    "workflow.toml could not be read — showing the run log's steps.".to_owned()
+                } else {
+                    "workflow.toml is missing — showing the run log's steps.".to_owned()
+                }
             });
             None
         }
@@ -2710,6 +2761,101 @@ depends_on = []
         fs::write(issue.join("run.md"), format!("{} \n", record("blocked"))).expect("run.md");
         let changed = scanner.scan(std::slice::from_ref(&dir));
         assert_eq!(changed.repos[0].runs[0].status, RunState::Blocked);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_scanner_reads_the_template_when_a_run_has_no_pinned_copy() {
+        let dir = scratch_dir("scanner-template");
+        let root = dir.join("repo");
+        fs::create_dir_all(root.join(".scratch/demo")).expect("scratch");
+        fs::create_dir_all(warp_flow_core::layout::dir(&root)).expect("the .flow folder");
+        fs::write(root.join(".scratch/demo/spec.md"), "# Demo\n").expect("spec");
+        for args in [
+            vec!["init", "--initial-branch=main", "--quiet"],
+            vec!["config", "user.email", "probe@example.com"],
+            vec!["config", "user.name", "Probe"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let template =
+            |steps: &str| format!("schema = 3\nname = \"implement\"\nrevision = 1\n{steps}");
+        let one = template("\n[[step]]\nid = \"one\"\nkind = \"gate\"\ncommand = \"true\"\n");
+        fs::write(warp_flow_core::layout::workflow_file(&root), &one).expect("workflow.toml");
+
+        let mut scanner = Scanner::new();
+        let first = scanner.scan(std::slice::from_ref(&root));
+        assert_eq!(
+            first.repos[0].runs[0]
+                .graph
+                .as_ref()
+                .map(|graph| graph.steps.len()),
+            Some(1),
+            "a run with no pinned copy reads the repository template"
+        );
+
+        // The template is outside the issue folder; the cache must still
+        // notice the edit because the cached run's graph came from it.
+        let two = template(
+            "\n[[step]]\nid = \"one\"\nkind = \"gate\"\ncommand = \"true\"\n\n\
+             [[step]]\nid = \"two\"\nkind = \"gate\"\ncommand = \"true\"\n",
+        );
+        fs::write(warp_flow_core::layout::workflow_file(&root), &two).expect("workflow.toml");
+        let second = scanner.scan(std::slice::from_ref(&root));
+        assert_eq!(
+            second.repos[0].runs[0]
+                .graph
+                .as_ref()
+                .map(|graph| graph.steps.len()),
+            Some(2),
+            "the template's edit reaches the run that reads it"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_scanner_keeps_each_configured_repository_spelling_apart() {
+        let dir = scratch_dir("scanner-spellings");
+        let root = dir.join("repo");
+        let sub = root.join("sub");
+        fs::create_dir_all(root.join(".scratch/demo")).expect("scratch");
+        fs::create_dir_all(&sub).expect("subfolder");
+        fs::write(root.join(".scratch/demo/spec.md"), "# Demo\n").expect("spec");
+        for args in [
+            vec!["init", "--initial-branch=main", "--quiet"],
+            vec!["config", "user.email", "probe@example.com"],
+            vec!["config", "user.name", "Probe"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(&root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let mut scanner = Scanner::new();
+        let snapshot = scanner.scan(&[root.clone(), sub.clone()]);
+        assert_eq!(snapshot.repos.len(), 2);
+        assert_eq!(
+            snapshot.repos[0].runs[0].key.repo, root,
+            "the root spelling keeps its own repo key"
+        );
+        assert_eq!(
+            snapshot.repos[1].runs[0].key.repo, sub,
+            "the subfolder spelling keeps its own repo key"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

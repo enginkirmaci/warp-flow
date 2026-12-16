@@ -187,16 +187,23 @@ fn execute(gate: &Gate, cwd: &Path) -> Result<Executed> {
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let capture = std::env::temp_dir().join(format!(
-        "warp-flow-gate-{}-{}.log",
+        "warp-flow-gate-{}-{}-{nanos}.log",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
 
-    let stdout = match fs::File::create(&capture) {
+    // Create a new, private capture file: a predictable existing path could
+    // be a pre-created symlink, and a world-readable capture leaks a command's
+    // output to other local users.
+    let stdout = match create_private_capture(&capture) {
         Ok(file) => file,
         Err(error) => return Err(Error::io(&capture, error)),
     };
@@ -227,7 +234,10 @@ fn execute(gate: &Gate, cwd: &Path) -> Result<Executed> {
         }
     };
 
-    let deadline = started + gate.timeout;
+    // A workflow may name any `u64` as `timeout_secs`; `Instant + Duration`
+    // panics when that lands past the clock's representable range. A timeout
+    // with no reachable deadline just means the command may run to completion.
+    let deadline = started.checked_add(gate.timeout);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -242,11 +252,15 @@ fn execute(gate: &Gate, cwd: &Path) -> Result<Executed> {
             }
         }
         let now = Instant::now();
-        if now >= deadline {
-            kill_tree(&mut child);
-            break None;
+        if let Some(deadline) = deadline {
+            if now >= deadline {
+                kill_tree(&mut child);
+                break None;
+            }
+            thread::sleep(deadline.saturating_duration_since(now).min(POLL_INTERVAL));
+        } else {
+            thread::sleep(POLL_INTERVAL);
         }
-        thread::sleep(deadline.saturating_duration_since(now).min(POLL_INTERVAL));
     };
     let took = started.elapsed();
 
@@ -263,6 +277,27 @@ fn execute(gate: &Gate, cwd: &Path) -> Result<Executed> {
         took,
         output,
     })
+}
+
+/// Create a freshly named capture file only this user may read.
+#[cfg(unix)]
+fn create_private_capture(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Create a freshly named capture file with exclusive creation.
+#[cfg(not(unix))]
+fn create_private_capture(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 /// The last `limit` bytes of `path`, as text.
@@ -399,6 +434,19 @@ mod tests {
             GateOutcome::Passed { took } => assert!(took < Duration::from_secs(5)),
             other => panic!("expected a pass, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_timeout_beyond_the_clock_does_not_panic() {
+        let dir = TempDir::new();
+        let gate = Gate {
+            name: "check".to_owned(),
+            command: "true".to_owned(),
+            cwd: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(u64::MAX),
+        };
+        let outcome = gate.run().expect("an unreachable deadline still runs");
+        assert!(matches!(outcome, GateOutcome::Passed { .. }), "{outcome:?}");
     }
 
     #[test]

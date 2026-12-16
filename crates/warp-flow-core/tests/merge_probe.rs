@@ -207,8 +207,8 @@ fn find_reads_the_recorded_branch() {
     let created = TaskWorktree::create(&fixture.repo(), &planned).expect("create");
     assert_eq!(
         TaskWorktree::find(&fixture.repo(), &planned).expect("listed"),
-        Some(created.clone()),
-        "without a record, cleanup finds the name the title gives"
+        None,
+        "without a record a title-derived name is not this task's worktree"
     );
 
     let mut recorded = planned.clone();
@@ -419,6 +419,41 @@ fn remove_deletes_the_folder_and_keeps_the_branch() {
     assert_eq!(recreated.branch, branch);
     assert_eq!(recreated.path, path);
     assert!(path.is_dir());
+}
+
+#[test]
+fn a_worktree_on_another_branch_is_never_merged_as_the_recorded_one() {
+    let fixture = Fixture::new();
+    let task = task(9, "Switch the branch");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create");
+    fixture.commit_file(&worktree.path, "feature.txt", "recorded\n", "task work");
+    // A session left the worktree on another branch; rebasing it would move
+    // `stray` while the merge lands the old recorded branch.
+    fixture.git(&worktree.path, &["checkout", "--quiet", "-b", "stray"]);
+    fixture.commit_file(&worktree.path, "stray.txt", "stray\n", "stray work");
+    let before = fixture.head(&fixture.repo);
+
+    let error = merge(MergeRequest {
+        repo: fixture.repo(),
+        worktree,
+        main: "main".to_owned(),
+        gates: Vec::new(),
+        push: false,
+    })
+    .expect_err("the queue refuses a worktree on another branch");
+
+    let message = error.to_string();
+    assert!(
+        message.contains("not its recorded branch"),
+        "the refusal names the substitution: {message}"
+    );
+    assert_eq!(
+        fixture.head(&fixture.repo),
+        before,
+        "main did not move over the wrong branch"
+    );
+    assert!(!fixture.repo.join("stray.txt").exists());
+    assert!(!fixture.repo.join("feature.txt").exists());
 }
 
 #[test]

@@ -3,6 +3,7 @@
 //! The engine is the only producer of `questions/<NN>.md` and the only writer
 //! of `run.md`; both are written here, on the scheduler thread.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -119,7 +120,53 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
+/// The open question files as they stand, for telling one attempt's ask from a
+/// stale file an earlier attempt or run left behind.
+pub(crate) fn snapshot_questions(issue: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut snapshot = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(issue.join("questions")) else {
+        return snapshot;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&path) {
+            snapshot.insert(path, bytes);
+        }
+    }
+    snapshot
+}
+
 impl<H: Harness + Send + 'static> Runner<H> {
+    /// The open question this attempt asked, ignoring a file that stood open
+    /// before the attempt and was not changed by it.
+    pub(crate) fn open_question_from(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+        before: Option<&BTreeMap<PathBuf, Vec<u8>>>,
+    ) -> Result<Option<PathBuf>> {
+        let Some(path) = self.open_question(step, task)? else {
+            return Ok(None);
+        };
+        let Some(before) = before else {
+            return Ok(Some(path));
+        };
+        let Some(old) = before.get(&path) else {
+            return Ok(Some(path));
+        };
+        let Ok(current) = fs::read(&path) else {
+            return Ok(Some(path));
+        };
+        if &current == old {
+            // Unchanged since before the attempt: not this attempt's ask.
+            return Ok(None);
+        }
+        Ok(Some(path))
+    }
+
     /// The newest answered question for this step and task, if one exists.
     pub(crate) fn answered_question(
         &self,
@@ -141,10 +188,17 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let Some(path) = self.answered_question(step, task)? else {
             return Ok(None);
         };
-        let mut document = Document::read(&path)?;
-        document.front.set("state", "consumed");
-        document.write_atomic(&path)?;
+        self.mark_question_consumed(&path)?;
         Ok(Some(path))
+    }
+
+    /// Mark one question file consumed, once the engine has acted on its
+    /// answer. The `consumed` word is what makes a later round ask again
+    /// instead of reusing the same approval.
+    pub(crate) fn mark_question_consumed(&self, path: &Path) -> Result<()> {
+        let mut document = Document::read(path)?;
+        document.front.set("state", "consumed");
+        document.write_atomic(path)
     }
 
     /// The newest question for this step and task that is still open.
@@ -465,6 +519,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
         if !self.retried.is_empty() {
             front.set("retried", self.retried.join(", "));
+        }
+        if self.edge_floor > 0 {
+            front.set("attempt_window", self.edge_floor.to_string());
         }
         front.set("started", self.started.clone());
         front.set("updated", timestamp(SystemTime::now()));

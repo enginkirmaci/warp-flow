@@ -614,6 +614,192 @@ skill = "code"
 }
 
 #[test]
+fn a_missing_run_record_resumes_like_a_fresh_run() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "work"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "parked"
+kind = "harness"
+skill = "code"
+enabled = false
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "work",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "worked".to_owned(),
+        },
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    let mut runner = Runner::resume(config).expect("resume");
+
+    assert!(
+        !issue.join("run.md").is_file(),
+        "a resume does not create the record before it runs"
+    );
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    let document = run_md(&issue);
+    assert!(
+        document.body.contains("| parked | - | 0 | skipped |"),
+        "a missing record starts fresh and records its disabled step once: {}",
+        document.body
+    );
+    assert!(
+        document.body.contains("| work | - | 1 | done |"),
+        "{}",
+        document.body
+    );
+}
+
+#[test]
+fn a_retry_window_survives_a_later_resume() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+         started: 2026-01-01T00:00:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | code | - | 3 | blocked | 2026-01-01T00:00:01Z |\n",
+    )
+    .expect("run.md");
+
+    // A person's retry opens a fresh window: code runs attempt 1, asks a
+    // question, and the run waits before the next attempt.
+    let question = issue.join("questions/ask-code.md");
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: vec![(
+                question.clone(),
+                "---\nkind: question\nasked_by: code\nstate: open\n---\n\n\
+                 # Question: should this land?\n\nbody\n"
+                    .to_owned(),
+            )],
+            text: "asked".to_owned(),
+        },
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+    config.max_attempts = 3;
+    config.resume = ResumeReason::Retry;
+    let mut runner = Runner::resume(config).expect("retry");
+    assert_eq!(runner.run().expect("retry run"), RunStatus::Waiting);
+    let document = run_md(&issue);
+    assert!(
+        document.body.contains("| code | - | 1 | waiting |"),
+        "the retry starts the attempt window at 1: {}",
+        document.body
+    );
+    assert_eq!(
+        document.front.get("attempt_window"),
+        Some("1"),
+        "the record keeps where the new window starts"
+    );
+    drop(runner);
+
+    // Answer and continue. A later resume must count attempts and edge rounds
+    // only since the retry, not the three old attempts before it.
+    let mut asked = Document::read(&question).expect("question parses");
+    asked.front.set("answer", "yes");
+    asked.front.set("state", "answered");
+    asked.write_atomic(&question).expect("answer is written");
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "done".to_owned(),
+        },
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.max_attempts = 3;
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Done);
+    let document = run_md(&issue);
+    assert!(
+        document.body.contains("| code | - | 2 | done |"),
+        "the resumed attempt continues the retry window at 2, not 4:\n{}",
+        document.body
+    );
+}
+
+#[test]
+fn abandoning_a_stalled_run_records_abandoned() {
+    // A blocked record with no ready work has no step to dispatch, so the
+    // scheduler never reaches the per-step control check. Abandoning it must
+    // still record the person's decision instead of returning `blocked` again.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-waiting.md"),
+        task_text(1, "Waiting on a person", "needs-info"),
+    )
+    .expect("task");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.workdir = dir.path().to_path_buf();
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("first run"), RunStatus::Blocked);
+    drop(runner);
+
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.workdir = dir.path().to_path_buf();
+    config.control = Box::new(ScriptedControl::new([Signal::Abandon]));
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(
+        resumed.run().expect("resume"),
+        RunStatus::Abandoned,
+        "the abandon is recorded at the stalled boundary"
+    );
+    assert_eq!(
+        run_md(&issue).front.get("status"),
+        Some("abandoned"),
+        "{}",
+        run_md(&issue).body
+    );
+}
+
+#[test]
 fn failure_outcomes_round_trip_through_the_words_repairs_record() {
     // The words are the protocol: a repair's `outcome:` front matter and the
     // log table's outcome column are read by the app and by a person, so

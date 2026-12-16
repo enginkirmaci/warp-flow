@@ -440,10 +440,11 @@ impl Workflow {
 
     /// Write this graph to `path`, atomically.
     ///
-    /// The engine re-reads `workflow.toml` at every step boundary (ADR-0010),
-    /// so a half-written file could land in a running step's lap: the document
-    /// goes to a temporary file and is renamed into place. The parent folder is
-    /// created when it is missing, so the first save into a repository's
+    /// A run reads its own pinned copy once (ADR-0015), so a save here reaches
+    /// the next run, never a step already running; the template is still written
+    /// atomically because the editor and the scanner read it while a person
+    /// works, and a half-written file would be a broken graph. The parent folder
+    /// is created when it is missing, so the first save into a repository's
     /// `.flow/` needs no separate step.
     ///
     /// # Errors
@@ -456,8 +457,9 @@ impl Workflow {
 
     /// The next revision of this graph: the same steps, `revision + 1`.
     ///
-    /// ADR-0010: every change appends a revision, and that is what a running
-    /// engine reads at its next step boundary.
+    /// ADR-0010: every change appends a revision, and the next run pins that
+    /// revision into its issue folder; a run already driving keeps the copy it
+    /// started on.
     pub fn next_revision(&self) -> Self {
         let mut next = self.clone();
         next.revision = self.revision.saturating_add(1);
@@ -545,12 +547,12 @@ impl Workflow {
             if let Some(bad) = step.id.chars().find(|character| {
                 character.is_control()
                     || character.is_whitespace()
-                    || matches!(character, '|' | '@' | ',' | ':' | '/')
+                    || matches!(character, '|' | '@' | ',' | ':' | '/' | '\\')
             }) {
                 return Err(Error::Workflow(format!(
                     "step id `{}` contains `{bad}`; an id may not contain whitespace, `|`, \
-                     `@`, `,`, `:` or `/`, because `run.md` and the edge keys use them as \
-                     separators",
+                     `@`, `,`, `:`, `/` or `\\`, because `run.md` and the edge keys use them \
+                     as separators and the session paths use them as folders",
                     step.id
                 )));
             }
@@ -960,10 +962,15 @@ impl Workflow {
             let Some(dependency) = self.step(&dependency) else {
                 continue;
             };
+            // Mark every visited step, disabled ones included: an unvalidated
+            // graph being edited mid-edit may have a cycle through disabled
+            // steps, and a disabled dependency is recursed through rather than
+            // returned. Marking only enabled ids would loop forever.
+            if !seen.insert(dependency.id.clone()) {
+                continue;
+            }
             if dependency.enabled {
-                if seen.insert(dependency.id.clone()) {
-                    out.push(dependency.id.clone());
-                }
+                out.push(dependency.id.clone());
             } else {
                 self.resolve_into(dependency, out, seen);
             }
@@ -2462,6 +2469,57 @@ skill = "analyze"
         let error = graph.validate().expect_err("the separator is refused");
         assert!(error.to_string().contains("may not contain"), "{error}");
         assert!(error.to_string().contains("`|`"), "{error}");
+    }
+
+    #[test]
+    fn a_step_id_may_not_carry_a_path_separator() {
+        for id in ["back\\\\slash", "slash/id"] {
+            let graph = parse(&format!(
+                r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "{id}"
+kind = "harness"
+skill = "analyze"
+"#
+            ));
+            let error = graph
+                .validate()
+                .expect_err("a path separator is refused in an id");
+            assert!(error.to_string().contains("may not contain"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_disabled_cycle_resolves_without_recursing_forever() {
+        // `validate` refuses this graph, but the editor calls `resolve` on a
+        // graph mid-edit, so the disabled cycle must terminate there too.
+        let graph = parse(
+            r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "one"
+kind = "harness"
+skill = "code"
+enabled = false
+depends_on = ["two"]
+
+[[step]]
+id = "two"
+kind = "harness"
+skill = "code"
+enabled = false
+depends_on = ["one"]
+"#,
+        );
+        assert!(graph.resolve(&graph.steps[0]).is_empty());
+        assert!(graph.resolve(&graph.steps[1]).is_empty());
     }
 
     #[test]

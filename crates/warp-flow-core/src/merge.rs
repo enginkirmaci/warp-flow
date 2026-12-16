@@ -171,6 +171,14 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
         return Ok(MergeOutcome::NothingToDo);
     }
 
+    // The worktree must be standing on the branch this queue records, not
+    // merely a folder whose rebased HEAD happens to belong to some other
+    // branch: `git rebase` below moves whatever is checked out, while the
+    // final `git merge` lands `worktree.branch`. If a session or gate switched
+    // branches, merging now would silently land the old tip and drop the work
+    // it just measured.
+    require_worktree_branch(&worktree, "start the rebase")?;
+
     // 2. Bring main into the task branch, in the task worktree.
     let rebase = git(&worktree.path, &["rebase", &main])?;
     if !rebase.ok {
@@ -213,6 +221,11 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
             }
         }
     }
+
+    // A gate may act, and the checkout it ran in is what will be merged. Check
+    // again after the gates so a gate that left another branch checked out is
+    // reported instead of silently merging a branch the gates never measured.
+    require_worktree_branch(&worktree, "merge the verified branch")?;
 
     // 4. Merge the verified branch into the main checkout, without a
     //    fast-forward so the task keeps its own merge point.
@@ -273,6 +286,30 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     Ok(MergeOutcome::Merged { commit })
 }
 
+/// Refuse a task worktree whose checkout is not on the recorded branch.
+///
+/// `git rebase` and the gates operate on the worktree's checked-out HEAD; the
+/// merge lands [`TaskWorktree::branch`]. Those are the same branch only while
+/// the worktree stands on it, so both moments are checked.
+fn require_worktree_branch(worktree: &TaskWorktree, action: &str) -> Result<()> {
+    let run = git(&worktree.path, &["symbolic-ref", "--short", "-q", "HEAD"])?;
+    let current = run.stdout.trim();
+    if run.ok && current == worktree.branch {
+        return Ok(());
+    }
+    let actual = if current.is_empty() {
+        "a detached HEAD".to_owned()
+    } else {
+        format!("`{current}`")
+    };
+    Err(Error::Run(format!(
+        "the task worktree {} is on {actual}, not its recorded branch `{}`; \
+         refusing to {action}",
+        worktree.path.display(),
+        worktree.branch,
+    )))
+}
+
 /// Put a gate inside the worktree, resolving a relative working directory
 /// against the worktree root.
 fn in_worktree(mut gate: Gate, worktree: &Path) -> Gate {
@@ -289,23 +326,11 @@ fn in_worktree(mut gate: Gate, worktree: &Path) -> Gate {
 /// would refuse the record it is about to extend. Everything outside the
 /// engine's area still holds the queue to the dirty-tree rule.
 fn dirty_outside_engine(status: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    let mut fields = status.split('\0').filter(|field| !field.is_empty());
-    while let Some(field) = fields.next() {
-        // `XY <path>`; a rename or copy carries the source as the next field.
-        if field.len() < 4 {
-            continue;
-        }
-        let (code, path) = field.split_at(3);
-        if code.starts_with('R') || code.starts_with('C') {
-            let _ = fields.next();
-        }
-        let path = Path::new(path);
-        if !crate::prepare::is_engine_path(path) {
-            paths.push(path.display().to_string());
-        }
-    }
-    paths
+    crate::prepare::dirty_entries(status)
+        .into_iter()
+        .filter(|path| !crate::prepare::is_engine_path(path))
+        .map(|path| path.display().to_string())
+        .collect()
 }
 
 /// The merge commit on `main` whose second parent is `branch`'s tip, if one
@@ -523,4 +548,26 @@ fn git_failure(action: impl fmt::Display, dir: &Path, run: &GitRun) -> Error {
         dir.display(),
         run.message()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dirty_outside_engine;
+
+    #[test]
+    fn a_rename_into_the_engine_area_still_reports_its_source() {
+        // Git's NUL format puts the destination first and the source second.
+        // A tracked file moved into `.scratch/` deleted a path outside the
+        // engine's area, so the merge queue must see that source as dirty.
+        let status = "R  .scratch/demo/moved.md\0outside.txt\0";
+        assert_eq!(dirty_outside_engine(status), vec!["outside.txt".to_owned()]);
+    }
+
+    #[test]
+    fn a_copy_into_the_engine_area_leaves_its_source_clean() {
+        // A copy leaves the source intact; only the destination is new
+        // (and it lives in the engine's own area).
+        let status = "C  .scratch/demo/copied.md\0outside.txt\0";
+        assert!(dirty_outside_engine(status).is_empty());
+    }
 }

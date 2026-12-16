@@ -126,6 +126,13 @@ fn the_settings_rows_and_the_motion_switch(cx: &mut TestAppContext) {
         "the repository list survives the switch: {written}"
     );
 
+    // Another surface adds a repository while this screen holds its launch
+    // snapshot. Flipping a switch here must persist only its own field and
+    // leave the repository list intact.
+    let mut elsewhere = Settings::load();
+    elsewhere.repos.push(PathBuf::from("/tmp/added-elsewhere"));
+    elsewhere.save();
+
     // The notification switches are one row per event plus the desktop
     // channel, and a flip is the same save path.
     for row in ["waiting", "blocked", "finished", "desktop"] {
@@ -141,6 +148,11 @@ fn the_settings_rows_and_the_motion_switch(cx: &mut TestAppContext) {
     let value: serde_json::Value = serde_json::from_str(&written).expect("settings.json is JSON");
     assert_eq!(value["notifications"]["waiting"], false, "{written}");
     assert_eq!(value["notifications"]["desktop"], false, "{written}");
+    assert_eq!(
+        value["repos"].as_array().map(Vec::len),
+        Some(2),
+        "the notification switch did not revert another screen's repository: {written}"
+    );
     click(cx, "switch-Questions");
 
     // and back

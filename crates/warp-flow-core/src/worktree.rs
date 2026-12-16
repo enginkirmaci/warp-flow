@@ -169,18 +169,19 @@ impl TaskWorktree {
     /// none.
     ///
     /// The cleanup asks this, so a resumed cleanup skips a task whose worktree
-    /// it already removed instead of failing on it. The branch is the task's
-    /// record when it has one, and the name its title would give otherwise.
+    /// it already removed instead of failing on it. Only the recorded branch
+    /// is a task's worktree: a task with no `**Branch:**` line has no branch
+    /// this engine may look up or remove, because the title would guess a name
+    /// that another issue folder's task can also carry.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Run`] when the repository's worktrees cannot be listed.
     pub fn find(repo: &Repo, task: &Task) -> Result<Option<Self>> {
-        let branch = match task.branch.as_deref() {
-            Some(branch) => branch.to_owned(),
-            None => branch_for(task),
+        let Some(branch) = task.branch.as_deref() else {
+            return Ok(None);
         };
-        lookup(repo, task.number, &branch)
+        lookup(repo, task.number, branch)
     }
 
     /// Remove the worktree's folder and its registration.

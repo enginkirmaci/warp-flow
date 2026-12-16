@@ -199,8 +199,6 @@ struct Fields {
 
 /// The workflow editor: the 320 step list and the selected step's editor.
 pub struct WorkflowScreen {
-    #[allow(dead_code)]
-    host: Arc<Host>,
     run: Option<ScreenRun>,
     /// The repository whose template this screen edits, when it is the Repos
     /// section's tab. A run's own reading leaves this `None`.
@@ -241,9 +239,8 @@ pub struct WorkflowScreen {
 
 impl WorkflowScreen {
     /// A screen with no run.
-    pub fn new(host: Arc<Host>, cx: &mut Context<Self>) -> Self {
+    pub fn new(_host: Arc<Host>, cx: &mut Context<Self>) -> Self {
         Self {
-            host,
             run: None,
             repo: None,
             read_only: false,
@@ -300,9 +297,7 @@ impl WorkflowScreen {
             })
             .ok();
             // remember it, so the next launch starts with a list
-            let mut settings = store::Settings::load();
-            settings.catalog = entries;
-            settings.save();
+            store::Settings::update(|saved| saved.catalog = entries);
         })
         .detach();
     }
@@ -335,8 +330,22 @@ impl WorkflowScreen {
         // re-read on every open, so a template created after the first visit
         // appears without switching repositories.
         let same = self.run.is_none() && self.repo.as_ref() == Some(&repo);
-        if same && self.dirty {
-            return;
+        if same {
+            if self.dirty {
+                return;
+            }
+            // A poll that changed nothing must not rebuild the editor (and
+            // drop the selected step, the open fields or the status). Reload
+            // only when the template on disk actually differs.
+            let path = layout::workflow_file(&repo);
+            let on_disk = Workflow::read(&path).ok();
+            let unchanged = match &on_disk {
+                Some(graph) => self.loaded.as_ref() == Some(graph),
+                None => self.loaded.is_none() && !path.is_file(),
+            };
+            if unchanged {
+                return;
+            }
         }
         self.run = None;
         self.read_only = false;
@@ -703,18 +712,41 @@ impl WorkflowScreen {
         };
         self.edit_step(cx, |step| {
             step.kind = kind;
-            // `on_conflict` is a merge's field and nobody else's: validation
-            // refuses it (or `on_gate_failed`) on another kind, and a cleanup
-            // step in particular declares nothing (ADR-0020, ADR-0021,
-            // ADR-0024).
             if kind != StepKind::Merge {
+                // `on_conflict` is a merge's field and nobody else's:
+                // validation refuses it (or `on_gate_failed`) on another kind,
+                // and a cleanup step declares nothing (ADR-0020, ADR-0021,
+                // ADR-0024).
                 step.on_conflict = None;
                 step.on_gate_failed = None;
+                step.mode = None;
+                step.push = false;
+            }
+            if kind != StepKind::Gate {
+                // A command, folder and timeout are a gate's shape.
+                step.command = None;
+                step.cwd = None;
+                step.timeout_secs = None;
+            }
+            if kind != StepKind::Harness {
+                // A skill and a harness/model/effort are a harness's shape.
+                step.skill = None;
+                step.harness = None;
+                step.model = None;
+                step.effort = None;
+            }
+            if matches!(kind, StepKind::Merge | StepKind::Cleanup) {
+                step.edges.clear();
+            } else {
+                // A trigger that does not fit the new kind would make Save
+                // refuse the graph after a kind switch.
+                step.edges.retain(|edge| edge.when.fits(kind));
             }
             if kind == StepKind::Merge {
                 step.per_task = true;
                 step.skill = None;
                 step.command = None;
+                step.produces = None;
                 // A merge either lands or fails: `validate` refuses a reworking
                 // merge, and the rework row is off for one, so the edge goes
                 // with the rest of the step's fixed shape.
@@ -726,6 +758,8 @@ impl WorkflowScreen {
                 // to run, so the form's other fields go with the kind.
                 step.per_task = false;
                 step.command = None;
+                step.cwd = None;
+                step.timeout_secs = None;
                 step.skill = None;
                 step.harness = None;
                 step.model = None;
@@ -750,7 +784,14 @@ impl WorkflowScreen {
         let Some(graph) = self.graph.as_mut() else {
             return;
         };
-        let number = graph.steps.len() + 1;
+        let mut number = graph.steps.len() + 1;
+        let id = loop {
+            let candidate = format!("step-{number}");
+            if graph.steps.iter().all(|step| step.id != candidate) {
+                break candidate;
+            }
+            number += 1;
+        };
         let depends_on = match place {
             // a root: it says so, so moving it later does not quietly turn it
             // into a step that waits for the pipeline
@@ -764,7 +805,7 @@ impl WorkflowScreen {
             Place::End => None,
         };
         let step = Step {
-            id: format!("step-{number}"),
+            id,
             kind: StepKind::Harness,
             enabled: true,
             skill: Some("code".to_owned()),
@@ -814,6 +855,13 @@ impl WorkflowScreen {
         for step in &mut graph.steps {
             if let Some(named) = step.depends_on.as_mut() {
                 named.retain(|id| id != &removed.id);
+            }
+            step.edges.retain(|edge| edge.to != removed.id);
+            if step.on_conflict.as_deref() == Some(removed.id.as_str()) {
+                step.on_conflict = None;
+            }
+            if step.on_gate_failed.as_deref() == Some(removed.id.as_str()) {
+                step.on_gate_failed = None;
             }
         }
         self.selected = self.selected.min(graph.steps.len().saturating_sub(1));
@@ -865,6 +913,8 @@ impl WorkflowScreen {
             return;
         }
         self.status = None;
+        let saved_from = graph.clone();
+        let saved_path = path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -872,6 +922,12 @@ impl WorkflowScreen {
                 .await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(saved) => {
+                    if this.path().as_ref() != Some(&saved_path) {
+                        // The person moved to another repository/run while the
+                        // write was in flight; this result belongs to the file
+                        // they left, not to the screen now showing.
+                        return;
+                    }
                     let appended = this
                         .revisions
                         .last()
@@ -906,8 +962,10 @@ impl WorkflowScreen {
                         )
                     });
                     this.loaded = Some(saved.clone());
-                    this.graph = Some(saved);
-                    this.dirty = false;
+                    if this.graph.as_ref() == Some(&saved_from) {
+                        this.graph = Some(saved);
+                        this.dirty = false;
+                    }
                     this.error = None;
                     cx.notify();
                 }

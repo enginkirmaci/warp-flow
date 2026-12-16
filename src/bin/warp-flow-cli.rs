@@ -40,7 +40,12 @@ const USAGE: &str = "usage:\n  \
     warp-flow-cli answer <issue-dir> <NN> <text>";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Paths on Unix need not be UTF-8; lossy conversion keeps an odd path from
+    // panicking the CLI (the command then fails to find it and exits 3).
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     match dispatch(&args) {
         Ok(code) => ExitCode::from(code),
         Err(message) => {

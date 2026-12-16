@@ -126,8 +126,8 @@ impl FlowApp {
                     .child(activity),
             );
         }
-        // The keyboard-shortcuts control is not on the bar: `?` and `Ctrl+/`
-        // open the sheet, and the bar keeps its right side for what the window
+        // The keyboard-shortcuts control is not on the bar: `Ctrl+/` opens
+        // the sheet, and the bar keeps its right side for what the window
         // does. The text size and palette live in Settings for the same reason.
         bar = bar
             .child(self.list_toggle(cx))

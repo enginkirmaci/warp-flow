@@ -18,6 +18,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
@@ -36,6 +37,9 @@ use crate::ui::window::{FlowApp, repo_label};
 /// the only field — the files attached to it, and the folder the request
 /// currently resolves to.
 pub(crate) struct NewRunForm {
+    /// Which open form this is; an attachment read started for a closed form
+    /// must not land in a later one.
+    pub(crate) id: u64,
     /// The repository whose `.scratch/` receives the issue folder.
     pub(crate) repo: PathBuf,
     /// The request itself: its first line becomes `spec.md`'s heading and the
@@ -48,6 +52,14 @@ pub(crate) struct NewRunForm {
     pub(crate) slug: String,
     /// Why the last attach or create did not land, in the filesystem's words.
     pub(crate) error: Option<String>,
+    /// How many images have been pasted, so removing one does not reuse its
+    /// name on the next paste.
+    pub(crate) paste_count: u32,
+}
+
+fn next_form_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A request's file, already read: the bytes Create writes into the issue
@@ -495,12 +507,15 @@ impl FlowApp {
         })
         .detach();
         let slug = folder_for(&repo.join(".scratch"), "");
+        let id = next_form_id();
         self.new_run = Some(NewRunForm {
+            id,
             repo,
             request: request.clone(),
             attachments: Vec::new(),
             slug,
             error: None,
+            paste_count: 0,
         });
         let handle = request.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
@@ -508,8 +523,9 @@ impl FlowApp {
     }
 
     /// Close the form without writing anything.
-    pub(crate) fn close_new_run(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_new_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.new_run.take().is_some() {
+            window.focus(&self.board_focus, cx);
             cx.notify();
         }
     }
@@ -538,6 +554,7 @@ impl FlowApp {
         let Some(form) = self.new_run.as_ref() else {
             return;
         };
+        let form_id = form.id;
         let mut taken: Vec<String> = form
             .attachments
             .iter()
@@ -558,7 +575,9 @@ impl FlowApp {
                     outcomes
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.adopt_new_run_attachments(outcomes, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.adopt_new_run_attachments(form_id, outcomes, cx)
+            });
         })
         .detach();
     }
@@ -570,16 +589,30 @@ impl FlowApp {
     /// no longer exists, and Create is what writes a folder.
     fn adopt_new_run_attachments(
         &mut self,
+        form_id: u64,
         outcomes: Vec<Result<Attachment, String>>,
         cx: &mut Context<Self>,
     ) {
         let Some(form) = self.new_run.as_mut() else {
             return;
         };
+        if form.id != form_id {
+            // The read belonged to a form that has since closed or been
+            // replaced; a new request must not receive another one's files.
+            return;
+        }
         let mut refusals = Vec::new();
         for outcome in outcomes {
             match outcome {
-                Ok(attachment) => form.attachments.push(attachment),
+                Ok(mut attachment) => {
+                    let taken: Vec<String> = form
+                        .attachments
+                        .iter()
+                        .map(|existing| existing.name.clone())
+                        .collect();
+                    attachment.name = unique_attachment_name(&taken, &attachment.name);
+                    form.attachments.push(attachment);
+                }
                 Err(refusal) => refusals.push(refusal),
             }
         }
@@ -615,6 +648,14 @@ impl FlowApp {
     /// removed. A closed form adopts nothing: the paste was for a request that
     /// no longer exists.
     fn attach_new_run_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if bytes.len() > MAX_ATTACHMENT_BYTES as usize {
+            if let Some(form) = self.new_run.as_mut() {
+                form.error =
+                    Some("The pasted image is over 10 MB, so it was not attached.".to_owned());
+                cx.notify();
+            }
+            return;
+        }
         let Some(form) = self.new_run.as_mut() else {
             return;
         };
@@ -623,8 +664,8 @@ impl FlowApp {
             .iter()
             .map(|attachment| attachment.name.clone())
             .collect();
-        let name =
-            unique_attachment_name(&taken, &format!("paste-{}.png", form.attachments.len() + 1));
+        form.paste_count = form.paste_count.saturating_add(1);
+        let name = unique_attachment_name(&taken, &format!("paste-{}.png", form.paste_count));
         let image = warpui_kit_core::decode_png_render(&bytes);
         form.attachments.push(Attachment {
             name,
@@ -840,7 +881,7 @@ impl FlowApp {
             .p_6()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close_new_run(cx)),
+                cx.listener(|this, _, window, cx| this.close_new_run(window, cx)),
             )
             .child(
                 div()
@@ -859,7 +900,7 @@ impl FlowApp {
                     }))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
-                            this.close_new_run(cx);
+                            this.close_new_run(window, cx);
                             cx.stop_propagation();
                         } else if event.keystroke.key == "enter"
                             && event.keystroke.modifiers.control
@@ -905,7 +946,9 @@ impl FlowApp {
                                     theme::accent(),
                                     theme::font_control(),
                                     true,
-                                    cx.listener(|this, _, _, cx| this.close_new_run(cx)),
+                                    cx.listener(|this, _, window, cx| {
+                                        this.close_new_run(window, cx)
+                                    }),
                                 ),
                             )),
                     )

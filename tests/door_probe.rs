@@ -21,7 +21,7 @@
 //!   instance's alone.
 
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -542,6 +542,87 @@ fn the_door_refuses_a_connection_past_its_cap_and_serves_the_ones_beneath_it() {
 }
 
 #[test]
+fn a_subscriber_that_disconnects_frees_its_slot() {
+    let scratch = ScratchDir::new("subscribe-close");
+    let publish = scratch.path().join("publish");
+    let host = Arc::new(Host::new());
+    let server = Door::start_in(publish.clone(), Arc::clone(&host), SharedBoard::new())
+        .expect("the door binds");
+    let (port, token) = kit::read_endpoint_in(&publish).expect("the endpoint is published");
+
+    // Connect, authenticate, subscribe and close - enough cycles to fill the
+    // door if a dead subscriber kept its connection slot and writer thread.
+    for _ in 0..door::MAX_CONNECTIONS {
+        let mut client = Client::open(port);
+        client.send(&json!({"auth": token}));
+        let welcome = client
+            .heard_within(Duration::from_secs(5))
+            .expect("the door welcomes the client");
+        assert_eq!(welcome, json!({"ok": true}));
+        let ack = client.request(door::cmd::SUBSCRIBE, json!({}));
+        assert_eq!(ack["ok"], true, "{ack}");
+        drop(client);
+    }
+
+    let mut fresh = Client::connect_when_served(port, &token);
+    assert_eq!(
+        fresh.request(door::cmd::PING, json!({}))["ok"],
+        true,
+        "the closed subscribers gave their places back"
+    );
+    drop(fresh);
+    server.close();
+    server.unpublish();
+}
+
+#[test]
+fn a_client_that_trickles_its_auth_line_is_refused_at_the_handshake_deadline() {
+    let scratch = ScratchDir::new("slowloris");
+    let publish = scratch.path().join("publish");
+    let host = Arc::new(Host::new());
+    let server = Door::start_in(publish.clone(), Arc::clone(&host), SharedBoard::new())
+        .expect("the door binds");
+
+    let mut raw = TcpStream::connect(("127.0.0.1", server.port())).expect("loopback connects");
+    raw.set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("write timeout");
+    let opened = Instant::now();
+    // Send bytes without the newline, slower than one byte per second: the
+    // per-read timeout alone would let this hold a slot forever.
+    for chunk in b"{\"auth\":\"probe\"}".chunks(4) {
+        if raw.write_all(chunk).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(800));
+    }
+    raw.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let mut byte = [0u8; 1];
+    loop {
+        match raw.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                panic!("the trickling auth line outlived the handshake deadline")
+            }
+            Err(_) => break,
+        }
+    }
+    let waited = opened.elapsed();
+    assert!(
+        waited >= door::HANDSHAKE_TIMEOUT,
+        "the connection lasted {waited:?}, shorter than the deadline"
+    );
+    assert!(
+        waited < door::HANDSHAKE_TIMEOUT + Duration::from_secs(4),
+        "the handshake deadline took {waited:?} to fire"
+    );
+
+    server.close();
+    server.unpublish();
+}
+
+#[test]
 fn auth_accepts_the_published_token_and_refuses_a_wrong_one() {
     let scratch = ScratchDir::new("auth");
     let publish = scratch.path().join("publish");
@@ -816,7 +897,10 @@ fn answer_writes_the_question_and_reports_the_hosts_outcome() {
     wait_for_phase(&host, &fixture.issue, Phase::Done);
     let text = fs::read_to_string(&question).expect("the answered question");
     assert!(text.contains("answer: yes"), "{text}");
-    assert!(text.contains("state: answered"), "{text}");
+    assert!(
+        text.contains("state: consumed"),
+        "the engine acted on the yes, so a later rework round asks again: {text}"
+    );
 
     // A run this window is not waiting on gets the answer recorded only.
     let later = fixture.issue.join("questions/02.md");

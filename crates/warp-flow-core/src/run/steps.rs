@@ -68,6 +68,11 @@ pub(crate) struct StepReport {
     /// The session the harness ran, for the scheduler to write. `None` for a
     /// gate, a cleanup, or a harness that failed before it opened a session.
     pub(crate) session: Option<SessionRecord>,
+    /// The open question files as they stood before the session started.
+    ///
+    /// A harness step only asked when a question appears or changes during its
+    /// attempt; a file left open by another run is not this attempt's ask.
+    pub(crate) questions_before: Option<std::collections::BTreeMap<PathBuf, Vec<u8>>>,
 }
 
 /// A step's attempt loop outcome.
@@ -174,8 +179,8 @@ impl<H: Harness + Send + 'static> Runner<H> {
             // task it has not run for. That is what lets two tasks' work be in
             // flight at once.
             let mut work: Vec<(Step, Option<Task>)> = Vec::new();
-            for id in candidates {
-                let Some(step) = self.workflow.step(&id).cloned() else {
+            for id in &candidates {
+                let Some(step) = self.workflow.step(id).cloned() else {
                     continue;
                 };
                 if step.per_task {
@@ -203,11 +208,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
             // once the answer is in the file (ADR-0025). The `waiting` row is
             // what tells this run's ask from a stale file an older run left.
             let mut runnable = Vec::with_capacity(work.len());
+            let mut waiting_on_session = Vec::new();
             for (step, task) in work {
                 if self.session_waiting(&step, task.as_ref())?.is_none() {
                     runnable.push((step, task));
+                } else {
+                    waiting_on_session.push((step, task));
                 }
             }
+            let had_runnable = !runnable.is_empty();
             let work = runnable;
             for (step, task) in work {
                 // The one control read of this boundary: before the step runs,
@@ -380,6 +389,38 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 });
             }
 
+            // A run can have no runnable work while it is still stopped at a
+            // boundary: every ready session is waiting on an open question, or
+            // the graph has a per-task step with no task it may start. The
+            // control value is still a person's request — abandoning a waiting
+            // session or a stalled run must record the status instead of
+            // reporting the wait or the stall again. Check it against the
+            // waiting step (or the first candidate) so the log names what the
+            // run was about to do; an ordinary reading (Continue) changes
+            // nothing.
+            let all_done = self
+                .workflow
+                .steps
+                .iter()
+                .filter(|step| step.enabled)
+                .all(|step| self.done.contains(&step.id));
+            if !had_runnable && jobs.is_empty() && !all_done {
+                let boundary = waiting_on_session.first().cloned().or_else(|| {
+                    candidates
+                        .first()
+                        .and_then(|id| self.workflow.step(id))
+                        .cloned()
+                        .map(|step| (step, None))
+                });
+                if let Some((step, task)) = boundary {
+                    if let Some(status) = self.control_at_boundary(&step, task.as_ref())? {
+                        return Ok(status);
+                    }
+                } else if let Some(status) = self.stop_at_boundary("the step boundary")? {
+                    return Ok(status);
+                }
+            }
+
             if !jobs.is_empty() {
                 ran = true;
                 if let Some(status) = self.dispatch(jobs)? {
@@ -489,7 +530,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 .name(format!("warp-flow-step-{}", job.step.id))
                 .spawn(move || {
                     let failure_outcome = job.work.failure_outcome();
-                    let (result, session) = match job.work {
+                    let (result, session, questions_before) = match job.work {
                         StepWork::Gate { gate } => (
                             gate.run().map(|outcome| match outcome {
                                 GateOutcome::Passed { .. } => StepOutcome::Done {
@@ -510,11 +551,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                 },
                             }),
                             None,
+                            None,
                         ),
                         StepWork::Harness { prompt } => {
                             // The harness leaves its session here; the scheduler
                             // writes the file, because it is the issue folder's
                             // only writer.
+                            let questions_before = crate::run::session::snapshot_questions(&issue);
                             let slot = Arc::new(Mutex::new(None));
                             let result = match factory.build() {
                                 Ok(mut harness) => harness.run(&StepRequest {
@@ -532,9 +575,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .take();
-                            (result, record)
+                            (result, record, Some(questions_before))
                         }
-                        StepWork::Cleanup { repo, tasks } => (run_cleanup(&repo, &tasks), None),
+                        StepWork::Cleanup { repo, tasks } => {
+                            (run_cleanup(&repo, &tasks), None, None)
+                        }
                     };
                     // The scheduler thread is the only writer, so a worker
                     // hands its report over rather than recording it. A closed
@@ -547,6 +592,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         failure_outcome,
                         result,
                         session,
+                        questions_before,
                     });
                 });
             match spawned {
@@ -583,7 +629,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
             }
             match self.apply_report(report) {
                 Ok(Some(status)) => {
-                    stopped.get_or_insert(status);
+                    // A blocking report outranks a wait: a run that cannot
+                    // advance is not waiting on a person beside its failure.
+                    if matches!(status, RunStatus::Blocked) || stopped.is_none() {
+                        stopped = Some(status);
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => apply_error = Some(error),
@@ -609,6 +659,16 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if panicked {
             self.current_step = None;
             return Err(Error::Run("a step worker panicked".to_owned()));
+        }
+        // Each report wrote its own status as it landed. When sibling reports
+        // disagreed (one blocked, one waited on a question), the record's last
+        // write can differ from the status this call returns; make `run.md`
+        // and `self.status` agree with the status the run stops on.
+        if let Some(status) = stopped
+            && self.status != status
+        {
+            self.status = status;
+            self.write_run()?;
         }
         Ok(stopped)
     }
@@ -680,7 +740,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // Only a report that claims Done can have asked — a blocked session is
         // a failure its repair describes.
         if step.kind == StepKind::Harness && matches!(report.result, Ok(StepOutcome::Done { .. })) {
-            match self.open_question(&step, task.as_ref()) {
+            match self.open_question_from(&step, task.as_ref(), report.questions_before.as_ref()) {
                 Ok(Some(path)) => {
                     self.record_row(&step, task.as_ref(), report.attempt, "waiting")?;
                     self.note = Some(format!("waiting on {}", path.display()));
@@ -879,6 +939,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     // not recognise is not permission either. Both stop the
                     // run with a repair that says what the graph is missing.
                     if word == Some(AnswerWord::Yes) {
+                        // The yes has been acted on: consume it so a later
+                        // rework round asks this gate again instead of reading
+                        // the same approval a second time.
+                        self.mark_question_consumed(&path)?;
                         self.record_row(step, task, 1, "done")?;
                         let line = format!("{label}: answered by {}", path.display());
                         self.log_line(&line);
@@ -925,9 +989,16 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 // again would write a second file for one answer, so the run
                 // waits on the file it already has.
                 if let Some(path) = self.open_question(step, task)? {
-                    let line = format!("{label}: still waiting on {}", path.display());
-                    self.log_line(&line);
-                    return Ok(StepRun::Waiting(path));
+                    // Only a question this run asked is open: a file another
+                    // attempt left behind is not a wait this run entered.
+                    if self
+                        .newest_row(&step.id, task.map(|task| task.number))
+                        .is_some_and(|row| row.outcome == "waiting")
+                    {
+                        let line = format!("{label}: still waiting on {}", path.display());
+                        self.log_line(&line);
+                        return Ok(StepRun::Waiting(path));
+                    }
                 }
                 let path = self.write_question(step, task)?;
                 self.record_row(step, task, 1, "waiting")?;
@@ -957,10 +1028,21 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     step.id
                 )));
             }
-            StepKind::Harness => {}
+            StepKind::Harness => {
+                // The merge's inline session path never passes through the
+                // drive loop's `session_waiting` filter. A resolver/fixer that
+                // already asked a question must not start a second session
+                // until that question has an answer (ADR-0025).
+                if let Some(path) = self.session_waiting(step, task)? {
+                    let line = format!("{label}: still waiting on {}", path.display());
+                    self.log_line(&line);
+                    return Ok(StepRun::Waiting(path));
+                }
+            }
         }
 
-        let mut attempt = 1;
+        let key = (step.id.clone(), task.map(|task| task.number));
+        let mut attempt = self.attempts.get(&key).copied().unwrap_or(0) + 1;
         loop {
             match self.attempt_harness(step, task, attempt)? {
                 Attempt::Done => {
@@ -972,6 +1054,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     // drop a verdict the ordinary path honours.
                     match self.verdict_step(step, task, attempt)? {
                         VerdictStep::Ready => {
+                            self.attempts.insert(key.clone(), attempt);
                             let outcome = "done";
                             self.record_row(step, task, attempt, outcome)?;
                             let line = format!("{label} attempt {attempt}: {outcome}");
@@ -989,6 +1072,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     }
                 }
                 Attempt::Waiting(path) => {
+                    self.attempts.insert(key.clone(), attempt);
                     self.record_row(step, task, attempt, "waiting")?;
                     self.note = Some(format!("waiting on {}", path.display()));
                     let line = format!("{label} attempt {attempt}: waiting on {}", path.display());
@@ -996,6 +1080,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     return Ok(StepRun::Waiting(path));
                 }
                 Attempt::Failed(failure) => {
+                    self.attempts.insert(key.clone(), attempt);
                     if self.register_failure(step, task, attempt, &failure, Retry::WhileBudget)? {
                         return Ok(StepRun::Blocked);
                     }
@@ -1088,6 +1173,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 }));
             }
         };
+        let questions_before = crate::run::session::snapshot_questions(&self.issue);
         let outcome = match harness.run(&request) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -1108,7 +1194,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // A session that could not decide writes a question and stops. That is
         // a wait, not a failure and not a done: the step is not marked, and
         // the answer arrives in the file rather than in `run.md` (ADR-0025).
-        match self.open_question(step, task) {
+        match self.open_question_from(step, task, Some(&questions_before)) {
             Ok(Some(path)) => return Ok(Attempt::Waiting(path)),
             Ok(None) => {}
             Err(error) => {
