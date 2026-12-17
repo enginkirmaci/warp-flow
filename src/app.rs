@@ -186,7 +186,7 @@ pub fn run(launch: Launch) {
                     cx.new(|cx| FlowApp::with_quit(launch, host, board, guard, window, cx))
                 },
             )
-            .expect("failed to open the warp-flow window");
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }

@@ -221,6 +221,18 @@ fn pump_until_phase(
     }
 }
 
+/// Advance the host's 250 ms poll and paint until `name` is in the frame.
+/// A worker marks the phase before its driver writes its first log line, so
+/// the snapshot that first says `running` may not carry that line yet.
+fn pump_until_selector(cx: &mut VisualTestContext, name: &'static str, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cx.debug_bounds(name).is_none() {
+        cx.executor().advance_clock(host::POLL_INTERVAL);
+        settle(cx);
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+    }
+}
+
 /// Stop the window's workers so no fake engine outlives its scenario.
 fn stop_host(cx: &mut VisualTestContext, page: &gpui::Entity<FlowApp>) {
     page.read_with(cx, |page, _| {
@@ -294,10 +306,7 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
         cx.debug_bounds("flow-run-engine-log").is_some(),
         "the live engine log appears with the host"
     );
-    assert!(
-        cx.debug_bounds("flow-run-engine-line-0").is_some(),
-        "the engine's first line is rendered"
-    );
+    pump_until_selector(cx, "flow-run-engine-line-0", "the engine's first line");
     assert!(
         cx.debug_bounds("flow-activity").is_some(),
         "the title bar says a run is moving"
