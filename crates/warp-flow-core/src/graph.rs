@@ -20,16 +20,9 @@ use crate::{Error, Result};
 ///
 /// Schema 2 made the workflow the repository's only flow document: a gate step
 /// carries its own command, and the merge policy moved onto the merge step
-/// (ADR-0015). A schema-1 file is refused rather than upgraded, because its
-/// gate steps carry only a name and the command that name referred to lived in
-/// a `flow.toml` that no longer exists.
-///
-/// Schema 3 replaced the single `rework_to` field with a list of [`Edge`]s
-/// (ADR-0023): a step may declare any number of back-edges, each with its own
-/// trigger and budget, and a gate may take one. A schema-2 file is refused
-/// rather than upgraded, because its `rework_to` names a target without saying
-/// what triggers the return, and guessing the trigger is exactly what the
-/// engine must not do.
+/// (ADR-0015). Schema 3 replaced the single `rework_to` field with a list of
+/// [`Edge`]s (ADR-0023): a step may declare any number of back-edges, each with
+/// its own trigger and budget, and a gate may take one.
 const SCHEMA: u32 = 3;
 
 /// The steps a run may have in flight at once when the file does not say.
@@ -380,36 +373,15 @@ fn default_max_parallel() -> u32 {
     DEFAULT_MAX_PARALLEL
 }
 
-/// The one key [`Workflow::parse`] reads before it reads the steps.
-///
-/// A real schema-1 file named its gates with `gate = "fmt"`, a key this schema
-/// no longer has, so deserialising the whole graph fails before any check of it
-/// could run. Reading the schema first is what lets the version refusal fire.
-#[derive(Debug, Deserialize)]
-struct Header {
-    /// The file's schema, when it names one.
-    schema: Option<u32>,
-}
-
 impl Workflow {
     /// Parse a workflow from TOML.
     ///
-    /// The `schema` key is read before the steps, so a file this engine does not
-    /// read gets its migration sentence rather than serde's complaint about a
-    /// key: a schema-1 gate step carries `gate = "fmt"`, and [`Step`] refuses
-    /// unknown fields, so a real schema-1 file would otherwise fail with
-    /// `unknown field 'gate'` and never reach the refusal a person can act on.
+    /// The schema is checked by [`Workflow::validate`] once the graph is read.
     ///
     /// # Errors
     ///
-    /// The schema refusal, or TOML's own error.
+    /// TOML's or serde's own error.
     pub fn parse(text: &str) -> Result<Self> {
-        if let Ok(header) = toml::from_str::<Header>(text)
-            && let Some(schema) = header.schema
-            && schema != SCHEMA
-        {
-            return Err(schema_refusal(schema));
-        }
         toml::from_str(text).map_err(|error| Error::Workflow(error.to_string()))
     }
 
@@ -1322,37 +1294,11 @@ fn trigger_owner(trigger: Trigger) -> &'static str {
     }
 }
 
-/// The refusal for a file this engine does not read, naming what a person does.
-///
-/// Schema 1 kept a gate's command in `.flow/flow.toml` and named it from the
-/// step with `gate = "fmt"`; schema 2 put the command on the step itself and
-/// deleted that file (ADR-0015). [`Workflow::parse`] raises this before the
-/// steps are read, because a real schema-1 file fails serde at that `gate` key
-/// and would never reach [`Workflow::validate`], where the same refusal is kept
-/// as the guard for a graph assembled in memory.
+/// The refusal for a file whose schema this engine does not read.
 fn schema_refusal(schema: u32) -> Error {
-    if schema < SCHEMA {
-        if schema == 2 {
-            Error::Workflow(format!(
-                "schema {schema} is older than this engine's schema {SCHEMA}: a step's single \
-                 `rework_to`/`rework_max` pair is now a list of `edges`, each with its own \
-                 `when` trigger and `max` budget; to migrate, replace `rework_to = \"x\"` with \
-                 `edges = [{{ to = \"x\", when = \"verdict_changes\" }}]` and `rework_max = n` \
-                 with `max = n` on that edge"
-            ))
-        } else {
-            Error::Workflow(format!(
-                "schema {schema} is older than this engine's schema {SCHEMA}: a gate step now \
-                 carries its own command, so the file is rewritten rather than upgraded; to \
-                 migrate, move each gate's command onto the gate step that named it, and delete \
-                 `.flow/flow.toml`"
-            ))
-        }
-    } else {
-        Error::Workflow(format!(
-            "schema {schema} is not supported; this engine understands schema {SCHEMA}"
-        ))
-    }
+    Error::Workflow(format!(
+        "schema {schema} is not supported; this engine understands schema {SCHEMA}"
+    ))
 }
 
 #[cfg(test)]
@@ -1824,21 +1770,25 @@ depends_on = ["code"]
     }
 
     #[test]
-    fn a_schema_one_file_is_refused_with_the_migration() {
-        let mut workflow = workflow(vec![step("a", StepKind::Harness, &[])]);
-        workflow.schema = 1;
-        let error = workflow.validate().expect_err("schema");
-        assert!(error.to_string().contains("schema 1"), "{error}");
-        assert!(error.to_string().contains("rewritten"), "{error}");
+    fn an_older_schema_is_refused_without_migration_instructions() {
+        for schema in [0, 1, 2] {
+            let mut workflow = workflow(vec![step("a", StepKind::Harness, &[])]);
+            workflow.schema = schema;
+            let error = workflow.validate().expect_err("schema");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid workflow: schema {schema} is not supported; this engine understands schema {SCHEMA}"
+                )
+            );
+        }
     }
 
     #[test]
-    fn a_real_schema_one_file_is_refused_with_the_migration_sentence() {
+    fn a_real_schema_one_file_fails_without_migration_prose() {
         // The file as it actually existed: a gate step named a gate in
-        // `.flow/flow.toml` with `gate = "fmt"`, a key schema 2 does not have.
-        // Serde would refuse that key with `unknown field`, which tells a person
-        // nothing to do, so `parse` reads the schema before the steps. This test
-        // builds no `Workflow` by hand, which is why it can catch that.
+        // `.flow/flow.toml` with `gate = "fmt"`, a key this schema does not
+        // have. The parser refuses it outright, with no migration instructions.
         let error = Workflow::parse(
             r#"
 schema = 1
@@ -1859,19 +1809,10 @@ depends_on = ["code"]
         )
         .expect_err("a schema-1 file is refused");
         let text = error.to_string();
-        assert!(text.contains("schema 1"), "{text}");
-        assert!(
-            text.contains("move each gate's command onto the gate step that named it"),
-            "the refusal says what to do: {text}"
-        );
-        assert!(
-            text.contains("delete `.flow/flow.toml`"),
-            "the refusal names the file to delete: {text}"
-        );
-        assert!(
-            !text.contains("unknown field"),
-            "the refusal is the migration, not serde's error: {text}"
-        );
+        assert!(text.contains("unknown field"), "{text}");
+        assert!(!text.contains("migrate"), "{text}");
+        assert!(!text.contains("upgrade"), "{text}");
+        assert!(!text.contains("flow.toml"), "{text}");
     }
 
     #[test]
@@ -1879,7 +1820,13 @@ depends_on = ["code"]
         let mut workflow = workflow(vec![step("a", StepKind::Harness, &[])]);
         workflow.schema = SCHEMA + 1;
         let error = workflow.validate().expect_err("schema");
-        assert!(error.to_string().contains("not supported"), "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid workflow: schema {} is not supported; this engine understands schema {SCHEMA}",
+                SCHEMA + 1
+            )
+        );
     }
 
     #[test]

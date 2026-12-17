@@ -325,10 +325,7 @@ impl FrontMatter {
         // shape.
         let value = value.into();
         let value = if value.contains('\n') || value.contains('\r') {
-            value
-                .replace("\r\n", " ")
-                .replace('\r', " ")
-                .replace('\n', " ")
+            value.replace("\r\n", " ").replace(['\r', '\n'], " ")
         } else {
             value
         };

@@ -299,7 +299,7 @@ impl RunSnapshot {
 /// Every run this host has driven in this session, active or finished.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HostSnapshot {
-    /// The document version, for the door (S4b) and for settings migrations.
+    /// The document version, for the door (S4b) and host snapshot consumers.
     pub schema_version: u32,
     /// The runs, ordered by issue folder.
     pub runs: Vec<RunSnapshot>,

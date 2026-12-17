@@ -344,12 +344,11 @@ pub(crate) fn dirty_entries(status: &str) -> Vec<PathBuf> {
         paths.push(PathBuf::from(path));
         let code = code.chars().take(2);
         let renamed = code.clone().any(|character| character == 'R');
-        if renamed || code.into_iter().any(|character| character == 'C') {
-            if let Some(source) = fields.next()
-                && renamed
-            {
-                paths.push(PathBuf::from(source));
-            }
+        if (renamed || code.into_iter().any(|character| character == 'C'))
+            && let Some(source) = fields.next()
+            && renamed
+        {
+            paths.push(PathBuf::from(source));
         }
     }
     paths
