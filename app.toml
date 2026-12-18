@@ -1,8 +1,10 @@
 # Build and packaging facts read by the app's own build and release tooling.
 [app]
 package = "warp-flow"
+display_name = "Warp Flow"
 icon_prefix = "warpflow"
 scalable_svg = "packaging/linux/icons/warpflow.svg"
+windows_app_id = "B4F0D6A2-9C3E-4A7B-8E15-7D2C9F6A1B30"
 notes = """
 Workflow engine for the suite. Takes a request, distils it into an issue,
 splits it into tasks and drives code, review, gates and merge through harness
