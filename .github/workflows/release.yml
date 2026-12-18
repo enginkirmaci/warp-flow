@@ -25,6 +25,5 @@ jobs:
       app: warp-flow
       release_body: |
         Linux bundle (binary, desktop entry, hicolor icons) and the Windows
-        portable zip plus the Inno Setup installer. The Windows zip carries
-        `warp-flow-cli.exe` too, the headless driver for a machine with no
-        window.
+        portable zip. The Windows zip carries `warp-flow-cli.exe` too, the
+        headless driver for a machine with no window.
