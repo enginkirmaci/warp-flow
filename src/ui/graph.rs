@@ -42,16 +42,18 @@
 //!   downwards while a loop climbs. That is the one shape the diagram exists
 //!   to show. A loop enters its target at its own height on the target's
 //!   right edge, so two loops into one step are two arrivals rather than one
-//!   arrowhead drawn twice. It turns in the middle of the gaps it crosses,
-//!   where it has always turned: a dependency whose run would cross that
-//!   stretch of a gap turns below the loop instead, and the gap is that much
-//!   taller. Its lane is the nearest one that clears the boxes it passes,
-//!   inside the picture: a chain's loops stay beside the chain rather than out
-//!   past a wider rank below it, and loops that pass the same boxes take the
-//!   same lane, so their runs line up. Two loops busy over the same stretch of
-//!   a lane take lanes a step apart, and only a loop whose boxes reach the
-//!   picture's edge takes a lane outside it — which is why the layout leaves
-//!   room to its right when there is such a loop.
+//!   arrowhead drawn twice. Where nothing lies between a box and its lane the
+//!   loop leaves and re-enters straight out of the side, a clean rectangle;
+//!   beside a sibling it turns in the gap below its rank and runs through the
+//!   corridor between the boxes. A dependency whose run would cross the
+//!   stretch of gap a loop turns in turns below the loop instead, and the gap
+//!   is that much taller. Its lane is the nearest one that clears the boxes it
+//!   passes, inside the picture: a chain's loops stay beside the chain rather
+//!   than out past a wider rank below it, and loops that pass the same boxes
+//!   take the same lane, so their runs line up. Two loops busy over the same
+//!   stretch of a lane take lanes a step apart, and only a loop whose boxes
+//!   reach the picture's edge takes a lane outside it — which is why the
+//!   layout leaves room to its right when there is such a loop.
 //! - A **dependency that skips a rank** has boxes in its way, and a straight
 //!   line between the two rows would run through every one of them. It runs
 //!   down a channel of its own beside them instead, far enough from each box
@@ -305,8 +307,10 @@ pub struct Link {
     pub entry: f32,
     /// The y of the link's horizontal runs: the one in the gap below the rank
     /// it leaves and the one in the gap above the rank it enters. A loop has
-    /// both; a dependency between neighbouring ranks has one, written twice; a
-    /// straight line has none.
+    /// both when it turns beside a sibling; a loop that leaves and enters
+    /// straight out of the side records both without using them. A dependency
+    /// between neighbouring ranks has one, written twice; a straight line has
+    /// none.
     pub runs: [f32; 2],
 }
 
@@ -746,8 +750,12 @@ pub fn layout_at(workflow: &Workflow, metrics: Metrics) -> Layout {
     // 8. Arrivals. A routed link enters its target at its own point on the
     //    edge that faces it, so two lines into one step are two arrowheads
     //    rather than one drawn twice. One link into a step keeps the middle;
-    //    several share the edge's inside air, evenly — a dependency's along
-    //    the top, in the order they come from, a loop's along the right.
+    //    several share the edge's inside air — a dependency's along the top,
+    //    a loop's along the right. A dependency's point is the one its parent
+    //    stands over, clamped into the edge, so a join's arrows line up with
+    //    the steps they came from instead of turning into a cluster at the
+    //    middle; parents that stand close together are spread a lane apart so
+    //    their arrowheads stay distinct.
     let mut arrivals: BTreeMap<(bool, usize), Vec<usize>> = BTreeMap::new();
     for (number, link) in links.iter().enumerate() {
         arrivals
@@ -755,31 +763,69 @@ pub fn layout_at(workflow: &Workflow, metrics: Metrics) -> Layout {
             .or_default()
             .push(number);
     }
-    for ((back, _), numbers) in arrivals {
+    for ((back, _), mut numbers) in arrivals {
         if numbers.len() < 2 {
             continue;
         }
-        // Several share the edge's inside air, evenly: a loop's along the
-        // right, where the lane step is all a 48-tall box has room for, and a
-        // dependency's along the top, twice that, in the order they come from
-        // — two arrowheads a lane step apart read as one wide one.
-        let edge = if back {
-            (m.node_h - 2. * m.node_padding).max(0.)
-        } else {
-            m.node_w - 2. * m.node_padding
-        };
-        let widest = if back { m.lane_step } else { 2. * m.lane_step };
-        let step = (edge / (numbers.len() - 1) as f32).min(widest);
-        let mut ordered = numbers.clone();
-        if !back {
-            ordered.sort_by(|left, right| {
-                let x = |number: usize| placed[links[number].from].x;
-                x(*left).total_cmp(&x(*right)).then(left.cmp(right))
-            });
+        if back {
+            // A loop's arrivals share the right edge's inside air, evenly:
+            // two arrowheads a lane step apart would read as one wide one, so
+            // they take the most room the 48-tall box gives them.
+            let edge = (m.node_h - 2. * m.node_padding).max(0.);
+            let step = (edge / (numbers.len() - 1) as f32).min(2. * m.lane_step);
+            for (slot, number) in numbers.iter().enumerate() {
+                let offset = slot as f32 - (numbers.len() - 1) as f32 / 2.;
+                links[*number].entry = offset * step;
+            }
+            continue;
         }
-        for (slot, number) in ordered.iter().enumerate() {
-            let offset = slot as f32 - (numbers.len() - 1) as f32 / 2.;
-            links[*number].entry = offset * step;
+        // A dependency's arrival stands over its parent, clamped into the
+        // top edge's inside air. A long link's drop comes down its channel, so
+        // that is what it stands over. Parents close together keep at least
+        // two lane steps between their arrowheads.
+        let to = &placed[links[numbers[0]].to];
+        let centre = to.x + m.node_w / 2.;
+        let (low, high) = (
+            to.x + m.node_padding - centre,
+            to.x + m.node_w - m.node_padding - centre,
+        );
+        let desired = |number: usize| {
+            let link = &links[number];
+            let at = if link.long {
+                link.lane
+            } else {
+                placed[link.from].x + m.node_w / 2.
+            };
+            at.clamp(centre + low, centre + high) - centre
+        };
+        numbers.sort_by(|left, right| {
+            desired(*left)
+                .total_cmp(&desired(*right))
+                .then(left.cmp(right))
+        });
+        let separation = 2. * m.lane_step;
+        let room = (numbers.len() - 1) as f32 * separation <= high - low;
+        let mut at: Vec<f32> = numbers.iter().map(|number| desired(*number)).collect();
+        if room {
+            for slot in 1..at.len() {
+                at[slot] = at[slot].max(at[slot - 1] + separation);
+            }
+            if let Some(last) = at.last_mut()
+                && *last > high
+            {
+                *last = high;
+                for slot in (0..at.len() - 1).rev() {
+                    at[slot] = at[slot].min(at[slot + 1] - separation);
+                }
+            }
+        } else {
+            let step = (high - low) / (numbers.len() - 1) as f32;
+            for (slot, x) in at.iter_mut().enumerate() {
+                *x = low + slot as f32 * step;
+            }
+        }
+        for (number, offset) in numbers.iter().zip(at) {
+            links[*number].entry = offset;
         }
     }
 
@@ -1212,11 +1258,12 @@ pub struct Stroke {
 /// ends share a middle is the one straight segment between them.
 ///
 /// A back-edge — or, in a cycle the editor draws mid-edit, a dependency on a
-/// step that is not above — leaves the sender's right side, turns out of the
-/// sender's rank through the gap below it, runs up or down its own lane, and
-/// turns back into the target's right side through the gap below the target's
-/// rank: the loop shape a flowchart draws, with its arrowhead on the step the
-/// edge names.
+/// step that is not above — leaves the sender's right side, runs up or down
+/// its own lane, and enters the target's right side: the loop shape a
+/// flowchart draws, with its arrowhead on the step the edge names. Where a
+/// sibling sits between a box and the lane, the end turns through the gap
+/// below its rank and the corridor between the two boxes first, so it never
+/// crosses the sibling's box.
 ///
 /// Every horizontal run is in a rank gap, which no node occupies, and every
 /// vertical run is either in a lane placed outside the boxes it passes or in
@@ -1228,23 +1275,37 @@ pub fn stroke(layout: &Layout, link: &Link) -> Stroke {
     let to = &layout.nodes[link.to];
     if link.back {
         // A return goes out of the sender's right side, around the outside of
-        // the column, and back into the target's right side. The corridor
-        // between a box and its neighbour is narrower than the gap between two
-        // boxes, so the line never has to cross one.
+        // the column, and back into the target's right side. Where no step
+        // sits between a box and its lane, it leaves and enters straight out
+        // of the side; beside a sibling it uses the corridor between the two
+        // boxes and the gap below its rank, because the lane itself is beyond
+        // that sibling and crossing its box is not an option.
         let exit_x = from.x + m.node_w;
         let enter_x = to.x + m.node_w;
         let start = (exit_x, from.y + m.node_h / 2.);
         let end = (enter_x, to.y + m.node_h / 2. + link.entry);
-        let points = polyline([
-            start,
-            (exit_x + m.loop_corridor, start.1),
-            (exit_x + m.loop_corridor, link.runs[0]),
-            (link.lane, link.runs[0]),
-            (link.lane, link.runs[1]),
-            (enter_x + m.loop_corridor, link.runs[1]),
-            (enter_x + m.loop_corridor, end.1),
-            end,
-        ]);
+        let clear = |node: &Node| lane_clear(&layout.nodes, node, link.lane, m);
+        let exit = if clear(from) {
+            vec![start, (link.lane, start.1)]
+        } else {
+            vec![
+                start,
+                (exit_x + m.loop_corridor, start.1),
+                (exit_x + m.loop_corridor, link.runs[0]),
+                (link.lane, link.runs[0]),
+            ]
+        };
+        let enter = if clear(to) {
+            vec![(link.lane, end.1), end]
+        } else {
+            vec![
+                (link.lane, link.runs[1]),
+                (enter_x + m.loop_corridor, link.runs[1]),
+                (enter_x + m.loop_corridor, end.1),
+                end,
+            ]
+        };
+        let points = polyline(exit.into_iter().chain(enter).collect::<Vec<_>>());
         return Stroke {
             points,
             arrow: (end, std::f32::consts::PI),
@@ -1293,6 +1354,20 @@ fn polyline(points: impl IntoIterator<Item = (f32, f32)>) -> Vec<(f32, f32)> {
         }
     }
     out
+}
+
+/// Whether a loop can leave or enter `node` straight from its side to `lane`:
+/// no other box on the node's rank sits between the two. Beside a sibling the
+/// line has to turn in the gap first, through the corridor between the boxes.
+fn lane_clear(nodes: &[Node], node: &Node, lane: f32, metrics: Metrics) -> bool {
+    let right = node.x + metrics.node_w;
+    lane > right
+        && nodes.iter().all(|other| {
+            other.index == node.index
+                || other.rank != node.rank
+                || other.x <= right
+                || other.x > lane + metrics.stroke_width
+        })
 }
 
 /// Paint a layout's links as one canvas element.
@@ -1951,6 +2026,82 @@ skill = "a"
     }
 
     #[test]
+    fn a_loop_with_room_leaves_and_enters_straight() {
+        // A chain's loops have no sibling between the box and their lane, so
+        // they are clean rectangles: level out of the sender's side, up the
+        // lane, and level back into the target's side. The old corridor hooks
+        // put a kink a few points beside every box and made two loops into one
+        // step share the same final run.
+        let layout = layout(&shipped());
+        for (sender, target) in [("approve-plan", "analyze"), ("review", "code")] {
+            let link = link(&layout, sender, target);
+            let from = &layout.nodes[link.from];
+            let to = &layout.nodes[link.to];
+            let start = (from.x + NODE_W, from.y + NODE_H / 2.);
+            let end = (to.x + NODE_W, to.y + NODE_H / 2. + link.entry);
+            let drawn = stroke(&layout, link);
+            assert_eq!(
+                drawn.points,
+                vec![start, (link.lane, start.1), (link.lane, end.1), end,],
+                "the {sender} -> {target} loop is four clean runs"
+            );
+        }
+    }
+
+    #[test]
+    fn two_loops_into_one_step_keep_their_own_arrival_lines() {
+        let workflow = graph(
+            r#"
+schema = 3
+name = "two-loops"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+produces = "review.md"
+edges = [{ to = "code", when = "verdict_changes" }]
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+edges = [{ to = "code", when = "gate_failed" }]
+"#,
+        );
+        let layout = layout(&workflow);
+        let code = layout.node("code").expect("code");
+        let loops: Vec<&Link> = layout
+            .links
+            .iter()
+            .filter(|link| link.back && layout.nodes[link.to].id == "code")
+            .collect();
+        assert_eq!(loops.len(), 2, "the fixture's two loops target `code`");
+        for link in loops {
+            let from = &layout.nodes[link.from];
+            let drawn = stroke(&layout, link);
+            assert_eq!(
+                drawn.points.len(),
+                4,
+                "{} -> code leaves and enters straight",
+                from.id
+            );
+            assert_eq!(
+                drawn.points[2],
+                (link.lane, code.y + NODE_H / 2. + link.entry),
+                "{} -> code arrives on its own lane and its own height",
+                from.id
+            );
+        }
+    }
+
+    #[test]
     fn a_fork_shares_one_stem() {
         // The merge forks into the conflict step, the gate fixer and the
         // summary. The summary hands to the person's result approval and the
@@ -2031,6 +2182,12 @@ skill = "a"
             tips[0].0 < tips[1].0 && tips[1].0 < tips[2].0,
             "the three arrive in the order they sit: {tips:?}"
         );
+        for (from, (x, _)) in ["left", "middle", "right"].iter().zip(tips.iter()) {
+            let parent = layout.node(from).unwrap();
+            let aligned = (parent.x + NODE_W / 2.)
+                .clamp(join.x + NODE_PADDING, join.x + NODE_W - NODE_PADDING);
+            assert_eq!(*x, aligned, "{from}'s arrow lines up with its parent");
+        }
 
         let joined = picture(&diagram());
         let tips: Vec<f32> = ["e", "f"]
