@@ -123,7 +123,7 @@ impl RunState {
         self == Self::Blocked
     }
 
-    /// A run that has not started yet: the queue may pick it up.
+    /// A run that has not started yet: starting it is a person's action.
     pub fn is_ready(self) -> bool {
         matches!(
             self,
@@ -460,13 +460,14 @@ pub struct Run {
     pub workflow: String,
     /// How many attempts the log table records.
     pub attempts: usize,
-    /// The attempt budget the run's repairs were written against, from the
-    /// newest repair's `of:` front matter.
+    /// The attempt budget the run records in `run.md`'s `max_attempts` field,
+    /// falling back to the newest repair's `of:` front matter for older
+    /// records.
     ///
-    /// `None` when the run has written no repair, so a card never invents a
-    /// budget before anything spent one. This is the run's own `--max-attempts`,
-    /// not the compile-time default: a run started with five attempts and three
-    /// spent must not read "3 of 3".
+    /// `None` when an old record carries neither, so a card never invents a
+    /// budget before anything spent one. This is the run's own budget, not the
+    /// compile-time default: a run started with five attempts and three spent
+    /// must not read "3 of 3".
     pub attempt_budget: Option<u32>,
     pub tasks_total: usize,
     pub tasks_done: usize,

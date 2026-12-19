@@ -310,7 +310,32 @@ fn yes() -> bool {
     true
 }
 
+/// A declared optional name, with an empty or whitespace-only string read as
+/// unset.
+///
+/// ADR-0017 makes an empty `harness`, `model` or `effort` the engine's choice,
+/// so a hand-edited `harness = ""` delegates the pick instead of asking the
+/// door for a harness named `""`.
+fn declared(value: Option<&str>) -> Option<&str> {
+    value.filter(|name| !name.trim().is_empty())
+}
+
 impl Step {
+    /// The harness this step declares, with an empty value read as unset.
+    pub(crate) fn declared_harness(&self) -> Option<&str> {
+        declared(self.harness.as_deref())
+    }
+
+    /// The model this step declares, with an empty value read as unset.
+    pub(crate) fn declared_model(&self) -> Option<&str> {
+        declared(self.model.as_deref())
+    }
+
+    /// The effort this step declares, with an empty value read as unset.
+    pub(crate) fn declared_effort(&self) -> Option<&str> {
+        declared(self.effort.as_deref())
+    }
+
     /// The steps this one names, with an omitted set read as empty.
     ///
     /// This is what the *file* says. [`Workflow::dependencies`] is what the run
@@ -440,25 +465,51 @@ impl Workflow {
 
     /// Save this graph as its next revision and return what was written.
     ///
-    /// A save that changes nothing is not a revision: this function compares the
-    /// graph it would write with the one on disk — the steps, the schema, the
-    /// name and the parallelism budget — and returns the graph unchanged when
-    /// they match, so the file keeps its revision and its bytes.
+    /// A save that changes nothing is not a revision: this function compares
+    /// the graph it would write with the one on disk — the steps, the schema,
+    /// the name and the parallelism budget — and returns the graph on disk
+    /// unchanged when they match, so the file keeps its revision and its bytes.
+    ///
+    /// The next revision is derived from the file this save reads, never from
+    /// the in-memory [`Workflow::revision`]: a changed graph is written as the
+    /// on-disk revision plus one. When the content on disk differs and its
+    /// revision is not the revision this graph was loaded at, another writer
+    /// has moved the file; the save is refused with "the file changed on disk;
+    /// reload" instead of overwriting that edit or reusing its revision.
     ///
     /// # Errors
     ///
-    /// The validation error, or the filesystem's.
+    /// The validation error, a changed-on-disk refusal, the read error of an
+    /// existing file that does not parse, or the filesystem's.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let current = Self::read(path).ok();
-        let unchanged = current.as_ref().is_some_and(|current| {
-            current.steps == self.steps
+        let current = match Self::read(path) {
+            Ok(current) => Some(current),
+            // No file yet: a repository's first save writes this graph's next
+            // revision, as it always has.
+            Err(_) if !path.exists() => None,
+            // A file that exists but does not parse cannot supply the revision
+            // to append to; refuse instead of replacing it.
+            Err(error) => return Err(error),
+        };
+        if let Some(current) = &current {
+            let unchanged = current.steps == self.steps
                 && current.schema == self.schema
                 && current.name == self.name
-                && current.max_parallel == self.max_parallel
-        });
-        if unchanged {
-            return Ok(current.unwrap_or_else(|| self.clone()));
+                && current.max_parallel == self.max_parallel;
+            if unchanged {
+                return Ok(current.clone());
+            }
+            if current.revision != self.revision {
+                return Err(Error::Workflow(format!(
+                    "{}: the file changed on disk; reload before saving",
+                    path.display()
+                )));
+            }
+            let mut next = self.clone();
+            next.revision = current.revision.saturating_add(1);
+            next.write(path)?;
+            return Ok(next);
         }
         let next = self.next_revision();
         next.write(path)?;
@@ -476,16 +527,20 @@ impl Workflow {
     ///
     /// - **Structural**, applied to every step, disabled ones included: the file
     ///   uses this engine's schema, the graph has at least one step, ids are
-    ///   non-empty and unique, every `depends_on` names a real step, a merge
-    ///   step is per task and carries no skill or command, a step that is not a
-    ///   gate step carries no command, a step that is not a harness step names
-    ///   no harness, model or effort, a merge policy lives on a merge step, a
-    ///   cleanup step is not per task and carries nothing to run, the step a
-    ///   merge names as its conflict step has the shape ADR-0020 requires and is
-    ///   named by no other merge, and there is no cycle. The graph's shape does
-    ///   not depend on which steps are switched on: a step that is off today is
-    ///   one a person may switch on tomorrow, and a graph that only validates
-    ///   while half of it is disabled is a trap.
+    ///   non-empty, unique and not a `run.md` table marker, every `depends_on`
+    ///   names a real step, a merge step is per task and carries no skill or
+    ///   command, a step that is not a gate step carries no command, folder or
+    ///   timeout and a gate's folder stays a relative path inside the tree it
+    ///   measures, a step that is not a harness step names no harness, model or
+    ///   effort and carries no skill (an empty harness, model or effort counts
+    ///   as unset), a merge policy lives on a merge step, a cleanup step is not
+    ///   per task and carries nothing to run, a step declares each trigger at
+    ///   most once across its edges, the step a merge names as its conflict or
+    ///   gate-failure step has the shape ADR-0020 and ADR-0024 require and is
+    ///   named by at most one merge across both roles, and there is no cycle.
+    ///   The graph's shape does not depend on which steps are switched on: a
+    ///   step that is off today is one a person may switch on tomorrow, and a
+    ///   graph that only validates while half of it is disabled is a trap.
     /// - **Content**, applied to enabled steps only: a gate step has a command,
     ///   a harness step has a skill, and an `effort` names a `model`. A step
     ///   that will not run should not refuse the run, so a half-written gate
@@ -525,6 +580,16 @@ impl Workflow {
                     "step id `{}` contains `{bad}`; an id may not contain whitespace, `|`, \
                      `@`, `,`, `:`, `/` or `\\`, because `run.md` and the edge keys use them \
                      as separators and the session paths use them as folders",
+                    step.id
+                )));
+            }
+            // `run.md`'s log table marks its header with `Step` and its
+            // separator with a row of `-`; a step whose id equals either would
+            // write rows `LogRow::parse` skips, so a resume would lose them.
+            if step.id == "Step" || step.id.chars().all(|character| character == '-') {
+                return Err(Error::Workflow(format!(
+                    "step id `{}` collides with a `run.md` log-table marker (`Step` or a row of \
+                     `-`); a resume would not read this step's rows back",
                     step.id
                 )));
             }
@@ -569,9 +634,9 @@ impl Workflow {
                 let carried = [
                     ("command", step.command.is_some()),
                     ("skill", step.skill.is_some()),
-                    ("harness", step.harness.is_some()),
-                    ("model", step.model.is_some()),
-                    ("effort", step.effort.is_some()),
+                    ("harness", step.declared_harness().is_some()),
+                    ("model", step.declared_model().is_some()),
+                    ("effort", step.declared_effort().is_some()),
                     ("mode", step.mode.is_some()),
                     ("push", step.push),
                     ("produces", step.produces.is_some()),
@@ -593,8 +658,44 @@ impl Workflow {
                     step.id
                 )));
             }
+            if step.kind != StepKind::Gate && (step.cwd.is_some() || step.timeout_secs.is_some()) {
+                let field = if step.cwd.is_some() {
+                    "cwd"
+                } else {
+                    "timeout_secs"
+                };
+                return Err(Error::Workflow(format!(
+                    "step `{}` carries `{field}` but is not a gate step",
+                    step.id
+                )));
+            }
+            if step.kind == StepKind::Gate
+                && let Some(cwd) = step.cwd.as_deref()
+            {
+                // `cwd` is resolved against the tree the gate measures. A path
+                // that climbs out of it, or names an absolute one, would let a
+                // gate measure (and act on) something outside that tree.
+                let path = Path::new(cwd);
+                if cwd.trim().is_empty()
+                    || path.is_absolute()
+                    || path.components().any(|component| {
+                        matches!(
+                            component,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(Error::Workflow(format!(
+                        "gate step `{}` has cwd `{cwd}`, which must be a relative path inside \
+                         the measured tree (no `..`, no absolute path)",
+                        step.id
+                    )));
+                }
+            }
             if step.kind != StepKind::Harness
-                && (step.harness.is_some() || step.model.is_some() || step.effort.is_some())
+                && (step.declared_harness().is_some()
+                    || step.declared_model().is_some()
+                    || step.declared_effort().is_some())
             {
                 return Err(Error::Workflow(format!(
                     "step `{}` names a harness, model or effort but is not a harness step",
@@ -627,6 +728,12 @@ impl Workflow {
                     step.id
                 )));
             }
+            if step.kind != StepKind::Harness && step.skill.is_some() {
+                return Err(Error::Workflow(format!(
+                    "step `{}` carries a skill but is not a harness step",
+                    step.id
+                )));
+            }
             for dependency in step.named_dependencies() {
                 if !by_id.contains_key(dependency.as_str()) {
                     return Err(Error::Workflow(format!(
@@ -654,16 +761,22 @@ impl Workflow {
         // ever an ordinary candidate: each runs inside the merge's turn, so
         // the graph must leave the scheduler nothing to give it. The checks
         // are here rather than in the structural loop because both the target's
-        // shape and the merge's place are needed, and a step is named by at
-        // most one merge per role.
-        let mut conflict_named_by: BTreeMap<&str, &str> = BTreeMap::new();
-        let mut gate_named_by: BTreeMap<&str, &str> = BTreeMap::new();
+        // shape and the merge's place are needed, and a step is named at most
+        // once across both roles: one map holds the conflict and gate-failure
+        // steps together, so the same step cannot serve two merges (or two
+        // roles of one merge).
+        let mut repair_named_by: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
         for step in &self.steps {
             if let Some(target) = step.on_conflict.as_deref() {
-                self.validate_named_repair_step(step, target, "conflict", &mut conflict_named_by)?;
+                self.validate_named_repair_step(step, target, "conflict", &mut repair_named_by)?;
             }
             if let Some(target) = step.on_gate_failed.as_deref() {
-                self.validate_named_repair_step(step, target, "gate-failure", &mut gate_named_by)?;
+                self.validate_named_repair_step(
+                    step,
+                    target,
+                    "gate-failure",
+                    &mut repair_named_by,
+                )?;
             }
         }
 
@@ -741,6 +854,20 @@ impl Workflow {
                     )));
                 }
             }
+            // The scheduler takes the first edge whose trigger matches, so two
+            // edges sharing a trigger cannot both fire: the second is dead
+            // configuration even when it names another target.
+            let mut triggers = BTreeSet::new();
+            for edge in &step.edges {
+                if !triggers.insert(edge.when.as_str()) {
+                    return Err(Error::Workflow(format!(
+                        "step `{}` declares the trigger `{}` twice; the scheduler takes the \
+                         first edge for a trigger, so the second could never fire",
+                        step.id,
+                        edge.when.as_str()
+                    )));
+                }
+            }
         }
 
         // CONTENT: what an enabled step must carry to do its work. A disabled
@@ -768,7 +895,7 @@ impl Workflow {
                     step.id
                 )));
             }
-            if step.effort.is_some() && step.model.is_none() {
+            if step.declared_effort().is_some() && step.declared_model().is_none() {
                 return Err(Error::Workflow(format!(
                     "step `{}` names an effort but no model; an effort is one of a model's \
                      variants",
@@ -789,8 +916,8 @@ impl Workflow {
         &'a self,
         step: &'a Step,
         target: &'a str,
-        role: &str,
-        named_by: &mut BTreeMap<&'a str, &'a str>,
+        role: &'a str,
+        named_by: &mut BTreeMap<&'a str, (&'a str, &'a str)>,
     ) -> Result<()> {
         if step.kind != StepKind::Merge {
             return Err(Error::Workflow(format!(
@@ -872,12 +999,22 @@ impl Workflow {
                 step.id
             )));
         }
-        if let Some(first) = named_by.insert(target, &step.id) {
-            return Err(Error::Workflow(format!(
-                "{role} step `{target}` is named by merge steps `{first}` and `{}`; a merge \
-                 names one {role} step",
-                step.id
-            )));
+        if let Some((first, first_role)) = named_by.insert(target, (&step.id, role)) {
+            let message = if first_role == role {
+                format!(
+                    "{role} step `{target}` is named by merge steps `{first}` and `{}`; a merge \
+                     names one {role} step",
+                    step.id
+                )
+            } else {
+                format!(
+                    "step `{target}` is named as the {first_role} step of merge `{first}` and as \
+                     the {role} step of merge `{}`; a repair step belongs to at most one merge, \
+                     in one role",
+                    step.id
+                )
+            };
+            return Err(Error::Workflow(message));
         }
         Ok(())
     }
@@ -1663,10 +1800,76 @@ depends_on = ["code"]
     }
 
     #[test]
+    fn only_a_gate_step_carries_a_folder_or_timeout() {
+        for kind in [
+            StepKind::Harness,
+            StepKind::Question,
+            StepKind::Merge,
+            StepKind::Cleanup,
+        ] {
+            for field in ["cwd", "timeout_secs"] {
+                let mut candidate = step("fielded", kind, &[]);
+                candidate.per_task = kind == StepKind::Merge;
+                if field == "cwd" {
+                    candidate.cwd = Some(".".to_owned());
+                } else {
+                    candidate.timeout_secs = Some(30);
+                }
+                let error = workflow(vec![candidate])
+                    .validate()
+                    .expect_err("a non-gate step has nothing to run in a folder");
+                let text = error.to_string();
+                assert!(
+                    text.contains("step `fielded` carries") && text.contains(field),
+                    "{kind:?}/{field}: {text}"
+                );
+                assert!(
+                    text.contains("is not a gate step"),
+                    "{kind:?}/{field}: {text}"
+                );
+            }
+        }
+
+        let mut gate = step("check", StepKind::Gate, &[]);
+        gate.cwd = Some("crates/inner".to_owned());
+        gate.timeout_secs = Some(30);
+        workflow(vec![gate])
+            .validate()
+            .expect("a gate carries its folder and timeout");
+    }
+
+    #[test]
     fn an_effort_needs_a_model() {
         let mut harness = step("code", StepKind::Harness, &[]);
         harness.effort = Some("high".to_owned());
         let error = workflow(vec![harness]).validate().expect_err("effort");
+        assert!(error.to_string().contains("no model"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_harness_model_or_effort_is_unset() {
+        let mut harness = step("code", StepKind::Harness, &[]);
+        harness.harness = Some(String::new());
+        harness.model = Some("   ".to_owned());
+        harness.effort = Some(String::new());
+        workflow(vec![harness])
+            .validate()
+            .expect("empty fields name nothing");
+
+        let mut gate = step("check", StepKind::Gate, &[]);
+        gate.harness = Some(String::new());
+        gate.model = Some(String::new());
+        gate.effort = Some(String::new());
+        workflow(vec![gate])
+            .validate()
+            .expect("empty fields name nothing on a gate either");
+
+        let mut harness = step("code", StepKind::Harness, &[]);
+        harness.effort = Some("high".to_owned());
+        harness.model = Some(String::new());
+        let error = workflow(vec![harness])
+            .validate()
+            .expect_err("an empty model is no model for an effort");
         assert!(error.to_string().contains("no model"), "{error}");
     }
 
@@ -1688,6 +1891,31 @@ depends_on = ["code"]
             error.to_string().contains("is not a harness step"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn only_a_harness_step_carries_a_skill() {
+        for kind in [
+            StepKind::Gate,
+            StepKind::Question,
+            StepKind::Merge,
+            StepKind::Cleanup,
+        ] {
+            let mut candidate = step("skilled", kind, &[]);
+            candidate.per_task = kind == StepKind::Merge;
+            candidate.skill = Some("code".to_owned());
+            let error = workflow(vec![candidate])
+                .validate()
+                .expect_err("a non-harness step has no session to hand a skill");
+            let text = error.to_string();
+            assert!(
+                text.contains("skill") && text.contains("skilled"),
+                "{kind:?}: {text}"
+            );
+            if matches!(kind, StepKind::Gate | StepKind::Question) {
+                assert!(text.contains("is not a harness step"), "{kind:?}: {text}");
+            }
+        }
     }
 
     #[test]
@@ -1857,10 +2085,16 @@ depends_on = ["code"]
         let path = crate::layout::workflow_file(dir.path());
         let graph = workflow(vec![step("analyze", StepKind::Harness, &[])]);
         graph.write(&path).expect("write");
+        let before = fs::read(&path).expect("the file's bytes");
 
         // the same graph saved again is not a revision
         let saved = graph.save(&path).expect("save");
         assert_eq!(saved.revision, graph.revision);
+        assert_eq!(
+            fs::read(&path).expect("the file's bytes"),
+            before,
+            "a no-op save writes nothing"
+        );
         assert_eq!(
             Workflow::read(&path).expect("read").revision,
             graph.revision
@@ -1892,6 +2126,57 @@ depends_on = ["code"]
         let on_disk = Workflow::read(&path).expect("read");
         assert_eq!(on_disk.revision, graph.revision + 1);
         assert_eq!(on_disk.max_parallel, graph.max_parallel + 1);
+    }
+
+    #[test]
+    fn a_save_refuses_to_overwrite_an_external_edit() {
+        let dir = crate::test_support::TempDir::new();
+        let path = crate::layout::workflow_file(dir.path());
+        let loaded = workflow(vec![step("analyze", StepKind::Harness, &[])]);
+        loaded.write(&path).expect("write");
+
+        // Another writer edits the same file and appends its own revision.
+        let mut external = loaded.clone();
+        external.steps[0].produces = Some("external.md".to_owned());
+        let external_saved = external.save(&path).expect("external save");
+        assert_eq!(external_saved.revision, loaded.revision + 1);
+
+        // This caller still holds the revision it loaded and edits its copy:
+        // its save must refuse instead of overwriting the external edit or
+        // reusing the revision the external writer took.
+        let mut mine = loaded.clone();
+        mine.steps[0].produces = Some("mine.md".to_owned());
+        let error = mine.save(&path).expect_err("an external edit is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("the file changed on disk; reload"),
+            "{message}"
+        );
+        let on_disk = Workflow::read(&path).expect("read");
+        assert_eq!(
+            on_disk, external_saved,
+            "the refused save leaves the external edit untouched"
+        );
+    }
+
+    #[test]
+    fn a_save_appends_to_the_revision_on_disk() {
+        let dir = crate::test_support::TempDir::new();
+        let path = crate::layout::workflow_file(dir.path());
+        let mut graph = workflow(vec![step("analyze", StepKind::Harness, &[])]);
+        graph.revision = 7;
+        graph.write(&path).expect("write");
+
+        let mut edited = Workflow::read(&path).expect("read");
+        edited.steps[0].produces = Some("spec.md".to_owned());
+        let saved = edited.save(&path).expect("save");
+        assert_eq!(
+            saved.revision, 8,
+            "the next revision is the file's revision plus one"
+        );
+        let on_disk = Workflow::read(&path).expect("read");
+        assert_eq!(on_disk.revision, 8);
+        assert_eq!(on_disk.steps[0].produces.as_deref(), Some("spec.md"));
     }
 
     #[test]
@@ -2187,6 +2472,27 @@ depends-on = ["b"]
     }
 
     #[test]
+    fn the_same_trigger_twice_is_refused_even_for_different_targets() {
+        let mut code = step("code", StepKind::Harness, &[]);
+        code.produces = Some("code.md".to_owned());
+        let mut docs = step("docs", StepKind::Harness, &["code"]);
+        docs.produces = Some("docs.md".to_owned());
+        let mut review = step("review", StepKind::Harness, &["docs"]);
+        review.produces = Some("review.md".to_owned());
+        review.edges = vec![
+            edge("code", Trigger::VerdictChanges, Some(1)),
+            edge("docs", Trigger::VerdictChanges, Some(1)),
+        ];
+        let error = workflow(vec![code, docs, review])
+            .validate()
+            .expect_err("one trigger cannot select two targets");
+        let text = error.to_string();
+        assert!(text.contains("step `review`"), "{text}");
+        assert!(text.contains("`verdict_changes`"), "{text}");
+        assert!(text.contains("twice"), "{text}");
+    }
+
+    #[test]
     fn a_step_that_names_nothing_waits_for_the_steps_declared_before_it() {
         let graph = workflow(vec![
             linked("one", StepKind::Harness),
@@ -2397,6 +2703,63 @@ depends-on = ["b"]
     }
 
     #[test]
+    fn a_repair_step_belongs_to_one_merge_across_both_roles() {
+        let mut merge_a = step("merge-a", StepKind::Merge, &["code"]);
+        merge_a.per_task = true;
+        merge_a.on_conflict = Some("fix".to_owned());
+        let mut merge_b = step("merge-b", StepKind::Merge, &["code"]);
+        merge_b.per_task = true;
+        merge_b.on_gate_failed = Some("fix".to_owned());
+        let mut fix = step("fix", StepKind::Harness, &["merge-a", "merge-b"]);
+        fix.per_task = true;
+        let graph = workflow(vec![
+            step("code", StepKind::Harness, &[]),
+            merge_a,
+            merge_b,
+            fix,
+        ]);
+        let error = graph
+            .validate()
+            .expect_err("one step cannot repair two merges in two roles");
+        let text = error.to_string();
+        assert!(text.contains("`fix`"), "{text}");
+        assert!(
+            text.contains("conflict") && text.contains("gate-failure"),
+            "the refusal names both roles: {text}"
+        );
+        assert!(
+            text.contains("merge-a") && text.contains("merge-b"),
+            "the refusal names both merges: {text}"
+        );
+    }
+
+    #[test]
+    fn two_merges_may_not_name_the_same_repair_step_in_the_same_role() {
+        let mut merge_a = step("merge-a", StepKind::Merge, &["code"]);
+        merge_a.per_task = true;
+        merge_a.on_conflict = Some("fix".to_owned());
+        let mut merge_b = step("merge-b", StepKind::Merge, &["code"]);
+        merge_b.per_task = true;
+        merge_b.on_conflict = Some("fix".to_owned());
+        let mut fix = step("fix", StepKind::Harness, &["merge-a", "merge-b"]);
+        fix.per_task = true;
+        let graph = workflow(vec![
+            step("code", StepKind::Harness, &[]),
+            merge_a,
+            merge_b,
+            fix,
+        ]);
+        let error = graph
+            .validate()
+            .expect_err("one conflict step cannot belong to two merges");
+        let text = error.to_string();
+        assert!(
+            text.contains("conflict step `fix` is named by merge steps `merge-a` and `merge-b`"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn a_step_id_may_not_carry_the_records_separators() {
         // `run.md`'s table and `running:` list use `|`, `@` and `,`, and an
         // edge key uses `:`. An id carrying one of them writes a row a resume
@@ -2437,6 +2800,30 @@ skill = "analyze"
                 .validate()
                 .expect_err("a path separator is refused in an id");
             assert!(error.to_string().contains("may not contain"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_step_id_may_not_collide_with_the_log_tables_markers() {
+        for id in ["Step", "-", "---"] {
+            let graph = parse(&format!(
+                r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "{id}"
+kind = "harness"
+skill = "analyze"
+"#
+            ));
+            let error = graph
+                .validate()
+                .expect_err("a log-table marker is not a step id");
+            let text = error.to_string();
+            assert!(text.contains(&format!("step id `{id}` collides")), "{text}");
+            assert!(text.contains("log-table marker"), "{text}");
         }
     }
 
@@ -2492,6 +2879,31 @@ produces = "{produces}"
                 error.to_string().contains("relative path inside"),
                 "{produces}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn a_gate_cwd_stays_inside_the_tree_it_measures() {
+        for cwd in ["../..", "/tmp/elsewhere", "tasks/../../escape", "", "   "] {
+            let mut gate = step("check", StepKind::Gate, &[]);
+            gate.cwd = Some(cwd.to_owned());
+            let error = workflow(vec![gate])
+                .validate()
+                .expect_err("a gate folder outside the measured tree is refused");
+            let text = error.to_string();
+            assert!(text.contains("gate step `check`"), "{cwd:?}: {text}");
+            assert!(
+                text.contains("relative path inside the measured tree"),
+                "{cwd:?}: {text}"
+            );
+        }
+
+        for cwd in [".", "crates/inner", "./scripts"] {
+            let mut gate = step("check", StepKind::Gate, &[]);
+            gate.cwd = Some(cwd.to_owned());
+            workflow(vec![gate])
+                .validate()
+                .expect("a folder inside the measured tree is allowed");
         }
     }
 }

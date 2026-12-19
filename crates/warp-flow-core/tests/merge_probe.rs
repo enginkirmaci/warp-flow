@@ -468,3 +468,205 @@ fn a_branch_with_no_commits_has_nothing_to_do() {
     assert_eq!(outcome, MergeOutcome::NothingToDo);
     assert_eq!(fixture.head(&fixture.repo), main_before);
 }
+
+#[test]
+fn a_branch_whose_patch_is_already_on_main_has_nothing_to_do() {
+    // The branch's commit duplicates a patch that landed on `main` by another
+    // commit. `git rebase main` drops the duplicate and the branch becomes
+    // level with `main`; that is not a merge and must never be reported as
+    // `Merged` (the old queue let `git merge --no-ff` say "Already up to date"
+    // and recorded the unchanged `main` as the merge commit).
+    let fixture = Fixture::new();
+    let task = task(10, "Duplicate the patch");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    fixture.commit_file(&fixture.repo, "feature.txt", "done\n", "same patch on main");
+    let main_before = fixture.head(&fixture.repo);
+
+    let outcome = fixture.run_merge(&worktree, vec![gate("check", "true")], false);
+
+    assert_eq!(outcome, MergeOutcome::NothingToDo);
+    assert_eq!(fixture.head(&fixture.repo), main_before);
+    assert_eq!(
+        fixture
+            .git(&fixture.repo, &["log", "--merges", "--format=%s", "main"])
+            .trim(),
+        "",
+        "no merge commit was created"
+    );
+}
+
+#[test]
+fn a_gate_that_leaves_the_task_worktree_dirty_is_refused() {
+    // The gates measure the worktree's tree, but the merge lands the branch
+    // ref. A file a gate left uncommitted would be silently dropped by that
+    // merge, so the queue refuses before touching `main`.
+    let fixture = Fixture::new();
+    let task = task(11, "Leave the worktree dirty");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let main_before = fixture.head(&fixture.repo);
+
+    let outcome = fixture.run_merge(&worktree, vec![gate("leave", "touch stray.txt")], false);
+
+    assert_eq!(
+        outcome,
+        MergeOutcome::DirtyWorktree {
+            paths: vec!["stray.txt".to_owned()],
+        }
+    );
+    assert_eq!(fixture.head(&fixture.repo), main_before);
+    assert!(!fixture.repo.join("feature.txt").exists());
+    assert!(
+        worktree.path.join("stray.txt").exists(),
+        "the gate's work is still there"
+    );
+}
+
+#[test]
+fn a_gate_that_dirties_the_main_checkout_is_refused() {
+    let fixture = Fixture::new();
+    let task = task(12, "Dirty main from a gate");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let main_before = fixture.head(&fixture.repo);
+    let dirty = fixture.repo.join("dirty-main.txt");
+    let command = format!("touch '{}'", dirty.display());
+
+    let outcome = fixture.run_merge(&worktree, vec![gate("dirty-main", &command)], false);
+
+    assert_eq!(
+        outcome,
+        MergeOutcome::DirtyMain {
+            paths: vec!["dirty-main.txt".to_owned()],
+        }
+    );
+    assert_eq!(fixture.head(&fixture.repo), main_before);
+    assert!(!fixture.repo.join("feature.txt").exists());
+}
+
+#[test]
+fn a_gate_that_switches_the_main_checkout_is_refused() {
+    let fixture = Fixture::new();
+    let task = task(13, "Switch main from a gate");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let main_before = fixture.head(&fixture.repo);
+    let command = format!(
+        "git -C '{}' checkout --quiet -b elsewhere",
+        fixture.repo.display()
+    );
+
+    let outcome = fixture.run_merge(&worktree, vec![gate("switch-main", &command)], false);
+
+    assert_eq!(
+        outcome,
+        MergeOutcome::NotOnMain {
+            branch: Some("elsewhere".to_owned()),
+        }
+    );
+    assert_eq!(fixture.head(&fixture.repo), main_before);
+    assert!(!fixture.repo.join("feature.txt").exists());
+}
+
+#[test]
+fn a_clean_rebased_branch_with_passing_gates_still_merges() {
+    let fixture = Fixture::new();
+    let task = task(14, "Still merge cleanly");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+
+    let outcome = fixture.run_merge(
+        &worktree,
+        vec![gate(
+            "check",
+            "test -f feature.txt && test -z \"$(git status --porcelain)\"",
+        )],
+        false,
+    );
+
+    assert!(
+        matches!(outcome, MergeOutcome::Merged { .. }),
+        "a clean rebased branch with passing gates merges: {outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("feature.txt")).expect("feature.txt on main"),
+        "done\n"
+    );
+}
+
+#[test]
+fn an_already_merged_branch_with_push_attempts_the_push() {
+    let fixture = Fixture::new();
+    let task = task(15, "Already merged then pushed");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let first = fixture.run_merge(&worktree, vec![gate("check", "true")], false);
+    assert!(
+        matches!(first, MergeOutcome::Merged { .. }),
+        "the first merge lands: {first:?}"
+    );
+
+    let error = merge(MergeRequest {
+        repo: fixture.repo(),
+        worktree,
+        main: "main".to_owned(),
+        gates: Vec::new(),
+        push: true,
+    })
+    .expect_err("a push with no remote fails and is reported");
+    let message = error.to_string();
+    assert!(
+        message.contains("already merged"),
+        "the failure names the reconciled merge: {message}"
+    );
+    assert!(
+        message.contains("push"),
+        "the failure is the requested push: {message}"
+    );
+}
+
+#[test]
+fn an_already_merged_branch_with_push_reaches_the_remote() {
+    let fixture = Fixture::new();
+    let remote = fixture._scratch.path.join("remote.git");
+    fs::create_dir(&remote).expect("remote directory");
+    fixture.git(
+        &remote,
+        &["init", "--bare", "--initial-branch=main", "--quiet"],
+    );
+    let remote_text = remote.to_str().expect("utf-8 remote path");
+    fixture.git(&fixture.repo, &["remote", "add", "origin", remote_text]);
+    fixture.git(&fixture.repo, &["push", "--quiet", "-u", "origin", "main"]);
+
+    let task = task(16, "Already merged then pushed to a remote");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let first = fixture.run_merge(&worktree, Vec::new(), false);
+    let commit = match first {
+        MergeOutcome::Merged { commit } => commit,
+        other => panic!("the local merge lands: {other:?}"),
+    };
+    let remote_before = fixture
+        .git(&remote, &["rev-parse", "main"])
+        .trim()
+        .to_owned();
+    assert_ne!(
+        remote_before, commit,
+        "the remote is behind the local merge"
+    );
+
+    let second = fixture.run_merge(&worktree, Vec::new(), true);
+
+    match second {
+        MergeOutcome::AlreadyMerged { commit: reconciled } => {
+            assert_eq!(reconciled, commit, "the reconciled merge names the commit");
+        }
+        other => panic!("expected AlreadyMerged, got {other:?}"),
+    }
+    assert_eq!(
+        fixture.git(&remote, &["rev-parse", "main"]).trim(),
+        commit,
+        "the reconciled merge's requested push reached the remote"
+    );
+}

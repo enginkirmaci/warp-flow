@@ -455,3 +455,68 @@ fn new_run_picks_its_repository_when_several_are_configured(cx: &mut TestAppCont
 
     let _ = fs::remove_dir_all(&home);
 }
+
+/// A repository configured by a subfolder still files its runs at the git
+/// root's `.scratch/`, while the key keeps the configured spelling so the board
+/// and the pending-run lookup open the run it just wrote.
+#[gpui_kit::gpui::test]
+fn new_run_from_a_configured_subfolder_writes_at_the_git_root(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("subfolder");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let root = seed_repo(&home, "repo");
+    let configured = root.join("packages/app");
+    fs::create_dir_all(&configured).expect("configured subfolder");
+    let mut page = None;
+    let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        let app = FlowApp::new(
+            Launch {
+                repos: vec![configured.clone()],
+            },
+            window,
+            cx,
+        );
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    click(cx, "flow-runs-new");
+    cx.simulate_input("Fix the nested checkout");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Write the issue at the git root.");
+    settle(cx);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+
+    let issue = root.join(".scratch/fix-the-nested-checkout");
+    assert_eq!(
+        fs::read_to_string(issue.join("spec.md")).expect("spec.md at the git root"),
+        "# Fix the nested checkout\n\nWrite the issue at the git root.\n"
+    );
+    assert!(
+        !configured.join(".scratch").exists(),
+        "nothing is written under the configured subfolder"
+    );
+
+    // The scan's run key keeps the configured spelling, so the pending run
+    // still matches and the window opens it.
+    let key = page
+        .read_with(cx, |page, _| page.run_screen_for_probe().cloned())
+        .expect("the new run is open");
+    assert_eq!(
+        key.repo, configured,
+        "the key keeps the configured spelling"
+    );
+    assert_eq!(key.id, "fix-the-nested-checkout");
+    assert!(
+        cx.debug_bounds("flow-run").is_some(),
+        "the run screen draws the new run"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
 use gpui_kit::component::input::InputState;
-use warp_flow_core::graph::{Edge, Step, StepKind, Trigger};
+use warp_flow_core::graph::{Edge, OnExhausted, Step, StepKind, Trigger};
 use warpui_kit_core::field;
 use warpui_kit_core::settings as kit;
 
@@ -583,6 +583,39 @@ impl WorkflowScreen {
                 }),
             ));
         }
+        chips = chips.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(theme::font_label()))
+                .text_color(theme::text_muted())
+                .child("when spent"),
+        );
+        for exhausted in [OnExhausted::Block, OnExhausted::Continue] {
+            let selected = edge.exhausted() == exhausted;
+            let selector = format!("flow-step-edge-{index}-on-exhausted-{}", exhausted.as_str());
+            let accessible = format!(
+                "When the budget is spent: {}; {}",
+                if exhausted == OnExhausted::Block {
+                    "block the run"
+                } else {
+                    "let the run continue"
+                },
+                if selected {
+                    "already chosen"
+                } else {
+                    "press to use it"
+                }
+            );
+            chips = chips.child(step_chip(
+                selector,
+                exhausted.as_str().to_owned(),
+                accessible,
+                selected,
+                cx.listener(move |this, _, window, cx| {
+                    this.set_edge_exhausted(index, exhausted, window, cx);
+                }),
+            ));
+        }
         div()
             .flex()
             .flex_col()
@@ -678,6 +711,29 @@ impl WorkflowScreen {
         self.edit_step(cx, |step| {
             if let Some(edge) = step.edges.get_mut(index) {
                 edge.max = Some(budget);
+            }
+        });
+        self.refill_fields(window, cx);
+        cx.notify();
+    }
+
+    /// Set what edge `index` does when its round budget is spent.
+    ///
+    /// The default `block` is written as an omitted field, so an edge that
+    /// never chose one stays out of the file; `continue` is written explicitly.
+    fn set_edge_exhausted(
+        &mut self,
+        index: usize,
+        exhausted: OnExhausted,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_step(cx, |step| {
+            if let Some(edge) = step.edges.get_mut(index) {
+                edge.on_exhausted = match exhausted {
+                    OnExhausted::Block => None,
+                    OnExhausted::Continue => Some(OnExhausted::Continue),
+                };
             }
         });
         self.refill_fields(window, cx);

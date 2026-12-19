@@ -45,7 +45,9 @@ a two-second deadline.
   `approve-result` deliberately carries none: the work is already on `main`,
   so a `no` there blocks the run — and with it the cleanup — for a person to
   look at, which is why the engine reads a `no` with no edge as a block and
-  never as permission (ADR-0023).
+  never as permission (ADR-0023). An answer that is neither yes nor no blocks
+  the same way with a repair naming it; it is never read as approval or as
+  rejection (ADR-0023, D8).
 - **One step is one folder**: two sessions in one checkout would fight over the
   index, so only `per_task` steps overlap.
 - **A task's branch is recorded, not guessed**: the engine writes it on the

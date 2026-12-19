@@ -22,7 +22,9 @@ use warp_flow_core::artifact::Document;
 use warp_flow_core::control::{SharedControl, Signal};
 use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::prepare::{Prepared, prepare};
-use warp_flow_core::run::{LogSink, ResumeReason, RunStatus, timestamp};
+use warp_flow_core::run::{
+    LogSink, ResumeReason, RunStatus, closed_record_refusal, is_closed_status, timestamp,
+};
 
 /// The version of the snapshot document S4b publishes on the door.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -447,6 +449,14 @@ impl Host {
     /// runs (decision 17's seam, used for a second verb).
     pub fn abandon(&self, issue: &Path) -> std::result::Result<(), String> {
         let issue = canonical_issue(issue);
+        // A closed record has nothing left to abandon, and its status is the
+        // record's final word: refuse it like every other verb rather than
+        // starting a synthetic resume worker it would only decline to drive.
+        if let Some(status) = run_record_status(&issue)
+            && is_closed_status(&status)
+        {
+            return Err(closed_record_refusal(&issue_id(&issue), &status));
+        }
         let shared = {
             let runs = lock(&self.runs);
             runs.get(&issue).map(|slot| Arc::clone(&slot.shared))
@@ -571,19 +581,18 @@ impl Host {
         initial: Option<Signal>,
     ) -> std::result::Result<(), String> {
         let issue = canonical_issue(issue);
-        let id = issue
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| issue.display().to_string());
+        let id = issue_id(&issue);
         // The checks that decide whether a run may start at all are cheap
         // reads; the preparation that reads and validates the checkout runs on
         // the worker, so a slow disk never holds the frame that pressed Start.
         let repo_root = enclosing_repo(&issue);
-        let record = run_record_status(&issue);
-        if matches!(record.as_deref(), Some("done" | "merged")) {
-            return Err(format!(
-                "`{id}` is already done; there is nothing to start."
-            ));
+        // A closed record — finished, merged, abandoned or won't-fix — is not
+        // restarted, resumed, retried or abandoned by any verb; the sentence
+        // names its status so a person sees why.
+        if let Some(status) = run_record_status(&issue)
+            && is_closed_status(&status)
+        {
+            return Err(closed_record_refusal(&id, &status));
         }
         if mode.is_resume() && !issue.join("run.md").is_file() {
             return Err(format!(
@@ -698,6 +707,14 @@ impl Host {
         );
         Ok(())
     }
+}
+
+/// The issue folder's name, for messages and the window title.
+fn issue_id(issue: &Path) -> String {
+    issue
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| issue.display().to_string())
 }
 
 /// Resolve a caller's `question` spelling to the one file under `issue` it may

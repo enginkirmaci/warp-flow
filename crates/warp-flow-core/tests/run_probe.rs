@@ -540,7 +540,10 @@ depends_on = ["analyze"]
     assert!(run.body.contains("questions/01.md"), "{}", run.body);
 
     let issue = Issue::open(&world.issue).expect("issue reopens");
-    assert!(issue.tasks().is_empty(), "no tasks were split yet");
+    assert!(
+        issue.tasks().is_empty(),
+        "the analyze step has not written tasks yet"
+    );
 }
 
 /// A task lane that ends in a merge: the code step writes the branch, the merge

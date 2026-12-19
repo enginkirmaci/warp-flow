@@ -355,7 +355,7 @@ pub(super) fn read_tasks(dir: &Path, note: &mut Option<String>) -> (String, Vec<
 fn synthesize_tasks(tasks: &[Task]) -> String {
     let mut markdown = String::from("# Tasks\n\n");
     if tasks.is_empty() {
-        markdown.push_str("No tasks yet — the split step writes them.\n");
+        markdown.push_str("No tasks yet — the analyze step writes them.\n");
         return markdown;
     }
     for task in tasks {

@@ -14,17 +14,20 @@
 //! There is no network: the listener is on `127.0.0.1:0`, the port is read
 //! from its own address, and the server thread dies with the fake.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use warp_flow_core::door::{DoorClient, DoorHarness, DoorTimeouts};
+use warp_flow_core::door::{DoorClient, DoorHarness, DoorHarnessFactory, DoorTimeouts};
 use warp_flow_core::graph::{Step, StepKind};
 use warp_flow_core::harness::{Harness, StepOutcome, StepRequest};
+use warp_flow_core::{Document, Error, RunStatus, Runner, RunnerConfig};
 
 const TOKEN: &str = "probe-token";
 const SESSION: &str = "session-fef8a56b-968c-4b7d-a624-169c0d322ee9";
@@ -54,6 +57,22 @@ enum Mode {
     CloseAfterAuth,
     /// Push a title-less frame for the new session before its titled push.
     TitlelessFirst,
+    /// Push an `idle` status at create, then the normal prompt turn: the stale
+    /// idle must be drained so the prompt's own answer still finishes the step.
+    IdleAtCreate,
+    /// Push an `idle` status at create and never push the prompt's own idle:
+    /// a client that accepts the stale status finishes without waiting.
+    StaleIdleOnly,
+    /// Refuse `send_prompt`, so the session exists and the next step is an
+    /// error the client must interrupt, record and unsubscribe.
+    PromptError,
+    /// Complete the prompt turn but refuse the transcript request.
+    TranscriptError,
+    /// Complete the prompt turn's stream with `subscribe-overflow` instead of
+    /// an idle status.
+    SubscribeOverflow,
+    /// Close the connection when the prompt is sent, after the session exists.
+    CloseOnPrompt,
 }
 
 /// One request the fake received, in order.
@@ -259,23 +278,51 @@ fn serve(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                send(&mut writer, &json!({"id": id, "ok": true})).and_then(|()| {
-                    pushes(
+                if matches!(mode, Mode::PromptError) {
+                    send(
                         &mut writer,
-                        mode,
-                        subscription.as_deref(),
-                        &prompt,
-                        duplicates,
+                        &json!({"id": id, "ok": false, "error": "the harness refused the prompt"}),
                     )
-                })
+                } else if matches!(mode, Mode::CloseOnPrompt) {
+                    let _ = writer.shutdown(Shutdown::Both);
+                    return;
+                } else {
+                    let sent = send(&mut writer, &json!({"id": id, "ok": true})).and_then(|()| {
+                        pushes(
+                            &mut writer,
+                            mode,
+                            subscription.as_deref(),
+                            &prompt,
+                            duplicates,
+                        )
+                    });
+                    if sent.is_ok() && matches!(mode, Mode::SubscribeOverflow) {
+                        send(
+                            &mut writer,
+                            &json!({
+                                "event": "subscribe-overflow",
+                                "error": "event stream lagged; resubscribe",
+                            }),
+                        )
+                    } else {
+                        sent
+                    }
+                }
             }
             ("harness", Some("transcript")) => {
-                let text = match mode {
-                    Mode::NeverIdle => "partial",
-                    Mode::Streaming => "streamed",
-                    _ => "ok",
-                };
-                send(&mut writer, &transcript_answer(&id, &prompt, text))
+                if matches!(mode, Mode::TranscriptError) {
+                    send(
+                        &mut writer,
+                        &json!({"id": id, "ok": false, "error": "the transcript is unavailable"}),
+                    )
+                } else {
+                    let text = match mode {
+                        Mode::NeverIdle | Mode::StaleIdleOnly => "partial",
+                        Mode::Streaming => "streamed",
+                        _ => "ok",
+                    };
+                    send(&mut writer, &transcript_answer(&id, &prompt, text))
+                }
             }
             ("harness", Some("interrupt")) => send(&mut writer, &json!({"id": id, "ok": true})),
             ("open-workspace", _) => send(
@@ -386,7 +433,19 @@ fn create(
             "updated_ms": 1_795_271_546_014_u64,
             "created_ms": 1_795_271_546_014_u64,
         }),
-    )
+    )?;
+    if matches!(mode, Mode::IdleAtCreate | Mode::StaleIdleOnly) {
+        // The session broadcasts an initial idle at creation. This lands after
+        // the titled push, so a client that does not drain before prompting
+        // sees it as the prompt's answer.
+        push_event(
+            stream,
+            "session-status",
+            json!({"state": "idle"}),
+            subscription.unwrap_or_default(),
+        )?;
+    }
+    Ok(())
 }
 
 /// The recorded prompt turn, including the two duplicated status frames.
@@ -434,7 +493,7 @@ fn pushes(
         subscription,
     )?;
     let text = match mode {
-        Mode::NeverIdle => "partial",
+        Mode::NeverIdle | Mode::StaleIdleOnly => "partial",
         Mode::Streaming => "streamed",
         _ => "ok",
     };
@@ -466,7 +525,10 @@ fn pushes(
             )?;
         }
     }
-    if matches!(mode, Mode::RoundTrip | Mode::TitlelessFirst) {
+    if matches!(
+        mode,
+        Mode::RoundTrip | Mode::TitlelessFirst | Mode::IdleAtCreate | Mode::TranscriptError
+    ) {
         push_event(
             stream,
             "session-status",
@@ -848,8 +910,353 @@ fn a_connection_that_dies_is_an_error_not_a_panic() {
 
     let outcome = harness.run(&step_request(PROMPT));
 
-    assert!(
-        outcome.is_err(),
-        "a closed door is an error the caller can report: {outcome:?}"
+    match outcome {
+        Err(Error::DoorUnavailable(reason)) => assert!(
+            reason.contains("door"),
+            "a pre-session closed door is typed unavailable: {reason}"
+        ),
+        other => panic!("a closed door is a typed error the caller can report: {other:?}"),
+    }
+}
+
+const HARNESS_WORKFLOW: &str = r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#;
+
+/// A temp directory that removes itself.
+struct Scratch {
+    path: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "warp-flow-door-probe-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("scratch directory");
+        Self { path }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A fresh issue folder for a runner test.
+fn issue_dir(scratch: &Scratch) -> PathBuf {
+    let issue = scratch.path.join("issue");
+    fs::create_dir_all(issue.join("issues")).expect("issue folder");
+    issue
+}
+
+/// A runner over one harness step, its sessions arriving through `fake`.
+fn door_runner(fake: &FakeDoor, issue: &Path) -> Runner<DoorHarness> {
+    let workflow =
+        warp_flow_core::graph::Workflow::parse(HARNESS_WORKFLOW).expect("workflow parses");
+    workflow.validate().expect("workflow validates");
+    let config: RunnerConfig<DoorHarness> = RunnerConfig::with_factory(
+        issue,
+        workflow,
+        DoorHarnessFactory::connect(fake.port(), TOKEN),
     );
+    let mut config = config;
+    config.max_attempts = 1;
+    config.log = Box::new(warp_flow_core::MemoryLog::new());
+    Runner::with_factory(config).expect("runner")
+}
+
+fn run_record(issue: &Path) -> Document {
+    Document::read(issue.join("run.md")).expect("run.md parses")
+}
+
+#[test]
+fn a_prompt_error_after_create_interrupts_records_the_session_and_unsubscribes() {
+    let scratch = Scratch::new();
+    let issue = issue_dir(&scratch);
+    let fake = FakeDoor::start(Mode::PromptError);
+    let mut runner = door_runner(&fake, &issue);
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let records = fake.records();
+    let interrupt = records
+        .iter()
+        .find(|record| {
+            record.cmd == "harness"
+                && record.method.as_deref() == Some("interrupt")
+                && record.params()["session"] == json!(SESSION)
+        })
+        .unwrap_or_else(|| panic!("the failed session was not interrupted: {records:#?}"));
+    assert_eq!(interrupt.params()["harness"], json!(HARNESS));
+
+    let narrow = records
+        .iter()
+        .find(|record| {
+            record.cmd == "subscribe"
+                && record.frame.get("session").and_then(Value::as_str) == Some(SESSION)
+        })
+        .expect("the narrowed subscription was made");
+    let subscription = narrow
+        .frame
+        .get("subscription")
+        .cloned()
+        .expect("the narrow subscription has an id");
+    assert!(
+        records.iter().any(|record| {
+            record.cmd == "unsubscribe" && record.frame.get("subscription") == Some(&subscription)
+        }),
+        "the session subscription was not dropped: {records:#?}"
+    );
+
+    let session = Document::read(issue.join("sessions/code.md"))
+        .expect("the failed session was recorded for the scheduler");
+    assert_eq!(
+        session.front.get("session"),
+        Some(SESSION),
+        "the record names the harness session"
+    );
+    assert_eq!(
+        session.front.get("status"),
+        Some("failed"),
+        "the session record is failed, not done"
+    );
+    assert!(
+        session.body.contains("refused the prompt"),
+        "the record carries the error text: {}",
+        session.body
+    );
+
+    let record = run_record(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert_eq!(record.front.get("running"), None);
+    assert!(
+        record.body.contains("| code | - | 1 | blocked |"),
+        "{}",
+        record.body
+    );
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("refused the prompt"), "{repair}");
+}
+
+#[test]
+fn a_pre_prompt_idle_is_drained_and_the_prompt_answer_still_finishes() {
+    let fake = FakeDoor::start(Mode::IdleAtCreate);
+    let client = DoorClient::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let timeouts = DoorTimeouts {
+        session: Duration::from_secs(2),
+        idle: Duration::from_secs(2),
+        turn: Duration::from_secs(10),
+    };
+    let mut harness = DoorHarness::with_timeouts(client, timeouts);
+
+    let outcome = harness
+        .run(&step_request(PROMPT))
+        .expect("the prompt's own answer finishes the turn");
+    assert!(
+        matches!(outcome, StepOutcome::Done { ref text, .. } if text == "ok"),
+        "the stale create-time idle did not consume the turn: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_pre_prompt_idle_does_not_finish_the_turn_before_its_own_answer() {
+    let fake = FakeDoor::start(Mode::StaleIdleOnly);
+    let client = DoorClient::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let timeouts = DoorTimeouts {
+        session: Duration::from_secs(2),
+        idle: Duration::from_millis(250),
+        turn: Duration::from_secs(5),
+    };
+    let mut harness = DoorHarness::with_timeouts(client, timeouts);
+    let started = Instant::now();
+
+    let outcome = harness
+        .run(&step_request(PROMPT))
+        .expect("a silent prompted session is a blocked step");
+    let elapsed = started.elapsed();
+
+    match outcome {
+        StepOutcome::Blocked { reason } => assert!(
+            reason.contains("no progress"),
+            "it waited for the prompt's own answer instead of taking the stale idle: {reason}"
+        ),
+        other => panic!("a create-time idle must not finish the prompted turn: {other:?}"),
+    }
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "the silence budget elapsed before the wait ended: {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_subscribe_overflow_fails_fast_and_names_the_lost_stream() {
+    let fake = FakeDoor::start(Mode::SubscribeOverflow);
+    let client = DoorClient::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let timeouts = DoorTimeouts {
+        session: Duration::from_secs(2),
+        idle: Duration::from_secs(5),
+        turn: Duration::from_secs(20),
+    };
+    let mut harness = DoorHarness::with_timeouts(client, timeouts);
+    let request = step_request(PROMPT);
+    let started = Instant::now();
+
+    let error = match harness.run(&request) {
+        Err(error) => error,
+        Ok(outcome) => panic!("an overflow is not a completed session: {outcome:?}"),
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the overflow waited out the silence budget: {elapsed:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("subscribe-overflow") && text.contains("event stream"),
+        "the error names the lost stream: {text}"
+    );
+
+    let record = request
+        .session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .expect("the failed session was recorded");
+    assert_eq!(record.status, "failed");
+    assert!(
+        fake.records().iter().any(|record| {
+            record.cmd == "harness" && record.method.as_deref() == Some("interrupt")
+        }),
+        "the session was interrupted after the lost stream"
+    );
+}
+
+#[test]
+fn an_overflow_becomes_a_repair_naming_the_lost_stream() {
+    let scratch = Scratch::new();
+    let issue = issue_dir(&scratch);
+    let fake = FakeDoor::start(Mode::SubscribeOverflow);
+    let mut runner = door_runner(&fake, &issue);
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("subscribe-overflow"), "{repair}");
+    assert!(repair.contains("event stream"), "{repair}");
+    let session = Document::read(issue.join("sessions/code.md")).expect("session record");
+    assert_eq!(session.front.get("status"), Some("failed"));
+}
+
+#[test]
+fn a_transcript_failure_interrupts_records_and_unsubscribes() {
+    let fake = FakeDoor::start(Mode::TranscriptError);
+    let client = DoorClient::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let timeouts = DoorTimeouts {
+        session: Duration::from_secs(2),
+        idle: Duration::from_secs(2),
+        turn: Duration::from_secs(10),
+    };
+    let mut harness = DoorHarness::with_timeouts(client, timeouts);
+    let request = step_request(PROMPT);
+
+    let error = match harness.run(&request) {
+        Err(error) => error,
+        Ok(outcome) => panic!("a missing transcript is an error: {outcome:?}"),
+    };
+    assert!(
+        error.to_string().contains("transcript"),
+        "the error names the transcript: {error}"
+    );
+    let record = request
+        .session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .expect("the failed session was recorded");
+    assert_eq!(record.status, "failed");
+    let records = fake.records();
+    assert!(
+        records.iter().any(|record| {
+            record.cmd == "harness" && record.method.as_deref() == Some("interrupt")
+        }),
+        "the session was interrupted after the transcript failure"
+    );
+    let narrow = records
+        .iter()
+        .find(|record| {
+            record.cmd == "subscribe"
+                && record.frame.get("session").and_then(Value::as_str) == Some(SESSION)
+        })
+        .expect("the narrowed subscription was made");
+    let subscription = narrow
+        .frame
+        .get("subscription")
+        .cloned()
+        .expect("the narrow subscription has an id");
+    assert!(
+        records.iter().any(|record| {
+            record.cmd == "unsubscribe" && record.frame.get("subscription") == Some(&subscription)
+        }),
+        "the session subscription was dropped: {records:#?}"
+    );
+}
+
+#[test]
+fn a_mid_session_connection_close_is_a_failed_attempt_with_a_repair() {
+    let scratch = Scratch::new();
+    let issue = issue_dir(&scratch);
+    let fake = FakeDoor::start(Mode::CloseOnPrompt);
+    let mut runner = door_runner(&fake, &issue);
+
+    assert_eq!(
+        runner.run().expect("run"),
+        RunStatus::Blocked,
+        "a mid-session transport loss is a failed attempt, not a wait"
+    );
+    let record = run_record(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert!(
+        record.body.contains("| code | - | 1 | blocked |"),
+        "{}",
+        record.body
+    );
+    let session = Document::read(issue.join("sessions/code.md")).expect("session record");
+    assert_eq!(session.front.get("status"), Some("failed"));
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(
+        repair.contains("connection") && repair.contains("closed"),
+        "the repair names the transport loss: {repair}"
+    );
+}
+
+#[test]
+fn a_refused_connection_is_a_typed_door_unavailable() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind a temporary port");
+    let port = listener.local_addr().expect("address").port();
+    drop(listener);
+
+    let error = DoorClient::connect(port, TOKEN)
+        .err()
+        .expect("a refused connection is an error");
+    match error {
+        Error::DoorUnavailable(reason) => assert!(
+            reason.contains("connecting to the door"),
+            "the unavailable error names the door: {reason}"
+        ),
+        other => panic!("a refused connection is typed unavailable: {other:?}"),
+    }
 }

@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::graph::Workflow;
-use crate::harness::{FakeHarness, Scripted};
+use crate::harness::FakeHarness;
 use crate::test_support::TempDir;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -286,13 +286,7 @@ fn a_stale_open_question_does_not_stop_a_fresh_harness_step() {
     )
     .expect("stale question");
     let mut harness = FakeHarness::new();
-    harness.script(
-        "code",
-        Scripted::Done {
-            files: Vec::new(),
-            text: "worked".to_owned(),
-        },
-    );
+    harness.script("code", writes(&issue, "code.md", "# Code\n".to_owned()));
     let workflow = workflow(
         r#"
 schema = 3
@@ -421,13 +415,7 @@ fn a_planted_answered_question_does_not_reach_a_fresh_harness_step() {
     )
     .expect("planted answer");
     let mut harness = FakeHarness::new();
-    harness.script(
-        "code",
-        Scripted::Done {
-            files: Vec::new(),
-            text: "worked".to_owned(),
-        },
-    );
+    harness.script("code", writes(&issue, "code.md", "# Code\n".to_owned()));
     let workflow = workflow(
         r#"
 schema = 3
@@ -460,6 +448,285 @@ produces = "code.md"
     assert!(
         !run_md(&issue).body.contains("| code | - | 1 | waiting |"),
         "the planted file was not adopted as a wait"
+    );
+}
+
+#[test]
+fn a_malformed_ask_file_is_a_failed_attempt_with_a_repair_naming_it() {
+    let cases = [
+        (
+            "broken front matter",
+            "---\nkind: question\nasked_by: code\nstate: open\n",
+            "malformed front matter",
+        ),
+        (
+            "wrong kind",
+            "---\nkind: approve\nasked_by: code\nstate: open\n---\n\n# Q\n",
+            "kind",
+        ),
+        (
+            "wrong asked_by",
+            "---\nkind: question\nasked_by: other\nstate: open\n---\n\n# Q\n",
+            "asked_by",
+        ),
+        (
+            "missing state",
+            "---\nkind: question\nasked_by: code\n---\n\n# Q\n",
+            "state",
+        ),
+    ];
+    for (label, contents, defect) in cases {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let workflow = workflow(
+            r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+        );
+        let mut harness = FakeHarness::new();
+        harness.script(
+            "code",
+            writes(&issue, "questions/ask-code.md", contents.to_owned()),
+        );
+        let mut config = RunnerConfig::new(&issue, workflow, harness);
+        config.log = Box::new(MemoryLog::new());
+        let mut runner = Runner::new(config).expect("runner");
+
+        assert_eq!(
+            runner.run().expect("run"),
+            RunStatus::Blocked,
+            "{label}: a malformed ask must not be a silent Done"
+        );
+        let record = run_md(&issue);
+        assert!(
+            !record.body.contains("| code | - | 1 | done |"),
+            "{label}: {}\n{}",
+            record.body,
+            label
+        );
+        let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+        assert!(repair.contains("ask-code.md"), "{label}: {repair}");
+        assert!(
+            repair.contains(defect),
+            "{label}: the repair names the defect `{defect}`: {repair}"
+        );
+    }
+}
+
+#[test]
+fn a_per_task_ask_without_its_task_is_a_failed_attempt() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        writes(
+            &issue,
+            "questions/ask-code-task-01.md",
+            "---\nkind: question\nasked_by: code\nstate: open\n---\n\n# Q\n".to_owned(),
+        ),
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("ask-code-task-01.md"), "{repair}");
+    assert!(repair.contains("task"), "{repair}");
+    assert!(
+        repair.contains("missing `task:`"),
+        "the repair names the missing field: {repair}"
+    );
+    assert!(
+        !run_md(&issue).body.contains("| code | 01 | 1 | done |"),
+        "{}",
+        run_md(&issue).body
+    );
+}
+
+#[test]
+fn a_planted_numeric_question_cannot_outrank_the_prompt_named_ask() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::create_dir_all(issue.join("questions")).expect("questions folder");
+    fs::write(
+        issue.join("questions/99.md"),
+        "---\nkind: question\nasked_by: code\nstate: open\n---\n\n# Planted numeric\n",
+    )
+    .expect("planted numeric file");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        writes(
+            &issue,
+            "questions/ask-code.md",
+            "---\nkind: question\nasked_by: code\nstate: open\n---\n\n# The real ask\n".to_owned(),
+        ),
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let record = run_md(&issue);
+    assert!(
+        record.body.contains("questions/ask-code.md"),
+        "the prompt-named ask is the one that paused the run: {}",
+        record.body
+    );
+    assert!(
+        !record.body.contains("questions/99.md"),
+        "a planted numeric file did not outrank it: {}",
+        record.body
+    );
+    assert!(
+        record.body.contains("| code | - | 1 | waiting |"),
+        "{}",
+        record.body
+    );
+}
+
+#[test]
+fn ask_file_order_is_deterministic_and_the_prompt_named_file_wins() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    fs::create_dir_all(issue.join("questions")).expect("questions folder");
+    fs::write(
+        issue.join("questions/ask-code.md"),
+        "---\nkind: question\nasked_by: code\nstate: open\ntask: 01\n---\n\n# Old generic ask\n",
+    )
+    .expect("planted generic ask");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        writes(
+            &issue,
+            "questions/ask-code-task-01.md",
+            "---\nkind: question\nasked_by: code\nstate: open\ntask: 01\n---\n\n\
+                 # The prompt-named ask\n"
+                .to_owned(),
+        ),
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let record = run_md(&issue);
+    assert!(
+        record.body.contains("questions/ask-code-task-01.md"),
+        "the prompt-named per-task ask is preferred: {}",
+        record.body
+    );
+    assert!(
+        !record.body.contains("questions/ask-code.md"),
+        "the generic file did not stand in for it: {}",
+        record.body
+    );
+}
+
+#[test]
+fn a_per_task_ask_about_another_task_is_not_selected() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        writes(
+            &issue,
+            "questions/ask-code.md",
+            "---\nkind: question\nasked_by: code\nstate: open\ntask: 02\n---\n\n\
+             # Question about task 01?\n\nThis mentions task 01 only in the body.\n"
+                .to_owned(),
+        ),
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(
+        runner.run().expect("run"),
+        RunStatus::Done,
+        "another task's question is not this task's ask"
+    );
+    assert!(
+        !run_md(&issue).body.contains("| code | 01 | 1 | waiting |"),
+        "{}",
+        run_md(&issue).body
     );
 }
 

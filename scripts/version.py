@@ -400,23 +400,15 @@ def check_errors() -> list[str]:
     data = read_facts()
     version = data["version"]
     errors: list[str] = []
-    metadata = check_locked()
-    members = set(metadata.get("workspace_members", []))
-    packages = [
-        p
-        for p in metadata.get("packages", [])
-        if p.get("id") in members
-        and Path(p.get("manifest_path", "")).resolve().is_relative_to(ROOT)
-    ]
-    if is_nested():
-        # The enclosing workspace owns Cargo.lock; this repository owns only its
-        # manifests, and its own entries are checked by check_locked().
-        packages = [
-            p
-            for p in _own_packages()
-        ]
+    # Compare every manifest the writer owns, not only the packages
+    # `cargo metadata` reports as workspace members: a path dependency such as
+    # crates/warp-flow-core is derived from version.toml too, and a standalone
+    # checkout leaves it out of the member list. The same list serves a nested
+    # checkout, where the enclosing workspace owns Cargo.lock and this
+    # repository owns only its manifests.
+    packages = _own_packages()
     if not packages:
-        errors.append("cargo metadata returned no workspace member")
+        errors.append("no Cargo manifest carries a package version")
     for package in packages:
         if package.get("version") != version:
             errors.append(
@@ -427,6 +419,15 @@ def check_errors() -> list[str]:
         text = manifest.read_text(encoding="utf-8")
         if re.search(r"(?m)^\s*version\.workspace\s*=\s*true", text):
             errors.append(f"{manifest.relative_to(ROOT)}: version.workspace inherited; use a literal version")
+
+    # A drifted manifest often also makes Cargo.lock stale; report the manifest
+    # by name instead of letting the lock check's cargo error hide it.
+    if errors:
+        return errors
+
+    # Keep the lock consistency check: `cargo metadata --locked --no-deps` in a
+    # standalone checkout, this repository's own two entries when nested.
+    check_locked()
 
     app_file = ROOT / "app.toml"
     if app_file.is_file():

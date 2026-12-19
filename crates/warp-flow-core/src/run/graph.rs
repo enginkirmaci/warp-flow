@@ -62,6 +62,141 @@ pub(crate) enum Verdict {
     Refused(Failure),
 }
 
+/// What taking one of a step's edges did, for the caller to apply the step's
+/// real result.
+///
+/// `on_exhausted = "continue"` is where a lie used to be written: a failed
+/// gate became `passed` and a rejected question `done`. Exhaustion therefore
+/// reports whether the trigger was a success (the step may finish normally) or
+/// a failure/rejection (its ordinary failure has already been recorded).
+pub(crate) enum EdgeOutcome {
+    /// The round was within budget: the `sent-back` row is recorded and the
+    /// target's span is un-completed, so the run walks back.
+    Looped,
+    /// The edge's budget is spent with `on_exhausted = "continue"` and the
+    /// trigger is a success (`gate_passed`, `verdict_ready`, `answer_yes`):
+    /// the step finishes as it would have without the edge.
+    Succeeded,
+    /// The edge's budget is spent with `on_exhausted = "continue"` and the
+    /// trigger is a failure or rejection: the step's ordinary failure was
+    /// recorded (row and repair) and `blocked` says whether its attempt budget
+    /// is spent too.
+    Failed {
+        /// Whether the step's attempt budget is now spent, so the run stops.
+        blocked: bool,
+    },
+    /// The edge's budget is spent with `on_exhausted = "block"`: the run
+    /// stops here and the status is already recorded.
+    Stopped(RunStatus),
+}
+
+/// The step's own result that raised an edge, so an edge whose budget is spent
+/// can keep the real failure or rejection instead of turning it into success.
+pub(crate) struct EdgeSource<'a> {
+    /// The failed attempt's failure when the trigger is a failure.
+    pub(crate) failure: Option<&'a Failure>,
+    /// The person's answer when the trigger is a question answer.
+    pub(crate) answer: Option<&'a str>,
+}
+
+/// Whether a trigger is the success half of its pair.
+///
+/// Only these may let a step complete when their edge's budget is spent with
+/// `on_exhausted = "continue"`; a failure or rejection keeps its consequence.
+fn edge_succeeds(trigger: Trigger) -> bool {
+    matches!(
+        trigger,
+        Trigger::GatePassed | Trigger::VerdictReady | Trigger::AnswerYes
+    )
+}
+
+/// The failure a spent `on_exhausted = "continue"` edge leaves in force when
+/// its trigger is a failure or rejection.
+///
+/// A gate or harness failure keeps its own failure (the gate's exit/tail or a
+/// session's reason). A `verdict_changes` or `answer_no` has no separate
+/// failure object, so the rejection itself becomes the failure the repair
+/// names, together with the budget that was spent.
+fn exhausted_failure(
+    step: &Step,
+    task: Option<&Task>,
+    edge: &Edge,
+    budget: u32,
+    target: &str,
+    source: &EdgeSource<'_>,
+) -> Failure {
+    match edge.when {
+        Trigger::GateFailed | Trigger::Blocked => match source.failure {
+            Some(failure) => Failure {
+                outcome: failure.outcome,
+                summary: failure.summary.clone(),
+                detail: failure.detail.clone(),
+            },
+            None => Failure {
+                outcome: if step.kind == StepKind::Gate {
+                    FailureOutcome::Failed
+                } else {
+                    FailureOutcome::Blocked
+                },
+                summary: format!(
+                    "step `{}` failed and its `{}` edge to `{target}` spent its budget of \
+                     {budget}; `on_exhausted = \"continue\"` does not pass a failure",
+                    step.id,
+                    edge.when.as_str()
+                ),
+                detail: Some(format!(
+                    "`edges = [{{ to = \"{target}\", when = \"{}\", max = {budget}, \
+                     on_exhausted = \"continue\" }}]`",
+                    edge.when.as_str()
+                )),
+            },
+        },
+        Trigger::VerdictChanges => {
+            let name = artifact_name(step, task).unwrap_or_else(|| "its artifact".to_owned());
+            Failure {
+                outcome: FailureOutcome::Blocked,
+                summary: format!(
+                    "step `{}` wrote `{name}` with `verdict: changes`, and its \
+                     `verdict_changes` edge to `{target}` spent its budget of {budget}; \
+                     `on_exhausted = \"continue\"` does not turn a rejection into ready",
+                    step.id
+                ),
+                detail: Some(format!(
+                    "`edges = [{{ to = \"{target}\", when = \"verdict_changes\", max = {budget}, \
+                     on_exhausted = \"continue\" }}]`"
+                )),
+            }
+        }
+        Trigger::AnswerNo => {
+            let answer = source.answer.unwrap_or("no");
+            Failure {
+                outcome: FailureOutcome::Blocked,
+                summary: format!(
+                    "question `{}` was answered `no` and its `answer_no` edge to `{target}` \
+                     spent its budget of {budget}; a rejection is not permission to continue",
+                    step.id
+                ),
+                detail: Some(format!(
+                    "the answer was: {answer}\n\n`edges = [{{ to = \"{target}\", when = \
+                     \"answer_no\", max = {budget}, on_exhausted = \"continue\" }}]`; raise the \
+                     edge's budget or ask the person again"
+                )),
+            }
+        }
+        // Success triggers never reach the failure path (`edge_succeeds` is
+        // checked first); this arm keeps the match exhaustive.
+        Trigger::VerdictReady | Trigger::GatePassed | Trigger::AnswerYes => Failure {
+            outcome: FailureOutcome::Blocked,
+            summary: format!(
+                "step `{}`'s `{}` edge to `{target}` spent its budget of {budget}",
+                step.id,
+                edge.when.as_str()
+            ),
+            detail: None,
+        },
+    }
+}
+
 /// Remove the run's landed work: each merged task's worktree and branch, then
 /// whatever git still lists (ADR-0021).
 ///
@@ -152,44 +287,64 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// Taking the edge is not a spent attempt. The row carries the attempt the
     /// step just ran as and `attempts` is left untouched, which is what keeps
     /// the step's own budget whole. A step that has taken the edge more often
-    /// than its budget allows applies the edge's `on_exhausted` instead: by
-    /// default it fails here, and `run.md` records a `blocked` row rather than
-    /// one more `sent-back`.
+    /// than its budget allows applies the edge's `on_exhausted` instead.
+    ///
+    /// `on_exhausted = "continue"` never launders the trigger (ADR-0023, D1):
+    /// only a success trigger may let the step finish normally. When the
+    /// trigger is a failure or rejection, the step's ordinary failure
+    /// consequence is recorded here — for a gate a failed attempt, for a
+    /// harness a blocked attempt, for a rejected question a stop — and the
+    /// caller uses the returned outcome to block when the attempt budget is
+    /// spent. The failure the trigger carried is passed in through `source`,
+    /// and the findings repair is written only when the edge is actually taken
+    /// or when `on_exhausted = "block"` preserves the last round's failure.
     pub(crate) fn take_edge(
         &mut self,
         step: &Step,
         edge: &Edge,
         task: Option<&Task>,
         attempt: u32,
-    ) -> Result<Option<RunStatus>> {
+        source: EdgeSource<'_>,
+    ) -> Result<EdgeOutcome> {
         let target = edge.to.clone();
         let budget = edge.budget();
         let rounds = self.edge_rounds(&step.id, edge, task) + 1;
         if rounds > budget {
             if edge.exhausted() == OnExhausted::Continue {
-                // The loop ran its course and the graph said that is tolerable:
-                // the step finishes as it would have without the edge.
-                if step.kind == StepKind::Question
-                    && let Some(path) = self.answered_question(step, task)?
-                {
-                    self.mark_question_consumed(&path)?;
+                if edge_succeeds(edge.when) {
+                    // The loop ran its course and the graph said a success may
+                    // walk on: the caller records the step's ordinary outcome.
+                    let line = format!(
+                        "{} attempt {attempt}: the `{}` edge to `{target}` spent its budget \
+                         of {budget} and is set to continue",
+                        step_label(step, task),
+                        edge.when.as_str()
+                    );
+                    self.log_line(&line);
+                    return Ok(EdgeOutcome::Succeeded);
                 }
-                let outcome = if step.kind == StepKind::Gate {
-                    "passed"
-                } else {
-                    "done"
+                // `continue` only lets a success walk on. A failure or
+                // rejection whose edge is spent keeps the step's ordinary
+                // failure consequence: the failed attempt is recorded and
+                // retried while the attempt budget lasts, and a rejection
+                // stops the run with a repair naming what was rejected and the
+                // spent budget.
+                let line = format!(
+                    "{} attempt {attempt}: the `{}` edge to `{target}` spent its budget of \
+                     {budget}; `continue` does not pass a failure",
+                    step_label(step, task),
+                    edge.when.as_str()
+                );
+                self.log_line(&line);
+                let failure = exhausted_failure(step, task, edge, budget, &target, &source);
+                let retry = match edge.when {
+                    Trigger::AnswerNo => Retry::Never,
+                    _ => Retry::WhileBudget,
                 };
                 self.attempts
                     .insert((step.id.clone(), task.map(|task| task.number)), attempt);
-                self.record_row(step, task, attempt, outcome)?;
-                self.mark_done(step, task);
-                let line = format!(
-                    "{} attempt {attempt}: {outcome}; the edge to `{target}` spent its budget \
-                     of {budget} and is set to continue",
-                    step_label(step, task)
-                );
-                self.log_line(&line);
-                return Ok(None);
+                let blocked = self.register_failure(step, task, attempt, &failure, retry)?;
+                return Ok(EdgeOutcome::Failed { blocked });
             }
             let failure = Failure {
                 outcome: FailureOutcome::Blocked,
@@ -206,15 +361,25 @@ impl<H: Harness + Send + 'static> Runner<H> {
             };
             self.attempts
                 .insert((step.id.clone(), task.map(|task| task.number)), attempt);
+            // The triggering failure is the record of why the last round did
+            // not clear the loop; its repair lands before the budget's.
+            if let Some(trigger_failure) = source.failure {
+                self.write_repair(step, task, attempt, trigger_failure)?;
+            }
             // `Retry::Never` is what makes this the step's last attempt: the
             // loop has run its course, whatever the attempt budget still says.
             self.register_failure(step, task, attempt, &failure, Retry::Never)?;
             self.status = RunStatus::Blocked;
             self.write_run()?;
             self.log_line("run blocked");
-            return Ok(Some(RunStatus::Blocked));
+            return Ok(EdgeOutcome::Stopped(RunStatus::Blocked));
         }
 
+        // The round is within budget: the sender's findings repair (when the
+        // trigger was a failure) lands before the row that moves the work back.
+        if let Some(failure) = source.failure {
+            self.write_repair(step, task, attempt, failure)?;
+        }
         self.record_row(step, task, attempt, &format!("sent-back:{}", edge.key()))?;
         // A question that sent the work back has spent its answer: the round
         // that follows must ask again, or the same `no` would fire the edge on
@@ -235,7 +400,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             edge.when.as_str()
         );
         self.log_line(&line);
-        Ok(None)
+        Ok(EdgeOutcome::Looped)
     }
 
     /// Read the control seam at a step boundary.
@@ -284,6 +449,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.edge_floor = 0;
         self.record.clear();
         self.note = None;
+        self.inline_door_wait = None;
         // One timestamp for the record and the skipped rows: they are written
         // together, before anything runs.
         let now = timestamp(SystemTime::now());
@@ -335,6 +501,30 @@ impl<H: Harness + Send + 'static> Runner<H> {
             Err(error) => return Err(Error::io(&path, error)),
         };
         let document = Document::parse(&text).map_err(|error| error.at_path(&path))?;
+        // A closed record is not continued (task 09): mark the runner with the
+        // status the record already carries and stop here. `run()` returns that
+        // status without running a step or rewriting `run.md`, so a direct
+        // resume of a `done`, `merged`, `abandoned` or `wontfix` record leaves
+        // the file exactly as the closing writer left it.
+        if let Some(status) = document.front.get("status")
+            && let Some(closed) = closed_run_status(status)
+        {
+            self.status = closed;
+            self.closed = Some(closed);
+            self.resumed = true;
+            return Ok(());
+        }
+        // The effective attempt budget lives in the record (D5): a resumed run
+        // spends the budget it was started with, and an older record without
+        // the field keeps the runner's configured default.
+        if let Some(attempts) = document
+            .front
+            .get("max_attempts")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|attempts| *attempts > 0)
+        {
+            self.max_attempts = attempts;
+        }
         if let Some(started) = document.front.get("started") {
             self.started = started.to_owned();
         }
@@ -352,6 +542,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.rows.clear();
         self.pending_questions.clear();
         self.record.clear();
+        self.inline_door_wait = None;
         for line in document.body.split_inclusive('\n') {
             if let Some(note) = line.trim().strip_prefix("**Record:**") {
                 let note = note.trim();
@@ -646,14 +837,30 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// A step with one is judged by the artifact it wrote, and a verdict that is
     /// missing, unreadable or outside the vocabulary becomes the failed attempt
     /// its repair describes.
+    ///
+    /// A harness step that declares `produces` is checked even when it declares
+    /// no verdict edge: `Done` with no readable artifact is not a finished step,
+    /// because the next step (and the person reading the record) would read a
+    /// file the session never wrote.
     pub(crate) fn verdict_decision(&self, step: &Step, task: Option<&Task>) -> VerdictDecision {
-        // A step that declares no verdict edge has nothing to read: its `Done`
-        // is `Done`, exactly as it was before edges existed.
-        if !step
+        if step.kind != StepKind::Harness {
+            return VerdictDecision::none();
+        }
+        let has_verdict_edge = step
             .edges
             .iter()
-            .any(|edge| matches!(edge.when, Trigger::VerdictChanges | Trigger::VerdictReady))
-        {
+            .any(|edge| matches!(edge.when, Trigger::VerdictChanges | Trigger::VerdictReady));
+        if !has_verdict_edge {
+            // No verdict to judge, but the artifact the step promises still has
+            // to exist and be readable before its `Done` can stand.
+            if artifact_name(step, task).is_some()
+                && let Err(failure) = self.produced_artifact(step, task)
+            {
+                return VerdictDecision {
+                    trigger: None,
+                    failure: Some(failure),
+                };
+            }
             return VerdictDecision::none();
         }
         match self.verdict(step, task) {
@@ -730,9 +937,25 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let edge = trigger.and_then(|trigger| step.edges.iter().find(|edge| edge.when == trigger));
         match edge {
             None => Ok(VerdictStep::Ready),
-            Some(edge) => match self.take_edge(step, edge, task, attempt)? {
-                Some(status) => Ok(VerdictStep::Stopped(status)),
-                None => Ok(VerdictStep::Looped),
+            Some(edge) => match self.take_edge(
+                step,
+                edge,
+                task,
+                attempt,
+                EdgeSource {
+                    failure: None,
+                    answer: None,
+                },
+            )? {
+                EdgeOutcome::Looped => Ok(VerdictStep::Looped),
+                // A `verdict_ready` edge spent with `continue` is still a
+                // ready verdict: the caller records the ordinary success.
+                EdgeOutcome::Succeeded => Ok(VerdictStep::Ready),
+                // A `verdict_changes` edge spent with `continue` keeps the
+                // rejection: the failure was recorded, and the attempt is
+                // retried while the budget lasts or the run blocks.
+                EdgeOutcome::Failed { blocked } => Ok(VerdictStep::Retried { blocked }),
+                EdgeOutcome::Stopped(status) => Ok(VerdictStep::Stopped(status)),
             },
         }
     }
@@ -748,42 +971,67 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// A missing or unreadable artifact, and a verdict that is neither `ready`
     /// nor `changes`, are refusals rather than guesses: each becomes a failed
     /// attempt whose repair names the file and what was wrong with it.
+    ///
+    /// A missing or blank `verdict:` is refused too: a step that declares a
+    /// verdict edge must state one of the two words the engine can act on
+    /// (D2). Silence is not `ready`.
     pub(crate) fn verdict(&self, step: &Step, task: Option<&Task>) -> Verdict {
-        let Some(name) = artifact_name(step, task) else {
-            return Verdict::Refused(Failure {
+        let (name, document) = match self.produced_artifact(step, task) {
+            Ok(found) => found,
+            Err(failure) => return Verdict::Refused(failure),
+        };
+        match document.front.get("verdict").map(str::trim) {
+            Some("ready") => Verdict::Ready,
+            Some("changes") => Verdict::Changes,
+            None | Some("") => Verdict::Refused(Failure {
                 outcome: FailureOutcome::Blocked,
                 summary: format!(
-                    "step `{}` reworks an earlier step but declares no artifact to judge",
+                    "step `{}` wrote `{name}` with a missing or blank `verdict:` field; \
+                     expected `verdict: ready` or `verdict: changes`",
+                    step.id
+                ),
+                detail: None,
+            }),
+            Some(other) => Verdict::Refused(Failure {
+                outcome: FailureOutcome::Blocked,
+                summary: format!(
+                    "step `{}` wrote `{name}` with `verdict: {other}`; expected `ready` or \
+                     `changes`",
+                    step.id
+                ),
+                detail: None,
+            }),
+        }
+    }
+
+    /// The artifact `step` declared, read and ready for its verdict.
+    ///
+    /// The name comes from [`artifact_name`], the same helper the prompt uses,
+    /// so a per-task artifact is the numbered file the session was told to
+    /// write. A step with no artifact, or with one that is missing or cannot be
+    /// read, is a failed attempt whose repair names the expected file.
+    fn produced_artifact(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+    ) -> std::result::Result<(String, Document), Failure> {
+        let Some(name) = artifact_name(step, task) else {
+            return Err(Failure {
+                outcome: FailureOutcome::Blocked,
+                summary: format!(
+                    "step `{}` declares a verdict edge but names no artifact to judge",
                     step.id
                 ),
                 detail: None,
             });
         };
         let path = self.issue.join(&name);
-        let document = match Document::read(&path) {
-            Ok(document) => document,
-            Err(error) => {
-                return Verdict::Refused(Failure {
-                    outcome: FailureOutcome::Blocked,
-                    summary: format!(
-                        "step `{}` declares `{name}` but wrote no readable artifact: {error}",
-                        step.id
-                    ),
-                    detail: None,
-                });
-            }
-        };
-        match document.front.get("verdict").map(str::trim) {
-            // A step that says nothing about its verdict has finished: only
-            // `changes` sends work back, so everything else advances the run as
-            // it always has.
-            None | Some("") | Some("ready") => Verdict::Ready,
-            Some("changes") => Verdict::Changes,
-            Some(other) => Verdict::Refused(Failure {
+        match Document::read(&path) {
+            Ok(document) => Ok((name, document)),
+            Err(error) => Err(Failure {
                 outcome: FailureOutcome::Blocked,
                 summary: format!(
-                    "step `{}` wrote `{name}` with `verdict: {other}`; expected `ready` or \
-                     `changes`",
+                    "step `{}` declares `{name}` but wrote no readable artifact: {error}",
                     step.id
                 ),
                 detail: None,
@@ -815,14 +1063,39 @@ impl<H: Harness + Send + 'static> Runner<H> {
     ///
     /// A step that is the target of an edge reads the findings of the step that
     /// sent its work back, and this is what tells the prompt whether there is
-    /// anything to read.
+    /// anything to read. The scopes cross in both directions: a run-wide
+    /// sender (`task = None`) sent back every task's work, so its row is
+    /// evidence for a per-task target; a per-task sender's row is evidence for
+    /// a run-wide target, whose prompt reads that sender's per-task findings.
     pub(crate) fn has_sent_back(&self, step: &str, target: &str, task: Option<&Task>) -> bool {
         let number = task.map(|task| task.number);
         let prefix = format!("sent-back:{target}:");
         self.rows
             .iter()
             .filter_map(|line| LogRow::parse(line))
-            .any(|row| row.step == step && row.task == number && row.outcome.starts_with(&prefix))
+            .any(|row| {
+                row.step == step
+                    && row.outcome.starts_with(&prefix)
+                    && match number {
+                        Some(number) => row.task.is_none() || row.task == Some(number),
+                        None => true,
+                    }
+            })
+    }
+
+    /// The tasks whose work `step` sent back to `target`.
+    ///
+    /// A per-task sender's rows name the tasks whose findings a run-wide
+    /// target must read; the artifacts and repairs are per task, so the prompt
+    /// names only the tasks that actually came back.
+    pub(crate) fn sent_back_tasks(&self, step: &str, target: &str) -> BTreeSet<u32> {
+        let prefix = format!("sent-back:{target}:");
+        self.rows
+            .iter()
+            .filter_map(|line| LogRow::parse(line))
+            .filter(|row| row.step == step && row.outcome.starts_with(&prefix))
+            .filter_map(|row| row.task)
+            .collect()
     }
 
     /// The newest repair this step wrote, for the findings paragraph of the
@@ -832,6 +1105,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// `sent-back` row names the round, and this file names what went wrong.
     /// Reading it back by number keeps the pointer stable across a resume.
     pub(crate) fn latest_repair(&self, step: &str, task: Option<&Task>) -> Option<PathBuf> {
+        self.latest_repair_for(step, task.map(|task| task.number))
+    }
+
+    /// [`Runner::latest_repair`] by task number, for a prompt that reads a
+    /// per-task sender's findings for a run-wide target.
+    pub(crate) fn latest_repair_for(&self, step: &str, task: Option<u32>) -> Option<PathBuf> {
         let dir = self.issue.join("repairs");
         let entries = fs::read_dir(&dir).ok()?;
         let mut paths: Vec<PathBuf> = entries
@@ -839,9 +1118,26 @@ impl<H: Harness + Send + 'static> Runner<H> {
             .map(|entry| entry.path())
             .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("md"))
             .collect();
-        paths.sort();
-        paths.reverse();
-        let wanted_task = task.map(|task| format!("{:02}", task.number));
+        // Repairs are numbered by `next_number`, so the newest is the highest
+        // number — not the lexicographically last name, which ranks `99.md`
+        // above `100.md`. Numeric names come first, newest first; anything else
+        // (a planted file) keeps a deterministic reverse-name order behind them.
+        let repair_number = |path: &PathBuf| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<u32>().ok())
+        };
+        paths.sort_by(
+            |left, right| match (repair_number(left), repair_number(right)) {
+                (Some(left_number), Some(right_number)) => {
+                    right_number.cmp(&left_number).then_with(|| right.cmp(left))
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => right.cmp(left),
+            },
+        );
+        let wanted_task = task.map(|number| format!("{number:02}"));
         let mut fallback = None;
         for path in paths {
             let Ok(document) = Document::read(&path) else {

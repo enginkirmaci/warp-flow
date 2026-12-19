@@ -83,7 +83,7 @@ struct LoadedTask {
     file: Option<String>,
     /// The file paths the run's latest conflict record names for this task.
     conflicts: ConflictRead,
-    /// The repository's gates, read with the engine's own reader.
+    /// The run's gates, read with the engine's own reader.
     gates: GateRead,
 }
 
@@ -95,7 +95,7 @@ struct ConflictRead {
     note: Option<String>,
 }
 
-/// The repository's gates plus what this run last did with each.
+/// The run's gates plus what this run last did with each.
 #[derive(Default)]
 struct GateRead {
     gates: Vec<GateView>,
@@ -103,7 +103,7 @@ struct GateRead {
     note: Option<String>,
 }
 
-/// One gate row: the repository's gate and the run's last outcome for it.
+/// One gate row: the run's gate and the run's last outcome for it.
 struct GateView {
     name: String,
     command: String,
@@ -178,7 +178,7 @@ pub struct DiffScreen {
     conflicts: Vec<String>,
     /// Why a conflict record names no file.
     conflict_note: Option<String>,
-    /// The repository's gates with the run's last outcome, read-only.
+    /// The run's gates with the run's last outcome, read-only.
     gates: Vec<GateView>,
     /// Why there are no gates to draw, in one line.
     gates_note: Option<String>,
@@ -259,6 +259,15 @@ impl DiffScreen {
     /// The last loaded task diff, for probes.
     pub fn diff_for_probe(&self) -> Option<&TaskDiff> {
         self.diff.as_ref()
+    }
+
+    /// The loaded gate rows — name, state and last outcome — for probes.
+    #[doc(hidden)]
+    pub fn gates_for_probe(&self) -> Vec<(String, StepState, String)> {
+        self.gates
+            .iter()
+            .map(|gate| (gate.name.clone(), gate.state, gate.outcome.clone()))
+            .collect()
     }
 
     /// The screen's own focus handle, for probes and for a host that opens it.
@@ -1797,7 +1806,7 @@ impl Render for DiffScreen {
 
 // ---- reading ---------------------------------------------------------------
 
-/// Read the selected task's file, branch, conflict record and the repository's
+/// Read the selected task's file, branch, conflict record and the run's
 /// gates. This is the only place that touches the filesystem or git for this
 /// screen, and it runs on the background executor.
 fn load_task(
@@ -1923,20 +1932,33 @@ fn conflict_paths(body: &str) -> Vec<String> {
     paths
 }
 
-/// The repository's gate steps joined with this run's last outcome for each.
+/// The run's gate steps joined with this run's last outcome for each.
 ///
 /// A gate is a step (ADR-0015), so the card reads the same graph the run does
-/// rather than a second file that could disagree with it.
+/// rather than a second file that could disagree with it: the run's pinned
+/// copy when it has one, the repository template only for a run that was
+/// started without a pinned copy. Editing `.flow/workflow.toml` after a run
+/// starts must not change that run's gate rows.
 fn read_gate_views(repo: &Path, run: &store::Run) -> GateRead {
-    let path = warp_flow_core::layout::workflow_file(repo);
-    let workflow = match warp_flow_core::graph::Workflow::read(&path) {
-        Ok(workflow) => workflow,
-        Err(error) => {
-            return GateRead {
-                gates: Vec::new(),
-                note: Some(format!("{}", error)),
-            };
-        }
+    let pinned = warp_flow_core::layout::pinned_workflow(&run.dir);
+    let path = if pinned.is_file() {
+        pinned
+    } else {
+        run.workflow_path
+            .clone()
+            .unwrap_or_else(|| warp_flow_core::layout::workflow_file(repo))
+    };
+    let workflow = match run.graph.as_ref() {
+        Some(workflow) => workflow.clone(),
+        None => match warp_flow_core::graph::Workflow::read(&path) {
+            Ok(workflow) => workflow,
+            Err(error) => {
+                return GateRead {
+                    gates: Vec::new(),
+                    note: Some(format!("{}", error)),
+                };
+            }
+        },
     };
     let gates: Vec<GateView> = workflow
         .steps

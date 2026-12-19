@@ -67,9 +67,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
             .unwrap_or(0)
             .saturating_add(1);
 
-        // A named repair step that already asked a question has no answer yet:
-        // the merge waits on that question instead of trying the branch again
-        // and starting a second session over the open file (ADR-0025).
+        // A question asked by one of the merge's named repair steps is a
+        // person's turn: the merge cannot hold its turn open for it, so the
+        // turn blocks with a repair naming the open question (ADR-0025, D3)
+        // without spending another merge attempt on the unchanged branch.
         for target in [step.on_conflict.as_deref(), step.on_gate_failed.as_deref()]
             .into_iter()
             .flatten()
@@ -80,15 +81,61 @@ impl<H: Harness + Send + 'static> Runner<H> {
             if let Some(path) = self.session_waiting(&target_step, Some(task))? {
                 let line = format!("{label}: still waiting on {}", path.display());
                 self.log_line(&line);
-                return Ok(StepRun::Waiting(path));
+                self.note = Some(format!(
+                    "the merge's `{target}` step asked a question: {}",
+                    path.display()
+                ));
+                return Ok(StepRun::Blocked);
+            }
+        }
+
+        // A question that was answered is the named step's next input, not a
+        // reason to try the unchanged branch again: run the step with the
+        // answer before the merge attempt, so a question never spends a merge
+        // attempt and `max_attempts = 2` still reaches the step.
+        for target in [step.on_conflict.as_deref(), step.on_gate_failed.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let Some(target_step) = self.workflow.step(target).cloned() else {
+                continue;
+            };
+            // The first pass blocked if an open question was still waiting
+            // (`session_waiting`). A newest `waiting` row with no open question
+            // therefore means the answer was written — or was already consumed
+            // by a turn that crashed before its session reported — so the
+            // step runs with that answer before the merge is attempted again.
+            if self
+                .newest_row(&target_step.id, Some(task.number))
+                .is_none_or(|row| row.outcome != "waiting")
+            {
+                continue;
+            }
+            let conflict = step.on_conflict.as_deref() == Some(target);
+            let outcome = self.run_merge_repair(step, task, &target_step)?;
+            if let Some(result) = self.apply_merge_repair_outcome(
+                step,
+                task,
+                attempt,
+                target,
+                conflict,
+                &worktree.path,
+                outcome,
+            )? {
+                return Ok(result);
             }
         }
 
         loop {
             // The engine owns the issue folder, so whatever it wrote since the
             // last merge (spec, tasks, run.md, a repair) is committed before the
-            // queue insists on a clean main checkout.
-            self.commit_issue(&format!("flow: record {}", self.issue_name()))?;
+            // queue insists on a clean main checkout. A failed commit is the
+            // engine's failure, recorded as a blocked attempt with a repair
+            // instead of leaving `run.md` saying `running`.
+            let record = format!("flow: record {}", self.issue_name());
+            if let Err(error) = self.commit_issue(&record) {
+                return self.block_merge_engine_failure(step, task, attempt, &error);
+            }
             self.attempts.insert(key.clone(), attempt);
 
             // A git failure — an unclean task worktree, a main checkout on
@@ -118,9 +165,21 @@ impl<H: Harness + Send + 'static> Runner<H> {
 
             match outcome {
                 MergeOutcome::Merged { commit } => {
-                    self.record_row(step, Some(task), attempt, "merged")?;
-                    self.resolve_task(task.number)?;
-                    self.commit_issue(&format!("flow: resolve task {:02}", task.number))?;
+                    // Resolve the task before the `merged` row is written: a
+                    // crash between the two then leaves the task resolved
+                    // without the row (or both), never a `merged` row whose
+                    // task is still ready for the merge's named repair steps
+                    // to receive as ordinary work.
+                    if let Err(error) = self.resolve_task(task.number) {
+                        return self.block_merge_engine_failure(step, task, attempt, &error);
+                    }
+                    if let Err(error) = self.record_row(step, Some(task), attempt, "merged") {
+                        return self.block_merge_engine_failure(step, task, attempt, &error);
+                    }
+                    let message = format!("flow: resolve task {:02}", task.number);
+                    if let Err(error) = self.commit_issue(&message) {
+                        return self.block_merge_engine_failure(step, task, attempt, &error);
+                    }
                     let line = format!("{label} attempt {attempt}: merged {commit}");
                     self.log_line(&line);
                     return Ok(StepRun::Done);
@@ -130,9 +189,18 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     // between `git merge` and the row). The branch is already
                     // an ancestor of `main` with a merge commit naming it, so
                     // the record is reconciled instead of merging it twice.
-                    self.record_row(step, Some(task), attempt, "merged")?;
-                    self.resolve_task(task.number)?;
-                    self.commit_issue(&format!("flow: resolve task {:02}", task.number))?;
+                    // The same order as a fresh merge keeps the record from
+                    // ever saying merged while the task still waits for work.
+                    if let Err(error) = self.resolve_task(task.number) {
+                        return self.block_merge_engine_failure(step, task, attempt, &error);
+                    }
+                    if let Err(error) = self.record_row(step, Some(task), attempt, "merged") {
+                        return self.block_merge_engine_failure(step, task, attempt, &error);
+                    }
+                    let message = format!("flow: resolve task {:02}", task.number);
+                    if let Err(error) = self.commit_issue(&message) {
+                        return self.block_merge_engine_failure(step, task, attempt, &error);
+                    }
                     let line = format!(
                         "{label} attempt {attempt}: already merged as {commit}; task resolved"
                     );
@@ -196,68 +264,17 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                 step.id
                             ))
                         })?;
-                        let merge_label = running_label(&step.id, Some(task.number));
-                        let resolver_label = running_label(&resolver.id, Some(task.number));
-                        // The merge's turn is not over until its resolver
-                        // reports: the record names both, so neither band reads
-                        // as failed while the conflict is being handled.
-                        self.current_step = Some(format!("{merge_label}, {resolver_label}"));
-                        self.write_run()?;
-                        let outcome = self.run_step_inner(&resolver, Some(task), &resolver_label);
-                        self.current_step = Some(merge_label);
-                        self.write_run()?;
-                        match outcome? {
-                            StepRun::Done => {
-                                // A resolver that said done but left the rebase
-                                // in progress would make the next `git rebase`
-                                // fail on unmerged paths. The engine cannot
-                                // trust a session's cleanup, so it checks.
-                                if crate::merge::rebase_in_progress(&worktree.path) {
-                                    crate::merge::abort_rebase(&worktree.path);
-                                    let failure = Failure {
-                                        outcome: FailureOutcome::Conflicted,
-                                        summary: format!(
-                                            "conflict step `{target}` reported done, but the \
-                                             rebase was still in progress; it was aborted"
-                                        ),
-                                        detail: None,
-                                    };
-                                    self.register_failure(
-                                        step,
-                                        Some(task),
-                                        attempt,
-                                        &failure,
-                                        Retry::Never,
-                                    )?;
-                                    return Ok(StepRun::Blocked);
-                                }
-                            }
-                            StepRun::Waiting(question) => {
-                                // ADR-0025: a question a merge's named step
-                                // asks is *recorded*, and the merge "blocks with
-                                // a repair naming the question" — it cannot hold
-                                // its turn open for a person. The next merge
-                                // attempt starts the step again with the answer,
-                                // because that is the turn the step belongs to.
-                                // The question file stays `open`, and the run
-                                // reports `waiting` so `resume` can consume it.
-                                crate::merge::abort_rebase(&worktree.path);
-                                self.note_merge_question(
-                                    step,
-                                    Some(task),
-                                    attempt,
-                                    target,
-                                    &question,
-                                )?;
-                                return Ok(StepRun::Waiting(question));
-                            }
-                            StepRun::Blocked | StepRun::Stopped(_) | StepRun::Looped => {
-                                // Whatever the resolver left behind, the next
-                                // attempt must start from a checkout with no
-                                // rebase in progress.
-                                crate::merge::abort_rebase(&worktree.path);
-                                return Ok(StepRun::Blocked);
-                            }
+                        let outcome = self.run_merge_repair(step, task, &resolver)?;
+                        if let Some(result) = self.apply_merge_repair_outcome(
+                            step,
+                            task,
+                            attempt,
+                            target,
+                            true,
+                            &worktree.path,
+                            outcome,
+                        )? {
+                            return Ok(result);
                         }
                     }
                 }
@@ -289,37 +306,63 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                 step.id
                             ))
                         })?;
-                        let merge_label = running_label(&step.id, Some(task.number));
-                        let fixer_label = running_label(&fixer.id, Some(task.number));
-                        // The merge's turn is not over until its fixer reports:
-                        // the record names both, so neither band reads as
-                        // failed while the gate's repair is being written.
-                        self.current_step = Some(format!("{merge_label}, {fixer_label}"));
-                        self.write_run()?;
-                        let outcome = self.run_step_inner(&fixer, Some(task), &fixer_label);
-                        self.current_step = Some(merge_label);
-                        self.write_run()?;
-                        match outcome? {
-                            StepRun::Done => {}
-                            // The same ADR-0025 rule as the conflict step: a
-                            // question a merge's named step asks is recorded,
-                            // and the merge surfaces the wait instead of
-                            // swallowing it as a block.
-                            StepRun::Waiting(question) => {
-                                self.note_merge_question(
-                                    step,
-                                    Some(task),
-                                    attempt,
-                                    target,
-                                    &question,
-                                )?;
-                                return Ok(StepRun::Waiting(question));
-                            }
-                            StepRun::Blocked | StepRun::Stopped(_) | StepRun::Looped => {
-                                return Ok(StepRun::Blocked);
-                            }
+                        let outcome = self.run_merge_repair(step, task, &fixer)?;
+                        if let Some(result) = self.apply_merge_repair_outcome(
+                            step,
+                            task,
+                            attempt,
+                            target,
+                            false,
+                            &worktree.path,
+                            outcome,
+                        )? {
+                            return Ok(result);
                         }
                     }
+                }
+                MergeOutcome::DirtyWorktree { paths } => {
+                    // The gates passed in a tree the merge would not land: an
+                    // uncommitted or untracked file would be silently dropped
+                    // by a merge of the branch ref. Refuse and name the paths.
+                    let named = paths.join(", ");
+                    let note = format!(
+                        "the task worktree {} has uncommitted changes after the gates; the \
+                         merge queue refuses to merge task {:02} until it is clean",
+                        worktree.path.display(),
+                        task.number
+                    );
+                    let failure = Failure {
+                        outcome: FailureOutcome::Dirty,
+                        summary: if named.is_empty() {
+                            note.clone()
+                        } else {
+                            format!("{note}: {named}")
+                        },
+                        detail: (!named.is_empty()).then_some(paths.join("\n")),
+                    };
+                    self.register_failure(step, Some(task), attempt, &failure, Retry::Never)?;
+                    self.note = Some(note);
+                    return Ok(StepRun::Blocked);
+                }
+                MergeOutcome::NotOnMain { branch } => {
+                    // The main checkout moved off `main` before the merge
+                    // landed: merging now would move a branch the run did not
+                    // mean to touch. Name the branch in the repair.
+                    let on = match branch.as_deref() {
+                        Some(branch) => format!("`{branch}`"),
+                        None => "a detached HEAD".to_owned(),
+                    };
+                    let failure = Failure {
+                        outcome: FailureOutcome::Failed,
+                        summary: format!(
+                            "the merge queue could not finish: the main checkout {} is on {on}, \
+                             not `main`",
+                            repo.root.display()
+                        ),
+                        detail: None,
+                    };
+                    self.register_failure(step, Some(task), attempt, &failure, Retry::Never)?;
+                    return Ok(StepRun::Blocked);
                 }
                 MergeOutcome::DirtyMain { paths } => {
                     // A dirty main is a refusal, not a failed merge: retrying
@@ -353,6 +396,122 @@ impl<H: Harness + Send + 'static> Runner<H> {
             }
             attempt = attempt.saturating_add(1);
         }
+    }
+
+    /// Run a merge's named repair step (conflict resolver or gate fixer)
+    /// inside the merge's turn, with `running:` naming both steps.
+    ///
+    /// The merge's turn is not over until its named step reports: the record
+    /// names both, so neither band reads as failed while the repair is being
+    /// written. The outcome is returned untouched for the caller to apply.
+    fn run_merge_repair(&mut self, merge: &Step, task: &Task, target: &Step) -> Result<StepRun> {
+        let merge_label = running_label(&merge.id, Some(task.number));
+        let target_label = running_label(&target.id, Some(task.number));
+        self.current_step = Some(format!("{merge_label}, {target_label}"));
+        self.write_run()?;
+        let label = running_label(&target.id, Some(task.number));
+        let outcome = self.run_step_inner(target, Some(task), &label);
+        self.current_step = Some(merge_label);
+        self.write_run()?;
+        outcome
+    }
+
+    /// Apply a named repair step's outcome to the merge turn.
+    ///
+    /// `None` means the repair finished and the merge may try again. `Some`
+    /// is the merge turn's outcome, propagated rather than collapsed: a
+    /// question blocks with a repair naming it (ADR-0025, D3), and a loop or
+    /// stop the named step took is the merge's outcome too (ADR-0020,
+    /// ADR-0024).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_merge_repair_outcome(
+        &mut self,
+        merge: &Step,
+        task: &Task,
+        attempt: u32,
+        target: &str,
+        conflict: bool,
+        worktree: &Path,
+        outcome: StepRun,
+    ) -> Result<Option<StepRun>> {
+        match outcome {
+            StepRun::Done => {
+                // A resolver that said done but left the rebase in progress
+                // would make the next `git rebase` fail on unmerged paths. The
+                // engine cannot trust a session's cleanup, so it checks.
+                if conflict && crate::merge::rebase_in_progress(worktree) {
+                    crate::merge::abort_rebase(worktree);
+                    let failure = Failure {
+                        outcome: FailureOutcome::Conflicted,
+                        summary: format!(
+                            "conflict step `{target}` reported done, but the rebase was still \
+                             in progress; it was aborted"
+                        ),
+                        detail: None,
+                    };
+                    self.register_failure(merge, Some(task), attempt, &failure, Retry::Never)?;
+                    return Ok(Some(StepRun::Blocked));
+                }
+                Ok(None)
+            }
+            StepRun::Waiting(question) => {
+                if conflict {
+                    crate::merge::abort_rebase(worktree);
+                }
+                // ADR-0025: the merge cannot hold its turn open for a person,
+                // so the turn blocks with a repair naming the question.
+                self.note_merge_question(merge, Some(task), attempt, target, &question)?;
+                Ok(Some(StepRun::Blocked))
+            }
+            StepRun::Blocked => {
+                if conflict {
+                    crate::merge::abort_rebase(worktree);
+                }
+                Ok(Some(StepRun::Blocked))
+            }
+            StepRun::Stopped(status) => {
+                if conflict {
+                    crate::merge::abort_rebase(worktree);
+                }
+                Ok(Some(StepRun::Stopped(status)))
+            }
+            StepRun::Looped => {
+                if conflict {
+                    crate::merge::abort_rebase(worktree);
+                }
+                Ok(Some(StepRun::Looped))
+            }
+        }
+    }
+
+    /// Record a failed engine commit or record write inside the merge turn as
+    /// a blocked attempt with a repair.
+    ///
+    /// A failure to commit the issue folder (or to update the record around a
+    /// landed merge) is the engine's failure. Returning `Err` would leave
+    /// `run.md` saying `running`; the recorded failure leaves a repair, a
+    /// blocked row/status and no stale `running:` entry instead.
+    fn block_merge_engine_failure(
+        &mut self,
+        step: &Step,
+        task: &Task,
+        attempt: u32,
+        error: &Error,
+    ) -> Result<StepRun> {
+        let failure = Failure {
+            outcome: FailureOutcome::Blocked,
+            summary: format!(
+                "the merge could not record its work in `{}`: {error}",
+                self.issue.display()
+            ),
+            detail: None,
+        };
+        self.register_failure(step, Some(task), attempt, &failure, Retry::Never)?;
+        self.status = RunStatus::Blocked;
+        self.clear_running(&step.id, Some(task.number));
+        self.write_run()?;
+        self.log_line("run blocked");
+        Ok(StepRun::Blocked)
     }
 
     /// The gates the merge queue runs for `step`: the enabled gate steps above
@@ -484,9 +643,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// Record a merge whose named step asked a person a question.
     ///
     /// ADR-0025: the merge cannot hold its turn open for a person, so it leaves
-    /// a repair naming the question and the run reports `waiting`. The question
-    /// file stays `open`; the next merge attempt starts the named step again,
-    /// and [`Runner::attempt_harness`] consumes the answer when it is there.
+    /// a repair naming the open question and blocks the run (D3). The question
+    /// file stays `open`; after the answer is written, the next merge turn runs
+    /// the named step with the answer before attempting the merge again, and
+    /// [`Runner::attempt_harness`] consumes the answer when it is there.
     pub(crate) fn note_merge_question(
         &mut self,
         merge: &Step,
@@ -508,6 +668,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
             )),
         };
         let repair = self.write_repair(merge, task, attempt, &failure)?;
+        self.note = Some(format!(
+            "the merge's `{asked_by}` step asked a question: {}",
+            question.display()
+        ));
         let line = format!(
             "{} attempt {attempt}: `{asked_by}` is waiting on {} (repair {})",
             step_label(merge, task),

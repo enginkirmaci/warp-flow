@@ -20,12 +20,14 @@
 //! `render`, the editable form rows in `fields`, and the small pieces both use
 //! in `helpers`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::{AppContext, Context, Entity, FocusHandle, ScrollHandle, SharedString, Window};
 use gpui_kit::component::input::{InputEvent, InputState};
 use warp_flow_core::graph::{Step, StepKind, Workflow};
 use warp_flow_core::layout;
+use warp_flow_core::worktree::Repo;
 
 use crate::store::{self, StepState};
 use crate::ui::select::Anchors;
@@ -196,8 +198,13 @@ struct Fields {
 pub struct WorkflowScreen {
     run: Option<ScreenRun>,
     /// The repository whose template this screen edits, when it is the Repos
-    /// section's tab. A run's own reading leaves this `None`.
+    /// section's tab. A run's own reading leaves this `None`. The configured
+    /// spelling is kept as the screen's identity and for display.
     repo: Option<PathBuf>,
+    /// The configured repository's git root, when it opened as a checkout:
+    /// the template is read and written at `<root>/.flow/workflow.toml`, not
+    /// under a subfolder the repository was configured by.
+    repo_root: Option<PathBuf>,
     /// Whether this is the run's read-only reading (`read_only` in the
     /// payload) rather than the repository's editor.
     read_only: bool,
@@ -213,6 +220,9 @@ pub struct WorkflowScreen {
     dirty: bool,
     status: Option<String>,
     error: Option<String>,
+    /// The workflow files a save is in flight for, so a second Save on the
+    /// same path is ignored instead of racing the first.
+    saving: HashSet<PathBuf>,
     /// Every revision this screen has seen: the one it loaded, then the ones
     /// its saves appended.
     revisions: Vec<Revision>,
@@ -238,6 +248,7 @@ impl WorkflowScreen {
         Self {
             run: None,
             repo: None,
+            repo_root: None,
             read_only: false,
             graph: None,
             loaded: None,
@@ -246,6 +257,7 @@ impl WorkflowScreen {
             dirty: false,
             status: None,
             error: None,
+            saving: HashSet::new(),
             revisions: Vec::new(),
             focus: cx.focus_handle(),
             list_scroll: ScrollHandle::new(),
@@ -332,7 +344,7 @@ impl WorkflowScreen {
             // A poll that changed nothing must not rebuild the editor (and
             // drop the selected step, the open fields or the status). Reload
             // only when the template on disk actually differs.
-            let path = layout::workflow_file(&repo);
+            let path = self.path().unwrap_or_else(|| layout::workflow_file(&repo));
             let on_disk = Workflow::read(&path).ok();
             let unchanged = match &on_disk {
                 Some(graph) => self.loaded.as_ref() == Some(graph),
@@ -344,6 +356,10 @@ impl WorkflowScreen {
         }
         self.run = None;
         self.read_only = false;
+        // Resolve the git root once: a repository configured by a subfolder
+        // keeps its configured spelling as identity, while the template is
+        // the checkout's one `<root>/.flow/workflow.toml`.
+        self.repo_root = Repo::open(&repo).ok().map(|opened| opened.root);
         self.repo = Some(repo);
         self.load_graph(cx);
         self.refresh_catalog(cx);
@@ -450,7 +466,8 @@ impl WorkflowScreen {
     /// read-only tab — the copy that run reads.
     fn path(&self) -> Option<PathBuf> {
         if let Some(repo) = &self.repo {
-            return Some(layout::workflow_file(repo));
+            let root = self.repo_root.as_deref().unwrap_or(repo.as_path());
+            return Some(layout::workflow_file(root));
         }
         let run = self.run.as_ref()?;
         Some(
@@ -769,12 +786,12 @@ impl WorkflowScreen {
         });
     }
 
-    /// Add a step after the selection.
     /// Add a step at the front, after the selection, or at the end.
     ///
     /// Where a step goes decides what it waits for (ADR-0018): at the front it
     /// waits for nothing, after the selection it waits for that step alone, and
-    /// at the end it names nothing — which is "every step above it".
+    /// at the end it names nothing — which is "every step above it". With no
+    /// selected step, "After" falls back to the end.
     fn add_step(&mut self, place: Place, cx: &mut Context<Self>) {
         let Some(graph) = self.graph.as_mut() else {
             return;
@@ -787,14 +804,16 @@ impl WorkflowScreen {
             }
             number += 1;
         };
+        // A zero-step graph has no selected step to insert after: "After"
+        // falls back to the end instead of indexing past the empty list. The
+        // screen does not offer the link in that state; a direct call stays
+        // safe too.
+        let after = graph.steps.get(self.selected).map(|step| step.id.clone());
         let depends_on = match place {
             // a root: it says so, so moving it later does not quietly turn it
             // into a step that waits for the pipeline
             Place::Front => Some(Vec::new()),
-            Place::After => graph
-                .steps
-                .get(self.selected)
-                .map(|step| vec![step.id.clone()]),
+            Place::After => after.map(|id| vec![id]),
             // the file's own order is the default, so a step at the end waits
             // for everything above it without naming one of them
             Place::End => None,
@@ -821,7 +840,9 @@ impl WorkflowScreen {
         };
         let at = match place {
             Place::Front => 0,
-            Place::After => self.selected.saturating_add(1),
+            // An empty graph has no index 1 to insert at; clamping to the
+            // current length inserts at the end and cannot panic.
+            Place::After => self.selected.saturating_add(1).min(graph.steps.len()),
             Place::End => graph.steps.len(),
         };
         graph.steps.insert(at, step);
@@ -902,11 +923,18 @@ impl WorkflowScreen {
         let (Some(graph), Some(path)) = (self.graph.clone(), self.path()) else {
             return;
         };
+        // One save per path at a time: a second press while the first write
+        // is in flight is ignored, so the editor cannot race itself.
+        if self.saving.contains(&path) {
+            return;
+        }
         self.error = graph.validate().err().map(|error| error.to_string());
         if self.error.is_some() {
             cx.notify();
             return;
         }
+        self.saving.insert(path.clone());
+        cx.notify();
         self.status = None;
         let saved_from = graph.clone();
         let saved_path = path.clone();
@@ -915,61 +943,65 @@ impl WorkflowScreen {
                 .background_executor()
                 .spawn(async move { graph.save(&path) })
                 .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(saved) => {
-                    if this.path().as_ref() != Some(&saved_path) {
-                        // The person moved to another repository/run while the
-                        // write was in flight; this result belongs to the file
-                        // they left, not to the screen now showing.
-                        return;
-                    }
-                    let appended = this
-                        .revisions
-                        .last()
-                        .is_none_or(|last| last.number != saved.revision);
-                    if appended {
-                        this.revisions.push(Revision {
-                            number: saved.revision,
-                            steps: saved.steps.len(),
-                            who: "you",
-                            at: time_of_day(),
+            let _ = this.update(cx, |this, cx| {
+                this.saving.remove(&saved_path);
+                match result {
+                    Ok(saved) => {
+                        if this.path().as_ref() != Some(&saved_path) {
+                            // The person moved to another repository/run while
+                            // the write was in flight; this result belongs to
+                            // the file they left, not to the screen now showing.
+                            return;
+                        }
+                        let appended = this
+                            .revisions
+                            .last()
+                            .is_none_or(|last| last.number != saved.revision);
+                        if appended {
+                            this.revisions.push(Revision {
+                                number: saved.revision,
+                                steps: saved.steps.len(),
+                                who: "you",
+                                at: time_of_day(),
+                            });
+                        }
+                        // A run reads the graph it pinned when it started, so a
+                        // save reaches the runs started after it and never the
+                        // one already driving. The second sentence is the other
+                        // fact a person saving at a desk needs: the queue refuses
+                        // a dirty checkout at the merge.
+                        this.status = Some(if appended {
+                            format!(
+                                "Saved — revision {}. A run that is already driving keeps the \
+                                 copy it pinned; this revision reaches the next run. Commit the \
+                                 file before a run reaches its merge: the queue refuses a dirty \
+                                 checkout.",
+                                saved.revision
+                            )
+                        } else {
+                            format!(
+                                "Saved — revision {} (nothing changed). A run that is already \
+                                 driving keeps the copy it pinned; this revision reaches the \
+                                 next run. Commit the file before a run reaches its merge: the \
+                                 queue refuses a dirty checkout.",
+                                saved.revision
+                            )
                         });
+                        this.loaded = Some(saved.clone());
+                        if this.graph.as_ref() == Some(&saved_from) {
+                            this.graph = Some(saved);
+                            this.dirty = false;
+                        }
+                        this.error = None;
+                        cx.notify();
                     }
-                    // A run reads the graph it pinned when it started, so a
-                    // save reaches the runs started after it and never the one
-                    // already driving. The second sentence is the other fact a
-                    // person saving at a desk needs: the queue refuses a dirty
-                    // checkout at the merge.
-                    this.status = Some(if appended {
-                        format!(
-                            "Saved — revision {}. A run that is already driving keeps the copy \
-                             it pinned; this revision reaches the next run. Commit the file \
-                             before a run reaches its merge: the queue refuses a dirty checkout.",
-                            saved.revision
-                        )
-                    } else {
-                        format!(
-                            "Saved — revision {} (nothing changed). A run that is already \
-                             driving keeps the copy it pinned; this revision reaches the next \
-                             run. Commit the file before a run reaches its merge: the queue \
-                             refuses a dirty checkout.",
-                            saved.revision
-                        )
-                    });
-                    this.loaded = Some(saved.clone());
-                    if this.graph.as_ref() == Some(&saved_from) {
-                        this.graph = Some(saved);
-                        this.dirty = false;
+                    Err(error) => {
+                        if this.path().as_ref() != Some(&saved_path) {
+                            return;
+                        }
+                        this.error = Some(error.to_string());
+                        cx.notify();
                     }
-                    this.error = None;
-                    cx.notify();
-                }
-                Err(error) => {
-                    if this.path().as_ref() != Some(&saved_path) {
-                        return;
-                    }
-                    this.error = Some(error.to_string());
-                    cx.notify();
                 }
             });
         })
@@ -1016,6 +1048,12 @@ impl WorkflowScreen {
     #[doc(hidden)]
     pub fn save_for_probe(&mut self, cx: &mut Context<Self>) {
         self.save(cx);
+    }
+
+    /// The error line the screen shows, for a probe that checks a refusal.
+    #[doc(hidden)]
+    pub fn error_for_probe(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     /// Add a step at `place`, as the head's three links do.

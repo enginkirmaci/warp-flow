@@ -2,7 +2,9 @@
 
 _Status: proposed. 2026-12-19. Records a residual risk and the architecture
 that closes it; the boundary is not enforced until the harness follow-up
-lands._
+lands. It remains unenforced in this tree; closing it is a separate
+cross-repository security follow-up with warp-agent and dsh, not part of the
+audit remediation._
 
 The engine treats `.scratch/<feature-slug>/` as its durable record and says the
 scheduler thread is its only writer. That is a **correctness** rule, not a

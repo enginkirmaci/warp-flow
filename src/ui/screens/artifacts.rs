@@ -24,7 +24,8 @@
 //! The design makes this tab a reader ("the engine is the only writer while it
 //! drives"). The write path stays — no existing feature is removed — and the
 //! read-only case is said in the head and in the lock line: the engine drives
-//! the run, or the file itself is the engine's record.
+//! the run (this window's host, or a record that says `running` while a CLI or
+//! another process owns it), or the file itself is the engine's record.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -76,6 +77,13 @@ struct Loaded {
     files: BTreeMap<PathBuf, String>,
     /// Edits that are not saved yet, per path.
     drafts: BTreeMap<PathBuf, String>,
+}
+
+/// Whether the folder belongs to the engine right now: this window's host is
+/// driving the run, or its record says `running` (a CLI or another process
+/// owns it). A paused, blocked or terminal record with no driver is editable.
+fn engine_owns(run: &ScreenRun) -> bool {
+    run.driving || run.run.status.is_running()
 }
 
 /// The artifacts tab: the issue folder's own documents.
@@ -144,7 +152,7 @@ impl ArtifactsScreen {
         let driving_changed = self
             .run
             .as_ref()
-            .is_some_and(|shown| shown.driving != run.driving);
+            .is_some_and(|shown| engine_owns(shown) != engine_owns(&run));
         self.run = Some(run);
         if same_run && !driving_changed && !content_changed {
             return;
@@ -169,6 +177,14 @@ impl ArtifactsScreen {
             return;
         };
         let issue = run.issue().to_path_buf();
+        // Read the file the run reads: its pinned copy when it has one, the
+        // repository template for a run started without one. The template is
+        // outside the issue folder, so it is read explicitly beside it.
+        let workflow = run
+            .run
+            .workflow_path
+            .clone()
+            .unwrap_or_else(|| warp_flow_core::layout::pinned_workflow(&issue));
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.loading = true;
@@ -176,7 +192,7 @@ impl ArtifactsScreen {
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_executor()
-                .spawn(async move { read_folder(&issue) })
+                .spawn(async move { read_folder(&issue, workflow) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation == generation {
@@ -192,8 +208,9 @@ impl ArtifactsScreen {
         self.error = read.error.clone();
         let active_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
         let keep_editor = active_path.as_ref().is_some_and(|path| {
-            // An editable tab's `read_only` state follows `driving`; recreate
-            // it so a stop/start can never leave the wrong editability behind.
+            // An editable tab's `read_only` state follows the engine's
+            // ownership; recreate it so a stop/start can never leave the wrong
+            // editability behind.
             !self.tabs.get(self.active).is_some_and(|tab| tab.editable)
                 && self.loaded.files.get(path) == read.files.get(path)
                 && self.shown.as_ref().is_some_and(|(_, shown)| shown == path)
@@ -272,7 +289,7 @@ impl ArtifactsScreen {
         let run = self.run.clone()?;
         let tab = self.tabs.get(self.active)?;
         let key = (run.run.dir.clone(), tab.path.clone());
-        let editable = tab.editable && !run.driving;
+        let editable = tab.editable && !engine_owns(&run);
         if self.shown.as_ref() == Some(&key)
             && let Some(editor) = self.editor.clone()
         {
@@ -599,12 +616,16 @@ impl ArtifactsScreen {
     fn render_doc_head(&self, run: &ScreenRun, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
         let name = file_name(&tab.path);
         let folder = folder_label(run);
-        let under_issue = tab
-            .path
-            .strip_prefix(run.issue())
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| name.clone());
-        let relative = format!("{folder}/{under_issue}");
+        let relative = match tab.path.strip_prefix(run.issue()) {
+            Ok(under_issue) => format!("{folder}/{}", under_issue.display()),
+            // The run's workflow can be the repository template, outside the
+            // issue folder; name it from the repository root then.
+            Err(_) => tab
+                .path
+                .strip_prefix(&run.repo)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| name.clone()),
+        };
         let owner = if tab.editable {
             "the engine is the only writer while it drives"
         } else {
@@ -793,8 +814,7 @@ impl ArtifactsScreen {
     /// Why the open document cannot be edited right now, in one line.
     fn lock_note(&self) -> Option<&'static str> {
         let tab = self.tabs.get(self.active)?;
-        let driving = self.run.as_ref().is_some_and(|run| run.driving);
-        if tab.editable && driving {
+        if tab.editable && self.run.as_ref().is_some_and(engine_owns) {
             Some(
                 "Read-only: Warp Flow is driving this run; its folder is the engine's until it stops at a step boundary.",
             )
@@ -812,7 +832,7 @@ impl ArtifactsScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let editable = tab.editable && !self.run.as_ref().is_some_and(|run| run.driving);
+        let editable = tab.editable && !self.run.as_ref().is_some_and(engine_owns);
         let path = tab.path.clone();
         let editor = self.ensure_editor(window, cx);
         let content = if tab.editable || is_markdown(&path) {
@@ -1045,9 +1065,10 @@ struct ReadFolder {
     error: Option<String>,
 }
 
-/// Read every document the screen shows. Pure filesystem work: it runs on the
-/// background executor, never in a frame.
-fn read_folder(issue: &Path) -> ReadFolder {
+/// Read every document the screen shows, plus the workflow file the run reads
+/// (which may sit outside the issue folder as the repository template). Pure
+/// filesystem work: it runs on the background executor, never in a frame.
+fn read_folder(issue: &Path, workflow: PathBuf) -> ReadFolder {
     let mut read = ReadFolder::default();
     // The folder is the protocol, so the screen lists what is there: the
     // person's plan, the documents steps wrote (`summary.md`, `review-NN.md`,
@@ -1079,6 +1100,7 @@ fn read_folder(issue: &Path) -> ReadFolder {
             read_one(&mut read, path);
         }
     }
+    read_one(&mut read, workflow);
     read
 }
 
@@ -1178,7 +1200,7 @@ fn tabs_for(read: &ReadFolder, run: Option<&ScreenRun>) -> Vec<Tab> {
             (_, "issues") => plan.push(Tab {
                 path: path.clone(),
                 label: format!("Task {}", name.split('-').next().unwrap_or(&name)),
-                description: "the task, as split".to_owned(),
+                description: "the task, as planned".to_owned(),
                 editable: true,
                 lock_note: None,
             }),
@@ -1204,7 +1226,11 @@ fn tabs_for(read: &ReadFolder, run: Option<&ScreenRun>) -> Vec<Tab> {
     tabs.append(&mut sessions);
     tabs.append(&mut repairs);
     tabs.push(Tab {
-        path: warp_flow_core::layout::pinned_workflow(issue),
+        path: run
+            .run
+            .workflow_path
+            .clone()
+            .unwrap_or_else(|| warp_flow_core::layout::pinned_workflow(issue)),
         label: "Workflow file".to_owned(),
         description: "the revision this run reads".to_owned(),
         editable: false,

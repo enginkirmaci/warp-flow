@@ -490,15 +490,24 @@ fn scan_run(
     let task_levels = task_levels(&task_rows);
     let sessions = read_sessions(&dir.join("sessions"), &mut note);
     let repairs = read_repairs(&dir.join("repairs"), &mut note);
-    // The budget is the run's own, not a compile-time default: a repair records
-    // the `of:` it was written against, so the newest one states the budget a
-    // retry will spend. `None` before anything failed, which is what stops a
-    // card from reading "3 of 3" before the budget was touched.
-    let attempt_budget = repairs
-        .iter()
-        .max_by(|left, right| left.at.cmp(&right.at))
-        .and_then(|repair| repair.of.trim().parse::<u32>().ok())
+    // The budget is part of the run record (D5): the engine writes its effective
+    // `max_attempts` in `run.md`, so the card reads the budget a resumed run
+    // and its next repair will spend even before anything failed. An older
+    // record without the field falls back to the newest repair's `of:`; with
+    // neither, it stays `None`, which is what stops a card from inventing a
+    // budget before one was touched.
+    let recorded_budget = run_doc
+        .as_ref()
+        .and_then(|doc| doc.value("max_attempts"))
+        .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|budget| *budget > 0);
+    let attempt_budget = recorded_budget.or_else(|| {
+        repairs
+            .iter()
+            .max_by(|left, right| left.at.cmp(&right.at))
+            .and_then(|repair| repair.of.trim().parse::<u32>().ok())
+            .filter(|budget| *budget > 0)
+    });
     let steps = match &graph {
         Some(graph) => step_views(graph, &rows, &task_rows, &open_questions, status, &step),
         None => log_steps(&rows, &open_questions),

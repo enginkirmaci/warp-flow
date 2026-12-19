@@ -187,7 +187,14 @@ pub(super) fn step_state(
     }
     if let Some(row) = latest_row(rows, &step.id, task) {
         if row.outcome == "waiting" {
-            return if open || step.kind != StepKind::Question {
+            // A `waiting` row records that a question was asked; the question
+            // file is what says it is still open. A harness step whose answer
+            // was written (the question file is no longer open) must not keep
+            // saying "Waiting on you": it is answered and the engine's next row
+            // says what happened. That is the same reading the log-only
+            // fallback (`log_steps`) gives, and the same rule a question step
+            // already had.
+            return if open {
                 StepState::Waiting
             } else {
                 StepState::Done

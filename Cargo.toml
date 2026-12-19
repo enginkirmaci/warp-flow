@@ -1,6 +1,6 @@
 [package]
 name = "warp-flow"
-version = "0.1.123"
+version = "0.1.124"
 edition = "2024"
 description = "warp-flow — workflow engine for the warp-suite"
 license = "GPL-3.0"
@@ -11,7 +11,8 @@ default-run = "warp-flow"
 
 # src/lib.rs is the probe boundary (tests/ build the real views); src/main.rs is
 # a thin bootstrap over it. src/bin/warp-flow-cli.rs drives the same engine from
-# a terminal, which the app cannot do until its run screen hosts the engine.
+# a terminal, over the same `core::prepare` the app's Host uses; the app's Host
+# drives runs today.
 #
 # The engine lives in crates/warp-flow-core; this crate is the desktop app.
 

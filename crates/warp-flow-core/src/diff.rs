@@ -55,7 +55,7 @@ pub struct TaskDiff {
     /// no branch yet this is the name its worktree would create.
     pub branch: String,
     /// Whether the branch exists in the repository. `false` is a state, not an
-    /// error: the split step may not have created it.
+    /// error: the code step may not have created it.
     pub exists: bool,
     /// Where the branch is checked out, when it still is.
     pub worktree: Option<PathBuf>,

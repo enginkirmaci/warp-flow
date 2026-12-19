@@ -35,8 +35,9 @@ fix what you find; you may not widen the task.
 
 Write the artifact at the path the prompt names, and at no other path. A
 per-task step's artifact is per task: the engine inserts the task number into
-the name it gives you (`review.md` becomes `review-01.md`), so a session that
-hardcodes `review.md` leaves the file the next step reads missing.
+the name it gives you (`review.md` becomes `review-01.md`), and reads exactly
+that `review-NN.md` back; a session that hardcodes `review.md` has not written
+the artifact the engine checks.
 
 It opens with the front matter the engine reads:
 
@@ -47,8 +48,11 @@ It opens with the front matter the engine reads:
     # Review
 
 `verdict` is exactly `ready` or `changes` — no other word, no qualifier, no
-sentence. The engine refuses anything else and stops the run, so a change you
-would not land as it stands gets `changes`.
+sentence. The artifact must exist and be readable at the path the prompt names,
+and the `verdict:` field must be present and non-blank: the engine refuses a
+missing file, a missing or blank `verdict:` and any other word as a failed
+attempt, writing a repair naming the file, rather than reading silence as
+`ready`. A change you would not land as it stands gets `changes`.
 
 Below the front matter, the body of findings: what you checked, what you fixed,
 and what remains. The small fixes are already committed on the task branch; a

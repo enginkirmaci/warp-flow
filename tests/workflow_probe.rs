@@ -13,7 +13,7 @@ use gpui::{
 use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::screens::{ScreenRun, WorkflowScreen};
-use warp_flow_core::graph::{StepKind, Workflow};
+use warp_flow_core::graph::{OnExhausted, StepKind, Trigger, Workflow};
 
 static HOME_LOCK: Mutex<()> = Mutex::new(());
 
@@ -125,6 +125,15 @@ id = "cleanup"
 kind = "cleanup"
 per_task = false
 depends_on = ["merge"]
+"#;
+
+/// A workflow file that parses with no steps at all: the editor must treat it
+/// as an empty menu, not crash when asked to add to it.
+const ZERO_STEPS: &str = r#"
+schema = 3
+name = "implement"
+revision = 1
+max_parallel = 2
 "#;
 
 /// A committed throwaway repository with one issue folder.
@@ -321,6 +330,19 @@ fn open_template_sized(
     })
 }
 
+/// Open `Repos › Workflow` on `repo` without writing a template: the path a
+/// repository with no `.flow/workflow.toml` takes.
+fn open_repository(cx: &mut TestAppContext, repo: &Path) -> gpui::WindowHandle<ScreenHost> {
+    let repo = repo.to_path_buf();
+    cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
+        let screen = cx.new(WorkflowScreen::new);
+        screen.update(cx, |screen, cx| {
+            screen.show_repository(repo.clone(), cx);
+        });
+        ScreenHost(screen)
+    })
+}
+
 /// The working graph as the editor holds it.
 fn graph_of(handle: &gpui::WindowHandle<ScreenHost>, cx: &mut VisualTestContext) -> Workflow {
     handle
@@ -350,6 +372,225 @@ fn meta_of(
         .read_with(cx, |host, cx| host.0.read(cx).meta_for_probe(index))
         .expect("the window is open")
         .expect("a row")
+}
+
+/// The default document a repository with no `.flow/workflow.toml` starts
+/// from: the shipped template's 14-step pipeline in template order, every step
+/// off, the gates repository-agnostic, and the merge naming no disabled repair
+/// step.
+fn assert_default_pipeline(graph: &Workflow) {
+    assert_eq!(
+        graph
+            .steps
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "analyze",
+            "approve-plan",
+            "code",
+            "fmt",
+            "clippy",
+            "test",
+            "review",
+            "bump",
+            "merge",
+            "resolve-conflict",
+            "fix-gates",
+            "summary",
+            "approve-result",
+            "cleanup",
+        ],
+        "the default document is the shipped template's pipeline in template order"
+    );
+    assert!(
+        graph.steps.iter().all(|step| !step.enabled),
+        "the default document is a menu: every step arrives off"
+    );
+    graph
+        .validate()
+        .expect("the default document is a graph the editor may save");
+
+    // The file reads downwards: the header, the joins and merge omit
+    // `depends_on`; each chain names the step it leaves from; no step is an
+    // unintended explicit root.
+    for id in ["analyze", "approve-plan", "code", "bump", "merge"] {
+        let step = graph.step(id).unwrap_or_else(|| panic!("`{id}` is a step"));
+        assert_eq!(
+            step.depends_on, None,
+            "`{id}` waits for every step above it, because it omits depends_on"
+        );
+    }
+    assert!(
+        graph
+            .steps
+            .iter()
+            .all(|step| step.depends_on != Some(Vec::new())),
+        "no default step is an explicit root"
+    );
+
+    // `Workflow::dependencies` is the resolver the run reads: an omitted set
+    // expands to every step above, so the resolved chain must match the
+    // template instead of only counting its steps.
+    let expected: [(&str, &[&str]); 14] = [
+        ("analyze", &[]),
+        ("approve-plan", &["analyze"]),
+        ("code", &["analyze", "approve-plan"]),
+        ("fmt", &["code"]),
+        ("clippy", &["fmt"]),
+        ("test", &["clippy"]),
+        ("review", &["test"]),
+        (
+            "bump",
+            &[
+                "analyze",
+                "approve-plan",
+                "code",
+                "fmt",
+                "clippy",
+                "test",
+                "review",
+            ],
+        ),
+        (
+            "merge",
+            &[
+                "analyze",
+                "approve-plan",
+                "code",
+                "fmt",
+                "clippy",
+                "test",
+                "review",
+                "bump",
+            ],
+        ),
+        ("resolve-conflict", &["merge"]),
+        ("fix-gates", &["merge"]),
+        ("summary", &["merge"]),
+        ("approve-result", &["summary"]),
+        ("cleanup", &["approve-result"]),
+    ];
+    for (id, waits_for) in expected {
+        let step = graph.step(id).unwrap_or_else(|| panic!("`{id}` is a step"));
+        assert_eq!(
+            graph.dependencies(step),
+            waits_for
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect::<Vec<String>>(),
+            "`{id}` resolves to the template's dependencies"
+        );
+    }
+
+    // The pipeline's shape: the analyze session writes the spec, then the
+    // first human gate, then per-task code and its three gates.
+    let analyze = graph.step("analyze").expect("analyze");
+    assert_eq!(analyze.kind, StepKind::Harness);
+    assert_eq!(analyze.skill.as_deref(), Some("analyze"));
+    assert_eq!(analyze.produces.as_deref(), Some("spec.md"));
+    assert!(!analyze.per_task);
+    let code = graph.step("code").expect("code");
+    assert_eq!(code.kind, StepKind::Harness);
+    assert_eq!(code.skill.as_deref(), Some("code"));
+    assert!(code.per_task);
+
+    // The gates are repository-agnostic: the template's core-crate commands
+    // would fail in a fresh repository that has no core crate.
+    for (id, command) in [
+        ("fmt", "cargo fmt --all --check"),
+        (
+            "clippy",
+            "cargo clippy --locked --all-targets -- -D warnings",
+        ),
+        ("test", "cargo test --locked"),
+    ] {
+        let step = graph.step(id).unwrap_or_else(|| panic!("`{id}` is a step"));
+        assert_eq!(step.kind, StepKind::Gate);
+        assert_eq!(step.command.as_deref(), Some(command), "`{id}`'s command");
+        assert!(step.per_task, "`{id}` measures one task's branch");
+    }
+
+    // The bump gate stays in the menu as the template's mechanical bump.
+    let bump = graph.step("bump").expect("bump");
+    assert_eq!(bump.kind, StepKind::Gate);
+    assert_eq!(bump.command.as_deref(), Some("python3 scripts/bump.py"));
+    assert!(!bump.per_task, "the bump runs once for the run");
+
+    // The two human gates: the plan approval keeps its rejection edge, while
+    // the result approval deliberately has none.
+    let approve_plan = graph.step("approve-plan").expect("approve-plan");
+    assert_eq!(approve_plan.kind, StepKind::Question);
+    assert_eq!(approve_plan.edges.len(), 1);
+    assert_eq!(approve_plan.edges[0].to, "analyze");
+    assert_eq!(approve_plan.edges[0].when, Trigger::AnswerNo);
+    assert_eq!(approve_plan.edges[0].max, Some(2));
+    let approve_result = graph.step("approve-result").expect("approve-result");
+    assert_eq!(approve_result.kind, StepKind::Question);
+    assert!(
+        approve_result.edges.is_empty(),
+        "a rejected result blocks the run and its cleanup; it has nowhere to loop"
+    );
+
+    // The cleanup chain is summary → approve-result → cleanup, never cleanup
+    // straight from merge: the branches stay until a person accepted the report.
+    let summary = graph.step("summary").expect("summary");
+    assert_eq!(
+        summary.depends_on.as_deref(),
+        Some(&["merge".to_owned()][..])
+    );
+    assert_eq!(summary.produces.as_deref(), Some("summary.md"));
+    assert!(!summary.per_task, "the report belongs to the run");
+    assert_eq!(
+        approve_result.depends_on.as_deref(),
+        Some(&["summary".to_owned()][..])
+    );
+    let cleanup = graph.step("cleanup").expect("cleanup");
+    assert_eq!(cleanup.kind, StepKind::Cleanup);
+    assert_eq!(
+        cleanup.depends_on.as_deref(),
+        Some(&["approve-result".to_owned()][..]),
+        "cleanup waits for the result approval, not the merge"
+    );
+    assert!(!cleanup.per_task);
+
+    // Review writes its verdict artifact and loops back to code with a budget.
+    let review = graph.step("review").expect("review");
+    assert_eq!(review.kind, StepKind::Harness);
+    assert_eq!(review.skill.as_deref(), Some("review"));
+    assert_eq!(review.produces.as_deref(), Some("review.md"));
+    assert!(review.per_task);
+    let edge = review
+        .edges
+        .iter()
+        .find(|edge| edge.when == Trigger::VerdictChanges)
+        .expect("review loops back on a changes verdict");
+    assert_eq!(edge.to, "code");
+    assert_eq!(edge.max, Some(3));
+    assert_eq!(
+        edge.on_exhausted, None,
+        "the default review edge keeps its default block behaviour"
+    );
+    assert_eq!(edge.exhausted(), OnExhausted::Block);
+
+    // The merge is the barrier and names no repair step while they are off:
+    // validation refuses a named step that is disabled.
+    let merge = graph.step("merge").expect("merge");
+    assert_eq!(merge.kind, StepKind::Merge);
+    assert!(merge.per_task);
+    assert_eq!(merge.mode.as_deref(), Some("local"));
+    assert_eq!(merge.on_conflict, None);
+    assert_eq!(merge.on_gate_failed, None);
+    for (id, skill) in [
+        ("resolve-conflict", "merge-conflict"),
+        ("fix-gates", "code"),
+    ] {
+        let step = graph.step(id).unwrap_or_else(|| panic!("`{id}` is a step"));
+        assert_eq!(step.kind, StepKind::Harness);
+        assert_eq!(step.skill.as_deref(), Some(skill));
+        assert!(step.per_task);
+        assert_eq!(step.depends_on.as_deref(), Some(&["merge".to_owned()][..]));
+    }
 }
 
 #[gpui_kit::gpui::test]
@@ -421,6 +662,117 @@ fn the_editor_loads_saves_a_new_revision_and_refuses_a_cycle(cx: &mut TestAppCon
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A save refuses when another writer has moved the file to a newer revision,
+/// surfaces the refusal, and leaves the external edit untouched.
+#[gpui_kit::gpui::test]
+fn a_workflow_save_refuses_an_external_edit(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("save-external");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let path = warp_flow_core::layout::workflow_file(&repo);
+
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // Another writer appends a revision to the template while this screen
+    // holds the revision it loaded.
+    let mut external = Workflow::read(&path).expect("the template reads");
+    external.steps[0].produces = Some("external.md".to_owned());
+    let external_saved = external.save(&path).expect("the external save");
+    assert_eq!(external_saved.revision, 5);
+
+    // The editor edits its own loaded copy and saves: the save is refused.
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                let mut graph = screen.graph_for_probe().cloned().expect("the template");
+                graph.steps[1].per_task = false;
+                screen.set_graph_for_probe(graph, cx);
+                screen.save_for_probe(cx);
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the refusal reaches the error line");
+    assert!(
+        error.contains("the file changed on disk; reload"),
+        "the refusal says what to do: {error}"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-error").is_some(),
+        "the refusal is drawn"
+    );
+    let on_disk = Workflow::read(&path).expect("the template still reads");
+    assert_eq!(
+        on_disk, external_saved,
+        "the refused save leaves the external edit and its revision untouched"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A second Save while the first write is in flight is ignored: only one
+/// revision lands and it carries the first graph.
+#[gpui_kit::gpui::test]
+fn a_second_save_while_one_is_in_flight_is_ignored(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("save-in-flight");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let path = warp_flow_core::layout::workflow_file(&repo);
+
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // Two saves are started inside one update, before the in-flight one can
+    // finish: the second press must not start a second write.
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                let mut first = screen.graph_for_probe().cloned().expect("the template");
+                first.steps[0].produces = Some("first.md".to_owned());
+                screen.set_graph_for_probe(first, cx);
+                screen.save_for_probe(cx);
+                let mut second = screen
+                    .graph_for_probe()
+                    .cloned()
+                    .expect("the working graph");
+                second.steps[0].produces = Some("second.md".to_owned());
+                screen.set_graph_for_probe(second, cx);
+                screen.save_for_probe(cx);
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    let on_disk = Workflow::read(&path).expect("the template reads");
+    assert_eq!(on_disk.revision, 5, "exactly one revision was written");
+    assert_eq!(
+        on_disk.steps[0].produces.as_deref(),
+        Some("first.md"),
+        "the second press was ignored while the first save was in flight"
+    );
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open");
+    assert_eq!(error, None, "the ignored press did not fail a save");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[gpui_kit::gpui::test]
 fn a_run_with_no_workflow_starts_from_the_shipped_shape(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -438,12 +790,7 @@ fn a_run_with_no_workflow_starts_from_the_shipped_shape(cx: &mut TestAppContext)
         .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
         .expect("the window is open")
         .expect("a graph is offered");
-    assert_eq!(graph.steps.len(), 13, "the known pipeline, not one step");
-    assert_eq!(graph.steps[0].id, "analyze");
-    assert!(
-        graph.steps.iter().all(|step| !step.enabled),
-        "the default document is a menu: every step arrives off"
-    );
+    assert_default_pipeline(&graph);
     assert!(!warp_flow_core::layout::pinned_workflow(&issue).is_file());
 
     // saving with no file creates it
@@ -453,10 +800,39 @@ fn a_run_with_no_workflow_starts_from_the_shipped_shape(cx: &mut TestAppContext)
         .expect("the editor created the file");
     assert_eq!(
         on_disk.steps.len(),
-        14,
+        15,
         "the default document, plus the step the editor added"
     );
     assert_eq!(on_disk.revision, 2, "a fresh graph starts at revision 1");
+    on_disk
+        .validate()
+        .expect("the written default is a valid graph");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A repository with no `.flow/workflow.toml` opens `Repos › Workflow` on the
+/// same 14-step default document: the profile the new-run path offers is the
+/// one the editor shows a fresh repository.
+#[gpui_kit::gpui::test]
+fn a_fresh_repository_template_starts_from_the_shipped_pipeline(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("fresh-template");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+
+    let handle = open_repository(cx, &repo);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = graph_of(&handle, cx);
+    assert_default_pipeline(&graph);
+    assert_eq!(graph.steps.len(), 14);
+    assert!(
+        cx.debug_bounds("flow-workflow-dirty").is_some(),
+        "the default shape is offered unsaved until the first Save"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -538,6 +914,97 @@ fn the_repository_template_is_what_the_repos_tab_edits(cx: &mut TestAppContext) 
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A repository configured by a subfolder edits the checkout's one template at
+/// `<git-root>/.flow/workflow.toml`, and a run prepared from that repository
+/// reads what the editor saved.
+#[gpui_kit::gpui::test]
+fn the_repository_template_is_edited_at_the_git_root_for_a_subfolder(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("subfolder-template");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let root = home.join("repo");
+    let configured = root.join("packages/app");
+    let issue = root.join(".scratch/demo");
+    std::fs::create_dir_all(issue.join("issues")).expect("issue folder");
+    std::fs::write(
+        issue.join("spec.md"),
+        "---\nstatus: ready-for-agent\n---\n\n# A nested repository\n",
+    )
+    .expect("spec.md");
+    std::fs::create_dir_all(&configured).expect("configured subfolder");
+    std::fs::create_dir_all(warp_flow_core::layout::dir(&root)).expect("the root .flow folder");
+    let root_template = warp_flow_core::layout::workflow_file(&root);
+    std::fs::write(&root_template, WORKFLOW).expect("the root template");
+    // A second template under the configured folder must neither be read nor
+    // written: the checkout's template is the root's one.
+    std::fs::create_dir_all(warp_flow_core::layout::dir(&configured))
+        .expect("the subfolder .flow folder");
+    let decoy = WORKFLOW.replace("revision = 4", "revision = 9");
+    let decoy_path = warp_flow_core::layout::workflow_file(&configured);
+    std::fs::write(&decoy_path, &decoy).expect("the subfolder decoy");
+    for args in [
+        vec!["init", "--initial-branch=main", "--quiet"],
+        vec!["config", "user.email", "probe@example.com"],
+        vec!["config", "user.name", "Probe"],
+        vec!["config", "commit.gpgsign", "false"],
+        vec!["add", "-A"],
+        vec!["commit", "--quiet", "-m", "seed"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    let handle = open_repository(cx, &configured);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = graph_of(&handle, cx);
+    assert_eq!(
+        graph.revision, 4,
+        "the editor loaded the git root's template, not the subfolder's"
+    );
+
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                let mut graph = screen.graph_for_probe().cloned().expect("the template");
+                graph.steps[0].produces = Some("root-template.md".to_owned());
+                screen.set_graph_for_probe(graph, cx);
+                screen.save_for_probe(cx);
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    let saved = Workflow::read(&root_template).expect("the root template reads");
+    assert_eq!(saved.revision, 5, "the save appended to the root template");
+    assert_eq!(saved.steps[0].produces.as_deref(), Some("root-template.md"));
+    assert_eq!(
+        std::fs::read_to_string(&decoy_path).expect("the decoy is untouched"),
+        decoy,
+        "the subfolder's own .flow/workflow.toml was never written"
+    );
+
+    // The graph a run prepared from the configured repository reads is the one
+    // the editor saved at the root.
+    let prepared = warp_flow_core::prepare(&issue).expect("the run prepares");
+    assert_eq!(prepared.workflow_path, root_template);
+    assert_eq!(prepared.workflow.revision, 5);
+    assert_eq!(
+        prepared.workflow.steps[0].produces.as_deref(),
+        Some("root-template.md")
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// The editor builds a graph: a step at the front waits for nothing, one at the
 /// end waits for the current leaves, and a disabled step stays in the file.
 #[gpui_kit::gpui::test]
@@ -611,6 +1078,152 @@ fn the_editor_adds_at_both_ends_and_disables_a_step(cx: &mut TestAppContext) {
         .expect("a graph");
     assert!(!graph.steps[1].enabled, "the step is off");
     assert_eq!(graph.steps.len(), 5, "and still in the graph");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A zero-step file is a valid empty menu, not a crash: the editor draws it
+/// and offers only the two end links until there is a step to insert after.
+/// Adding at the start writes a graph the engine accepts.
+#[gpui_kit::gpui::test]
+fn a_zero_step_template_loads_and_adds_at_the_start(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("zero-front");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+
+    let handle = open_template(cx, &repo, ZERO_STEPS);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = graph_of(&handle, cx);
+    assert!(
+        graph.steps.is_empty(),
+        "the zero-step file loaded as written"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-unreadable").is_none(),
+        "a zero-step file parsed, so it is not the unreadable state"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-add-front").is_some(),
+        "the start link is offered"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-add-end").is_some(),
+        "the end link is offered"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-add").is_none(),
+        "there is no selected step to add After"
+    );
+
+    click(cx, "flow-workflow-add-front");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps.len(), 1, "the empty graph took one step");
+    assert_eq!(graph.steps[0].id, "step-1");
+    assert_eq!(
+        graph.steps[0].depends_on,
+        Some(Vec::new()),
+        "a step at the start is an explicit root"
+    );
+    click(cx, "flow-workflow-save");
+    let on_disk = Workflow::read(warp_flow_core::layout::workflow_file(&repo))
+        .expect("the editor wrote the graph");
+    assert_eq!(on_disk.steps.len(), 1);
+    assert_eq!(
+        on_disk.steps[0].depends_on,
+        Some(Vec::new()),
+        "the root state round-trips through the file"
+    );
+    assert_eq!(on_disk.revision, 2, "a save appends a revision");
+    on_disk.validate().expect("the saved graph is valid");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The same empty menu, adding at the end: the step names nothing and reads
+/// downwards, and the saved file is a graph the engine accepts.
+#[gpui_kit::gpui::test]
+fn a_zero_step_template_loads_and_adds_at_the_end(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("zero-end");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+
+    let handle = open_template(cx, &repo, ZERO_STEPS);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = graph_of(&handle, cx);
+    assert!(graph.steps.is_empty());
+    assert!(
+        cx.debug_bounds("flow-workflow-add").is_none(),
+        "there is no selected step to add After"
+    );
+
+    click(cx, "flow-workflow-add-end");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps.len(), 1, "the empty graph took one step");
+    assert_eq!(graph.steps[0].id, "step-1");
+    assert_eq!(
+        graph.steps[0].depends_on, None,
+        "a step at the end names nothing, so it waits for every step above it"
+    );
+    click(cx, "flow-workflow-save");
+    let on_disk = Workflow::read(warp_flow_core::layout::workflow_file(&repo))
+        .expect("the editor wrote the graph");
+    assert_eq!(on_disk.steps.len(), 1);
+    assert_eq!(on_disk.steps[0].depends_on, None);
+    on_disk.validate().expect("the saved graph is valid");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// With no selected step the head hides "After"; a direct call still cannot
+/// index past the empty list and inserts at the end instead. Once a step
+/// exists, "After" is offered again and behaves as it did.
+#[gpui_kit::gpui::test]
+fn adding_after_an_empty_graph_inserts_at_the_end(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("zero-after");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+
+    let handle = open_template(cx, &repo, ZERO_STEPS);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert!(graph_of(&handle, cx).steps.is_empty());
+    assert!(
+        cx.debug_bounds("flow-workflow-add").is_none(),
+        "there is no selected step to add After"
+    );
+
+    // The direct hook is the path the link would take; with an empty graph it
+    // must insert at the end rather than index past the empty list.
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.add_step_for_probe("after", cx);
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps.len(), 1, "the empty graph took one step");
+    assert_eq!(graph.steps[0].id, "step-1");
+    assert_eq!(
+        graph.steps[0].depends_on, None,
+        "with no selection, After falls back to the end"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-add").is_some(),
+        "After is offered once there is a selected step"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -749,6 +1362,101 @@ fn an_edge_is_edited_on_the_step(cx: &mut TestAppContext) {
         cx.debug_bounds("flow-step-edge-add-first").is_none(),
         "a merge offers no target"
     );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An edge's exhaustion policy is editable beside its trigger and budget:
+/// new edges stay at the default block, choosing continue writes the field,
+/// and the choice round-trips through save and reload.
+#[gpui_kit::gpui::test]
+fn an_edge_chooses_block_or_continue_when_exhausted(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("edge-exhausted");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    let path = warp_flow_core::layout::workflow_file(&repo);
+
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    select(&handle, cx, 2);
+    click(cx, "flow-step-edge-add-code");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps[2].edges.len(), 1);
+    assert_eq!(graph.steps[2].edges[0].to, "code");
+    assert_eq!(
+        graph.steps[2].edges[0].on_exhausted, None,
+        "a new edge keeps the default block with no field written"
+    );
+    assert_eq!(graph.steps[2].edges[0].exhausted(), OnExhausted::Block);
+    assert!(
+        cx.debug_bounds("flow-step-edge-0-on-exhausted-block")
+            .is_some(),
+        "the edge row offers block"
+    );
+    assert!(
+        cx.debug_bounds("flow-step-edge-0-on-exhausted-continue")
+            .is_some(),
+        "the edge row offers continue"
+    );
+
+    click(cx, "flow-step-edge-0-on-exhausted-continue");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(
+        graph.steps[2].edges[0].on_exhausted,
+        Some(OnExhausted::Continue)
+    );
+    assert_eq!(graph.steps[2].edges[0].exhausted(), OnExhausted::Continue);
+
+    // Choosing block again writes the default as None.
+    click(cx, "flow-step-edge-0-on-exhausted-block");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps[2].edges[0].on_exhausted, None);
+
+    // Existing edge editing still works beside the new control.
+    click(cx, "flow-step-edge-0-on-exhausted-continue");
+    click(cx, "flow-step-edge-0-max-2");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps[2].edges[0].to, "code");
+    assert_eq!(
+        graph.steps[2].edges[0].when,
+        warp_flow_core::graph::Trigger::GateFailed
+    );
+    assert_eq!(graph.steps[2].edges[0].max, Some(2));
+    assert_eq!(
+        graph.steps[2].edges[0].on_exhausted,
+        Some(OnExhausted::Continue)
+    );
+
+    click(cx, "flow-workflow-save");
+    let saved = Workflow::read(&path).expect("the saved template reads");
+    assert_eq!(
+        saved.steps[2].edges[0].on_exhausted,
+        Some(OnExhausted::Continue),
+        "continue survives a save"
+    );
+    assert_eq!(saved.steps[2].edges[0].max, Some(2));
+    saved.validate().expect("the saved graph validates");
+
+    // Reloading the template reads the same choice back.
+    let reloaded = open_repository(cx, &repo);
+    let cx = VisualTestContext::from_window(reloaded.into(), cx).into_mut();
+    settle(cx);
+    let graph = graph_of(&reloaded, cx);
+    assert_eq!(
+        graph.steps[2].edges[0].on_exhausted,
+        Some(OnExhausted::Continue),
+        "continue survives a reload"
+    );
+    assert_eq!(graph.steps[2].edges[0].to, "code");
+    assert_eq!(
+        graph.steps[2].edges[0].when,
+        warp_flow_core::graph::Trigger::GateFailed
+    );
+    assert_eq!(graph.steps[2].edges[0].max, Some(2));
 
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -935,6 +1643,16 @@ fn a_broken_template_is_not_overwritten(cx: &mut TestAppContext) {
         cx.debug_bounds("flow-workflow-unreadable").is_some(),
         "the screen says the file could not be read"
     );
+    for link in [
+        "flow-workflow-add-front",
+        "flow-workflow-add",
+        "flow-workflow-add-end",
+    ] {
+        assert!(
+            cx.debug_bounds(link).is_none(),
+            "an unparsed file offers no `{link}`: adding would overwrite it"
+        );
+    }
 
     // and the file is byte-for-byte what it was
     let after = std::fs::read_to_string(&path).expect("the file is still there");

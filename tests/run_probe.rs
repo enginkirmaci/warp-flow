@@ -1200,6 +1200,112 @@ fn an_unknown_question_kind_falls_back_to_text(cx: &mut TestAppContext) {
     cleanup(home);
 }
 
+/// The window owns one answer field for every run and question. A draft typed
+/// for run A's question must not be visible — or submittable — on run B's
+/// question, and closing the pane drops the draft too.
+#[gpui_kit::gpui::test]
+fn an_answer_draft_belongs_to_one_run_question(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("draft");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo-a");
+    for (id, title) in [("run-a", "First run"), ("run-b", "Second run")] {
+        seed_spec(&repo, id, "ready-for-agent", title, "Body.");
+        seed_run(
+            &repo,
+            id,
+            "running",
+            "approve-plan",
+            &[("approve-plan", "-", 1, "waiting")],
+        );
+        seed_workflow(
+            &repo,
+            id,
+            "[[step]]\nid = \"approve-plan\"\nkind = \"question\"\n",
+        );
+        seed_question(
+            &repo,
+            id,
+            1,
+            "rating",
+            "",
+            "approve-plan",
+            &format!("Answer for {id}"),
+        );
+    }
+    let question_file = |id: &str| {
+        repo.join(".scratch")
+            .join(id)
+            .join("questions")
+            .join("01.md")
+    };
+
+    let (handle, page) = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    click(cx, "flow-card-repo-a-run-a");
+    assert!(cx.debug_bounds("flow-answer-field").is_some());
+    click(cx, "flow-answer-field");
+    cx.simulate_input("draft for run a");
+    settle(cx);
+    let draft = page.read_with(cx, |page, cx| page.answer_draft_for_probe(cx));
+    assert_eq!(draft, "draft for run a", "the field holds what was typed");
+
+    // Run B has its own open question. The field must not carry run A's text.
+    click(cx, "flow-card-repo-a-run-b");
+    assert!(
+        cx.debug_bounds("flow-answer-field").is_some(),
+        "run B's question card is drawn"
+    );
+    let draft = page.read_with(cx, |page, cx| page.answer_draft_for_probe(cx));
+    assert!(
+        draft.is_empty(),
+        "run A's draft is not shown for run B's question: {draft:?}"
+    );
+    // Submitting without typing must not write run A's draft into run B.
+    click(cx, "flow-answer-submit");
+    let second = std::fs::read_to_string(question_file("run-b")).expect("run B's question");
+    assert!(
+        second.contains("state: open") && !second.contains("answer:"),
+        "run A's draft was not submitted as run B's answer:\n{second}"
+    );
+
+    // Closing the pane drops the text; reopening the same question shows an
+    // empty field, not the draft from before the close.
+    click(cx, "flow-answer-field");
+    cx.simulate_input("draft for run b");
+    settle(cx);
+    click(cx, "flow-run-back");
+    click(cx, "flow-card-repo-a-run-b");
+    let draft = page.read_with(cx, |page, cx| page.answer_draft_for_probe(cx));
+    assert!(
+        draft.is_empty(),
+        "closing the pane clears the draft: {draft:?}"
+    );
+
+    // The text typed for the question it belongs to is still written.
+    click(cx, "flow-answer-field");
+    cx.simulate_input("answer for run b");
+    settle(cx);
+    click(cx, "flow-answer-submit");
+    let second = std::fs::read_to_string(question_file("run-b")).expect("run B's question");
+    assert!(
+        second.contains("answer: answer for run b") && second.contains("state: answered"),
+        "the answer written is the one typed for this question:\n{second}"
+    );
+    let first = std::fs::read_to_string(question_file("run-a")).expect("run A's question");
+    assert!(
+        first.contains("state: open") && !first.contains("answer:"),
+        "run A's question is untouched:\n{first}"
+    );
+
+    cleanup(home);
+}
+
 /// The ⋯ menu's `Copy run id` keycap is honest: the column really answers `C`
 /// with the cursor's run id on the clipboard.
 #[gpui_kit::gpui::test]

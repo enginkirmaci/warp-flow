@@ -265,7 +265,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if row.outcome != "waiting" {
             return Ok(None);
         }
-        self.open_question(step, task)
+        // A malformed ask file is not a question this run can wait on. Let the
+        // step become runnable again; the attempt's `open_question_from` then
+        // refuses the file with a repair naming it, instead of the engine
+        // erroring out of the scheduler's candidate filter.
+        match self.open_question(step, task) {
+            Ok(path) => Ok(path),
+            Err(_) => Ok(None),
+        }
     }
 
     /// The first question any harness session of this run is waiting on.
@@ -302,14 +309,19 @@ impl<H: Harness + Send + 'static> Runner<H> {
 
     /// The questions for this step and task, newest first.
     ///
-    /// A question file names the step that asked it; a per-task question also
-    /// names its task, so two tasks' answers never stand in for one another.
-    ///
     /// A question step's engine-owned files are numbered `NN.md`; ordering
     /// them by number keeps `100.md` newer than `99.md`, and ignoring non-
     /// numeric names keeps a session from planting a lexicographically "newer"
     /// file beside the one the engine wrote.
+    ///
+    /// A harness step's question is the file its prompt named
+    /// (`ask-<step>.md`, or `ask-<step>-task-NN.md` per task). Only those names
+    /// are candidates for it: a numeric `questions/NN.md` is the engine's own
+    /// question-step protocol and can never outrank the ask the prompt named.
     fn question_paths(&self, step: &Step, task: Option<&Task>) -> Result<Vec<PathBuf>> {
+        if step.kind == StepKind::Harness {
+            return self.harness_question_paths(step, task);
+        }
         let dir = self.issue.join("questions");
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -327,16 +339,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .and_then(|stem| stem.parse::<u32>().ok());
-            if step.kind == StepKind::Question && number.is_none() {
+            if number.is_none() {
                 continue;
             }
             paths.push((path, number));
         }
-        if step.kind == StepKind::Question {
-            paths.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0)));
-        } else {
-            paths.sort_by(|left, right| right.0.cmp(&left.0));
-        }
+        paths.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0)));
         let mut matching = Vec::new();
         for (path, _) in paths {
             let document = Document::read(&path)?;
@@ -345,8 +353,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             }
             if let Some(task) = task {
                 let number = format!("{:02}", task.number);
-                let names_task = document.front.get("task") == Some(number.as_str())
-                    || document.body.contains(&format!("task {number}"));
+                let names_task = document.front.get("task") == Some(number.as_str());
                 if !names_task {
                     continue;
                 }
@@ -354,6 +361,168 @@ impl<H: Harness + Send + 'static> Runner<H> {
             matching.push(path);
         }
         Ok(matching)
+    }
+
+    /// The ask-protocol question files for a harness step, in a deterministic
+    /// order.
+    ///
+    /// The prompt names one path per attempt — `ask-<step>.md` or, for a
+    /// per-task attempt, `ask-<step>-task-NN.md` — so those names are the only
+    /// candidates. A per-task ask may instead be written in the generic file
+    /// with a matching `task:` field; the prompt-named per-task file comes
+    /// first. Every candidate that exists must carry the protocol's front
+    /// matter, or the step fails with a repair naming the file and the defect.
+    fn harness_question_paths(&self, step: &Step, task: Option<&Task>) -> Result<Vec<PathBuf>> {
+        let dir = self.issue.join("questions");
+        let generic = dir.join(question_file_name(step, None));
+        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+        if step.per_task {
+            match task {
+                Some(task) => {
+                    // The prompt-named per-task file is the real ask; the
+                    // generic name is accepted only for a front matter `task:`.
+                    candidates.push((dir.join(question_file_name(step, Some(task))), true));
+                    candidates.push((generic, false));
+                }
+                None => {
+                    // No task context: every task ask file is a candidate, in
+                    // task-number order (then name), never `read_dir` order.
+                    let prefix = format!("ask-{}-task-", step.id);
+                    let mut found: Vec<(Option<u32>, PathBuf)> = Vec::new();
+                    match fs::read_dir(&dir) {
+                        Ok(entries) => {
+                            for entry in entries {
+                                let entry = entry.map_err(|error| Error::io(&dir, error))?;
+                                let path = entry.path();
+                                let name = path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let Some(middle) = name
+                                    .strip_prefix(&prefix)
+                                    .and_then(|rest| rest.strip_suffix(".md"))
+                                else {
+                                    continue;
+                                };
+                                let number = middle.parse::<u32>().ok();
+                                found.push((number, path));
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
+                        Err(error) => return Err(Error::io(&dir, error)),
+                    }
+                    found.sort_by(|left, right| {
+                        right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1))
+                    });
+                    candidates.extend(found.into_iter().map(|(_, path)| (path, true)));
+                    candidates.push((generic, false));
+                }
+            }
+        } else {
+            candidates.push((generic, true));
+        }
+
+        let mut matching = Vec::new();
+        for (path, prompt_named) in candidates {
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(Error::io(&path, error)),
+            }
+            let document = Document::read(&path)?;
+            self.validate_ask(step, task, &path, &document)?;
+            if let Some(task) = task {
+                let front_task = document
+                    .front
+                    .get("task")
+                    .map(str::trim)
+                    .and_then(|value| value.parse::<u32>().ok());
+                let names_task = front_task == Some(task.number) || (step.per_task && prompt_named);
+                if !names_task {
+                    continue;
+                }
+            }
+            matching.push(path);
+        }
+        Ok(matching)
+    }
+
+    /// Refuse an ask file that does not carry the protocol's shape.
+    ///
+    /// The path is the one the prompt named, so a session that writes the file
+    /// without the front matter the engine reads is a failed attempt whose
+    /// repair names the file and the missing or wrong field — never a silent
+    /// `Done`.
+    fn validate_ask(
+        &self,
+        step: &Step,
+        _task: Option<&Task>,
+        path: &Path,
+        document: &Document,
+    ) -> Result<()> {
+        let kind = document.front.get("kind").map(str::trim);
+        if kind != Some("question") {
+            let found = match kind {
+                Some(value) => format!("`{value}`"),
+                None => "missing".to_owned(),
+            };
+            return Err(Error::malformed_file(
+                "question",
+                path,
+                format!("`kind` is {found}; expected `kind: question`"),
+            ));
+        }
+        let asked_by = document.front.get("asked_by").map(str::trim);
+        if asked_by != Some(step.id.as_str()) {
+            let found = match asked_by {
+                Some(value) => format!("`{value}`"),
+                None => "missing".to_owned(),
+            };
+            return Err(Error::malformed_file(
+                "question",
+                path,
+                format!("`asked_by` is {found}; expected `asked_by: {}`", step.id),
+            ));
+        }
+        match document.front.get("state").map(str::trim) {
+            Some("open" | "answered" | "consumed") => {}
+            Some(other) => {
+                return Err(Error::malformed_file(
+                    "question",
+                    path,
+                    format!("`state` is `{other}`; expected `open`, `answered` or `consumed`"),
+                ));
+            }
+            None => {
+                return Err(Error::malformed_file(
+                    "question",
+                    path,
+                    "missing `state:` (expected `open`, `answered` or `consumed`)",
+                ));
+            }
+        }
+        if step.per_task {
+            match document.front.get("task").map(str::trim) {
+                None | Some("") => {
+                    return Err(Error::malformed_file(
+                        "question",
+                        path,
+                        "missing `task:` for a per-task question",
+                    ));
+                }
+                Some(value) if value.parse::<u32>().is_err() => {
+                    return Err(Error::malformed_file(
+                        "question",
+                        path,
+                        format!("`task` is `{value}`; expected a task number"),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// The newest question for this step and task whose `state:` is `state`.
@@ -451,7 +620,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 task.number, task.title
             ));
         }
-        body.push_str("\nAn answer is written back into this file by warp-flow.\n");
+        body.push_str(
+            "\nAn answer is written back into this file by warp-flow. Answer `yes` or `no`; \
+             any other word stops the run for a person to look at.\n",
+        );
 
         Document::new(front, body).write_atomic(&path)?;
         Ok(path)
@@ -566,6 +738,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         front.set("issue", self.issue_name());
         front.set("workflow", self.workflow.name.clone());
         front.set("revision", self.workflow.revision.to_string());
+        // The run's effective attempt budget is part of the record (D5): every
+        // write preserves it, and a repair's `of:` is this same number.
+        front.set("max_attempts", self.max_attempts.to_string());
         front.set("status", self.status.as_str());
         // `running:` names every step in flight, comma separated. It replaced
         // `step:` when a run could have more than one: a single field could

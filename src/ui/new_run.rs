@@ -40,8 +40,13 @@ pub(crate) struct NewRunForm {
     /// Which open form this is; an attachment read started for a closed form
     /// must not land in a later one.
     pub(crate) id: u64,
-    /// The repository whose `.scratch/` receives the issue folder.
+    /// The configured repository the run is filed under: its spelling is the
+    /// run's identity and what the board's pending-run lookup matches.
     pub(crate) repo: PathBuf,
+    /// The `.scratch/` folder the issue folder lands in: the configured
+    /// repository's git root, resolved once when the form opens or the pick
+    /// changes.
+    pub(crate) scratch: PathBuf,
     /// The request itself: its first line becomes `spec.md`'s heading and the
     /// rest of the document its body.
     pub(crate) request: Entity<TextareaState>,
@@ -193,6 +198,19 @@ pub(crate) fn folder_for(scratch: &Path, request: &str) -> String {
     unique_slug(scratch, &slugify(&title_for(request)))
 }
 
+/// The `.scratch` folder a new run for `repo` writes.
+///
+/// A repository configured by a subfolder still lives at its git root: the
+/// scanner reads `<root>/.scratch`, so the form's preview and the write must
+/// agree on that folder. A folder that is not a checkout falls back to its own
+/// `.scratch`; Create refuses it with the same words either way, and the form
+/// can still show a folder name before it does.
+fn scratch_folder(repo: &Path) -> PathBuf {
+    warp_flow_core::worktree::Repo::open(repo)
+        .map(|opened| opened.root.join(".scratch"))
+        .unwrap_or_else(|_| repo.join(".scratch"))
+}
+
 /// `name`, or `name-2`, `name-3`, … when `taken` already holds it.
 ///
 /// The number goes before the extension (`shot.png` → `shot-2.png`), so the
@@ -270,12 +288,14 @@ fn read_attachment(path: &Path, taken: &[String]) -> Result<Attachment, String> 
 
 /// Write a new issue folder for `request` and return the run key.
 ///
-/// The folder is `.scratch/<slug>`: `spec.md` and, when the request carries
-/// files, `attachments/` beside it. Every file is written through a temporary
-/// file and a rename — the scan reads the folder twice a second and must never
-/// see half a document — and `spec.md` is written last, so a folder without a
-/// document is not a half-made run. The request's first line becomes the
-/// document's heading, and the rest of the request its body.
+/// The folder is `<git-root>/.scratch/<slug>`: `spec.md` and, when the request
+/// carries files, `attachments/` beside it. The configured spelling stays the
+/// returned run key's repository, so a repository added by a subfolder still
+/// matches the board's scan at its git root. Every file is written through a
+/// temporary file and a rename — the scan reads the folder twice a second and
+/// must never see half a document — and `spec.md` is written last, so a folder
+/// without a document is not a half-made run. The request's first line becomes
+/// the document's heading, and the rest of the request its body.
 ///
 /// # Errors
 ///
@@ -298,12 +318,14 @@ pub(crate) fn create_issue(
             store::display_path(repo)
         ));
     }
-    if warp_flow_core::worktree::Repo::open(repo).is_err() {
-        return Err(format!(
-            "{} is not a git repository, so a run there has no branch to merge.",
-            store::display_path(repo)
-        ));
-    }
+    let root = warp_flow_core::worktree::Repo::open(repo)
+        .map_err(|_| {
+            format!(
+                "{} is not a git repository, so a run there has no branch to merge.",
+                store::display_path(repo)
+            )
+        })?
+        .root;
     for (index, attachment) in attachments.iter().enumerate() {
         let name = attachment.name.as_str();
         if name.is_empty()
@@ -327,7 +349,7 @@ pub(crate) fn create_issue(
     }
 
     let title = title_for(request);
-    let scratch = repo.join(".scratch");
+    let scratch = root.join(".scratch");
     fs::create_dir_all(&scratch)
         .map_err(|error| format!("could not create {}: {error}", scratch.display()))?;
     let slug = folder_for(&scratch, request);
@@ -432,8 +454,10 @@ impl FlowApp {
     /// Move the open form to `repo`: the folder it will write, and the slug it
     /// shows, follow.
     fn pick_new_run_repository(&mut self, repo: PathBuf, cx: &mut Context<Self>) {
+        let scratch = scratch_folder(&repo);
         if let Some(form) = self.new_run.as_mut() {
             form.repo = repo;
+            form.scratch = scratch;
         }
         self.refresh_new_run_slug(cx);
         cx.notify();
@@ -506,11 +530,13 @@ impl FlowApp {
             cx.notify();
         })
         .detach();
-        let slug = folder_for(&repo.join(".scratch"), "");
+        let scratch = scratch_folder(&repo);
+        let slug = folder_for(&scratch, "");
         let id = next_form_id();
         self.new_run = Some(NewRunForm {
             id,
             repo,
+            scratch,
             request: request.clone(),
             attachments: Vec::new(),
             slug,
@@ -536,8 +562,7 @@ impl FlowApp {
             return;
         };
         let request = form.request.read(cx).value().to_string();
-        let scratch = form.repo.join(".scratch");
-        let slug = folder_for(&scratch, &request);
+        let slug = folder_for(&form.scratch, &request);
         if let Some(form) = self.new_run.as_mut() {
             form.slug = slug;
         }

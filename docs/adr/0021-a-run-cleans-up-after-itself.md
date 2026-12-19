@@ -4,7 +4,9 @@ _Status: accepted. 2026-11-23. Amended 2026-11-25: the cleanup names the
 result approval, which names the summary (the template's revision 3), so a
 person reads the closing report before the branches it describes are removed.
 Supersedes the plan's decision 14 in one respect: a merged task's branch does
-not outlive the run._
+not outlive the run. Amended 2026-12-19: the chain is the implemented
+`summary` → `approve-result` → `cleanup`; `flow gc` is not a command in this
+tree and stays a future idea._
 
 A `cleanup` step, not per task, ends a run after its last merge, its summary
 and the person's approval of the result: it names the approval
@@ -39,9 +41,10 @@ after the run reports Done (no band, no attempt, no failure to read, and the run
 would say Done while the folder still sat there); removing only the worktrees
 and leaving the branches (the branch is cheap and the Task & diff screen reads
 it, but a merged branch is a ref whose commits are already on `main`, and the
-run's close is the place to say so); leaving all of it to `flow gc` (that
-command is for old issue folders and for the debris a blocked run leaves, not
-for the run that just landed).
+run's close is the place to say so); leaving all of it to a `flow gc` command
+(a future idea, not a command in this tree — collecting old issue folders and
+a blocked run's debris is not implemented, and it would not be for the run
+that just landed either).
 
 Consequences: a finished run's close is the summary, then the person's approval
 of the result, then the cleanup that names it. The summary is written before
@@ -49,9 +52,9 @@ the cleanup runs, so it cannot report the cleanup's outcome; the run's log is
 where that is read. A done run's Task & diff has no branch, so the screen
 should say the task landed and its branch was cleaned rather than that it never
 had one. The issue folder still outlives the run, so decision 14's promise
-holds where a person's record is concerned;
-`flow gc` stays the separate command for old issue folders and for a blocked
-run's debris. The cleanup never touches the checkout — only
+holds where a person's record is concerned. Collecting old issue folders or a
+blocked run's debris with a `flow gc` command is future work, not a command in
+this tree. The cleanup never touches the checkout — only
 `<repo>/.worktrees/` and git's refs — so the one-folder rule alone would not
 hold it back from the summary; naming the approval, which names the summary,
 orders the three anyway, because a report about a branch should not be written

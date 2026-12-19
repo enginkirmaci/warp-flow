@@ -4,7 +4,10 @@ _Status: accepted. 2026-11-23. Amended 2026-12-19: schema 2 and older schemas
 are refused as unsupported — validation names the supported schema — rather
 than upgraded, with no migration instructions. Supersedes
 [ADR-0016](0016-a-step-may-send-the-work-back.md) in one respect: the rework
-edge was one edge with one trigger, and is now a list with many._
+edge was one edge with one trigger, and is now a list with many. Also amended
+2026-12-19: an answer the engine does not recognise is neither yes nor no — the
+question blocks with a repair naming it (D8) — and `on_exhausted = "continue"`
+never turns a failure or rejection into success (D1)._
 
 A step may declare `edges`: a list of back-edges, each naming the step the work
 returns to (`to`), what makes it return (`when`), how many rounds it may take
@@ -21,14 +24,16 @@ code**, never from a model's prose:
 | `answer_no` / `answer_yes` | a question step | the question file's `answer:` |
 | `blocked` | a harness step | the step's own report |
 
-A step may declare several edges with different triggers, and the same edge may
-not be declared twice. Validation refuses four things: an edge whose target is
-not in the graph, a trigger the sender's kind can never raise (a gate cannot
-write a verdict, a harness step has no exit code, and a gate's failure is an
-exit code rather than a session's `blocked` report), a `verdict_*` edge on a
-step that writes no artifact, and a budget below 1. Merge and cleanup steps
-carry no edges — a merge either lands or fails, and the run's housekeeping runs
-once.
+A step may declare several edges, each with a different trigger; neither the
+same edge nor the same trigger may be declared twice. Validation refuses an
+edge whose target is not in the graph, a step's edge back to itself, a trigger
+the sender's kind can never raise (a gate cannot write a verdict, a harness
+step has no exit code, and a gate's failure is an exit code rather than a
+session's `blocked` report), a `verdict_*` edge on a step that writes no
+artifact, a budget below 1, and a second edge from one step with the same
+trigger (the scheduler takes the first, so the second could never fire). Merge
+and cleanup steps carry no edges — a merge either lands or fails, and the run's
+housekeeping runs once.
 
 The deciding factor is that the old edge was **one shape wearing the costume of
 a general one**. `rework_to` named one target, required the target to be an
@@ -79,15 +84,23 @@ Consequences:
   `rework_span`'s replay becomes a lookup that no longer depends on the graph
   still carrying the edge.
 - **A question's answer is read.** `answer_yes`/`answer_no` compare the
-  `answer:` field against a yes-word list; anything unrecognised is a no,
-  because a question that can stop a run must not read permission into an
-  answer it does not understand. A question that takes an edge marks its own
+  `answer:` field against the yes and no word lists after lowercasing and
+  reading its first word. An answer that is neither yes nor no is not folded
+  into `no` and is not read as permission: the run stops with a repair naming
+  the word, because reading it as either would guess at the one decision a
+  person was asked to make (D8). A question that takes an edge marks its own
   file `state: consumed`, so the next round asks again instead of firing on the
   same answer forever.
 - **A spent budget is a declared outcome, not always a stop.** `on_exhausted =
-  "block"` (the default) fails the step and stops the run; `"continue"` lets the
-  run walk on as if the edge had not fired, for a loop whose non-convergence is
-  tolerable.
+  "block"` (the default) fails the step and stops the run. `"continue"` never
+  launders the trigger: a spent edge on a success trigger (`gate_passed`,
+  `verdict_ready`, `answer_yes`) lets the step finish as it would have without
+  the edge, while a spent edge on a failure or rejection (`gate_failed`,
+  `verdict_changes`, `answer_no`, `blocked`) keeps the step's ordinary
+  consequence — a failed gate is never recorded as `passed` and a rejected
+  question is never recorded as `done`. A failed attempt is retried while its
+  attempt budget lasts; a rejection blocks with a repair naming the spent
+  budget (D1).
 - **The drawn graph gets edges.** The editor and the run screen draw the graph
   as nodes and arrows, and a back-edge is an arrow that leaves a node's side and
   re-enters an earlier one — the shape the file now describes.

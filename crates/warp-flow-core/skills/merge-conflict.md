@@ -49,15 +49,26 @@ only there.
 - Do not run the repository's gates. The merge's gates measure the rebased tree
   when the retry starts; a gate run here is a second opinion the run never
   reads, and an acting gate would act twice.
-- Do not ask a question, do not merge the branch, do not mark the task
-  resolved. The engine does those once the retry lands.
+- Do not merge the branch or mark the task resolved. The engine does those once
+  the retry lands. A decision that belongs to a person is a question (below),
+  not a guess.
 
 ## If it cannot be resolved
 
-Stop. Run `git rebase --abort` so the worktree is clean and the branch is
-exactly as `code` left it, then report exactly what blocks it: the paths, the
-two intents that cannot both survive, and what a person must decide. The engine
-blocks the run on that report instead of retrying a branch you could not fix.
+If the resolution depends on a decision that belongs to a person — which side's
+intent wins where the spec and the task's `Done when` do not settle it, or work
+outside this task's branch — write the question file the prompt names and stop
+without resolving that path further (ADR-0025). The merge blocks with a repair
+naming the question; the next merge turn starts this step again with the answer
+before it tries the merge again. Do not both ask and keep working in the same
+session.
+
+If a conflict cannot be resolved in the worktree under the rules above, run
+`git rebase --abort` so the worktree is clean and the branch is exactly as
+`code` left it, then report exactly what blocks it: the paths, the two intents
+that cannot both survive, and what a person must decide. A branch you could
+not fix still cannot merge; the merge's attempt budget bounds the retries and
+the run blocks with its repair when that budget is spent.
 
 ## Output
 

@@ -15,6 +15,30 @@ use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::screens::{ArtifactsScreen, ScreenRun};
 
+/// The revision a run pinned into its own issue folder.
+const PINNED_WORKFLOW: &str = r#"schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "pinned-gate"
+kind = "gate"
+command = "cargo test --pinned"
+per_task = true
+"#;
+
+/// The repository template, edited after the run pinned its copy.
+const TEMPLATE_WORKFLOW: &str = r#"schema = 3
+name = "implement"
+revision = 2
+
+[[step]]
+id = "template-gate"
+kind = "gate"
+command = "cargo test --template"
+per_task = true
+"#;
+
 static HOME_LOCK: Mutex<()> = Mutex::new(());
 
 fn hold_home() -> MutexGuard<'static, ()> {
@@ -56,7 +80,7 @@ fn seed_repo(home: &Path) -> (PathBuf, PathBuf) {
     .expect("task file");
     std::fs::write(
         issue.join("run.md"),
-        "---\nissue: demo\nstatus: running\n---\n\n# Run\n",
+        "---\nissue: demo\nstatus: paused\n---\n\n# Run\n",
     )
     .expect("run.md");
     std::fs::write(
@@ -407,6 +431,316 @@ fn a_new_session_on_the_same_run_appears_after_a_refresh(cx: &mut TestAppContext
     assert!(
         tabs.contains(&"Session code".to_owned()),
         "the new session reached the strip: {tabs:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The workflow tab names the file the run reads: its pinned copy, not the
+/// repository template someone edited after the run started.
+#[gpui_kit::gpui::test]
+fn the_workflow_tab_shows_the_pinned_revision_not_the_template(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("pinned-workflow");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, issue) = seed_repo(&home);
+    std::fs::write(
+        warp_flow_core::layout::pinned_workflow(&issue),
+        PINNED_WORKFLOW,
+    )
+    .expect("the run's pinned workflow");
+    std::fs::create_dir_all(warp_flow_core::layout::dir(&repo)).expect("the .flow folder");
+    std::fs::write(
+        warp_flow_core::layout::workflow_file(&repo),
+        TEMPLATE_WORKFLOW,
+    )
+    .expect("the template edited after the run started");
+    let run = screen_run(&repo, false);
+
+    let host = Arc::new(Host::new());
+    let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
+        let screen = cx.new(|cx| ArtifactsScreen::new(Arc::clone(&host), cx));
+        screen.update(cx, |screen, cx| screen.show(run.clone(), cx));
+        ScreenHost(screen)
+    });
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    click(cx, "flow-artifact-tab-7");
+    assert_eq!(
+        handle
+            .read_with(cx, |host, cx| host.0.read(cx).active_tab_for_probe())
+            .expect("the window is open"),
+        Some("Workflow file".to_owned())
+    );
+    assert!(
+        cx.debug_bounds("flow-artifacts-lock").is_some(),
+        "the workflow file keeps its read-only line"
+    );
+    assert!(cx.debug_bounds("flow-artifacts-save").is_none());
+    let editor = handle
+        .read_with(cx, |host, cx| host.0.read(cx).editor_for_probe())
+        .expect("the window is open")
+        .expect("the workflow tab has an editor");
+    let text = editor.read_with(cx, |state, _| state.value().to_string());
+    assert!(
+        text.contains("revision = 1") && text.contains("pinned-gate"),
+        "the tab shows the revision the run reads: {text:?}"
+    );
+    assert!(
+        !text.contains("template-gate"),
+        "the edited template does not leak into a pinned run: {text:?}"
+    );
+
+    // A later template edit after the run is already open changes nothing:
+    // the tab still reads the pinned copy, not the repository template.
+    let later = format!(
+        "{TEMPLATE_WORKFLOW}\n[[step]]\nid = \"later-gate\"\nkind = \"gate\"\n\
+         command = \"cargo test --later\"\nper_task = true\n"
+    );
+    std::fs::write(warp_flow_core::layout::workflow_file(&repo), later)
+        .expect("the template edited again after the run started");
+    let refreshed = screen_run(&repo, false);
+    handle
+        .update(cx, |host, _, cx| {
+            host.0
+                .update(cx, |screen, cx| screen.show(refreshed.clone(), cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+    let editor = handle
+        .read_with(cx, |host, cx| host.0.read(cx).editor_for_probe())
+        .expect("the window is open")
+        .expect("the workflow tab has an editor");
+    let text = editor.read_with(cx, |state, _| state.value().to_string());
+    assert!(
+        text.contains("revision = 1") && text.contains("pinned-gate"),
+        "the tab keeps the pinned revision after the template changes: {text:?}"
+    );
+    assert!(
+        !text.contains("template-gate") && !text.contains("later-gate"),
+        "neither template edit leaks into a pinned run: {text:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A run started without a pinned copy reads the repository template, and the
+/// workflow tab shows that same file.
+#[gpui_kit::gpui::test]
+fn a_template_backed_run_shows_the_template_workflow(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("template-workflow");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, issue) = seed_repo(&home);
+    std::fs::remove_file(warp_flow_core::layout::pinned_workflow(&issue))
+        .expect("remove the run's pinned copy");
+    std::fs::create_dir_all(warp_flow_core::layout::dir(&repo)).expect("the .flow folder");
+    std::fs::write(
+        warp_flow_core::layout::workflow_file(&repo),
+        TEMPLATE_WORKFLOW,
+    )
+    .expect("the repository template");
+    let run = screen_run(&repo, false);
+
+    let host = Arc::new(Host::new());
+    let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
+        let screen = cx.new(|cx| ArtifactsScreen::new(Arc::clone(&host), cx));
+        screen.update(cx, |screen, cx| screen.show(run.clone(), cx));
+        ScreenHost(screen)
+    });
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    click(cx, "flow-artifact-tab-7");
+    assert_eq!(
+        handle
+            .read_with(cx, |host, cx| host.0.read(cx).active_tab_for_probe())
+            .expect("the window is open"),
+        Some("Workflow file".to_owned())
+    );
+    assert!(
+        cx.debug_bounds("flow-artifacts-lock").is_some(),
+        "the template-backed tab keeps its read-only line"
+    );
+    let editor = handle
+        .read_with(cx, |host, cx| host.0.read(cx).editor_for_probe())
+        .expect("the window is open")
+        .expect("the workflow tab has an editor");
+    let text = editor.read_with(cx, |state, _| state.value().to_string());
+    assert!(
+        text.contains("revision = 2") && text.contains("template-gate"),
+        "the tab shows the template the run reads: {text:?}"
+    );
+    assert!(
+        !text.contains("pinned-gate"),
+        "there is no pinned copy to show: {text:?}"
+    );
+
+    // Editing the template updates what the template-backed run reads.
+    let later = format!(
+        "{TEMPLATE_WORKFLOW}\n[[step]]\nid = \"later-gate\"\nkind = \"gate\"\n\
+         command = \"cargo test --later\"\nper_task = true\n"
+    );
+    std::fs::write(warp_flow_core::layout::workflow_file(&repo), later)
+        .expect("the template edited for the template-backed run");
+    let refreshed = screen_run(&repo, false);
+    handle
+        .update(cx, |host, _, cx| {
+            host.0
+                .update(cx, |screen, cx| screen.show(refreshed.clone(), cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+    let editor = handle
+        .read_with(cx, |host, cx| host.0.read(cx).editor_for_probe())
+        .expect("the window is open")
+        .expect("the workflow tab has an editor");
+    let text = editor.read_with(cx, |state, _| state.value().to_string());
+    assert!(
+        text.contains("revision = 2") && text.contains("later-gate"),
+        "a template-backed run shows the template it reads now: {text:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A run whose record says `running` is the engine's even when this window's
+/// host is not driving it (a CLI or another process owns the run). A paused or
+/// blocked record stays a person's to edit.
+#[gpui_kit::gpui::test]
+fn a_running_record_without_a_host_worker_refuses_edits(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("external-running");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, issue) = seed_repo(&home);
+    std::fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nstatus: running\n---\n\n# Run\n",
+    )
+    .expect("a running record");
+    let run = screen_run(&repo, false);
+    assert_eq!(run.run.status, store::RunState::Running);
+    assert!(!run.driving, "this window's host is not driving the run");
+
+    let host = Arc::new(Host::new());
+    let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
+        let screen = cx.new(|cx| ArtifactsScreen::new(Arc::clone(&host), cx));
+        screen.update(cx, |screen, cx| screen.show(run.clone(), cx));
+        ScreenHost(screen)
+    });
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert!(
+        cx.debug_bounds("flow-artifacts-lock").is_some(),
+        "a record that says running is read-only without a window worker"
+    );
+    let editor = handle
+        .read_with(cx, |host, cx| host.0.read(cx).editor_for_probe())
+        .expect("the window is open")
+        .expect("the spec tab has an editor");
+    assert!(
+        editor.read_with(cx, |state, _| state.read_only()),
+        "the document editor is read-only while the record says running"
+    );
+    assert!(
+        cx.debug_bounds("flow-artifacts-save").is_none(),
+        "no Save is offered for a record the engine owns"
+    );
+
+    // The write itself refuses, with the engine-owns sentence, and the file
+    // stays untouched.
+    let spec_path = issue.join("spec.md");
+    let before = std::fs::read_to_string(&spec_path).expect("spec.md");
+    let error = warp_flow::ui::screens::write_artifact(
+        &host,
+        &run.run,
+        &spec_path,
+        "# overwritten from outside\n",
+    )
+    .expect_err("an externally running record refuses writes");
+    assert!(
+        error.contains("engine owns"),
+        "the refusal names the engine's ownership: {error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&spec_path).expect("spec.md"),
+        before,
+        "a refused write leaves the artifact alone"
+    );
+
+    // Paused: the record is a person's again; the editor is editable and saves.
+    std::fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nstatus: paused\n---\n\n# Run\n",
+    )
+    .expect("a paused record");
+    let paused = screen_run(&repo, false);
+    handle
+        .update(cx, |host, _, cx| {
+            host.0
+                .update(cx, |screen, cx| screen.show(paused.clone(), cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-artifacts-lock").is_none(),
+        "a paused record is editable"
+    );
+    let editor = handle
+        .read_with(cx, |host, cx| host.0.read(cx).editor_for_probe())
+        .expect("the window is open")
+        .expect("the spec tab has an editor");
+    assert!(
+        !editor.read_with(cx, |state, _| state.read_only()),
+        "the editor becomes editable again once the run is paused"
+    );
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value(
+                gpui::SharedString::from("# Edited while paused\n"),
+                window,
+                cx,
+            );
+        });
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("flow-artifacts-save").is_some());
+    click(cx, "flow-artifacts-save");
+    assert_eq!(
+        std::fs::read_to_string(&spec_path).expect("spec.md"),
+        "# Edited while paused\n"
+    );
+
+    // Blocked: also a person's record.
+    std::fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nstatus: blocked\n---\n\n# Run\n",
+    )
+    .expect("a blocked record");
+    let blocked = screen_run(&repo, false);
+    handle
+        .update(cx, |host, _, cx| {
+            host.0
+                .update(cx, |screen, cx| screen.show(blocked.clone(), cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-artifacts-lock").is_none(),
+        "a blocked record is editable"
+    );
+    let editor = handle
+        .read_with(cx, |host, cx| host.0.read(cx).editor_for_probe())
+        .expect("the window is open")
+        .expect("the spec tab has an editor");
+    assert!(
+        !editor.read_with(cx, |state, _| state.read_only()),
+        "the editor is not read-only for a blocked record"
     );
 
     let _ = std::fs::remove_dir_all(&home);

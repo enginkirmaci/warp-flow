@@ -160,6 +160,56 @@ edges = [{ to = "code", when = "gate_passed", max = 1, on_exhausted = "continue"
 }
 
 #[test]
+fn a_ready_verdict_may_still_complete_when_its_edge_is_spent_with_continue() {
+    // A success trigger is the other half of D1: `verdict_ready` spent with
+    // `continue` still lets the step finish as the success it is.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+produces = "review.md"
+depends_on = ["code"]
+edges = [{ to = "code", when = "verdict_ready", max = 1, on_exhausted = "continue" }]
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    for _ in 0..2 {
+        harness.script("code", done("coded"));
+    }
+    for _ in 0..2 {
+        harness.script(
+            "review",
+            writes(&issue, "review.md", verdict_document("ready")),
+        );
+    }
+    let mut runner = rework_runner(workflow, &issue, harness);
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    assert_eq!(
+        run_rows(&issue, &["code", "review"]),
+        vec![
+            "code - 1 done",
+            "review - 1 sent-back:code:verdict_ready",
+            "code - 2 done",
+            "review - 1 done",
+        ]
+    );
+}
+
+#[test]
 fn a_stalled_run_names_every_unresolved_task_and_its_status() {
     // The join waits for every task to be resolved. A plan may leave
     // `needs-info` or `wontfix` behind, and the run cannot finish them by
@@ -636,6 +686,11 @@ fn a_disabled_merge_step_does_not_merge() {
     let root = repository(&dir);
     let issue = issue_in(&root);
     let mut graph = Workflow::parse(MERGE_WORKFLOW).expect("workflow parses");
+    // `CommittingHarness` writes the task's file and no plan artifact; this
+    // test is about the disabled merge, so the plan step declares no artifact.
+    if let Some(analyze) = graph.steps.iter_mut().find(|step| step.id == "analyze") {
+        analyze.produces = None;
+    }
     let merge = graph
         .steps
         .iter_mut()
@@ -822,7 +877,7 @@ depends_on = ["off"]
 ///
 /// `budget` is the edge's `max`; `None` leaves the file without one, so the
 /// graph's default of one round applies. With `per_task`, both steps and
-/// both artifacts are per task.
+/// the review artifact are per task; `code` writes no artifact of its own.
 fn rework_workflow(budget: Option<u32>, per_task: bool) -> Workflow {
     let budget = budget
         .map(|max| format!(", max = {max}"))
@@ -838,7 +893,6 @@ revision = 1
 id = "code"
 kind = "harness"
 skill = "code"
-produces = "code.md"
 {per_task}
 [[step]]
 id = "review"
@@ -862,6 +916,11 @@ fn done(text: &str) -> Scripted {
         files: Vec::new(),
         text: text.to_owned(),
     }
+}
+
+/// A scripted `analyze` that writes the plan artifact it declares.
+fn planned(issue: &Path) -> Scripted {
+    writes(issue, "spec.md", "# Plan\n".to_owned())
 }
 
 /// A scripted `done` that writes `contents` into the issue folder.
@@ -1022,13 +1081,7 @@ edges = [{ to = "analyze", when = "verdict_changes", max = 1 }]
     );
     let mut harness = FakeHarness::new();
     for _ in 0..2 {
-        harness.script(
-            "analyze",
-            Scripted::Done {
-                files: Vec::new(),
-                text: "analyzed".to_owned(),
-            },
-        );
+        harness.script("analyze", planned(&issue));
     }
     harness.script(
         "code",
@@ -1047,13 +1100,7 @@ edges = [{ to = "analyze", when = "verdict_changes", max = 1 }]
     drop(runner);
 
     let mut harness = FakeHarness::new();
-    harness.script(
-        "analyze",
-        Scripted::Done {
-            files: Vec::new(),
-            text: "analyzed again".to_owned(),
-        },
-    );
+    harness.script("analyze", planned(&issue));
     harness.script(
         "code",
         writes(&issue, "code.md", verdict_document("changes")),
@@ -1288,7 +1335,11 @@ edges = [{ to = "code", when = "gate_failed", max = 2 }]
 }
 
 #[test]
-fn an_edge_set_to_continue_lets_the_run_walk_on_when_its_budget_is_spent() {
+fn an_edge_set_to_continue_never_passes_a_failing_gate() {
+    // `on_exhausted = "continue"` is not permission to turn a gate's failure
+    // into `passed` (ADR-0023, D1): once the edge's budget is spent, the
+    // gate's ordinary failure consequence applies — a failed attempt and its
+    // repair, then blocked when the attempt budget is spent.
     let dir = TempDir::new();
     let issue = issue(&dir);
     let mut harness = FakeHarness::new();
@@ -1309,7 +1360,7 @@ skill = "code"
 [[step]]
 id = "test"
 kind = "gate"
-command = "false"
+command = "echo boom >&2; exit 1"
 edges = [{ to = "code", when = "gate_failed", max = 1, on_exhausted = "continue" }]
 "#,
     );
@@ -1317,8 +1368,8 @@ edges = [{ to = "code", when = "gate_failed", max = 1, on_exhausted = "continue"
 
     assert_eq!(
         runner.run().expect("run"),
-        RunStatus::Done,
-        "the loop ran its course and the graph said that is tolerable"
+        RunStatus::Blocked,
+        "a failing gate is never passed by a spent `continue` edge"
     );
     assert_eq!(
         run_rows(&issue, &["code", "test"]),
@@ -1326,8 +1377,27 @@ edges = [{ to = "code", when = "gate_failed", max = 1, on_exhausted = "continue"
             "code - 1 done",
             "test - 1 sent-back:code:gate_failed",
             "code - 2 done",
-            "test - 1 passed",
-        ]
+            "test - 1 failed",
+            "test - 2 failed",
+            "test - 3 failed",
+        ],
+        "the gate's own attempts fail and then block once the attempt budget is spent"
+    );
+    let record = run_md(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert!(
+        !record.body.contains("| test | - | 1 | passed |"),
+        "a failed gate must never be recorded as passed:\n{}",
+        record.body
+    );
+    let repair = Document::read(issue.join("repairs/02.md")).expect("failed attempt repair parses");
+    assert_eq!(repair.front.get("step"), Some("test"));
+    assert_eq!(repair.front.get("outcome"), Some("failed"));
+    assert_eq!(repair.front.get("attempt"), Some("1"));
+    assert!(
+        repair.body.contains("exited with code 1") && repair.body.contains("boom"),
+        "the repair names the gate's failure: {}",
+        repair.body
     );
 }
 
@@ -1356,8 +1426,8 @@ edges = [{ to = "analyze", when = "answer_no", max = 1 }]
 "#,
     );
     let mut harness = FakeHarness::new();
-    harness.script("analyze", done("planned"));
-    harness.script("analyze", done("planned again"));
+    harness.script("analyze", planned(&issue));
+    harness.script("analyze", planned(&issue));
     let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
     config.log = Box::new(MemoryLog::new());
     let mut runner = Runner::new(config).expect("runner");
@@ -1375,7 +1445,7 @@ edges = [{ to = "analyze", when = "answer_no", max = 1 }]
 
     drop(runner);
     let mut harness = FakeHarness::new();
-    harness.script("analyze", done("planned again"));
+    harness.script("analyze", planned(&issue));
     let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
     config.log = Box::new(MemoryLog::new());
     let mut runner = Runner::resume(config).expect("runner");
@@ -1412,6 +1482,108 @@ edges = [{ to = "analyze", when = "answer_no", max = 1 }]
 }
 
 #[test]
+fn a_rejected_plan_is_never_done_when_the_no_edge_is_spent_with_continue() {
+    // A `no` whose `answer_no` edge is exhausted with `continue` still
+    // rejects: the run stops with a repair naming the spent budget instead of
+    // recording the approval as `done` (ADR-0023, D1).
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+
+[[step]]
+id = "approve"
+kind = "question"
+edges = [{ to = "analyze", when = "answer_no", max = 1, on_exhausted = "continue" }]
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script("analyze", planned(&issue));
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let first = issue.join("questions/01.md");
+    let mut document = Document::read(&first).expect("question parses");
+    document.front.set("answer", "no");
+    document.front.set("state", "answered");
+    document.write_atomic(&first).expect("answer written");
+    drop(runner);
+
+    // The first `no` takes the edge: analyze runs again and the question is
+    // asked a second time.
+    let mut harness = FakeHarness::new();
+    harness.script("analyze", planned(&issue));
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::resume(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let second = issue.join("questions/02.md");
+    assert!(second.is_file(), "the second round asks its own question");
+    let mut document = Document::read(&second).expect("question parses");
+    document.front.set("answer", "no: the API should be async");
+    document.front.set("state", "answered");
+    document.write_atomic(&second).expect("answer written");
+    drop(runner);
+
+    // The second `no` is past the edge's budget of one. `continue` cannot
+    // turn it into approval, so the run blocks.
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::resume(config).expect("runner");
+    assert_eq!(runner.run().expect("resumed run"), RunStatus::Blocked);
+    let record = run_md(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert_eq!(
+        run_rows(&issue, &["analyze", "approve"]),
+        vec![
+            "analyze - 1 done",
+            "approve - 1 waiting",
+            "approve - 1 sent-back:analyze:answer_no",
+            "analyze - 2 done",
+            "approve - 1 waiting",
+            "approve - 1 blocked",
+        ],
+        "the rejection stays a block, never a `done`:\n{}",
+        record.body
+    );
+    assert!(
+        !record.body.contains("| approve | - | 1 | done |"),
+        "a rejection must never be recorded as approval:\n{}",
+        record.body
+    );
+    let repair = Document::read(issue.join("repairs/01.md")).expect("rejection repair parses");
+    assert_eq!(repair.front.get("step"), Some("approve"));
+    assert!(
+        repair.body.contains("answer_no") && repair.body.contains("spent its budget of 1"),
+        "the repair names the rejection and the spent budget: {}",
+        repair.body
+    );
+    assert!(
+        repair.body.contains("the API should be async"),
+        "the repair carries the rejection's detail: {}",
+        repair.body
+    );
+    assert_eq!(
+        Document::read(&second)
+            .expect("second question")
+            .front
+            .get("state"),
+        Some("answered"),
+        "the rejection is not consumed as permission"
+    );
+}
+
+#[test]
 fn a_yes_answer_advances_the_run() {
     let dir = TempDir::new();
     let issue = issue(&dir);
@@ -1434,7 +1606,7 @@ edges = [{ to = "analyze", when = "answer_no", max = 1 }]
 "#,
     );
     let mut harness = FakeHarness::new();
-    harness.script("analyze", done("planned"));
+    harness.script("analyze", planned(&issue));
     let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
     config.log = Box::new(MemoryLog::new());
     let mut runner = Runner::new(config).expect("runner");
@@ -1463,6 +1635,76 @@ edges = [{ to = "analyze", when = "answer_no", max = 1 }]
 }
 
 #[test]
+fn a_yes_answer_may_still_complete_when_its_edge_is_spent_with_continue() {
+    // The approval's success trigger still lets the run finish when the
+    // `answer_yes` edge is spent with `continue`.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+
+[[step]]
+id = "approve"
+kind = "question"
+edges = [{ to = "analyze", when = "answer_yes", max = 1, on_exhausted = "continue" }]
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script("analyze", planned(&issue));
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+
+    let first = issue.join("questions/01.md");
+    let mut document = Document::read(&first).expect("question parses");
+    document.front.set("answer", "yes");
+    document.front.set("state", "answered");
+    document.write_atomic(&first).expect("answer written");
+    drop(runner);
+
+    let mut harness = FakeHarness::new();
+    harness.script("analyze", planned(&issue));
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::resume(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let second = issue.join("questions/02.md");
+    let mut document = Document::read(&second).expect("question parses");
+    document.front.set("answer", "yes");
+    document.front.set("state", "answered");
+    document.write_atomic(&second).expect("answer written");
+    drop(runner);
+
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::resume(config).expect("runner");
+    assert_eq!(runner.run().expect("resumed run"), RunStatus::Done);
+    assert_eq!(
+        run_rows(&issue, &["analyze", "approve"]),
+        vec![
+            "analyze - 1 done",
+            "approve - 1 waiting",
+            "approve - 1 sent-back:analyze:answer_yes",
+            "analyze - 2 done",
+            "approve - 1 waiting",
+            "approve - 1 done",
+        ],
+        "a yes is still a yes when its edge is spent:\n{}",
+        run_md(&issue).body
+    );
+}
+
+#[test]
 fn a_rework_step_that_writes_no_artifact_blocks_naming_the_file() {
     let dir = TempDir::new();
     let issue = issue(&dir);
@@ -1480,6 +1722,170 @@ fn a_rework_step_that_writes_no_artifact_blocks_naming_the_file() {
         "the repair says what was wrong, not what the verdict might have been: {repair}"
     );
     assert_eq!(run_rows(&issue, &["review"]), vec!["review - 1 blocked"]);
+}
+
+#[test]
+fn analyze_done_without_spec_md_is_a_failed_attempt() {
+    // `produces` is enforced even when the step declares no verdict edge: a
+    // session that says Done without writing the artifact it promised has not
+    // finished the step.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script("analyze", done("planned"));
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert_eq!(run_rows(&issue, &["analyze"]), vec!["analyze - 1 blocked"]);
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("spec.md"), "{repair}");
+    assert!(repair.contains("wrote no readable artifact"), "{repair}");
+    let record = run_md(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert!(
+        !record.body.contains("| analyze | - | 1 | done |"),
+        "{}",
+        record.body
+    );
+}
+
+#[test]
+fn summary_done_without_summary_md_is_a_failed_attempt() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+
+[[step]]
+id = "summary"
+kind = "harness"
+skill = "summary"
+produces = "summary.md"
+depends_on = ["analyze"]
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script("analyze", planned(&issue));
+    harness.script("summary", done("summarized"));
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert_eq!(
+        run_rows(&issue, &["analyze", "summary"]),
+        vec!["analyze - 1 done", "summary - 1 blocked"]
+    );
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("summary.md"), "{repair}");
+    assert!(repair.contains("wrote no readable artifact"), "{repair}");
+}
+
+#[test]
+fn a_per_task_done_without_its_numbered_artifact_is_a_failed_attempt() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "code"
+per_task = true
+produces = "review.md"
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script("review", done("reviewed"));
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert_eq!(run_rows(&issue, &["review"]), vec!["review 01 1 blocked"]);
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(
+        repair.contains("review-01.md"),
+        "the repair names the numbered file the prompt asked for: {repair}"
+    );
+    assert!(repair.contains("wrote no readable artifact"), "{repair}");
+}
+
+#[test]
+fn latest_repair_orders_repairs_numerically() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    let runner =
+        Runner::new(RunnerConfig::new(&issue, workflow, FakeHarness::new())).expect("runner");
+    let repairs = issue.join("repairs");
+    fs::create_dir_all(&repairs).expect("repairs folder");
+    for number in 1..=100 {
+        fs::write(
+            repairs.join(format!("{number:02}.md")),
+            format!("---\nstep: code\n---\n\n# Repair {number:02}\n"),
+        )
+        .expect("repair file");
+    }
+    // A lexicographically last planted file must not outrank the newest
+    // numbered repair either.
+    fs::write(
+        repairs.join("zzz.md"),
+        "---\nstep: code\n---\n\n# Planted repair\n",
+    )
+    .expect("planted repair");
+    assert_eq!(
+        runner.latest_repair("code", None),
+        Some(repairs.join("100.md")),
+        "100.md is newer than 99.md"
+    );
 }
 
 #[test]
@@ -1723,9 +2129,10 @@ fn a_resumed_run_continues_a_rework_mid_loop() {
 }
 
 #[test]
-fn a_rework_step_without_a_verdict_advances() {
-    // A blank value and no verdict at all both mean the step finished; only
-    // `changes` sends the work back.
+fn a_rework_step_without_a_verdict_is_refused() {
+    // D2: a step that declares a verdict edge must write one of the two words
+    // the engine acts on. A blank value and no verdict at all are both
+    // refusals, not a silent `ready`.
     for artifact in [
         "---\nverdict:\n---\n\n# Review\n",
         "# Review\n\nNo front matter, no verdict.\n",
@@ -1741,12 +2148,22 @@ fn a_rework_step_without_a_verdict_advances() {
                 text: "reviewed".to_owned(),
             },
         );
-        let mut runner = rework_runner(rework_workflow(None, false), &issue, harness);
-        assert_eq!(runner.run().expect("run"), RunStatus::Done, "{artifact}");
+        let mut runner = rework_runner_with(rework_workflow(None, false), &issue, harness, 1);
+        assert_eq!(runner.run().expect("run"), RunStatus::Blocked, "{artifact}");
         assert_eq!(
             run_rows(&issue, &["review"]),
-            vec!["review - 1 done"],
+            vec!["review - 1 blocked"],
             "{artifact}"
+        );
+        let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+        assert!(repair.contains("review.md"), "{repair}");
+        assert!(
+            repair.contains("verdict:") && repair.contains("missing or blank"),
+            "the repair names the field: {repair}"
+        );
+        assert!(
+            !run_md(&issue).body.contains("| review | - | 1 | done |"),
+            "a missing verdict cannot pass the step"
         );
     }
 }
@@ -1812,4 +2229,270 @@ edges = [{ to = "code", when = "verdict_changes" }]
         ],
         "the gate between the target and the return measures the rebuilt work"
     );
+}
+
+#[test]
+fn a_run_wide_sender_finds_a_per_task_target() {
+    // A run-wide sender's `sent-back` row has no task; it still applies to
+    // every task of a per-task target, whose prompt must name the sender's
+    // one artifact and one repair (ADR-0023, D1).
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    for number in 1..=2 {
+        fs::write(
+            issue.join(format!("issues/{number:02}-task.md")),
+            task_text(number, "A task", "ready-for-agent"),
+        )
+        .expect("task");
+    }
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+produces = "review.md"
+depends_on = ["code"]
+edges = [{ to = "code", when = "blocked" }]
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    for _ in 0..4 {
+        harness.script("code", done("coded"));
+    }
+    harness.script(
+        "review",
+        Scripted::Blocked {
+            reason: "the API needs another pass".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        writes(&issue, "review.md", "# Review\n".to_owned()),
+    );
+    let mut runner = rework_runner(workflow, &issue, harness);
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    assert_eq!(
+        run_rows(&issue, &["code", "review"]),
+        vec![
+            "code 01 1 done",
+            "code 02 1 done",
+            "review - 1 sent-back:code:blocked",
+            "code 01 2 done",
+            "code 02 2 done",
+            "review - 1 done",
+        ],
+        "{}",
+        run_md(&issue).body
+    );
+    let calls = runner.harness().calls();
+    for task in [1u32, 2] {
+        let mine: Vec<&StepRequest> = calls
+            .iter()
+            .filter(|call| call.step.id == "code" && call.task == Some(task))
+            .collect();
+        assert_eq!(mine.len(), 2, "code ran twice for task {task:02}");
+        assert!(
+            !mine[0].prompt.contains("sent this work back"),
+            "nothing had been sent back yet: {}",
+            mine[0].prompt
+        );
+        assert!(
+            mine[1].prompt.contains(
+                "`review` sent this work back with findings. Read `review.md` and address \
+                 every finding before you finish."
+            ),
+            "task {task:02} is told the run-wide artifact: {}",
+            mine[1].prompt
+        );
+        assert!(
+            mine[1]
+                .prompt
+                .contains("`review` recorded why it sent this work back in `repairs/01.md`"),
+            "task {task:02} is told the run-wide repair: {}",
+            mine[1].prompt
+        );
+    }
+}
+
+#[test]
+fn a_per_task_sender_finds_a_run_wide_target_for_each_task_that_came_back() {
+    // A per-task sender's findings are per task; a run-wide target's prompt
+    // reads the artifacts and repairs of the tasks whose work actually came
+    // back (ADR-0023, D1).
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    for number in 1..=2 {
+        fs::write(
+            issue.join(format!("issues/{number:02}-task.md")),
+            task_text(number, "A task", "ready-for-agent"),
+        )
+        .expect("task");
+    }
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["code"]
+edges = [{ to = "code", when = "blocked" }]
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    for _ in 0..3 {
+        harness.script("code", done("coded"));
+    }
+    harness.script(
+        "review",
+        Scripted::Blocked {
+            reason: "task 01 finding".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        writes(&issue, "review-01.md", "# Review 01\n".to_owned()),
+    );
+    harness.script(
+        "review",
+        Scripted::Blocked {
+            reason: "task 02 finding".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        writes(&issue, "review-02.md", "# Review 02\n".to_owned()),
+    );
+    let mut runner = rework_runner(workflow, &issue, harness);
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    assert_eq!(
+        run_rows(&issue, &["code", "review"]),
+        vec![
+            "code - 1 done",
+            "review 01 1 sent-back:code:blocked",
+            "code - 2 done",
+            "review 01 1 done",
+            "review 02 1 sent-back:code:blocked",
+            "code - 3 done",
+            "review 02 1 done",
+        ],
+        "{}",
+        run_md(&issue).body
+    );
+    let calls = runner.harness().calls();
+    let code: Vec<&StepRequest> = calls.iter().filter(|call| call.step.id == "code").collect();
+    assert_eq!(code.len(), 3, "code ran once per round");
+    assert!(
+        !code[0].prompt.contains("sent this work back"),
+        "nothing had been sent back yet: {}",
+        code[0].prompt
+    );
+    assert!(
+        code[1].prompt.contains("Read `review-01.md`")
+            && code[1]
+                .prompt
+                .contains("`review` recorded why it sent this work back in `repairs/01.md`"),
+        "the first return names task 01's findings: {}",
+        code[1].prompt
+    );
+    assert!(
+        !code[1].prompt.contains("review-02.md") && !code[1].prompt.contains("repairs/02.md"),
+        "task 02's work had not come back yet: {}",
+        code[1].prompt
+    );
+    assert!(
+        code[2].prompt.contains("Read `review-01.md`")
+            && code[2].prompt.contains("Read `review-02.md`")
+            && code[2].prompt.contains("`repairs/01.md`")
+            && code[2].prompt.contains("`repairs/02.md`"),
+        "the second return names both tasks' findings: {}",
+        code[2].prompt
+    );
+    assert!(
+        !code[2].prompt.contains("Read `review.md`"),
+        "a per-task sender never writes the unnumbered artifact: {}",
+        code[2].prompt
+    );
+}
+
+#[test]
+fn a_closed_run_record_is_not_driven_again() {
+    // Task 09's engine defence: a direct `Runner::resume(...).run()` on a
+    // record whose status is closed must not walk the graph, record a row or
+    // rewrite `run.md` as running. The row says the step failed, so a runner
+    // that ignored the terminal status would try to run `analyze`.
+    for (status, expected) in [
+        ("done", RunStatus::Done),
+        ("merged", RunStatus::Done),
+        ("abandoned", RunStatus::Abandoned),
+        ("wontfix", RunStatus::Abandoned),
+    ] {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let workflow = workflow(
+            r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+"#,
+        );
+        let original = format!(
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nmax_attempts: 3\n\
+             status: {status}\nstarted: 2026-01-01T00:00:00Z\n---\n\n\
+             # Run: implement\n\n## Log\n\n| Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | analyze | - | 1 | blocked | 2026-01-01T00:01:00Z |\n"
+        );
+        fs::write(issue.join("run.md"), &original).expect("run.md");
+
+        let mut runner = Runner::resume(RunnerConfig::new(&issue, workflow, FakeHarness::new()))
+            .expect("resume");
+        assert_eq!(
+            runner.status(),
+            expected,
+            "`{status}` is restored as the runner's status"
+        );
+        assert_eq!(
+            runner.run().expect("resume a closed record"),
+            expected,
+            "`{status}` runs no step"
+        );
+        assert!(
+            runner.harness().calls().is_empty(),
+            "`{status}` did not dispatch the failed step"
+        );
+        assert_eq!(
+            fs::read_to_string(issue.join("run.md")).expect("run.md"),
+            original,
+            "`{status}` was not rewritten as running or given a new row"
+        );
+    }
 }

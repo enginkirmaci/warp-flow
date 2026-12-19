@@ -1721,3 +1721,146 @@ per_task = true
     assert_eq!(document.front.get("status"), Some("blocked"));
     assert!(issue.join("repairs/01.md").is_file());
 }
+
+#[test]
+fn a_fresh_run_records_its_attempt_budget_and_resume_reads_it() {
+    // D5 / task 10: the effective budget is part of the record. A fresh run
+    // with `max_attempts = 5` writes it in `run.md` and states `of: 5` in its
+    // repairs; resuming through the default config keeps the recorded 5, so a
+    // retry can still spend a fourth attempt that the default 3 would refuse.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    for _ in 0..5 {
+        harness.script(
+            "analyze",
+            Scripted::Blocked {
+                reason: "not yet".to_owned(),
+            },
+        );
+    }
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 5;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let document = run_md(&issue);
+    assert_eq!(
+        document.front.get("max_attempts"),
+        Some("5"),
+        "the effective budget is recorded in run.md: {}",
+        document.body
+    );
+    let repair = fs::read_to_string(issue.join("repairs/05.md")).expect("the fifth repair");
+    assert!(repair.contains("of: 5"), "{repair}");
+    assert!(repair.contains("attempt 5 of 5"), "{repair}");
+    drop(runner);
+
+    // Retry with the compile-time default config: the record's 5 wins.
+    let mut harness = FakeHarness::new();
+    for _ in 0..3 {
+        harness.script(
+            "analyze",
+            Scripted::Blocked {
+                reason: "still not yet".to_owned(),
+            },
+        );
+    }
+    harness.script(
+        "analyze",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "analyzed".to_owned(),
+        },
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    config.resume = ResumeReason::Retry;
+    config.log = Box::new(MemoryLog::new());
+    assert_eq!(
+        config.max_attempts, DEFAULT_MAX_ATTEMPTS,
+        "the resume config starts from the default"
+    );
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(
+        resumed.max_attempts, 5,
+        "resume reads the budget the record carries"
+    );
+    assert_eq!(
+        resumed.run().expect("retry"),
+        RunStatus::Done,
+        "a fourth attempt runs under the recorded budget of 5; the default 3 would have blocked"
+    );
+    assert_eq!(resumed.harness().calls().len(), 4);
+    assert_eq!(run_md(&issue).front.get("max_attempts"), Some("5"));
+}
+
+#[test]
+fn an_old_record_without_a_budget_keeps_the_default() {
+    // Task 10: a record written before the field existed keeps today's
+    // default budget, and the first write after resume records that effective
+    // default.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+"#,
+    );
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: paused\n\
+         started: 2026-01-01T00:00:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n",
+    )
+    .expect("old run.md");
+    let mut harness = FakeHarness::new();
+    for _ in 0..DEFAULT_MAX_ATTEMPTS {
+        harness.script(
+            "analyze",
+            Scripted::Blocked {
+                reason: "not yet".to_owned(),
+            },
+        );
+    }
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::resume(config).expect("resume");
+    assert_eq!(
+        runner.max_attempts, DEFAULT_MAX_ATTEMPTS,
+        "an old record keeps the default budget"
+    );
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let document = run_md(&issue);
+    let expected = DEFAULT_MAX_ATTEMPTS.to_string();
+    assert_eq!(
+        document.front.get("max_attempts"),
+        Some(expected.as_str()),
+        "the effective default is recorded on the next write"
+    );
+    let repair = fs::read_to_string(issue.join("repairs/03.md")).expect("the third repair");
+    assert!(repair.contains("of: 3"), "{repair}");
+}

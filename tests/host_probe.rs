@@ -82,6 +82,21 @@ id = "ask"
 kind = "question"
 "#;
 
+/// A gate that always fails, for the attempt-budget probe: the run spends its
+/// whole budget in one worker and writes one repair per attempt.
+const FAILING_GATE_WORKFLOW: &str = r#"
+schema = 3
+name = "probe"
+revision = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "exit 1"
+cwd = "."
+timeout_secs = 30
+"#;
+
 /// One committed repository with an issue folder.
 struct Fixture {
     _scratch: ScratchDir,
@@ -556,8 +571,22 @@ fn a_pause_asked_while_a_question_waits_is_not_lost() {
     );
 
     let question = fixture.issue.join("questions/01.md");
-    host.answer(&fixture.issue, &question, "yes")
+    let outcome = host
+        .answer(&fixture.issue, &question, "yes")
         .expect("answer is written");
+    assert_eq!(
+        outcome,
+        AnswerOutcome::Recorded,
+        "a paused run records the answer instead of answering into motion"
+    );
+    assert_eq!(
+        host.phase(&fixture.issue),
+        Some(Phase::Paused),
+        "the recorded answer leaves the pause in place for Resume"
+    );
+    let question_doc = Document::read(&question).expect("the question file");
+    assert_eq!(question_doc.front.get("state"), Some("answered"));
+    assert_eq!(question_doc.front.get("answer"), Some("yes"));
     host.resume(&fixture.issue).expect("resume");
     wait_for_phase(&host, &fixture.issue, Phase::Done);
     assert_eq!(run_status(&fixture.issue).as_deref(), Some("done"));
@@ -706,6 +735,98 @@ fn the_snapshot_serializes_for_the_door() {
         Some(host::LOG_TAIL)
     );
     assert_eq!(value["runs"][0]["title"], "Probe run");
+
+    host.shutdown_within(Duration::from_secs(1));
+}
+
+#[test]
+fn closed_records_are_refused_by_every_host_verb() {
+    // Task 09: `done`, `merged`, `abandoned` and `wontfix` are closed in every
+    // start/resume/retry/abandon path, the refusal names the status, and no
+    // worker starts or touches the record. The Door's RESUME/ABANDON verbs go
+    // through these same Host methods.
+    let fixture = Fixture::new("closed-records", WORKFLOW);
+    let gate = Arc::new(ProbeGate::default());
+    let host = Host::with_factory(probe_factory(Arc::clone(&gate)));
+
+    for status in ["done", "merged", "abandoned", "wontfix"] {
+        fs::write(
+            fixture.issue.join("run.md"),
+            format!(
+                "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: {status}\n\
+                 started: 2026-01-01T00:00:00Z\n---\n\n# Run: probe\n"
+            ),
+        )
+        .expect("run.md");
+        let before = fs::read(fixture.issue.join("run.md")).expect("run.md bytes");
+
+        let outcomes = [
+            ("start", host.start(&fixture.issue)),
+            ("resume", host.resume(&fixture.issue)),
+            ("retry", host.retry(&fixture.issue)),
+            ("abandon", host.abandon(&fixture.issue)),
+        ];
+        for (verb, outcome) in outcomes {
+            let error = outcome.expect_err(&format!("`{verb}` refuses `{status}`"));
+            assert!(
+                error.contains(status),
+                "`{verb}` on `{status}` names its status: {error}"
+            );
+            assert!(
+                error.contains("closed"),
+                "`{verb}` on `{status}` says the record is closed: {error}"
+            );
+        }
+        assert!(
+            host.snapshot().runs.is_empty(),
+            "no worker was started for a `{status}` record"
+        );
+        assert!(
+            !gate.started.load(Ordering::SeqCst),
+            "no harness was asked to work for a `{status}` record"
+        );
+        assert_eq!(
+            fs::read(fixture.issue.join("run.md")).expect("run.md bytes"),
+            before,
+            "no verb touched the `{status}` record"
+        );
+    }
+}
+
+#[test]
+fn a_resume_uses_the_budget_recorded_in_run_md() {
+    // Task 10: a record started with `max_attempts: 5` hands 5 to the runner
+    // on resume, so the failing gate spends five attempts and its repair says
+    // `of: 5` — the compile-time default of 3 would stop at three.
+    let fixture = Fixture::new("recorded-budget", FAILING_GATE_WORKFLOW);
+    fs::write(
+        fixture.issue.join("run.md"),
+        "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: paused\n\
+         max_attempts: 5\nstarted: 2026-01-01T00:00:00Z\n---\n\n# Run: probe\n",
+    )
+    .expect("run.md");
+    let host = Host::with_factory(probe_factory(Arc::new(ProbeGate::default())));
+
+    host.resume(&fixture.issue).expect("resume the record");
+    wait_for_phase(&host, &fixture.issue, Phase::Blocked);
+
+    let record = Document::read(fixture.issue.join("run.md")).expect("run.md parses");
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert_eq!(
+        record.front.get("max_attempts"),
+        Some("5"),
+        "the recorded budget is preserved across the resume's writes"
+    );
+    let repair = fs::read_to_string(fixture.issue.join("repairs/05.md"))
+        .expect("the fifth attempt's repair");
+    assert!(repair.contains("of: 5"), "{repair}");
+    assert!(repair.contains("attempt: 5"), "{repair}");
+    assert_eq!(
+        record.body.matches("| check | - | ").count(),
+        5,
+        "five attempts were spent under the recorded budget: {}",
+        record.body
+    );
 
     host.shutdown_within(Duration::from_secs(1));
 }

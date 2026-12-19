@@ -52,6 +52,8 @@ impl FlowApp {
         self.screen = None;
         self.selected_run = None;
         self.run_ui.reset();
+        self.answer_field
+            .update(cx, |state, cx| state.set_value("", window, cx));
         window.focus(&self.board_focus, cx);
         cx.notify();
     }
@@ -245,13 +247,24 @@ impl FlowApp {
     ) {
         // The host keys its runs by the issue folder; every action below uses
         // this one, which the scan resolved before the frame.
-        // The card closed, or the pane moved to another run: the pick the last
-        // card held has no meaning on the next one. A frame on the same open
-        // question keeps its ticks.
-        let switched = self.run_ui.issue.as_deref() != Some(prep.dir.as_path());
-        if switched || prep.question.is_none() {
+        // The window owns one answer field for every run and every question,
+        // so its text is scoped to the question it was typed for. The card
+        // closed, the pane moved to another run, or the first open question
+        // changed: the draft, the ticks and the rejection detail from the last
+        // card have no meaning on the next one. A frame on the same open
+        // question keeps all three.
+        let question_path = prep.question.as_ref().map(|question| question.path.clone());
+        let switched_run = self.run_ui.issue.as_deref() != Some(prep.dir.as_path());
+        let switched_question = self.run_ui.answer_for != question_path;
+        let stale_draft = question_path.is_none() && !self.answer_field.read(cx).value().is_empty();
+        if switched_run || switched_question || stale_draft {
             self.run_ui.multi.clear();
+            self.run_ui.details_for = None;
+            self.run_ui.answer_error = None;
+            self.answer_field
+                .update(cx, |state, cx| state.set_value("", window, cx));
         }
+        self.run_ui.answer_for = question_path;
         self.run_ui.issue = Some(prep.dir);
         if let Some(question) = &prep.question {
             // Only the body is the editor's source; the path is not content.
@@ -389,18 +402,37 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let phase = host.map(|host_run| host_run.phase);
+        let paused = is_paused(run, phase);
         if let Some(question) = question {
             // A terminal run that still has an open question cannot act on the
             // answer: its worker is gone. Drawing an answerable card would ask
             // a person to decide something nothing is waiting for.
             if !run.status.is_terminal() {
-                return Some(self.render_question_card(run, question, question_doc, window, cx));
+                let card =
+                    self.render_question_card(run, question, question_doc, phase, window, cx);
+                // A pause asked while the run waited on the question must stay
+                // visible: the question card stays (answering records the
+                // answer), and the paused state sits above it instead of
+                // hiding behind it.
+                if paused {
+                    return Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(theme::scaled(theme::RUN_GAP)))
+                            .w_full()
+                            .child(paused_note(host))
+                            .child(card)
+                            .into_any_element(),
+                    );
+                }
+                return Some(card);
             }
         }
         if is_blocked(run, phase) {
             return Some(self.render_blocked_card(run, host, cx));
         }
-        if is_paused(run, phase) {
+        if paused {
             return Some(paused_note(host));
         }
         if !run.has_run {
@@ -416,6 +448,7 @@ impl FlowApp {
         run: &Run,
         question: &Question,
         body: Option<&Entity<LiveEditorState>>,
+        phase: Option<Phase>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -602,6 +635,20 @@ impl FlowApp {
         if has_options {
             card = card.child(options);
         }
+        if question.kind == "approve" {
+            card = card.child(
+                div()
+                    .debug_selector(|| "flow-answer-approve-hint".into())
+                    .mt(px(8.))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.43))
+                    .text_color(theme::text_muted())
+                    .child(
+                        "Choose Yes or No; any other answer stops the run for a person to look \
+                         at.",
+                    ),
+            );
+        }
         if details {
             card = card.child(
                 div()
@@ -683,16 +730,39 @@ impl FlowApp {
                     .child(error.clone()),
             );
         }
+        // The footer tells the truth for the phase: only a host in `Waiting`
+        // resumes the run on the answer. A paused host records the answer and
+        // leaves the run for Resume; any other host records it too.
+        let paused = is_paused(run, phase);
+        let (footer_selector, footer_copy) = if paused {
+            (
+                "flow-answer-footer-paused",
+                "This run is paused. Your answer is recorded; Resume continues the run.",
+            )
+        } else if phase == Some(Phase::Waiting) {
+            (
+                "flow-answer-footer-waiting",
+                "Answering resumes the run at this step's boundary; nothing else moves until then.",
+            )
+        } else if phase.is_some_and(Phase::is_driving) {
+            (
+                "flow-answer-footer-driving",
+                "Your answer is recorded. The engine continues with it at its next boundary.",
+            )
+        } else {
+            (
+                "flow-answer-footer-recorded",
+                "Your answer is recorded. Resume continues the run from its record.",
+            )
+        };
         card.child(
             div()
+                .debug_selector(move || footer_selector.into())
                 .mt(px(10.))
                 .text_size(px(theme::font_sub()))
                 .line_height(relative(1.43))
                 .text_color(theme::text_muted())
-                .child(
-                    "Answering resumes the run at this step's boundary; nothing else moves until \
-                     then.",
-                ),
+                .child(footer_copy),
         )
         .into_any_element()
     }
@@ -739,9 +809,10 @@ impl FlowApp {
         // row records the edge a step took, a `waiting` row says a question was
         // asked, and a `skipped` row is a disabled step that never ran; none of
         // those is an attempt, and counting them made a three-round rework read
-        // as six attempts. `budget` is the run's own `--max-attempts` from its
-        // repairs, not the compile-time default, so a run with a wider window
-        // does not read "3 of 3" before the budget is touched.
+        // as six attempts. `budget` is the run's own budget from `run.md`
+        // (with a repair `of:` fallback for old records), not the compile-time
+        // default, so a run with a wider window does not read "3 of 3" before
+        // the budget is touched.
         let spent = failed
             .map(|step| store::step_attempts(run, &step.id))
             .unwrap_or(0);
@@ -920,7 +991,7 @@ impl FlowApp {
             body = body.child(mono_sentence(
                 "No step has run. Starting writes ",
                 "run.md",
-                " and the first band here; the queue also picks a ready run up on its own.",
+                " and the first band here.",
             ));
         }
         card.child(body).into_any_element()
@@ -1161,9 +1232,9 @@ impl FlowApp {
         let selector = format!("flow-run-log-row-{group_index}-{row_index}");
         let chip_selector = format!("flow-run-attempt-chip-{group_index}-{row_index}");
         let attempt = row.attempt.parse::<u32>().unwrap_or(0);
-        // The run's own budget when a repair has recorded it, else the one its
-        // own attempt number implies — never a smaller window than the attempt
-        // that was actually spent.
+        // The run's own recorded budget when it has one, else the one its own
+        // attempt number implies — never a smaller window than the attempt that
+        // was actually spent.
         let budget = attempt
             .max(run.attempt_budget.unwrap_or(DEFAULT_MAX_ATTEMPTS))
             .max(1);

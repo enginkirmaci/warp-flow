@@ -7,6 +7,10 @@ order a person reads is the order a run walks. Everything else here stands —
 `depends_on` is still the only thing that says where a step sits, a step may
 still name several, and siblings still run at the same time._
 
+_Amended 2026-12-19: the editor no longer draws the graph as an indented tree;
+it draws nodes and arrows, with a back-edge as an arrow that leaves a node and
+re-enters an earlier one (ADR-0023)._
+
 _Originally accepted 2026-11-23._
 
 A workflow is a directed acyclic graph, and `depends_on` is the only thing that
@@ -31,15 +35,16 @@ unreadable); position as display order only, with `depends_on` still the truth
 nothing tells them which one won); a separate `after` list beside a positional
 order (two ways to say the same thing).
 
-Consequences: the editor draws the graph as an indented tree — each step sits
-under its first dependency, and every further dependency is a chip on its row —
-and a step's dependencies are edited as a set of chips rather than implied by
-its position. Adding a step asks where it goes: at the front with no
-dependencies, after the selection, or at the end joined to the current leaves.
-A disabled step is transparent: its dependents inherit its own dependencies, so
+Consequences: the editor draws the graph as nodes and arrows — a node per step,
+an arrow per dependency and a loop per back-edge — and a step's dependencies
+are edited as a set of chips rather than implied by its position. Adding a step
+asks where it goes: at the front (it declares `depends_on = []`, so it waits
+for nothing — a root), after the selection (it waits for that step), or at the
+end (it names nothing, so under ADR-0018 it waits for every step above it). A
+disabled step is transparent: its dependents inherit its own dependencies, so
 disabling a step closes the pipeline over it instead of breaking it. The engine
 may run a wave's steps at once, bounded by the workflow's `max_parallel`, with
-one rule that is not a choice: two steps that would run in the same folder never
-run together, and a merge step is a barrier — it waits for everything in flight
-and starts nothing while it runs, because it refuses a checkout with uncommitted
-work.
+one rule that is not a choice: two steps that would run in the same folder
+never run together, and a merge step is a barrier — it waits for everything in
+flight and starts nothing while it runs, because it refuses a checkout with
+uncommitted work.

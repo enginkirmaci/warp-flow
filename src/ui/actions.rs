@@ -163,9 +163,14 @@ pub fn plan(run: &Run, phase: Option<Phase>) -> Plan {
         };
     }
 
+    // A paused run is the pause's to describe, even while a question is open:
+    // the answer is recorded, not answered into motion, so Resume is the verb
+    // that continues the run. The question card stays visible beside it.
+    let paused = phase == Some(Phase::Paused) || run.status.is_paused();
+
     // A question card is the run's one primary: a head button would compete
     // with its Answer. Abandon is still the person's.
-    if run.question.is_some() {
+    if run.question.is_some() && !paused {
         return Plan {
             abandon,
             ..Plan::default()
@@ -197,7 +202,7 @@ pub fn plan(run: &Run, phase: Option<Phase>) -> Plan {
         };
     }
 
-    if phase == Some(Phase::Paused) || run.status.is_paused() {
+    if paused {
         return Plan {
             primary: Some(Primary::Resume),
             primary_reason: Some("Continue the paused run from its record."),
@@ -311,6 +316,18 @@ mod tests {
         }
     }
 
+    fn open_question() -> crate::store::Question {
+        crate::store::Question {
+            path: std::path::PathBuf::from("/tmp/repo/.scratch/demo/questions/01.md"),
+            kind: "text".to_owned(),
+            title: "Where?".to_owned(),
+            body: String::new(),
+            asked_by: "analyze".to_owned(),
+            task: None,
+            options: Vec::new(),
+        }
+    }
+
     #[test]
     fn a_finished_run_offers_nothing_not_a_disabled_start() {
         for state in [
@@ -391,18 +408,41 @@ mod tests {
     #[test]
     fn a_question_owns_the_primary_and_abandon_stays() {
         let mut run = run(RunState::Waiting);
-        run.question = Some(crate::store::Question {
-            path: std::path::PathBuf::from("/tmp/repo/.scratch/demo/questions/01.md"),
-            kind: "text".to_owned(),
-            title: "Where?".to_owned(),
-            body: String::new(),
-            asked_by: "analyze".to_owned(),
-            task: None,
-            options: Vec::new(),
-        });
+        run.question = Some(open_question());
         let plan = plan(&run, Some(Phase::Waiting));
         assert_eq!(plan.primary, None);
+        assert!(plan.pause.is_none(), "a waiting run has no worker to pause");
         assert!(plan.abandon.is_some_and(|flag| flag.enabled));
+    }
+
+    /// A pause asked while the run waited on a question is visible in the plan:
+    /// the answer is only recorded, so the head offers Resume (and Abandon)
+    /// rather than leaving the pause hidden behind the question card.
+    #[test]
+    fn a_paused_question_offers_resume_and_abandon() {
+        let mut run = run(RunState::Waiting);
+        run.question = Some(open_question());
+        for (state, phase) in [
+            (RunState::Waiting, Some(Phase::Paused)),
+            (RunState::Paused, Some(Phase::Paused)),
+            (RunState::Paused, None),
+        ] {
+            run.status = state;
+            let plan = plan(&run, phase);
+            assert_eq!(
+                plan.primary,
+                Some(Primary::Resume),
+                "{state}/{phase:?} with a question must offer Resume"
+            );
+            assert!(
+                plan.abandon.is_some_and(|flag| flag.enabled),
+                "{state}/{phase:?} must still offer Abandon"
+            );
+            assert!(
+                !plan.driving,
+                "{state}/{phase:?} is paused, not driven by this window"
+            );
+        }
     }
 
     #[test]

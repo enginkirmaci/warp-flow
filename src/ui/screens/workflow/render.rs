@@ -72,26 +72,32 @@ impl WorkflowScreen {
                     .text_color(theme::text_muted())
                     .child(version),
             );
-        } else {
-            head = head
-                .child(action_link(
-                    "flow-workflow-add-front",
-                    "At the start",
-                    Some("Add a step that waits for nothing."),
-                    cx.listener(|this, _, _, cx| this.add_step(Place::Front, cx)),
-                ))
-                .child(action_link(
+        } else if let Some(graph) = &self.graph {
+            // A file that failed to parse has no working copy to edit: an Add
+            // link would only lead to a save that replaces the graph a person
+            // wrote. The links belong to a graph the editor is actually holding.
+            head = head.child(action_link(
+                "flow-workflow-add-front",
+                "At the start",
+                Some("Add a step that waits for nothing."),
+                cx.listener(|this, _, _, cx| this.add_step(Place::Front, cx)),
+            ));
+            // "After" needs a selected step; a zero-step graph offers only the
+            // two ends until there is something to insert after.
+            if graph.steps.get(self.selected).is_some() {
+                head = head.child(action_link(
                     "flow-workflow-add",
                     "After",
                     Some("Add a step that waits for the selected one."),
                     cx.listener(|this, _, _, cx| this.add_step(Place::After, cx)),
-                ))
-                .child(action_link(
-                    "flow-workflow-add-end",
-                    "At the end",
-                    Some("Add a step that waits for the current leaves."),
-                    cx.listener(|this, _, _, cx| this.add_step(Place::End, cx)),
                 ));
+            }
+            head = head.child(action_link(
+                "flow-workflow-add-end",
+                "At the end",
+                Some("Add a step that waits for the current leaves."),
+                cx.listener(|this, _, _, cx| this.add_step(Place::End, cx)),
+            ));
         }
 
         // The picture decides the column's width: a fork the file draws must

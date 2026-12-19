@@ -208,15 +208,24 @@ pub(crate) fn placeholder(key: &'static str) -> AnyElement {
 /// Whether the app may write `run`'s files right now.
 ///
 /// The engine owns the issue folder while it drives a run: a write then races
-/// the step that is reading or rewriting the same artifact. Nothing driving
-/// means the person is the only writer, which is exactly when an edit is safe.
+/// the step that is reading or rewriting the same artifact. That includes a
+/// record that says `running` while this window's host is not driving it — a
+/// CLI or another process owns that run. A paused, blocked or terminal record
+/// with nothing driving means the person is the only writer, which is exactly
+/// when an edit is safe.
 pub fn edit_permission(host: &Host, run: &store::Run) -> Result<(), String> {
-    match host.phase(&run.dir) {
-        Some(phase) if phase.is_driving() => Err(format!(
+    if let Some(phase) = host.phase(&run.dir).filter(|phase| phase.is_driving()) {
+        return Err(format!(
             "Warp Flow is driving this run (`{phase}`); wait until it stops at a step boundary."
-        )),
-        _ => Ok(()),
+        ));
     }
+    if run.status.is_running() {
+        return Err(
+            "The engine owns this issue folder while the run is running; wait until it stops at a step boundary."
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// The one way a screen writes a run's file: atomically, next to the target,

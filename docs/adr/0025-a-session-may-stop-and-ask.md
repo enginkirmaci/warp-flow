@@ -1,6 +1,10 @@
 # A session may stop and ask
 
-_Status: accepted. 2026-11-24._
+_Status: accepted. 2026-11-24. Amended 2026-12-19: a question asked by a merge's
+named conflict or gate-failure step blocks the merge with a repair naming the
+question; the next merge turn runs the named step with the answer before
+retrying, so the question spends no merge attempt (D3). The CLI's `answer`
+addresses numbered question-step files only._
 
 A harness step is a session with a person's agent, and some decisions belong to
 the person: whether a breaking change is acceptable, which of two APIs to keep,
@@ -39,6 +43,14 @@ session for the same step. The `waiting` row is what tells this run's question
 from a stale file: a harness step with an open question is skipped only when its
 newest row is `waiting`, so an old file cannot freeze a run that never asked.
 
+A malformed ask file — a wrong or missing `kind`, `asked_by` or `state`, or a
+missing `task:` on a per-task step — is a failed attempt whose repair names the
+file, not a silent `Done`; the prompt names one path per attempt
+(`ask-<step>.md`, or `ask-<step>-task-NN.md` per task). The app answers any
+question file under `questions/`; the CLI's `answer` command addresses only the
+engine's numbered question-step files `questions/<NN>.md`, so a harness ask is
+answered in the app or by editing the file's `answer:` and `state:`.
+
 Considered alternatives:
 
 - **Only plan-time questions.** It keeps the graph static, but the decision a
@@ -55,5 +67,7 @@ Considered alternatives:
 
 A question a merge's named conflict or gate-failure step asks is recorded, but
 the merge cannot hold its turn open for a person: it blocks with a repair
-naming the question. The next merge attempt starts the step again with the
-answer, because that is the turn the step belongs to.
+naming the question. The question file stays `open`; the next merge turn starts
+the named step again with the answer before attempting the merge, because that
+is the turn the step belongs to, and the question does not spend a merge
+attempt on the unchanged branch.

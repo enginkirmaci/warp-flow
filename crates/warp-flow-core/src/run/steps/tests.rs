@@ -2,6 +2,7 @@ use super::*;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::graph::Workflow;
 use crate::harness::{FakeHarness, Scripted};
@@ -37,6 +38,87 @@ fn run_md(issue: &Path) -> Document {
 }
 
 use crate::run::state::tests::ReadingHarness;
+
+/// A factory that can report the door unavailable, then hand out a scripted
+/// harness once the door is back.
+#[derive(Clone)]
+struct ToggleFactory {
+    unavailable: Arc<AtomicBool>,
+    harness: FakeHarness,
+}
+
+impl HarnessFactory for ToggleFactory {
+    type Harness = FakeHarness;
+
+    fn build(&self) -> Result<FakeHarness> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            Err(Error::DoorUnavailable(
+                "the door endpoint file /tmp/warp-agent/ipc.port is missing or empty".to_owned(),
+            ))
+        } else {
+            Ok(self.harness.clone())
+        }
+    }
+}
+
+/// A harness whose session fails at the door boundary.
+#[derive(Clone)]
+struct FailingHarness;
+
+impl Harness for FailingHarness {
+    fn run(&mut self, _request: &StepRequest) -> Result<StepOutcome> {
+        Err(Error::Harness(
+            "the door connection closed while waiting for session `s`".to_owned(),
+        ))
+    }
+}
+
+/// A harness that finishes `analyze` and errors on every other step, recording
+/// which step ids it was called for.
+#[derive(Clone)]
+struct MixedHarness {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl Harness for MixedHarness {
+    fn run(&mut self, request: &StepRequest) -> Result<StepOutcome> {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push(request.step.id.clone());
+        if request.step.id == "analyze" {
+            Ok(StepOutcome::Done {
+                wrote: Vec::new(),
+                text: "analyzed".to_owned(),
+            })
+        } else {
+            Err(Error::Harness("the door call failed".to_owned()))
+        }
+    }
+}
+
+/// A harness that reports the door unavailable when its session is asked to
+/// start — the same typed outcome a factory that cannot connect returns.
+#[derive(Clone)]
+struct DoorUnavailableHarness;
+
+impl Harness for DoorUnavailableHarness {
+    fn run(&mut self, _request: &StepRequest) -> Result<StepOutcome> {
+        Err(Error::DoorUnavailable(
+            "the door endpoint file /tmp/warp-agent/ipc.port is missing or empty".to_owned(),
+        ))
+    }
+}
+
+/// A worker that panics, so the dispatch path has to join it and report.
+#[derive(Clone)]
+struct PanickingHarness;
+
+impl Harness for PanickingHarness {
+    fn run(&mut self, _request: &StepRequest) -> Result<StepOutcome> {
+        panic!("worker panic for the dispatch test");
+    }
+}
 
 #[test]
 fn the_prompt_carries_the_step_skill_document() {
@@ -260,4 +342,484 @@ per_task = true
         None,
         "the finished run names nothing as in flight"
     );
+}
+
+#[test]
+fn a_per_task_prompt_names_its_numbered_artifact_in_both_paragraphs() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(issue.join("review-01.md"), "# Review 01\n".to_owned())],
+            text: "reviewed".to_owned(),
+        },
+    );
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let prompt = &runner.harness().calls()[0].prompt;
+    assert!(
+        prompt.contains("Write the result to `review-01.md`"),
+        "the result paragraph names the numbered artifact: {prompt}"
+    );
+    assert!(
+        prompt.contains("Then stop without writing review-01.md"),
+        "the question paragraph names the same numbered artifact: {prompt}"
+    );
+    assert!(
+        prompt.contains("ask-review-task-01.md"),
+        "the per-task question path is named: {prompt}"
+    );
+}
+
+#[test]
+fn a_harness_error_with_a_blocked_edge_takes_no_edge() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+depends_on = ["analyze"]
+edges = [{ to = "analyze", when = "blocked", max = 1 }]
+"#,
+    );
+    let mut config = RunnerConfig::new(
+        &issue,
+        workflow,
+        MixedHarness {
+            calls: Arc::clone(&calls),
+        },
+    );
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert_eq!(
+        *calls.lock().expect("calls lock"),
+        vec!["analyze".to_owned(), "review".to_owned()],
+        "the transport error did not send the work back to analyze"
+    );
+    let record = run_md(&issue);
+    assert!(
+        record
+            .body
+            .contains("| review | - | 1 | sent-back:analyze:blocked |")
+            == false,
+        "a transport error is not a session's blocked report:\n{}",
+        record.body
+    );
+    assert!(
+        record.body.contains("| review | - | 1 | blocked |"),
+        "{}",
+        record.body
+    );
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("the door call failed"), "{repair}");
+    assert!(
+        repair.contains("step: review"),
+        "the failed attempt is the session's own: {repair}"
+    );
+}
+
+#[test]
+fn a_gate_that_cannot_start_takes_no_gate_failed_edge() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "analyze",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "analyzed".to_owned(),
+        },
+    );
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+cwd = "missing-dir"
+timeout_secs = 5
+depends_on = ["analyze"]
+edges = [{ to = "analyze", when = "gate_failed", max = 1 }]
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert_eq!(
+        runner.harness().calls().len(),
+        1,
+        "the gate's spawn error did not send the work back to analyze"
+    );
+    let record = run_md(&issue);
+    assert!(
+        !record.body.contains("sent-back:analyze:gate_failed"),
+        "{}",
+        record.body
+    );
+    assert!(
+        record.body.contains("| test | - | 1 | failed |"),
+        "{}",
+        record.body
+    );
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("not a directory"), "{repair}");
+}
+
+#[test]
+fn a_panicking_worker_leaves_no_running_entry_and_a_blocked_note() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, PanickingHarness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    let error = runner.run().expect_err("the panicking worker is an error");
+    assert!(error.to_string().contains("panicked"), "{error}");
+    let record = run_md(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert_eq!(
+        record.front.get("running"),
+        None,
+        "a dead worker's name must not stay under `running:`"
+    );
+    assert!(
+        record.body.contains("**Run stopped:**") && record.body.contains("a step worker panicked"),
+        "the record states why the run stopped: {}",
+        record.body
+    );
+}
+
+#[test]
+fn an_inline_step_error_clears_running_and_records_the_failure() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "not-a-shipped-skill"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    let step = runner.workflow.step("code").cloned().expect("code step");
+
+    let error = match runner.run_step(&step, None) {
+        Ok(_) => panic!("the missing skill is an inline step error"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("not-a-shipped-skill"), "{error}");
+    let record = run_md(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert_eq!(
+        record.front.get("running"),
+        None,
+        "no dead inline name stays under `running:`"
+    );
+    assert!(
+        record.body.contains("**Run stopped:**") && record.body.contains("not-a-shipped-skill"),
+        "the failure note names the error: {}",
+        record.body
+    );
+}
+
+#[test]
+fn an_unavailable_door_waits_without_spending_an_attempt() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded".to_owned(),
+        },
+    );
+    let mut config: RunnerConfig<FakeHarness> = RunnerConfig::with_factory(
+        &issue,
+        workflow.clone(),
+        ToggleFactory {
+            unavailable: Arc::new(AtomicBool::new(true)),
+            harness: FakeHarness::new(),
+        },
+    );
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let record = run_md(&issue);
+    assert_eq!(record.front.get("status"), Some("waiting"));
+    assert_eq!(record.front.get("running"), None);
+    assert!(
+        record.body.contains("warp-agent door") && record.body.contains("missing or empty"),
+        "the note names the door: {}",
+        record.body
+    );
+    assert!(
+        !record.body.contains("| code |"),
+        "no attempt row is written while the door is unavailable: {}",
+        record.body
+    );
+    assert!(
+        !issue.join("repairs").exists(),
+        "an unavailable door writes no repair"
+    );
+    drop(runner);
+
+    let mut config: RunnerConfig<FakeHarness> = RunnerConfig::with_factory(
+        &issue,
+        workflow,
+        ToggleFactory {
+            unavailable: Arc::new(AtomicBool::new(false)),
+            harness,
+        },
+    );
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Done);
+    assert_eq!(
+        run_rows(&issue),
+        vec!["code - 1 done"],
+        "the resumed step starts at attempt 1, not 2: {}",
+        run_md(&issue).body
+    );
+}
+
+#[test]
+fn an_unavailable_door_never_fires_a_blocked_edge() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+edges = [{ to = "review", when = "blocked", max = 1 }]
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+depends_on = ["code"]
+"#,
+    );
+    let mut config: RunnerConfig<FakeHarness> = RunnerConfig::with_factory(
+        &issue,
+        workflow.clone(),
+        ToggleFactory {
+            unavailable: Arc::new(AtomicBool::new(true)),
+            harness: FakeHarness::new(),
+        },
+    );
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let record = run_md(&issue);
+    assert!(
+        !record.body.contains("sent-back:"),
+        "an unavailable door is not a blocked report: {}",
+        record.body
+    );
+    assert!(!record.body.contains("| code |"), "{}", record.body);
+    assert!(!record.body.contains("| review |"), "{}", record.body);
+    assert!(!issue.join("repairs").exists());
+    drop(runner);
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "reviewed".to_owned(),
+        },
+    );
+    let mut config: RunnerConfig<FakeHarness> = RunnerConfig::with_factory(
+        &issue,
+        workflow,
+        ToggleFactory {
+            unavailable: Arc::new(AtomicBool::new(false)),
+            harness,
+        },
+    );
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Done);
+    assert_eq!(
+        run_rows(&issue),
+        vec!["code - 1 done", "review - 1 done"],
+        "the wait consumed no attempt and took no edge: {}",
+        run_md(&issue).body
+    );
+}
+
+#[test]
+fn a_harness_reporting_the_door_unavailable_waits() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, DoorUnavailableHarness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let record = run_md(&issue);
+    assert_eq!(record.front.get("status"), Some("waiting"));
+    assert!(record.body.contains("warp-agent door"), "{}", record.body);
+    assert!(!record.body.contains("| code |"), "{}", record.body);
+    assert!(!issue.join("repairs").exists());
+}
+
+#[test]
+fn a_mid_session_transport_loss_is_a_failed_attempt_not_a_wait() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, FailingHarness);
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let record = run_md(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert!(
+        record.body.contains("| code | - | 1 | blocked |"),
+        "{}",
+        record.body
+    );
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(
+        repair.contains("the door connection closed"),
+        "the failed attempt's repair names the transport loss: {repair}"
+    );
+}
+
+fn run_rows(issue: &Path) -> Vec<String> {
+    run_md(issue)
+        .body
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
+        .filter(|cells| cells.len() == 7 && cells[1] != "Step" && cells[1] != "---")
+        .filter(|cells| !cells[1].chars().all(|character| character == '-'))
+        .map(|cells| format!("{} {} {} {}", cells[1], cells[2], cells[3], cells[4]))
+        .collect()
 }

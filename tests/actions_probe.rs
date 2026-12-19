@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use gpui::{Modifiers, Point, TestAppContext, VisualTestContext, WindowHandle, px, size};
 use warp_flow::app::Launch;
 use warp_flow::host::{self, Driver, DriverContext, Host, Phase};
+use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::window::FlowApp;
 use warp_flow_core::control::{Control, Signal};
@@ -155,6 +156,53 @@ fn fake_host() -> Arc<Host> {
     Arc::new(Host::with_factory(|context| {
         Ok(Box::new(UiDriver { context }) as Box<dyn Driver + Send>)
     }))
+}
+
+/// An open approval question in the issue folder, as the engine would leave
+/// one while it waits on the person.
+fn seed_open_question(issue: &Path) {
+    fs::create_dir_all(issue.join("questions")).expect("questions folder");
+    fs::write(
+        issue.join("questions/01.md"),
+        "---\nkind: approve\noptions: yes, no\nasked_by: work\nstate: open\n---\n\n\
+         # Question 01: Land the plan?\n\nApprove or send it back.\n",
+    )
+    .expect("question file");
+}
+
+/// A fake engine that stops as soon as it declares the run waiting on a
+/// question; a resume finishes it. The question file is seeded by the probe.
+struct WaitingDriver {
+    context: DriverContext,
+}
+
+impl Driver for WaitingDriver {
+    fn run(&mut self) -> warp_flow_core::Result<RunStatus> {
+        let run = self.context.issue.join("run.md");
+        if self.context.mode.is_resume() {
+            let _ = fs::write(
+                &run,
+                "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: done\n---\n\n# Run\n",
+            );
+            self.context.log.push("ui probe: resumed to done");
+            return Ok(RunStatus::Done);
+        }
+        // The engine writes the question it is waiting on before it stops:
+        // the question card appears with the Waiting phase.
+        let questions = self.context.issue.join("questions");
+        let _ = fs::create_dir_all(&questions);
+        let _ = fs::write(
+            questions.join("01.md"),
+            "---\nkind: approve\noptions: yes, no\nasked_by: work\nstate: open\n---\n\n\
+             # Question 01: Land the plan?\n\nApprove or send it back.\n",
+        );
+        let _ = fs::write(
+            &run,
+            "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: waiting\n---\n\n# Run\n",
+        );
+        self.context.log.push("ui probe: waiting on a question");
+        Ok(RunStatus::Waiting)
+    }
 }
 
 fn open_app(
@@ -535,6 +583,167 @@ fn a_paused_record_this_window_did_not_start_offers_resume(cx: &mut TestAppConte
         "nothing is being driven, so there is nothing to pause"
     );
 
+    cleanup(home);
+}
+
+/// Pausing a run that is waiting on a question is visible: the paused state
+/// and Resume stay on screen beside the question card, the footer says the
+/// answer is recorded rather than promising a resume, and the answer really
+/// only records until Resume is pressed.
+#[gpui_kit::gpui::test]
+fn pausing_a_waiting_question_shows_the_pause_and_answers_for_resume(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("paused-question");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let (repo, issue) = seed_repo(&home, "repo-a", true);
+    let (handle, page) = open_app(cx, vec![repo], fake_host());
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_run_screen(cx);
+    click(cx, "flow-run-start");
+    pump_until_phase(cx, &page, &issue, "the run to be driven", Phase::is_driving);
+    // The run's session writes its question while the engine is still
+    // driving; the scan brings the card in before the person pauses it.
+    seed_open_question(&issue);
+    cx.executor()
+        .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-question").is_some(),
+        "the seeded open question draws its card while the run is driven"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-pause").is_some(),
+        "a driven run can be paused while its question waits"
+    );
+
+    click(cx, "flow-run-pause");
+    pump_until_phase(cx, &page, &issue, "the run to pause", |phase| {
+        phase == Phase::Paused
+    });
+    cx.executor()
+        .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+    settle(cx);
+
+    assert!(
+        cx.debug_bounds("flow-run-paused").is_some(),
+        "the pause is visible instead of hidden behind the question card"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-question").is_some(),
+        "the question card stays so the answer can be written"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-resume").is_some(),
+        "a paused waiting run offers Resume"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-pause").is_none(),
+        "Pause leaves once the run is paused"
+    );
+    assert!(
+        cx.debug_bounds("flow-answer-footer-paused").is_some(),
+        "the footer says the answer is recorded while paused"
+    );
+    assert!(
+        cx.debug_bounds("flow-answer-footer-waiting").is_none(),
+        "the footer no longer promises that answering resumes the run"
+    );
+
+    click(cx, "flow-answer-yes");
+    let question = fs::read_to_string(issue.join("questions/01.md")).expect("question file");
+    assert!(question.contains("answer: yes"), "{question}");
+    assert!(question.contains("state: answered"), "{question}");
+    assert_eq!(
+        phase_of(cx, &page, &issue),
+        Some(Phase::Paused),
+        "the recorded answer leaves the pause in place for Resume"
+    );
+
+    // The scan closes the answered card; the pause and Resume remain.
+    cx.executor()
+        .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-question").is_none(),
+        "the answered question card leaves after the scan"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-paused").is_some(),
+        "the paused state survives the card closing"
+    );
+
+    click(cx, "flow-run-resume");
+    pump_until_phase(cx, &page, &issue, "the resumed run to finish", |phase| {
+        phase == Phase::Done
+    });
+
+    stop_host(cx, &page);
+    cleanup(home);
+}
+
+/// While the host is really in `Waiting`, the footer still says the answer
+/// resumes the run, and the question owns the primary (no competing Resume).
+#[gpui_kit::gpui::test]
+fn a_waiting_question_keeps_the_resuming_footer(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("waiting-footer");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let (repo, issue) = seed_repo(&home, "repo-a", true);
+    let host = Arc::new(Host::with_factory(|context| {
+        Ok(Box::new(WaitingDriver { context }) as Box<dyn Driver + Send>)
+    }));
+    let (handle, page) = open_app(cx, vec![repo], host);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_run_screen(cx);
+    click(cx, "flow-run-start");
+    pump_until_phase(
+        cx,
+        &page,
+        &issue,
+        "the run to wait on its question",
+        |phase| phase == Phase::Waiting,
+    );
+    cx.executor()
+        .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-question").is_some(),
+        "the question the engine waited on draws its card"
+    );
+
+    assert!(
+        cx.debug_bounds("flow-answer-footer-waiting").is_some(),
+        "a host in Waiting tells the person the answer resumes the run"
+    );
+    assert!(
+        cx.debug_bounds("flow-answer-footer-paused").is_none(),
+        "the paused footer is not shown for a waiting host"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-resume").is_none(),
+        "the question card owns the primary while the run waits"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-paused").is_none(),
+        "a waiting run is not paused"
+    );
+
+    click(cx, "flow-answer-yes");
+    pump_until_phase(cx, &page, &issue, "the answered run to finish", |phase| {
+        phase == Phase::Done
+    });
+    let question = fs::read_to_string(issue.join("questions/01.md")).expect("question file");
+    assert!(question.contains("state: answered"), "{question}");
+
+    stop_host(cx, &page);
     cleanup(home);
 }
 

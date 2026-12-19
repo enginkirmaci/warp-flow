@@ -10,7 +10,9 @@
 //!
 //! Every failure path restores the checkout it touched: a failed rebase is
 //! aborted, a failed merge is aborted, and nothing here runs `reset --hard` or
-//! a force-push.
+//! a force-push. After the gates it measures both checkouts again, and after
+//! `git merge` it verifies the commit: a no-op merge (or a rebase that dropped
+//! duplicate patches) is never reported as landed.
 
 use std::fmt;
 use std::io::Read;
@@ -82,6 +84,20 @@ pub enum MergeOutcome {
         /// The dirty paths, relative to the checkout's root.
         paths: Vec<String>,
     },
+    /// The task worktree has uncommitted or untracked files after the gates
+    /// ran: the merge lands the branch ref, not the tree the gates measured,
+    /// so the queue refuses to merge it.
+    DirtyWorktree {
+        /// The dirty paths, relative to the worktree's root.
+        paths: Vec<String>,
+    },
+    /// The main checkout is not on `main` (a detached `HEAD` or another
+    /// branch), so merging into it would move a branch the run did not mean
+    /// to touch.
+    NotOnMain {
+        /// The branch checked out, or `None` for a detached `HEAD`.
+        branch: Option<String>,
+    },
     /// The task branch has no commits that `main` lacks, so the queue has
     /// nothing to merge.
     ///
@@ -100,16 +116,16 @@ pub enum MergeOutcome {
 /// 5. push, only when `request.push` is set.
 ///
 /// The main checkout must be on the `main` branch; a detached `HEAD` or another
-/// branch is a refusal, because merging into the wrong checkout would move a
-/// branch the run did not mean to touch.
+/// branch is refused with [`MergeOutcome::NotOnMain`], because merging into the
+/// wrong checkout would move a branch the run did not mean to touch.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Run`] when git cannot be started or does not report what it
-/// did, when the main checkout is not on `main`, when the task branch cannot be
-/// rebased for a reason other than a conflict, or when a requested push fails.
-/// A failed push happens after the local merge, so the merge commit exists even
-/// though the outcome is an error.
+/// did, when the task branch cannot be rebased for a reason other than a
+/// conflict, when a merge succeeded without creating the expected commit, or
+/// when a requested push fails. A failed push happens after the local merge, so
+/// the merge commit exists even though the outcome is an error.
 pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     let MergeRequest {
         repo,
@@ -133,39 +149,27 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
         return Ok(MergeOutcome::DirtyMain { paths: dirty });
     }
 
-    let head = git(&repo.root, &["symbolic-ref", "--short", "-q", "HEAD"])?;
-    let on = head.stdout.trim();
-    if !head.ok || on != main {
-        let on = if on.is_empty() {
-            "a detached HEAD".to_owned()
-        } else {
-            format!("`{on}`")
-        };
-        return Err(Error::Run(format!(
-            "the main checkout {} is on {on}, not `{main}`",
-            repo.root.display()
-        )));
+    let checkout = checked_out_branch(&repo.root)?;
+    if checkout.as_deref() != Some(main.as_str()) {
+        return Ok(MergeOutcome::NotOnMain { branch: checkout });
     }
 
     // There is nothing to rebase or merge when main already contains every
     // commit on the branch.
-    let ahead = git(
-        &repo.root,
-        &[
-            "rev-list",
-            "--count",
-            &format!("{main}..{}", worktree.branch),
-        ],
-    )?;
-    if !ahead.ok {
-        return Err(git_failure(
-            format!("count the commits only {} has", worktree.branch),
-            &repo.root,
-            &ahead,
-        ));
-    }
-    if ahead.stdout.trim() == "0" {
+    if ahead_count(&repo.root, &main, &worktree.branch)? == 0 {
         if let Some(commit) = landed_merge(&repo.root, &worktree.branch, &main)? {
+            // The merge landed before the run recorded it. A requested push is
+            // still owed: the fresh path would push after the merge commit, so
+            // reconciliation attempts it too and reports a failure the same way.
+            if push {
+                push_main(
+                    &repo.root,
+                    &format!(
+                        "task branch `{}` was already merged as {commit}",
+                        worktree.branch
+                    ),
+                )?;
+            }
             return Ok(MergeOutcome::AlreadyMerged { commit });
         }
         return Ok(MergeOutcome::NothingToDo);
@@ -202,6 +206,14 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
         return Ok(MergeOutcome::Conflicted { files });
     }
 
+    // A rebase can drop commits whose patches are already on `main` (a
+    // duplicate or cherry-picked patch). The branch is then level with `main`
+    // and the merge would land nothing: resolving the task here would close the
+    // run on work this merge did not land.
+    if ahead_count(&repo.root, &main, &worktree.branch)? == 0 {
+        return Ok(MergeOutcome::NothingToDo);
+    }
+
     // 3. The gates measure the rebased branch, not the one coding finished on.
     for gate in gates {
         let gate = in_worktree(gate, &worktree.path);
@@ -226,6 +238,41 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     // again after the gates so a gate that left another branch checked out is
     // reported instead of silently merging a branch the gates never measured.
     require_worktree_branch(&worktree, "merge the verified branch")?;
+
+    // The gates measured the worktree's tree, but the merge lands the branch
+    // ref. A gate that edited or added files without committing them must not
+    // have that work silently dropped by a merge of the branch.
+    let dirty_worktree = dirty_entries_in(&worktree.path, "read the task worktree's status")?;
+    if !dirty_worktree.is_empty() {
+        return Ok(MergeOutcome::DirtyWorktree {
+            paths: dirty_worktree,
+        });
+    }
+
+    // The main checkout is where the merge commit lands. A gate or another
+    // process that switched it off `main` or dirtied it outside the engine's
+    // own record must stop the merge before any commit is made.
+    let checkout = checked_out_branch(&repo.root)?;
+    if checkout.as_deref() != Some(main.as_str()) {
+        return Ok(MergeOutcome::NotOnMain { branch: checkout });
+    }
+    let main_status = git(&repo.root, &["status", "--porcelain", "-z"])?;
+    if !main_status.ok {
+        return Err(git_failure(
+            "read the main checkout's status",
+            &repo.root,
+            &main_status,
+        ));
+    }
+    let main_dirty = dirty_outside_engine(&main_status.stdout);
+    if !main_dirty.is_empty() {
+        return Ok(MergeOutcome::DirtyMain { paths: main_dirty });
+    }
+
+    // The merge commit must name the branch tip the gates measured, on top of
+    // the main the queue checked. Capture both before `git merge` moves refs.
+    let main_before = rev_parse(&repo.root, &main, "the main branch")?;
+    let branch_tip = rev_parse(&repo.root, &worktree.branch, "the task branch tip")?;
 
     // 4. Merge the verified branch into the main checkout, without a
     //    fast-forward so the task keeps its own merge point.
@@ -258,6 +305,10 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
         return Ok(MergeOutcome::Conflicted { files });
     }
 
+    // `git merge` exits zero for "Already up to date" too, so a successful exit
+    // is not proof that a merge commit exists. Verify the commit the queue is
+    // about to record: a new commit whose first parent is the pre-merge `main`
+    // and whose second parent is the branch tip the gates measured.
     let head = git(&repo.root, &["rev-parse", "HEAD"])?;
     if !head.ok {
         return Err(git_failure("read the merge commit", &repo.root, &head));
@@ -269,21 +320,112 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
             repo.root.display()
         )));
     }
+    if commit == main_before {
+        return Ok(MergeOutcome::NothingToDo);
+    }
+    let parents = git(&repo.root, &["rev-list", "--parents", "-n", "1", commit])?;
+    if !parents.ok {
+        return Err(git_failure(
+            "read the merge commit's parents",
+            &repo.root,
+            &parents,
+        ));
+    }
+    let mut fields = parents.stdout.split_whitespace();
+    let _commit = fields.next();
+    let first = fields.next();
+    let second = fields.next();
+    if first != Some(main_before.as_str()) || second != Some(branch_tip.as_str()) {
+        return Err(Error::Run(format!(
+            "git merge in {} exited successfully but HEAD {commit} is not a new merge commit of \
+             `{}` ({branch_tip}) onto `{main}` ({main_before}); refusing to record it as merged",
+            repo.root.display(),
+            worktree.branch,
+        )));
+    }
     let commit = commit.to_owned();
 
     // 5. Local first; a push is the only network step and the only one that
     //    can run after the merge commit exists.
     if push {
-        let pushed = git(&repo.root, &["push"])?;
-        if !pushed.ok {
-            return Err(Error::Run(format!(
-                "merged {commit} locally, but `git push` failed: {}",
-                pushed.message()
-            )));
-        }
+        push_main(&repo.root, &format!("merged {commit} locally"))?;
     }
 
     Ok(MergeOutcome::Merged { commit })
+}
+
+/// The branch checked out in `dir`, or `None` for a detached `HEAD`.
+fn checked_out_branch(dir: &Path) -> Result<Option<String>> {
+    let run = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])?;
+    let branch = run.stdout.trim();
+    if run.ok && !branch.is_empty() {
+        Ok(Some(branch.to_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
+/// How many commits `branch` has that `main` does not.
+fn ahead_count(dir: &Path, main: &str, branch: &str) -> Result<u64> {
+    let ahead = git(dir, &["rev-list", "--count", &format!("{main}..{branch}")])?;
+    if !ahead.ok {
+        return Err(git_failure(
+            format!("count the commits only {branch} has"),
+            dir,
+            &ahead,
+        ));
+    }
+    ahead.stdout.trim().parse::<u64>().map_err(|_| {
+        Error::Run(format!(
+            "git reported an unreadable commit count for {main}..{branch} in {}: `{}`",
+            dir.display(),
+            ahead.stdout.trim()
+        ))
+    })
+}
+
+/// The commit id `rev` resolves to.
+fn rev_parse(dir: &Path, rev: &str, what: &str) -> Result<String> {
+    let run = git(
+        dir,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )?;
+    if !run.ok {
+        return Err(git_failure(format!("read {what} `{rev}`"), dir, &run));
+    }
+    let id = run.stdout.trim();
+    if id.is_empty() {
+        return Err(Error::Run(format!(
+            "git reported no commit for {what} `{rev}` in {}",
+            dir.display()
+        )));
+    }
+    Ok(id.to_owned())
+}
+
+/// Push `main` to its configured upstream, naming what the push followed.
+fn push_main(root: &Path, context: &str) -> Result<()> {
+    let pushed = git(root, &["push"])?;
+    if !pushed.ok {
+        return Err(Error::Run(format!(
+            "{context}, but `git push` failed: {}",
+            pushed.message()
+        )));
+    }
+    Ok(())
+}
+
+/// The dirty paths in `dir` — tracked, untracked and renamed, but not ignored —
+/// as `git status --porcelain -z` reports them.
+fn dirty_entries_in(dir: &Path, action: &str) -> Result<Vec<String>> {
+    let status = git(dir, &["status", "--porcelain", "-z"])?;
+    if !status.ok {
+        return Err(git_failure(action, dir, &status));
+    }
+    Ok(crate::prepare::dirty_entries(&status.stdout)
+        .into_iter()
+        .map(|path| path.display().to_string())
+        .collect())
 }
 
 /// Refuse a task worktree whose checkout is not on the recorded branch.

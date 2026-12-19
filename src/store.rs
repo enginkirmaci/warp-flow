@@ -275,7 +275,7 @@ mod tests {
 
     use super::reads::{read_repairs, read_workflow, table_rows};
     use super::scan::RepoStamp;
-    use super::views::{aggregate_state, lane_view, step_state, topological_steps};
+    use super::views::{aggregate_state, lane_view, log_steps, step_state, topological_steps};
     use super::*;
 
     #[test]
@@ -715,6 +715,58 @@ depends_on = []
     }
 
     #[test]
+    fn a_runs_attempt_budget_is_the_one_run_md_records() {
+        // Task 10: the engine records the effective budget in `run.md`, so the
+        // card reads it before any repair exists and keeps reading the record
+        // over an older or edited repair's `of:`. A record without the field
+        // still falls back to the newest repair.
+        let dir = scratch_dir("recorded-budget");
+        let issue = dir.join(".scratch/demo");
+        fs::create_dir_all(issue.join("repairs")).expect("issue folder");
+        fs::write(issue.join("spec.md"), "# Demo\n").expect("spec");
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nmax_attempts: 5\n\
+             status: paused\nstarted: 2026-01-01T00:00:00Z\n---\n\n# Run\n",
+        )
+        .expect("run.md");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        assert_eq!(
+            snapshot.repos[0].runs[0].attempt_budget,
+            Some(5),
+            "run.md states the effective budget before any repair is written"
+        );
+
+        fs::write(
+            issue.join("repairs/01.md"),
+            "---\nstep: code\nattempt: 1\nof: 3\noutcome: blocked\n\
+             at: 2026-01-01T00:01:00Z\n---\n\n# Repair\n\nreason\n",
+        )
+        .expect("repair");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        assert_eq!(
+            snapshot.repos[0].runs[0].attempt_budget,
+            Some(5),
+            "the recorded budget wins over a repair's older of:"
+        );
+
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+             started: 2026-01-01T00:00:00Z\n---\n\n# Run\n",
+        )
+        .expect("old run.md");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        assert_eq!(
+            snapshot.repos[0].runs[0].attempt_budget,
+            Some(3),
+            "an old record without the field falls back to the repair's of:"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_rework_round_is_not_an_attempt() {
         // A `sent-back` row records the edge a step took, not an attempt it
         // spent. The blocked card counted every row for the step, so a
@@ -1032,6 +1084,96 @@ depends_on = []
             on_conflict: None,
             on_gate_failed: None,
         }
+    }
+
+    /// An open question as the scan hands it to the views.
+    fn open_question(asked_by: &str) -> Question {
+        Question {
+            path: PathBuf::from(format!("/tmp/questions/{asked_by}.md")),
+            kind: "text".to_owned(),
+            title: format!("Question for {asked_by}"),
+            body: String::new(),
+            asked_by: asked_by.to_owned(),
+            task: None,
+            options: Vec::new(),
+        }
+    }
+
+    /// A waiting harness row is `Waiting` only while its question is open.
+    /// Once the answer is written the question file is no longer open, the
+    /// row must not leave the step saying "Waiting on you", and the log-only
+    /// fallback and the graph-driven reading agree on the same fixture.
+    #[test]
+    fn an_answered_harness_question_is_not_waiting() {
+        let step = harness_step("analyze");
+        let rows = vec![row("analyze", "-", 1, "waiting")];
+        let open = vec![open_question("analyze")];
+
+        assert_eq!(
+            step_state(&step, None, &rows, &open, RunState::Blocked, ""),
+            StepState::Waiting,
+            "the question file is still open"
+        );
+        assert_eq!(
+            step_state(&step, None, &rows, &[], RunState::Blocked, ""),
+            StepState::Done,
+            "the answer is written, so the waiting row is spent"
+        );
+        assert_eq!(
+            log_steps(&rows, &open)[0].state,
+            StepState::Waiting,
+            "the log-only fallback waits while the question is open"
+        );
+        assert_eq!(
+            log_steps(&rows, &[])[0].state,
+            StepState::Done,
+            "the log-only fallback agrees the answered row is spent"
+        );
+    }
+
+    /// A question step keeps its rule: an open question waits, a closed one
+    /// is answered and the step is done.
+    #[test]
+    fn an_answered_question_step_is_done() {
+        let mut step = harness_step("approve-plan");
+        step.kind = StepKind::Question;
+        step.skill = None;
+        let rows = vec![row("approve-plan", "-", 1, "waiting")];
+        let open = vec![open_question("approve-plan")];
+
+        assert_eq!(
+            step_state(&step, None, &rows, &open, RunState::Blocked, ""),
+            StepState::Waiting,
+            "an open question step waits"
+        );
+        assert_eq!(
+            step_state(&step, None, &rows, &[], RunState::Blocked, ""),
+            StepState::Done,
+            "a closed question step is answered, not waiting"
+        );
+        assert_eq!(
+            log_steps(&rows, &open)[0].state,
+            StepState::Waiting,
+            "the fallback agrees on the open question step"
+        );
+        assert_eq!(
+            log_steps(&rows, &[])[0].state,
+            StepState::Done,
+            "the fallback agrees on the answered question step"
+        );
+    }
+
+    /// Once the answer is in and the record names the step again, the record's
+    /// present wins over the spent waiting row: the step is running.
+    #[test]
+    fn an_answered_harness_question_that_is_working_again_is_running() {
+        let step = harness_step("analyze");
+        let rows = vec![row("analyze", "-", 1, "waiting")];
+        assert_eq!(
+            step_state(&step, None, &rows, &[], RunState::Running, "analyze"),
+            StepState::Running,
+            "the resumed run names the step it is working on"
+        );
     }
 
     #[test]

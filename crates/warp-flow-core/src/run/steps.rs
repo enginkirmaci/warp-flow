@@ -99,6 +99,17 @@ pub(crate) enum Attempt {
     Waiting(PathBuf),
     /// The session could not finish.
     Failed(Failure),
+    /// The warp-agent door was unavailable before a session was created: the
+    /// step waits for the door instead of spending an attempt (ADR-0011).
+    Unavailable(Error),
+}
+
+/// The reason inside a typed door-unavailable error, when the error is one.
+pub(crate) fn door_unavailable_reason(error: &Error) -> Option<&str> {
+    match error {
+        Error::DoorUnavailable(reason) => Some(reason),
+        _ => None,
+    }
 }
 
 /// A step and task as a short log label: `code/01`, or `analyze`.
@@ -116,11 +127,31 @@ pub(crate) fn step_label(step: &Step, task: Option<&Task>) -> String {
 /// and the verdict read both go through this one helper, so the file a session
 /// is told to write and the file the engine reads cannot disagree.
 pub(crate) fn artifact_name(step: &Step, task: Option<&Task>) -> Option<String> {
+    artifact_name_for(step, task.map(|task| task.number))
+}
+
+/// [`artifact_name`] by task number, for a prompt that names a per-task
+/// sender's artifact for a run-wide target.
+pub(crate) fn artifact_name_for(step: &Step, task: Option<u32>) -> Option<String> {
     let produces = step.produces.as_deref()?;
     Some(match (step.per_task, task) {
-        (true, Some(task)) => with_task_number(produces, task.number),
+        (true, Some(number)) => with_task_number(produces, number),
         _ => produces.to_owned(),
     })
+}
+
+/// The question file a harness session is told to write, relative to
+/// `questions/`.
+///
+/// A per-task session writes one file per task (`ask-code-task-01.md`); a
+/// run-wide session writes `ask-code.md`. The prompt and the reader both go
+/// through this helper so the file the session is told to write is the file the
+/// engine looks for.
+pub(crate) fn question_file_name(step: &Step, task: Option<&Task>) -> String {
+    match task {
+        Some(task) => format!("ask-{}-task-{:02}.md", step.id, task.number),
+        None => format!("ask-{}.md", step.id),
+    }
 }
 
 /// `review.md` → `review-01.md`, keeping any folder the path already names.
@@ -302,15 +333,32 @@ impl<H: Harness + Send + 'static> Runner<H> {
                             return Ok(RunStatus::Waiting);
                         }
                         StepRun::Blocked => {
+                            // An inline harness step that found the door
+                            // unavailable is a wait, not the merge's failure:
+                            // no attempt row, repair or edge was recorded.
+                            if let Some(error) = self.inline_door_wait.take() {
+                                let reason = door_unavailable_reason(&error)
+                                    .unwrap_or("the warp-agent door is unavailable");
+                                self.log_line(&format!(
+                                    "run waiting for the warp-agent door: {reason}"
+                                ));
+                                self.write_run()?;
+                                return Ok(RunStatus::Waiting);
+                            }
                             self.status = RunStatus::Blocked;
                             self.write_run()?;
                             self.log_line("run blocked");
                             return Ok(RunStatus::Blocked);
                         }
                         StepRun::Stopped(status) => return Ok(status),
-                        // A merge cannot loop (`validate` refuses it), so this
-                        // arm exists only to keep the match exhaustive.
-                        StepRun::Looped => {}
+                        // The merge's named repair step took an edge back to a
+                        // target: the work went back, so the merge is not done
+                        // for this task and must not be marked so.
+                        StepRun::Looped => {
+                            ran = true;
+                            issue = Issue::open(&self.issue)?;
+                            continue;
+                        }
                     }
                     ran = true;
                     self.mark_done(&step, task.as_ref());
@@ -654,19 +702,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
             }
         }
         if let Some(error) = spawn_error {
-            // `running:` names what is in flight. A pass that is abandoned
-            // leaves nothing there, and a record naming a dead worker outlives
-            // the run that started it.
-            self.current_step = None;
-            return Err(error);
+            return self.fail_dispatch(error);
         }
         if let Some(error) = apply_error {
-            self.current_step = None;
-            return Err(error);
+            return self.fail_dispatch(error);
         }
         if panicked {
-            self.current_step = None;
-            return Err(Error::Run("a step worker panicked".to_owned()));
+            return self.fail_dispatch(Error::Run("a step worker panicked".to_owned()));
         }
         // Each report wrote its own status as it landed. When sibling reports
         // disagreed (one blocked, one waited on a question), the record's last
@@ -679,6 +721,21 @@ impl<H: Harness + Send + 'static> Runner<H> {
             self.write_run()?;
         }
         Ok(stopped)
+    }
+
+    /// Record a dispatch failure in `run.md` before returning it.
+    ///
+    /// `running:` names what is in flight; once a worker could not start, a
+    /// worker died, or a report could not be applied, nothing from that pass
+    /// is in flight any more. The record says `blocked` with the error as its
+    /// stop note instead of keeping a dead worker's name under `running:`.
+    fn fail_dispatch(&mut self, error: Error) -> Result<Option<RunStatus>> {
+        self.current_step = None;
+        self.status = RunStatus::Blocked;
+        self.note = Some(error.to_string());
+        self.write_run()?;
+        self.log_line(&format!("run blocked: {error}"));
+        Err(error)
     }
 
     /// Apply one worker's report on the scheduler thread.
@@ -700,6 +757,24 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // what the next one reads.
         if let Some(session) = &report.session {
             self.write_session(&step, report.task, report.attempt, session);
+        }
+        // A door that is unavailable before a session exists is not the
+        // step's failure: the run waits for warp-agent to return, with no
+        // attempt row, no repair, no edge and no budget spent (ADR-0011).
+        if let Err(error) = &report.result
+            && let Some(reason) = door_unavailable_reason(error)
+        {
+            let label = match report.task {
+                Some(number) => format!("{}/{:02}", step.id, number),
+                None => step.id.clone(),
+            };
+            self.note = Some(format!("waiting for the warp-agent door: {reason}"));
+            self.status = RunStatus::Waiting;
+            self.write_run()?;
+            self.log_line(&format!(
+                "{label}: waiting for the warp-agent door: {reason}"
+            ));
+            return Ok(Some(RunStatus::Waiting));
         }
         // A per-task report that names no task, or names one whose file has
         // gone, cannot be applied to the graph: marking the step done without
@@ -795,6 +870,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // for a gate it is the exit code, for a harness it is the session's own
         // admission that it could not finish. A gate that exits zero raises
         // `gate_passed`, its other half.
+        //
+        // A transport or spawn error is neither: `Err` is the engine's own
+        // boundary failing (the door dropped, a gate command could not start),
+        // not a report the step made. It becomes a failed attempt with its
+        // repair, and it fires no edge — a `blocked` edge is for a session
+        // that completed and said so, and `gate_failed` is for an exit code.
         let raised = match &report.result {
             Ok(StepOutcome::Done { .. }) => {
                 if step.kind == StepKind::Gate {
@@ -803,11 +884,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     verdict
                 }
             }
-            Ok(StepOutcome::Blocked { .. }) | Err(_) => Some(if step.kind == StepKind::Gate {
+            Ok(StepOutcome::Blocked { .. }) => Some(if step.kind == StepKind::Gate {
                 Trigger::GateFailed
             } else {
                 Trigger::Blocked
             }),
+            Err(_) => None,
         };
         let failure = match report.result {
             Ok(StepOutcome::Done { .. }) => refused,
@@ -826,13 +908,33 @@ impl<H: Harness + Send + 'static> Runner<H> {
             && let Some(edge) = step.edges.iter().find(|edge| edge.when == trigger)
         {
             // A gate's tail, or a session's reason for blocking, is the
-            // findings the target needs. The repair keeps it before the
-            // `sent-back` row moves the work, because the report's prose is
-            // gone once this function returns.
-            if let Some(failure) = &failure {
-                self.write_repair(&step, task.as_ref(), report.attempt, failure)?;
+            // findings the target needs; `take_edge` writes that repair (when
+            // the edge is taken or blocked) or keeps the failure as the step's
+            // ordinary failed attempt when `continue` leaves it in force.
+            match self.take_edge(
+                &step,
+                edge,
+                task.as_ref(),
+                report.attempt,
+                EdgeSource {
+                    failure: failure.as_ref(),
+                    answer: None,
+                },
+            )? {
+                EdgeOutcome::Looped | EdgeOutcome::Failed { blocked: false } => {
+                    return Ok(None);
+                }
+                // The edge's budget is spent with `continue` on a success
+                // trigger: the ordinary success below records the row.
+                EdgeOutcome::Succeeded => {}
+                EdgeOutcome::Failed { blocked: true } => {
+                    self.status = RunStatus::Blocked;
+                    self.write_run()?;
+                    self.log_line("run blocked");
+                    return Ok(Some(RunStatus::Blocked));
+                }
+                EdgeOutcome::Stopped(status) => return Ok(Some(status)),
             }
-            return self.take_edge(&step, edge, task.as_ref(), report.attempt);
         }
         let key = (step.id.clone(), report.task);
         self.attempts.insert(key, report.attempt);
@@ -899,10 +1001,20 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // and a record that kept naming it would describe a run that is not
         // the one on disk.
         self.clear_running(&step.id, task.map(|task| task.number));
-        if outcome.is_ok() {
-            self.write_run()?;
-        }
         outcome
+            .map_err(|error| {
+                // An inline attempt that fails at the engine boundary is still
+                // a stop the record must describe: no dead worker stays under
+                // `running:` and the status says the run failed at this step.
+                self.status = RunStatus::Blocked;
+                self.note = Some(error.to_string());
+                let _ = self.write_run();
+                error
+            })
+            .and_then(|outcome| {
+                self.write_run()?;
+                Ok(outcome)
+            })
     }
 
     /// Run one step's attempts with `running:` already naming it.
@@ -938,10 +1050,29 @@ impl<H: Harness + Send + 'static> Runner<H> {
                             path.display()
                         );
                         self.log_line(&line);
-                        return match self.take_edge(step, edge, task, 1)? {
-                            Some(status) => Ok(StepRun::Stopped(status)),
-                            None => Ok(StepRun::Looped),
-                        };
+                        match self.take_edge(
+                            step,
+                            edge,
+                            task,
+                            1,
+                            EdgeSource {
+                                failure: None,
+                                answer: answer.as_deref(),
+                            },
+                        )? {
+                            EdgeOutcome::Looped => return Ok(StepRun::Looped),
+                            EdgeOutcome::Stopped(status) => {
+                                return Ok(StepRun::Stopped(status));
+                            }
+                            // A rejection whose `answer_no` edge is spent with
+                            // `continue` stops the run; the repair already
+                            // names the rejection and the spent budget.
+                            EdgeOutcome::Failed { .. } => return Ok(StepRun::Blocked),
+                            // A yes whose `answer_yes` edge is spent with
+                            // `continue` is still a yes: fall through to the
+                            // ordinary approval below.
+                            EdgeOutcome::Succeeded => {}
+                        }
                     }
                     // Only a yes may fall through to approval. A no with no
                     // `answer_no` edge used to be recorded as `done`, which
@@ -1101,6 +1232,23 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     }
                     attempt = attempt.saturating_add(1);
                 }
+                Attempt::Unavailable(error) => {
+                    // The door was unavailable before a session existed: the
+                    // step waits, and neither its attempt budget nor its
+                    // rows/repairs are touched. The merge turn owns the shape
+                    // of its `StepRun`, so the typed error is carried to the
+                    // scheduler through `inline_door_wait`.
+                    let reason = door_unavailable_reason(&error)
+                        .unwrap_or("the warp-agent door is unavailable")
+                        .to_owned();
+                    self.note = Some(format!("waiting for the warp-agent door: {reason}"));
+                    self.status = RunStatus::Waiting;
+                    self.inline_door_wait = Some(error);
+                    self.log_line(&format!(
+                        "{label}: waiting for the warp-agent door: {reason}"
+                    ));
+                    return Ok(StepRun::Blocked);
+                }
             }
         }
     }
@@ -1180,6 +1328,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         };
         let mut harness = match self.harness_factory.build() {
             Ok(harness) => harness,
+            Err(error) if door_unavailable_reason(&error).is_some() => {
+                return Ok(Attempt::Unavailable(error));
+            }
             Err(error) => {
                 return Ok(Attempt::Failed(Failure {
                     outcome: FailureOutcome::Blocked,
@@ -1191,6 +1342,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let questions_before = crate::run::session::snapshot_questions(&self.issue);
         let outcome = match harness.run(&request) {
             Ok(outcome) => outcome,
+            Err(error) if door_unavailable_reason(&error).is_some() => {
+                return Ok(Attempt::Unavailable(error));
+            }
             Err(error) => {
                 return Ok(Attempt::Failed(Failure {
                     outcome: FailureOutcome::Blocked,
@@ -1297,14 +1451,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
             // A session may stop and ask instead of guessing. The protocol is
             // the same question file a question step writes, and the engine
             // waits on it exactly as it waits on a question step's (ADR-0025).
-            let name = match task {
-                Some(task) => format!("ask-{}-task-{:02}.md", step.id, task.number),
-                None => format!("ask-{}.md", step.id),
-            };
+            let name = question_file_name(step, task);
             let task_line = match task {
                 Some(task) => format!("task: {:02}\n", task.number),
                 None => String::new(),
             };
+            let result = artifact_name(step, task);
             prompt.push_str(&format!(
                 "\nIf only a person can decide something you cannot, write one question and \
                  stop instead of guessing. The file is `{}` and its front matter is:\n\n\
@@ -1314,11 +1466,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
                  this step again with it. Do not ask and keep working in the same session.\n",
                 self.issue.join("questions").join(&name).display(),
                 step.id,
-                step.produces.as_deref().unwrap_or("your result"),
+                result.as_deref().unwrap_or("your result"),
             ));
             // A session that asked before reads its answer as an input.
-            if let Some(path) = self.question_in_state(step, task, "consumed")? {
-                let document = Document::read(&path)?;
+            // A malformed ask file is refused by the attempt's Done path with
+            // a repair naming it; the prompt itself must not turn that into an
+            // engine error before the session has run.
+            if let Ok(Some(path)) = self.question_in_state(step, task, "consumed")
+                && let Ok(document) = Document::read(&path)
+            {
                 let title = document
                     .body
                     .lines()
@@ -1344,6 +1500,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // naming a file no step had written would send the session looking for
         // it — and the path is the one the returning step was told to write,
         // per task and all.
+        //
+        // The scopes cross in both directions. A run-wide sender (`per_task =
+        // false`) has one artifact/repair for the whole run, shared by every
+        // task of a per-task target. A per-task sender's findings are per task,
+        // so a run-wide target's prompt reads the artifacts and repairs of the
+        // tasks whose work actually came back.
+        let mut issue_tasks: Option<Vec<Task>> = None;
         for sender in &self.workflow.steps {
             if !sender.edges.iter().any(|edge| edge.to == step.id) {
                 continue;
@@ -1351,45 +1514,81 @@ impl<H: Harness + Send + 'static> Runner<H> {
             if !self.has_sent_back(&sender.id, &step.id, task) {
                 continue;
             }
-            if let Some(findings) = artifact_name(sender, task) {
-                prompt.push_str(&format!(
-                    "\n`{}` sent this work back with findings. Read `{findings}` and address \
-                     every finding before you finish.\n",
-                    sender.id
-                ));
-            }
-            if let Some(repair) = self.latest_repair(&sender.id, task) {
-                let name = repair
-                    .strip_prefix(&self.issue)
-                    .unwrap_or(&repair)
-                    .display();
-                prompt.push_str(&format!(
-                    "\n`{}` recorded why it sent this work back in `{name}`. Read it and \
-                     address what it names before you finish.\n",
-                    sender.id
-                ));
-            }
-            // A question's answer is the finding: a rejection carries the
-            // detail the person wrote after `no`, and the target re-plans from
-            // it. Taking the edge moved the file to `consumed`, which is the
-            // state it holds once the engine has acted on the answer.
-            if sender.kind == StepKind::Question
-                && let Some(path) = self.question_in_state(sender, task, "consumed")?
-            {
-                let document = Document::read(&path)?;
-                let answer = document
-                    .front
-                    .get("answer")
-                    .map(str::trim)
-                    .unwrap_or_default();
-                if !answer.is_empty() {
-                    let name = path.strip_prefix(&self.issue).unwrap_or(&path).display();
+            let scopes: Vec<Option<u32>> = if !sender.per_task {
+                vec![None]
+            } else if let Some(task) = task {
+                vec![Some(task.number)]
+            } else {
+                let numbers = self.sent_back_tasks(&sender.id, &step.id);
+                if numbers.is_empty() {
+                    vec![None]
+                } else {
+                    numbers.into_iter().map(Some).collect()
+                }
+            };
+            for scope in scopes {
+                let scope_task = match scope {
+                    Some(number) if task.is_some_and(|task| task.number == number) => task.cloned(),
+                    Some(number) => {
+                        if issue_tasks.is_none() {
+                            issue_tasks = Some(Issue::open(&self.issue)?.tasks().to_vec());
+                        }
+                        issue_tasks.as_ref().and_then(|tasks| {
+                            tasks.iter().find(|task| task.number == number).cloned()
+                        })
+                    }
+                    None => None,
+                };
+                let scope_ref = scope_task.as_ref();
+                if let Some(findings) = artifact_name_for(sender, scope) {
                     prompt.push_str(&format!(
-                        "\n`{}` asked the person and they answered: {answer}\nThe question \
-                         and the answer are in `{name}`. Address the answer: it is what this \
-                         round must change.\n",
+                        "\n`{}` sent this work back with findings. Read `{findings}` and \
+                         address every finding before you finish.\n",
                         sender.id
                     ));
+                }
+                if let Some(repair) = self.latest_repair_for(&sender.id, scope) {
+                    let name = repair
+                        .strip_prefix(&self.issue)
+                        .unwrap_or(&repair)
+                        .display();
+                    prompt.push_str(&format!(
+                        "\n`{}` recorded why it sent this work back in `{name}`. Read it and \
+                         address what it names before you finish.\n",
+                        sender.id
+                    ));
+                }
+                // A question's answer is the finding: a rejection carries the
+                // detail the person wrote after `no`, and the target re-plans
+                // from it. Taking the edge moved the file to `consumed`, which
+                // is the state it holds once the engine has acted on the
+                // answer. A run-wide question's answer is shared by every
+                // task; a per-task question's is looked up for the scope task.
+                if sender.kind == StepKind::Question {
+                    let question_task = match (sender.per_task, scope_ref) {
+                        (true, Some(task)) => Some(task),
+                        _ => None,
+                    };
+                    if (!sender.per_task || question_task.is_some())
+                        && let Some(path) =
+                            self.question_in_state(sender, question_task, "consumed")?
+                    {
+                        let document = Document::read(&path)?;
+                        let answer = document
+                            .front
+                            .get("answer")
+                            .map(str::trim)
+                            .unwrap_or_default();
+                        if !answer.is_empty() {
+                            let name = path.strip_prefix(&self.issue).unwrap_or(&path).display();
+                            prompt.push_str(&format!(
+                                "\n`{}` asked the person and they answered: {answer}\nThe \
+                                 question and the answer are in `{name}`. Address the answer: it \
+                                 is what this round must change.\n",
+                                sender.id
+                            ));
+                        }
+                    }
                 }
             }
         }

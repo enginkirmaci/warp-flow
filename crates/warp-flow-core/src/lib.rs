@@ -105,6 +105,15 @@ pub enum Error {
     #[error("harness: {0}")]
     Harness(String),
 
+    /// The warp-agent door is unavailable before a session was created.
+    ///
+    /// The door is the app's boundary, not the step's work: a missing endpoint
+    /// or refused connection is a run that waits for warp-agent to return
+    /// (ADR-0011), while a transport failure after a session exists stays a
+    /// failed attempt because that session's work cannot be trusted.
+    #[error("the warp-agent door is unavailable: {0}")]
+    DoorUnavailable(String),
+
     /// The run could not advance for an engine-level reason.
     #[error("run: {0}")]
     Run(String),

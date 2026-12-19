@@ -3,9 +3,10 @@
 //!
 //! The fixture copies the repository's own `scripts/version.py` and
 //! `scripts/bump.py` into a throwaway checkout with a minimal Cargo package, a
-//! committed `version.toml` on `main`, a failing `pre-commit` hook and an
-//! untracked issue folder. Nothing is mocked: the writer runs `cargo`, and the
-//! gate runs the same `git` a person would.
+//! path-dependency manifest, a committed `version.toml` and `Cargo.lock` on
+//! `main`, a failing `pre-commit` hook and an untracked issue folder. Nothing
+//! is mocked: the writer runs `cargo`, and the gate runs the same `git` a
+//! person would.
 //!
 //! `python3` must be on `PATH`; the probe fails with a clear message instead of
 //! skipping, because a skip would hide that the gate cannot run here.
@@ -68,6 +69,50 @@ fn python3() -> &'static str {
     "python3"
 }
 
+/// The `cargo` binary the version writer would find: PATH first, then the
+/// usual `~/.cargo/bin` fallback, so the fixture can generate its lockfile.
+fn cargo_bin() -> String {
+    let on_path = Command::new("cargo")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if on_path {
+        return "cargo".to_owned();
+    }
+    let local = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| {
+            home.join(".cargo")
+                .join("bin")
+                .join(if cfg!(windows) { "cargo.exe" } else { "cargo" })
+        })
+        .filter(|path| path.is_file());
+    match local {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => panic!("the bump probe needs cargo on PATH or in ~/.cargo/bin"),
+    }
+}
+
+/// The real interpreter running the probe's `python3`, as an absolute path.
+#[cfg(unix)]
+fn python_executable() -> String {
+    let output = Command::new(python3())
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .expect("python3 reports its executable");
+    assert!(
+        output.status.success(),
+        "python3 could not report its executable:\n{}",
+        text(&output.stderr)
+    );
+    let path = text(&output.stdout).trim().to_owned();
+    assert!(
+        !path.is_empty(),
+        "python3 reported an empty executable path"
+    );
+    path
+}
+
 /// The repository whose real scripts the fixture copies. `CARGO_MANIFEST_DIR`
 /// points at the crate, which sits under the repository root.
 fn repository() -> PathBuf {
@@ -102,6 +147,8 @@ impl Fixture {
         let empty_config = dir.path().join("gitconfig-empty");
         fs::write(&empty_config, "").expect("empty git config");
         fs::create_dir_all(root.join("src")).expect("fixture source directory");
+        fs::create_dir_all(root.join("crates/fixture-core/src"))
+            .expect("fixture path-dependency directory");
         fs::create_dir_all(root.join("scripts")).expect("fixture scripts directory");
         fs::create_dir_all(root.join(".githooks")).expect("fixture hooks directory");
 
@@ -115,9 +162,21 @@ impl Fixture {
         fs::write(
             root.join("Cargo.toml"),
             "[package]\nname = \"bump-probe-fixture\"\nversion = \"0.1.0\"\n\
-             edition = \"2021\"\n",
+             edition = \"2021\"\n\n[dependencies]\n\
+             fixture-core = { path = \"crates/fixture-core\" }\n",
         )
         .expect("fixture manifest");
+        fs::write(
+            root.join("crates/fixture-core/Cargo.toml"),
+            "[package]\nname = \"fixture-core\"\nversion = \"0.1.0\"\n\
+             edition = \"2021\"\n",
+        )
+        .expect("fixture path-dependency manifest");
+        fs::write(
+            root.join("crates/fixture-core/src/lib.rs"),
+            "// the path dependency the bump must keep in step\n",
+        )
+        .expect("fixture path-dependency source");
         fs::write(
             root.join("src/lib.rs"),
             "// the bump gate needs a package, not code\n",
@@ -144,6 +203,16 @@ impl Fixture {
             root,
             empty_config,
         };
+        let lock = fixture
+            .command(&cargo_bin())
+            .args(["generate-lockfile", "--offline"])
+            .output()
+            .expect("cargo generates the fixture lockfile");
+        assert!(
+            lock.status.success(),
+            "cargo generate-lockfile failed:\n{}",
+            text(&lock.stderr)
+        );
         fixture.git(&["init", "--initial-branch=main", "--quiet"]);
         fixture.git(&["config", "user.email", "probe@example.com"]);
         fixture.git(&["config", "user.name", "Probe"]);
@@ -199,6 +268,19 @@ impl Fixture {
             .expect("python3 runs the bump gate")
     }
 
+    /// Run the version writer's check with the probe's interpreter.
+    fn version_check(&self) -> Output {
+        self.command(python3())
+            .args(["scripts/version.py", "check"])
+            .output()
+            .expect("python3 runs the version check")
+    }
+
+    /// The path-dependency manifest the fixture adds beside the root package.
+    fn core_manifest(&self) -> PathBuf {
+        self.root.join("crates/fixture-core/Cargo.toml")
+    }
+
     fn head(&self) -> String {
         self.git(&["rev-parse", "HEAD"]).trim().to_owned()
     }
@@ -246,6 +328,42 @@ impl Fixture {
     fn version_text(&self) -> String {
         fs::read_to_string(self.root.join("version.toml")).expect("fixture version.toml")
     }
+}
+
+/// A directory outside the fixture repository, so a tool placed in it never
+/// makes the working tree dirty.
+#[cfg(unix)]
+fn outside_dir(fixture: &Fixture, name: &str) -> PathBuf {
+    let dir = fixture._dir.path().join(name);
+    fs::create_dir_all(&dir).expect("outside tool directory");
+    dir
+}
+
+/// Prepend `dir` to PATH for a child without dropping the host's tools.
+#[cfg(unix)]
+fn path_with(dir: &Path) -> String {
+    let old = std::env::var("PATH").unwrap_or_default();
+    if old.is_empty() {
+        dir.display().to_string()
+    } else {
+        format!("{}:{old}", dir.display())
+    }
+}
+
+#[cfg(unix)]
+fn real_git() -> String {
+    let output = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("sh finds git");
+    assert!(
+        output.status.success(),
+        "the bump probe needs git on PATH:\n{}",
+        text(&output.stderr)
+    );
+    let path = text(&output.stdout).trim().to_owned();
+    assert!(!path.is_empty(), "sh reported an empty git path");
+    path
 }
 
 fn make_executable(path: &Path) {
@@ -335,9 +453,16 @@ fn one_run_commits_the_writers_files_once() {
         vec![
             "Cargo.lock".to_owned(),
             "Cargo.toml".to_owned(),
+            "crates/fixture-core/Cargo.toml".to_owned(),
             "version.toml".to_owned()
         ],
-        "the commit holds the writer's files and nothing else"
+        "the commit holds the writer's files, the path dependency included, and nothing else"
+    );
+    let core = fs::read_to_string(fixture.core_manifest())
+        .expect("the path-dependency manifest is readable");
+    assert!(
+        core.contains(&format!("version = \"{NEW}\"")),
+        "the bump syncs the path-dependency manifest too:\n{core}"
     );
     let tree = fixture.tree_files();
     assert!(
@@ -412,6 +537,7 @@ fn a_pre_staged_path_is_not_committed_by_the_bump() {
         vec![
             "Cargo.lock".to_owned(),
             "Cargo.toml".to_owned(),
+            "crates/fixture-core/Cargo.toml".to_owned(),
             "version.toml".to_owned()
         ],
         "the bump commits only the writer's files"
@@ -538,4 +664,169 @@ fn a_script_outside_the_repository_root_is_refused() {
         "the refusal names the script's own root:\n{stderr}"
     );
     assert_eq!(fixture.head(), before, "a refusal must not commit");
+}
+
+/// A path dependency is a manifest the writer owns, but `cargo metadata`
+/// leaves it out of a standalone checkout's workspace members. `check` must
+/// still compare it, and the bump gate must not commit over a dirty drift.
+#[test]
+fn check_covers_the_path_dependency_manifest() {
+    let fixture = Fixture::new();
+    let consistent = fixture.version_check();
+    let stdout = success(&consistent);
+    assert!(
+        stdout.contains(&format!("version: {OLD} is consistent")),
+        "the consistent fixture passes:\n{stdout}"
+    );
+
+    let manifest = fixture.core_manifest();
+    let original = fs::read_to_string(&manifest).expect("the path-dependency manifest reads");
+    let drifted = original.replace(&format!("version = \"{OLD}\""), "version = \"9.9.9\"");
+    assert_ne!(drifted, original, "the drift rewrites the fixture version");
+    fs::write(&manifest, &drifted).expect("write the drifted manifest");
+
+    let check = fixture.version_check();
+    let stderr = refusal(&check);
+    assert!(
+        stderr.contains("crates/fixture-core/Cargo.toml"),
+        "check names the drifted path-dependency manifest:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("9.9.9"),
+        "check names the drifted version:\n{stderr}"
+    );
+
+    // The gate refuses a tree carrying the drift, before it bumps or commits.
+    let before = fixture.head();
+    let version = fixture.version_text();
+    let gate = fixture.bump();
+    let stderr = refusal(&gate);
+    assert!(
+        stderr.contains("crates/fixture-core/Cargo.toml"),
+        "the bump gate names the drifted manifest:\n{stderr}"
+    );
+    assert_eq!(fixture.head(), before, "a refusal must not commit");
+    assert_eq!(fixture.version_text(), version, "a refusal must not bump");
+    assert_eq!(fixture.commits_since(&before), 0);
+
+    fs::write(&manifest, &original).expect("restore the consistent manifest");
+    let consistent = fixture.version_check();
+    let stdout = success(&consistent);
+    assert!(
+        stdout.contains(&format!("version: {OLD} is consistent")),
+        "the restored fixture passes:\n{stdout}"
+    );
+}
+
+/// The gate must call the writer with the interpreter running the gate, not a
+/// hardcoded `python3` from PATH.
+#[cfg(unix)]
+#[test]
+fn the_gate_runs_the_writer_with_its_own_interpreter() {
+    let fixture = Fixture::new();
+    let fake_dir = outside_dir(&fixture, "fake-python3");
+    let marker = fixture._dir.path().join("python3-was-called");
+    let fake = fake_dir.join("python3");
+    fs::write(
+        &fake,
+        format!("#!/bin/sh\n: > \"{}\"\nexit 127\n", marker.display()),
+    )
+    .expect("fake python3");
+    make_executable(&fake);
+
+    let before = fixture.head();
+    let output = fixture
+        .command(&python_executable())
+        .arg("scripts/bump.py")
+        .env("PATH", path_with(&fake_dir))
+        .output()
+        .expect("the running interpreter starts the gate");
+    let stdout = success(&output);
+    assert!(
+        !marker.exists(),
+        "the gate invoked `python3` from PATH instead of sys.executable:\n{stdout}"
+    );
+    assert_eq!(fixture.commits_since(&before), 1, "the bump still commits");
+    assert_eq!(fixture.subject(), format!("build: bump to {NEW}"));
+}
+
+/// A Python older than 3.11 gets the hook's clear sentence, not an import
+/// traceback for `tomllib`.
+#[test]
+fn an_old_python_gets_a_clear_failure_not_a_traceback() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command(python3())
+        .args([
+            "-c",
+            "import runpy, sys\n\
+             sys.version_info = (3, 10, 0, 'final', 0)\n\
+             runpy.run_path('scripts/bump.py', run_name='__main__')",
+        ])
+        .output()
+        .expect("python3 runs the gate");
+    let stderr = refusal(&output);
+    assert!(
+        stderr.contains("Python 3.11+ is required (tomllib)"),
+        "the failure states the Python requirement:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Traceback"),
+        "an old interpreter must not see an import traceback:\n{stderr}"
+    );
+}
+
+/// Once the commit exists the step has moved the version; a failed
+/// post-commit hash lookup must not fail the gate.
+#[cfg(unix)]
+#[test]
+fn a_failed_post_commit_hash_lookup_does_not_fail_the_gate() {
+    let fixture = Fixture::new();
+    let fake_dir = outside_dir(&fixture, "git-fails-post-commit");
+    let wrapper = fake_dir.join("git");
+    let real = real_git();
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"rev-parse\" ] && [ \"$2\" = \"--short\" ] && [ \"$3\" = \"HEAD\" ]; then\n\
+               exit 1\n\
+             fi\n\
+             exec \"{real}\" \"$@\"\n"
+        ),
+    )
+    .expect("git wrapper");
+    make_executable(&wrapper);
+
+    let before = fixture.head();
+    let output = fixture
+        .command(python3())
+        .arg("scripts/bump.py")
+        .env("PATH", path_with(&fake_dir))
+        .output()
+        .expect("python3 runs the gate");
+    let stdout = success(&output);
+    assert_eq!(
+        fixture.commits_since(&before),
+        1,
+        "the version commit still landed"
+    );
+    assert_eq!(fixture.subject(), format!("build: bump to {NEW}"));
+    assert_eq!(
+        fixture.head_files(),
+        vec![
+            "Cargo.lock".to_owned(),
+            "Cargo.toml".to_owned(),
+            "crates/fixture-core/Cargo.toml".to_owned(),
+            "version.toml".to_owned()
+        ],
+        "the commit holds the writer's files and nothing else"
+    );
+    assert_eq!(fixture.version_text(), format!("version = \"{NEW}\"\n"));
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.trim() == format!("bump: {OLD} -> {NEW}")),
+        "the gate reports the bump without a hash:\n{stdout}"
+    );
 }

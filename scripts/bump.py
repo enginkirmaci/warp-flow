@@ -12,11 +12,17 @@ starts. It never tags and never pushes: a release is a person's action.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 from typing import NoReturn
+
+if sys.version_info < (3, 11):
+    print("version: Python 3.11+ is required (tomllib)", file=sys.stderr)
+    raise SystemExit(1)
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT / "version.toml"
@@ -37,6 +43,19 @@ def git(*args: str) -> str:
     if result.returncode != 0:
         fail(f"git {' '.join(args)} failed: {result.stderr.strip()}")
     return result.stdout
+
+
+def best_effort_git(*args: str) -> str | None:
+    """Run git after the commit; a failure is not the gate's failure."""
+    try:
+        result = subprocess.run(
+            ["git", *args], cwd=ROOT, text=True, capture_output=True
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
 
 
 def run(command: list[str]) -> None:
@@ -145,8 +164,8 @@ def main(argv: list[str]) -> int:
     require_clean()
 
     old = read_version()
-    run(["python3", "scripts/version.py", "bump", "patch"])
-    run(["python3", "scripts/version.py", "check"])
+    run([sys.executable, str(WRITER), "bump", "patch"])
+    run([sys.executable, str(WRITER), "check"])
     new = read_version()
 
     body = (
@@ -176,8 +195,14 @@ def main(argv: list[str]) -> int:
         ]
     )
 
-    short = git("rev-parse", "--short", "HEAD").strip()
-    print(f"bump: {old} -> {new} ({short})")
+    # The commit holds the bumped version; nothing after it may fail this
+    # gate. `--no-verify` already ran; the summary is best effort.
+    short = best_effort_git("rev-parse", "--short", "HEAD")
+    line = f"bump: {old} -> {new}" + (f" ({short})" if short else "")
+    try:
+        os.write(1, f"{line}\n".encode())
+    except OSError:
+        pass
     return 0
 
 

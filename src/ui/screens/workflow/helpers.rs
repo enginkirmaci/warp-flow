@@ -295,8 +295,11 @@ pub(super) fn log_step_meta(step: &store::StepView) -> String {
 }
 
 /// One step of the default document: every field at its quiet default, off,
-/// waiting for `depends_on`.
-fn new_step(id: &str, kind: StepKind, depends_on: &[&str]) -> Step {
+/// and the dependency state the caller chooses.
+///
+/// `depends_on` is `None` for "wait for every step above", `Some(&[])` for a
+/// deliberate root, and `Some(&[...])` for a named set (ADR-0018).
+fn new_step(id: &str, kind: StepKind, depends_on: Option<&[&str]>) -> Step {
     Step {
         id: id.to_owned(),
         kind,
@@ -310,7 +313,7 @@ fn new_step(id: &str, kind: StepKind, depends_on: &[&str]) -> Step {
         command: None,
         cwd: None,
         timeout_secs: None,
-        depends_on: Some(depends_on.iter().map(|id| (*id).to_owned()).collect()),
+        depends_on: depends_on.map(|named| named.iter().map(|id| (*id).to_owned()).collect()),
         produces: None,
         edges: Vec::new(),
         per_task: false,
@@ -326,22 +329,26 @@ fn new_step(id: &str, kind: StepKind, depends_on: &[&str]) -> Step {
 ///
 /// A new repository's editor is a menu, not a scaffold: a person enables the
 /// steps their project has instead of deleting the ones it does not. The shape
-/// is this repository's own `.flow/workflow.toml` — analyze the request and
-/// write the plan (ADR-0022), let a person approve it, then per-task code,
-/// review and the three gates, then the bump gate, the merge and its conflict
-/// step (ADR-0020), and the closing summary and cleanup (ADR-0021) — with this
-/// repository's own gate commands. A harness step whose skill this build does
-/// not ship is left out, because preparation refuses a graph naming one.
+/// mirrors this repository's own `.flow/workflow.toml` — analyze the request
+/// and write the plan (ADR-0022), let a person approve it, then per-task code,
+/// the three gates cheapest first, review and its return to code, the bump
+/// gate, the merge with its conflict and gate-failure repair steps (ADR-0020,
+/// ADR-0024), the closing summary, the result approval and cleanup (ADR-0021).
+///
+/// The gate commands are repository-agnostic, because a brand-new repository
+/// may have no core crate. The merge names no repair step while every step is
+/// off: validation refuses a named step that is disabled, so a person turns the
+/// pair on and names the step in the merge's form.
 pub(super) fn new_graph() -> Workflow {
-    let ships = |skill: &str| warp_flow_core::skill::NAMES.contains(&skill);
-    let harness = |id: &str, skill: &str, produces: Option<&str>, per_task: bool, on: &[&str]| {
-        let mut step = new_step(id, StepKind::Harness, on);
-        step.skill = Some(skill.to_owned());
-        step.produces = produces.map(str::to_owned);
-        step.per_task = per_task;
-        step
-    };
-    let gate = |id: &str, command: &str, timeout_secs: u64, per_task: bool, on: &[&str]| {
+    let harness =
+        |id: &str, skill: &str, produces: Option<&str>, per_task: bool, on: Option<&[&str]>| {
+            let mut step = new_step(id, StepKind::Harness, on);
+            step.skill = Some(skill.to_owned());
+            step.produces = produces.map(str::to_owned);
+            step.per_task = per_task;
+            step
+        };
+    let gate = |id: &str, command: &str, timeout_secs: u64, per_task: bool, on: Option<&[&str]>| {
         let mut step = new_step(id, StepKind::Gate, on);
         step.command = Some(command.to_owned());
         step.cwd = Some(".".to_owned());
@@ -350,15 +357,15 @@ pub(super) fn new_graph() -> Workflow {
         step
     };
     // The file is the pipeline (ADR-0018): a step that names nothing waits for
-    // every step above it, so only the fork names a parent. `bump` and `merge`
-    // name nothing on purpose — that is what makes them the join.
+    // every step above it, so the header reads downwards and only the chains
+    // name their parents. `bump` and `merge` name nothing on purpose — that is
+    // what makes them the joins under the task lane.
     let mut steps = vec![
         // The request is read once and the whole plan comes out of this one
-        // session: the spec and the task files (ADR-0022), so there is no
-        // separate split step.
-        harness("analyze", "analyze", Some("spec.md"), false, &[]),
+        // session: the spec and the task files (ADR-0022).
+        harness("analyze", "analyze", Some("spec.md"), false, None),
         {
-            let mut approve = new_step("approve-plan", StepKind::Question, &[]);
+            let mut approve = new_step("approve-plan", StepKind::Question, None);
             // The shipped template pairs the approval with a return to
             // `analyze`, and the menu keeps the pair: a person who turns both
             // on gets a rejection that rewrites the plan from the answer's
@@ -371,68 +378,85 @@ pub(super) fn new_graph() -> Workflow {
             });
             approve
         },
-        harness("code", "code", None, true, &[]),
-        harness("review", "review", None, true, &[]),
-        // The three checks are this repository's own CI, cheapest first, so a
-        // task fails on fmt before it spends half an hour in the test suite.
-        // `fmt` and `clippy` leave `review` together; `test` follows `clippy`.
-        gate("fmt", "cargo fmt --all --check", 300, true, &["review"]),
+        harness("code", "code", None, true, None),
+        // The three checks are repository-agnostic, cheapest first, so a task
+        // fails on fmt before it spends half an hour in the test suite. Each
+        // names the step it measures, so the lane hangs off `code` rather than
+        // off the header above it.
+        gate("fmt", "cargo fmt --all --check", 300, true, Some(&["code"])),
         gate(
             "clippy",
             "cargo clippy --locked --all-targets -- -D warnings",
             1800,
             true,
-            &["review"],
+            Some(&["fmt"]),
         ),
-        gate("test", "cargo test --locked", 1800, true, &["clippy"]),
+        gate("test", "cargo test --locked", 1800, true, Some(&["clippy"])),
+        {
+            let mut review = harness("review", "review", Some("review.md"), true, Some(&["test"]));
+            // A `changes` verdict sends the task back to its code session
+            // (ADR-0016); the budget bounds how many rounds a review may ask
+            // for before the run stops instead of circling.
+            review.edges.push(Edge {
+                to: "code".to_owned(),
+                when: Trigger::VerdictChanges,
+                max: Some(3),
+                on_exhausted: None,
+            });
+            review
+        },
     ];
     // The version moves once, before the queue lands anything, and a script
     // does the mechanical work: the bump is a gate, not a session. It is not
     // per task, because two task branches that each bumped the same file would
     // conflict on the second merge. Merge is the barrier after it and summary
     // is the run's closing report.
-    steps.push(gate("bump", "python3 scripts/bump.py", 300, false, &[]));
+    steps.push(gate("bump", "python3 scripts/bump.py", 300, false, None));
     // A conflicted merge hands the branch to the step it names (ADR-0020): the
     // step is declared after the merge and depends on it alone, so the run
     // draws the return. The menu offers the step but no merge names it: a
     // named step must be enabled, and this document arrives with every step
     // off, so naming it here would be a graph the editor refuses to save. A
     // person turns the pair on, names the step in the merge's form, and the
-    // shipped template does both already. A build that does not ship the
-    // document leaves the step out, because preparation refuses a graph naming
-    // a skill it does not carry.
-    let conflict = ships("merge-conflict");
-    let mut merge = new_step("merge", StepKind::Merge, &[]);
+    // shipped template does both already.
+    let mut merge = new_step("merge", StepKind::Merge, None);
     merge.per_task = true;
     merge.mode = Some("local".to_owned());
     merge.push = false;
     steps.push(merge);
-    if conflict {
-        steps.push(harness(
-            "resolve-conflict",
-            "merge-conflict",
-            None,
-            true,
-            &["merge"],
-        ));
-    }
+    steps.push(harness(
+        "resolve-conflict",
+        "merge-conflict",
+        None,
+        true,
+        Some(&["merge"]),
+    ));
     // A failed per-task gate can be handed to a step the same way (ADR-0024):
     // the menu offers it off and unnamed, and the person turns the pair on and
     // names it in the merge's form. The shipped template does both already.
-    steps.push(harness("fix-gates", "code", None, true, &["merge"]));
-    // The run's close is two siblings: the summary reports it and the cleanup
-    // removes every merged task's worktree and branch (ADR-0021). Both name the
-    // merge, so neither waits for the other.
-    if ships("summary") {
-        steps.push(harness(
-            "summary",
-            "summary",
-            Some("summary.md"),
-            false,
-            &["merge"],
-        ));
-    }
-    steps.push(new_step("cleanup", StepKind::Cleanup, &["merge"]));
+    steps.push(harness("fix-gates", "code", None, true, Some(&["merge"])));
+    // The closing report is written after the merge, and a person approves it
+    // before cleanup removes the branches it describes (ADR-0021): the chain
+    // is summary → approve-result → cleanup. `approve-result` deliberately has
+    // no edge: the work is already on main, so a rejection blocks the run — and
+    // with it the cleanup — for a person to look at.
+    steps.push(harness(
+        "summary",
+        "summary",
+        Some("summary.md"),
+        false,
+        Some(&["merge"]),
+    ));
+    steps.push(new_step(
+        "approve-result",
+        StepKind::Question,
+        Some(&["summary"]),
+    ));
+    steps.push(new_step(
+        "cleanup",
+        StepKind::Cleanup,
+        Some(&["approve-result"]),
+    ));
     Workflow {
         schema: SCHEMA,
         name: "implement".to_owned(),

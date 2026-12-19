@@ -1,7 +1,7 @@
 //! The headless driver. The desktop app is the product (`src/main.rs`); this
-//! second binary drives the same engine from a terminal or CI, which the app
-//! cannot do until its run screen hosts the engine (S3b). The engine itself
-//! lives in `warp-flow-core`.
+//! second binary drives the same engine from a terminal or CI, over the same
+//! `core::prepare` the app's Host uses to drive a run. The engine itself lives
+//! in `warp-flow-core`.
 //!
 //! ```text
 //! warp-flow-cli run <issue-dir> [--max-attempts N] [--dry-run]
@@ -10,7 +10,8 @@
 //! ```
 //!
 //! `run` exits 0 when the run is done, 1 when it waits on a question, 2 when
-//! it cannot continue (blocked, paused or abandoned), and 3 on any error.
+//! it cannot continue (blocked, paused, abandoned or a closed record), and 3
+//! on any error.
 //! There is no argument-parsing crate: the surface is three commands and two
 //! flags, and the parser below rejects unknown flags instead of guessing.
 
@@ -22,7 +23,9 @@ use warp_flow_core::control::KeepGoing;
 use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::graph::StepKind;
 use warp_flow_core::prepare::{Prepared, prepare};
-use warp_flow_core::run::{DEFAULT_MAX_ATTEMPTS, LogSink, ResumeReason, RunStatus};
+use warp_flow_core::run::{
+    DEFAULT_MAX_ATTEMPTS, LogSink, ResumeReason, RunStatus, closed_record_refusal, is_closed_status,
+};
 
 /// The run finished every step.
 const EXIT_DONE: u8 = 0;
@@ -75,6 +78,21 @@ fn command_run(args: &[String]) -> Result<u8, String> {
         max_attempts,
         dry_run,
     } = parse_run_args(args)?;
+
+    // A closed record is never driven again: refuse it before preparing or
+    // pinning anything, so the record is left exactly as the engine wrote it.
+    if let Some(status) = closed_record_status(&issue) {
+        eprintln!(
+            "error: {}",
+            closed_record_refusal(&issue_name(&issue), &status)
+        );
+        return Ok(EXIT_BLOCKED);
+    }
+    // The attempt budget is part of the record (D5): the flag sets a fresh
+    // record's budget, while a resumed record keeps the one it recorded. A
+    // conflicting explicit flag is refused rather than shrinking or widening
+    // the budget a live run has been spending.
+    let max_attempts = resolve_budget(&issue, max_attempts)?;
 
     // Everything a run needs is validated before the door is contacted, so a
     // bad workflow file cannot leave a session behind. The app's host prepares
@@ -130,6 +148,61 @@ fn exit_code(status: RunStatus) -> u8 {
     }
 }
 
+/// The issue folder's name, for refusal sentences.
+fn issue_name(issue: &Path) -> String {
+    issue
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| issue.display().to_string())
+}
+
+/// The parsed `run.md` record, when the issue has one that parses.
+fn run_record(issue: &Path) -> Option<Document> {
+    Document::read(issue.join("run.md")).ok()
+}
+
+/// The closed status `run.md` records, if it is one of the four words that end
+/// a run for good.
+fn closed_record_status(issue: &Path) -> Option<String> {
+    let document = run_record(issue)?;
+    let status = document.front.get("status")?;
+    is_closed_status(status).then(|| status.to_owned())
+}
+
+/// The attempt budget the record already carries, or `None` for a record that
+/// predates `max_attempts`.
+fn recorded_budget(issue: &Path) -> Option<u32> {
+    run_record(issue)?
+        .front
+        .get("max_attempts")
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|budget| *budget > 0)
+}
+
+/// Resolve the attempt budget `run` will use: a flag sets a fresh record's
+/// budget, an existing record keeps its recorded budget (or the default when
+/// the field is absent), and a flag that disagrees is refused.
+fn resolve_budget(issue: &Path, requested: Option<u32>) -> Result<u32, String> {
+    let id = issue_name(issue);
+    if !issue.join("run.md").is_file() {
+        return Ok(requested.unwrap_or(DEFAULT_MAX_ATTEMPTS));
+    }
+    let recorded = recorded_budget(issue);
+    let effective = recorded.unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    match (requested, recorded) {
+        (Some(requested), Some(recorded)) if requested != recorded => Err(format!(
+            "`{id}` records an attempt budget of {recorded}; --max-attempts {requested} would \
+             change it. Resume without the flag to keep {recorded}."
+        )),
+        (Some(requested), None) if requested != DEFAULT_MAX_ATTEMPTS => Err(format!(
+            "`{id}` has a run record with no `max_attempts` (the default is \
+             {DEFAULT_MAX_ATTEMPTS}); --max-attempts {requested} would change it. Resume without \
+             the flag to keep {DEFAULT_MAX_ATTEMPTS}."
+        )),
+        _ => Ok(effective),
+    }
+}
+
 /// Whether `run.md` records this issue as blocked.
 ///
 /// The CLI's `run` is the terminal's Retry, so it is the one headless verb that
@@ -137,8 +210,7 @@ fn exit_code(status: RunStatus) -> u8 {
 /// the engine owns rather than guessed: a folder with no record is a first run,
 /// and every other status is a continue.
 fn record_is_blocked(issue: &Path) -> bool {
-    Document::read(issue.join("run.md"))
-        .ok()
+    run_record(issue)
         .and_then(|document| document.front.get("status").map(str::to_owned))
         .is_some_and(|status| status == "blocked")
 }
@@ -184,14 +256,14 @@ fn command_answer(args: &[String]) -> Result<u8, String> {
 #[derive(Debug)]
 struct RunArgs {
     issue: PathBuf,
-    max_attempts: u32,
+    max_attempts: Option<u32>,
     dry_run: bool,
 }
 
 /// Parse `run`'s arguments; unknown flags are errors, not ignored.
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut issue: Option<PathBuf> = None;
-    let mut max_attempts = DEFAULT_MAX_ATTEMPTS;
+    let mut max_attempts = None;
     let mut dry_run = false;
     let mut arguments = args.iter();
 
@@ -202,12 +274,13 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                 let Some(value) = arguments.next() else {
                     return Err(format!("--max-attempts needs a number\n{USAGE}"));
                 };
-                max_attempts = value
+                let budget: u32 = value
                     .parse()
                     .map_err(|_| format!("`{value}` is not an attempt budget\n{USAGE}"))?;
-                if max_attempts == 0 {
+                if budget == 0 {
                     return Err(format!("--max-attempts must be at least 1\n{USAGE}"));
                 }
+                max_attempts = Some(budget);
             }
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("unknown option `{flag}`\n{USAGE}"));
@@ -275,18 +348,24 @@ fn single_path(args: &[String], command: &str) -> Result<PathBuf, String> {
 
 /// Print what a run would do, without connecting to the door or writing a file.
 fn print_plan(prepared: &Prepared, max_attempts: u32) {
+    print!("{}", plan_text(prepared, max_attempts));
+}
+
+/// The dry run's plan, one line per fact, ending in a newline.
+fn plan_text(prepared: &Prepared, max_attempts: u32) -> String {
     let repo = &prepared.repo;
     let issue = &prepared.issue;
     let workflow = &prepared.workflow;
     let issue_state = &prepared.state;
-    println!("repo: {}", repo.root.display());
-    println!("issue: {}", issue.display());
-    println!("workflow: {} revision {}", workflow.name, workflow.revision);
-    println!("max parallel: {}", workflow.max_parallel);
-    println!("max attempts: {max_attempts}");
-    println!("resume: {}", if prepared.resume() { "yes" } else { "no" });
-
-    println!("steps:");
+    let mut lines = vec![
+        format!("repo: {}", repo.root.display()),
+        format!("issue: {}", issue.display()),
+        format!("workflow: {} revision {}", workflow.name, workflow.revision),
+        format!("max parallel: {}", workflow.max_parallel),
+        format!("max attempts: {max_attempts}"),
+        format!("resume: {}", if prepared.resume() { "yes" } else { "no" }),
+        "steps:".to_owned(),
+    ];
     for step in &workflow.steps {
         let mut line = format!("  {}: {}", step.id, kind_name(step.kind));
         if !step.enabled {
@@ -304,18 +383,21 @@ fn print_plan(prepared: &Prepared, max_attempts: u32) {
         if let Some(command) = &step.command {
             line.push_str(&format!(" `{command}`"));
         }
+        if let Some(harness) = &step.harness {
+            line.push_str(&format!(" harness {harness}"));
+        }
         if let Some(model) = &step.model {
             line.push_str(&format!(" model {model}"));
         }
         if let Some(effort) = &step.effort {
             line.push_str(&format!(" effort {effort}"));
         }
-        println!("{line}");
+        lines.push(line);
     }
 
-    println!("tasks:");
+    lines.push("tasks:".to_owned());
     if issue_state.tasks().is_empty() {
-        println!("  (none yet; a split step writes them)");
+        lines.push("  (none yet; the analyze step writes them)".to_owned());
     }
     for task in issue_state.tasks() {
         let blocked = if task.blocked_by.is_empty() {
@@ -328,12 +410,15 @@ fn print_plan(prepared: &Prepared, max_attempts: u32) {
                 .collect();
             format!(", blocked by {}", numbers.join(", "))
         };
-        println!(
+        lines.push(format!(
             "  {:02}: {} [{}]{}",
             task.number, task.title, task.status, blocked
-        );
+        ));
     }
-    println!("dry run: nothing was run");
+    lines.push("dry run: nothing was run".to_owned());
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 /// The word the graph uses for a step kind.
@@ -388,8 +473,14 @@ mod tests {
         ]))
         .expect("arguments parse");
         assert_eq!(parsed.issue, PathBuf::from(".scratch/demo"));
-        assert_eq!(parsed.max_attempts, 5);
+        assert_eq!(parsed.max_attempts, Some(5));
         assert!(parsed.dry_run);
+    }
+
+    #[test]
+    fn no_max_attempts_flag_leaves_the_budget_to_the_record() {
+        let parsed = parse_run_args(&args(&[".scratch/demo"])).expect("arguments parse");
+        assert_eq!(parsed.max_attempts, None);
     }
 
     #[test]
@@ -477,5 +568,281 @@ mod tests {
             EXIT_ERROR,
             "the engine returning mid-run is an error, not a result"
         );
+    }
+
+    /// A fresh temporary folder for the CLI's record-only checks.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("warp-flow-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch folder");
+        dir
+    }
+
+    #[test]
+    fn a_closed_record_is_refused_and_left_untouched() {
+        // Task 09: `run` refuses every closed status with the documented
+        // blocked exit code, before preparing or pinning anything, and leaves
+        // `run.md` exactly as the closing writer left it.
+        for status in ["done", "merged", "abandoned", "wontfix"] {
+            let dir = scratch(&format!("closed-{status}"));
+            let content = format!(
+                "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: {status}\n---\n\n\
+                 # Run: probe\n"
+            );
+            std::fs::write(dir.join("run.md"), &content).expect("run.md");
+            let code = command_run(&[dir.display().to_string()])
+                .expect("a closed record is refused, not a command error");
+            assert_eq!(
+                code, EXIT_BLOCKED,
+                "`{status}` exits with the blocked code, not zero"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("run.md")).expect("run.md"),
+                content,
+                "`{status}` was not touched"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_conflicting_budget_flag_is_refused_and_the_record_kept() {
+        let dir = scratch("budget-conflict");
+        let content = "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: paused\n\
+             max_attempts: 5\n---\n\n# Run: probe\n";
+        std::fs::write(dir.join("run.md"), content).expect("run.md");
+
+        let error = command_run(&[
+            dir.display().to_string(),
+            "--max-attempts".to_owned(),
+            "3".to_owned(),
+        ])
+        .expect_err("a conflicting budget is refused");
+        assert!(
+            error.contains("max-attempts") && error.contains('5') && error.contains('3'),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("run.md")).expect("run.md"),
+            content,
+            "the refused command did not touch the record"
+        );
+
+        // The same value is not a conflict, and the recorded budget wins when
+        // the flag is absent.
+        assert_eq!(resolve_budget(&dir, Some(5)).expect("same budget"), 5);
+        assert_eq!(resolve_budget(&dir, None).expect("recorded budget"), 5);
+
+        // An older record with no field keeps the default and refuses widening.
+        let old = scratch("budget-old");
+        std::fs::write(
+            old.join("run.md"),
+            "---\nissue: demo\nstatus: paused\n---\n\n# Run\n",
+        )
+        .expect("old run.md");
+        assert_eq!(
+            resolve_budget(&old, None).expect("default budget"),
+            DEFAULT_MAX_ATTEMPTS
+        );
+        assert_eq!(
+            resolve_budget(&old, Some(DEFAULT_MAX_ATTEMPTS)).expect("the same default"),
+            DEFAULT_MAX_ATTEMPTS
+        );
+        let error = resolve_budget(&old, Some(5)).expect_err("widening an old record");
+        assert!(
+            error.contains("max_attempts") && error.contains('5'),
+            "{error}"
+        );
+
+        // A folder with no record takes the flag (or the default).
+        let fresh = scratch("budget-fresh");
+        assert_eq!(resolve_budget(&fresh, Some(5)).expect("fresh flag"), 5);
+        assert_eq!(
+            resolve_budget(&fresh, None).expect("fresh default"),
+            DEFAULT_MAX_ATTEMPTS
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_dir_all(&fresh);
+    }
+
+    const GATE_WORKFLOW: &str = r#"
+schema = 3
+name = "probe"
+revision = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
+"#;
+
+    const FAILING_GATE_WORKFLOW: &str = r#"
+schema = 3
+name = "probe"
+revision = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "exit 1"
+cwd = "."
+timeout_secs = 30
+"#;
+
+    const HARNESS_WORKFLOW: &str = r#"
+schema = 3
+name = "probe"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "max"
+"#;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A committed repository with one issue folder and `workflow` pinned.
+    /// Returns the scratch root and the canonical issue folder.
+    fn cli_repo(name: &str, workflow: &str) -> (PathBuf, PathBuf) {
+        let root = scratch(name);
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+        git(&repo, &["config", "user.email", "engine@example.com"]);
+        git(&repo, &["config", "user.name", "Engine Probe"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        let issue = repo.join(".scratch/demo");
+        std::fs::create_dir_all(issue.join("issues")).expect("issue folder");
+        std::fs::write(warp_flow_core::layout::pinned_workflow(&issue), workflow)
+            .expect("workflow.toml");
+        std::fs::write(
+            issue.join("spec.md"),
+            "---\nstatus: ready-for-agent\n---\n\n# Probe run\n",
+        )
+        .expect("spec.md");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "--quiet", "-m", "issue"]);
+        (root, issue.canonicalize().expect("canonical issue"))
+    }
+
+    /// A dry run's plan names every catalog choice a harness step makes, so a
+    /// step that names a harness is not printed as if the door picked one.
+    #[test]
+    fn a_dry_run_plan_prints_the_harness_model_and_effort() {
+        let (root, issue) = cli_repo("plan-harness", HARNESS_WORKFLOW);
+        let prepared = prepare(&issue).expect("the harness workflow prepares");
+        let plan = plan_text(&prepared, DEFAULT_MAX_ATTEMPTS);
+        let line = plan
+            .lines()
+            .find(|line| line.trim_start().starts_with("analyze:"))
+            .expect("the harness step is in the plan");
+        assert!(line.contains(" harness dsh"), "{line}");
+        assert!(
+            line.contains(" model commandcode/deepseek/deepseek-v4.1-flash"),
+            "{line}"
+        );
+        assert!(line.contains(" effort max"), "{line}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fresh_cli_run_records_the_attempt_budget_and_a_done_record_is_closed() {
+        let (root, issue) = cli_repo("fresh-budget", GATE_WORKFLOW);
+
+        let code = command_run(&[
+            issue.display().to_string(),
+            "--max-attempts".to_owned(),
+            "5".to_owned(),
+        ])
+        .expect("fresh run");
+        assert_eq!(code, EXIT_DONE);
+        let record = Document::read(issue.join("run.md")).expect("run.md");
+        assert_eq!(
+            record.front.get("max_attempts"),
+            Some("5"),
+            "the flag sets a fresh record's effective budget"
+        );
+        assert_eq!(record.front.get("status"), Some("done"));
+
+        // The finished record is closed: a second `run` exits non-zero and
+        // leaves the file byte for byte as the engine wrote it.
+        let before = std::fs::read(issue.join("run.md")).expect("run.md bytes");
+        let code = command_run(&[issue.display().to_string()]).expect("a closed record");
+        assert_eq!(code, EXIT_BLOCKED);
+        assert_eq!(
+            std::fs::read(issue.join("run.md")).expect("run.md bytes"),
+            before,
+            "the closed record is untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cli_resume_spends_the_budget_recorded_in_run_md() {
+        let (root, issue) = cli_repo("resume-budget", FAILING_GATE_WORKFLOW);
+        std::fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: paused\n\
+             max_attempts: 5\nstarted: 2026-01-01T00:00:00Z\n---\n\n# Run: probe\n",
+        )
+        .expect("run.md");
+
+        let code = command_run(&[issue.display().to_string()]).expect("resume");
+        assert_eq!(
+            code, EXIT_BLOCKED,
+            "the failing gate blocks after the recorded five attempts"
+        );
+        let record = Document::read(issue.join("run.md")).expect("run.md");
+        assert_eq!(record.front.get("max_attempts"), Some("5"));
+        assert_eq!(record.front.get("status"), Some("blocked"));
+        let repair =
+            std::fs::read_to_string(issue.join("repairs/05.md")).expect("the fifth repair");
+        assert!(repair.contains("of: 5"), "{repair}");
+        assert_eq!(
+            record.body.matches("| check | - | ").count(),
+            5,
+            "the CLI spent the recorded budget: {}",
+            record.body
+        );
+
+        // A conflicting flag is refused and leaves the record untouched.
+        let before = std::fs::read(issue.join("run.md")).expect("run.md bytes");
+        let error = command_run(&[
+            issue.display().to_string(),
+            "--max-attempts".to_owned(),
+            "3".to_owned(),
+        ])
+        .expect_err("a conflicting budget is refused");
+        assert!(
+            error.contains("max-attempts") && error.contains('5') && error.contains('3'),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(issue.join("run.md")).expect("run.md bytes"),
+            before
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

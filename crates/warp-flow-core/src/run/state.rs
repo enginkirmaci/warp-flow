@@ -117,6 +117,34 @@ impl fmt::Display for RunStatus {
     }
 }
 
+/// Whether a `run.md` `status:` word closes the record for good.
+///
+/// `done` and `merged` finished the run; `abandoned` and `wontfix` were closed
+/// by a person. None of the four can be started, resumed, retried or abandoned
+/// again: the host and the CLI refuse them by name, and the runner marks a
+/// closed record so `run()` drives no step and writes nothing.
+pub fn is_closed_status(status: &str) -> bool {
+    matches!(status, "done" | "merged" | "abandoned" | "wontfix")
+}
+
+/// The sentence every surface returns when it is asked to start, resume, retry
+/// or abandon a closed record. It names the record's status so the refusal says
+/// why.
+pub fn closed_record_refusal(id: &str, status: &str) -> String {
+    format!("`{id}` is closed (`{status}`); there is nothing to start, resume, retry or abandon.")
+}
+
+/// The engine status a closed record stands for: a finished record (`done`,
+/// `merged`) reads as [`RunStatus::Done`], one a person stopped (`abandoned`,
+/// `wontfix`) as [`RunStatus::Abandoned`]. `None` for any other word.
+pub(crate) fn closed_run_status(status: &str) -> Option<RunStatus> {
+    match status {
+        "done" | "merged" => Some(RunStatus::Done),
+        "abandoned" | "wontfix" => Some(RunStatus::Abandoned),
+        _ => None,
+    }
+}
+
 /// Why a caller is continuing a record that already exists.
 ///
 /// Only a person's retry of a blocked run opens a new attempt window, and
@@ -249,6 +277,10 @@ pub struct Runner<H> {
     pub(crate) control: Box<dyn Control>,
     pub(crate) log: Box<dyn LogSink>,
     pub(crate) status: RunStatus,
+    /// Set when `load_run` read a closed record (`done`, `merged`, `abandoned`,
+    /// `wontfix`): `run()` returns this status without running a step or
+    /// writing `run.md`.
+    pub(crate) closed: Option<RunStatus>,
     /// Task worktrees already created or found, by task number.
     pub(crate) worktrees: BTreeMap<u32, TaskWorktree>,
     /// Steps that have no outstanding work: every non-per-task step, and the
@@ -303,6 +335,13 @@ pub struct Runner<H> {
     pub(crate) edge_floor: usize,
     /// The cross-process claim on this run, held until the runner drops.
     pub(crate) _run_lock: crate::lock::RunLock,
+    /// A typed door-unavailable error raised by an inline (merge-turn) step.
+    ///
+    /// An inline step returns `StepRun::Blocked` because the merge turn owns
+    /// the shape of that outcome; this field tells the scheduler that the
+    /// block was the door being unavailable, so the run waits instead of
+    /// blocking and no attempt, repair or edge is recorded.
+    pub(crate) inline_door_wait: Option<Error>,
 }
 
 /// One failed attempt, as the repair record and the log need it.
@@ -524,6 +563,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             control,
             log,
             status: RunStatus::Running,
+            closed: None,
             worktrees: BTreeMap::new(),
             done: BTreeSet::new(),
             premerge_done: BTreeSet::new(),
@@ -540,6 +580,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             resume,
             edge_floor: 0,
             _run_lock: run_lock,
+            inline_door_wait: None,
         })
     }
 
@@ -588,6 +629,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// `run.md`; a runner built by [`Runner::resume`] continues the log it
     /// loaded instead.
     pub fn run(&mut self) -> Result<RunStatus> {
+        // A closed record is never driven again: `load_run` read its status and
+        // marked the runner, so a direct resume keeps the file as it was
+        // instead of running steps or rewriting it as `running`.
+        if let Some(status) = self.closed {
+            return Ok(status);
+        }
         if !self.resumed {
             self.start()?;
         }

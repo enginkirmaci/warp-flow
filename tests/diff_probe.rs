@@ -18,6 +18,42 @@ use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::screens::{DiffScreen, ScreenRun};
 
+/// The workflow a run pinned into its issue folder.
+const PINNED_WORKFLOW: &str = r#"schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "pinned-gate"
+kind = "gate"
+command = "cargo test --pinned"
+depends_on = ["code"]
+per_task = true
+"#;
+
+/// The repository template, with a different gate.
+const TEMPLATE_WORKFLOW: &str = r#"schema = 3
+name = "implement"
+revision = 2
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "template-gate"
+kind = "gate"
+command = "cargo test --template"
+depends_on = ["code"]
+per_task = true
+"#;
+
 /// `HOME` is process-global and `gpui_kit::init` resolves the shared settings
 /// from it, so the scenarios take turns on one lock.
 static HOME_LOCK: Mutex<()> = Mutex::new(());
@@ -174,6 +210,22 @@ fn resolve_first_task(repo: &Path) {
     .expect("resolved task 01");
 }
 
+/// A blocked run record whose log names `gate` as passed, so the gates card
+/// opens and the row has a recorded outcome.
+fn write_gate_record(repo: &Path, gate: &str) {
+    fs::write(
+        repo.join(".scratch/demo/run.md"),
+        format!(
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstep: {gate}\n\
+             status: blocked\nstarted: 2026-12-19 10:00\nupdated: 2026-12-19 10:05\n---\n\n\
+             # Run: implement\n\n## Log\n\n| Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | {gate} | — | 1 | passed | 2026-12-19 10:05 |\n"
+        ),
+    )
+    .expect("run.md");
+}
+
 /// Show the screen the same run again, which reloads the selected task.
 fn reload(screen: &Entity<DiffScreen>, cx: &mut VisualTestContext, repo: &Path) {
     cx.update(|_, cx| screen.update(cx, |screen, cx| screen.show(screen_run(repo), cx)));
@@ -249,6 +301,121 @@ fn the_selected_task_shows_branch_base_files_and_patch(cx: &mut TestAppContext) 
     assert!(
         cx.debug_bounds(selector("diff-wrap-code-1-u")).is_some(),
         "the added line is a rendered row"
+    );
+
+    cleanup(home);
+}
+
+/// Task & diff's gates card reads the run's pinned graph: editing
+/// `.flow/workflow.toml` after the run started must not change its gate rows.
+#[gpui_kit::gpui::test]
+fn gate_rows_follow_the_runs_pinned_workflow_after_the_template_changes(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("pinned-gates");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home);
+    fs::write(
+        warp_flow_core::layout::pinned_workflow(repo.join(".scratch/demo")),
+        PINNED_WORKFLOW,
+    )
+    .expect("the run's pinned workflow");
+    fs::create_dir_all(warp_flow_core::layout::dir(&repo)).expect("the .flow folder");
+    fs::write(
+        warp_flow_core::layout::workflow_file(&repo),
+        TEMPLATE_WORKFLOW,
+    )
+    .expect("the repository template");
+    write_gate_record(&repo, "pinned-gate");
+
+    let (screen, cx) = open_screen(cx, screen_run(&repo));
+    assert!(
+        cx.debug_bounds("flow-diff-gate-0").is_some(),
+        "the blocked run opens the gates card"
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-gate-1").is_none(),
+        "only the pinned gate has a row"
+    );
+    let gates = screen.read_with(cx, |screen, _| screen.gates_for_probe());
+    assert_eq!(
+        gates,
+        vec![(
+            "pinned-gate".to_owned(),
+            store::StepState::Done,
+            "passed".to_owned()
+        )],
+        "the gate list and its outcome come from the pinned graph"
+    );
+
+    // Someone edits the template to a later revision with another gate while
+    // the run exists; the screen reloads the run and must keep the pin.
+    let later = format!(
+        "{TEMPLATE_WORKFLOW}\n[[step]]\nid = \"extra-gate\"\nkind = \"gate\"\n\
+         command = \"cargo test --extra\"\ndepends_on = [\"code\"]\n"
+    );
+    fs::write(warp_flow_core::layout::workflow_file(&repo), later)
+        .expect("the template edited after the run started");
+    reload(&screen, cx, &repo);
+
+    assert!(
+        cx.debug_bounds("flow-diff-gate-0").is_some(),
+        "the pinned gate row still draws"
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-gate-1").is_none(),
+        "the template's extra gate does not become a row"
+    );
+    let gates = screen.read_with(cx, |screen, _| screen.gates_for_probe());
+    assert_eq!(
+        gates,
+        vec![(
+            "pinned-gate".to_owned(),
+            store::StepState::Done,
+            "passed".to_owned()
+        )],
+        "a template edit does not change the pinned run's gates"
+    );
+
+    cleanup(home);
+}
+
+/// A run started without a pinned copy reads the repository template; its
+/// gates card shows the template's gates.
+#[gpui_kit::gpui::test]
+fn a_run_without_a_pinned_copy_shows_the_template_gates(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("template-gates");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home);
+    assert!(
+        !warp_flow_core::layout::pinned_workflow(repo.join(".scratch/demo")).exists(),
+        "the run has no pinned workflow"
+    );
+    fs::create_dir_all(warp_flow_core::layout::dir(&repo)).expect("the .flow folder");
+    fs::write(
+        warp_flow_core::layout::workflow_file(&repo),
+        TEMPLATE_WORKFLOW,
+    )
+    .expect("the repository template");
+    write_gate_record(&repo, "template-gate");
+
+    let (screen, cx) = open_screen(cx, screen_run(&repo));
+
+    assert!(
+        cx.debug_bounds("flow-diff-gate-0").is_some(),
+        "the template's gate row draws"
+    );
+    let gates = screen.read_with(cx, |screen, _| screen.gates_for_probe());
+    assert_eq!(
+        gates,
+        vec![(
+            "template-gate".to_owned(),
+            store::StepState::Done,
+            "passed".to_owned()
+        )],
+        "a template-backed run shows the template it reads"
     );
 
     cleanup(home);

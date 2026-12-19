@@ -184,7 +184,7 @@ impl DoorClient {
         let address = SocketAddr::from(([127, 0, 0, 1], port));
         let mut stream =
             TcpStream::connect_timeout(&address, HANDSHAKE_TIMEOUT).map_err(|error| {
-                Error::Harness(format!(
+                Error::DoorUnavailable(format!(
                     "connecting to the door at {address} failed: {error}"
                 ))
             })?;
@@ -207,15 +207,16 @@ impl DoorClient {
         let mut line = serde_json::to_vec(&auth)
             .map_err(|error| Error::Harness(format!("encoding the door auth failed: {error}")))?;
         line.push(b'\n');
-        stream
-            .write_all(&line)
-            .map_err(|error| Error::Harness(format!("sending the door auth failed: {error}")))?;
-        stream
-            .flush()
-            .map_err(|error| Error::Harness(format!("sending the door auth failed: {error}")))?;
+        stream.write_all(&line).map_err(|error| {
+            Error::DoorUnavailable(format!("sending the door auth failed: {error}"))
+        })?;
+        stream.flush().map_err(|error| {
+            Error::DoorUnavailable(format!("sending the door auth failed: {error}"))
+        })?;
 
-        let welcome_line = read_limited_line(&mut stream)
-            .map_err(|error| Error::Harness(format!("reading the door welcome failed: {error}")))?;
+        let welcome_line = read_limited_line(&mut stream).map_err(|error| {
+            Error::DoorUnavailable(format!("reading the door welcome failed: {error}"))
+        })?;
         let welcome: Value = serde_json::from_str(&welcome_line)
             .map_err(|error| Error::Harness(format!("the door welcome is not JSON: {error}")))?;
         if welcome.get("ok") != Some(&Value::Bool(true)) {
@@ -290,9 +291,8 @@ impl DoorClient {
     /// Windows.
     pub fn local_endpoint() -> Result<(u16, String)> {
         let home = home_dir().ok_or_else(|| {
-            Error::Harness(
-                "cannot find the warp-agent endpoint: neither HOME nor USERPROFILE is set"
-                    .to_owned(),
+            Error::DoorUnavailable(
+                "cannot find the door endpoint: neither HOME nor USERPROFILE is set".to_owned(),
             )
         })?;
         let directory = home.join(".warp").join("agent");
@@ -302,14 +302,14 @@ impl DoorClient {
         let token = read_endpoint_value(&token_path)?;
         let port_text = read_endpoint_value(&port_path)?;
         let port: u16 = port_text.parse().map_err(|_| {
-            Error::Harness(format!(
-                "{} does not hold a TCP port: {port_text:?}",
+            Error::DoorUnavailable(format!(
+                "the door endpoint file {} does not hold a TCP port: {port_text:?}",
                 port_path.display()
             ))
         })?;
         if port == 0 {
-            return Err(Error::Harness(format!(
-                "{} holds port 0",
+            return Err(Error::DoorUnavailable(format!(
+                "the door endpoint file {} holds port 0",
                 port_path.display()
             )));
         }
@@ -351,7 +351,7 @@ impl DoorClient {
             // request sees `closed` and fails now instead of after 60 s.
             let mut pending = lock(&self.pending);
             if self.is_closed() {
-                return Err(Error::Harness(format!(
+                return Err(Error::DoorUnavailable(format!(
                     "the door connection is closed: {}",
                     self.closed_reason()
                 )));
@@ -364,7 +364,7 @@ impl DoorClient {
         };
         if let Err(error) = written {
             lock(&self.pending).remove(&id);
-            return Err(Error::Harness(format!(
+            return Err(Error::DoorUnavailable(format!(
                 "writing `{cmd}` to the door failed: {error}"
             )));
         }
@@ -379,7 +379,7 @@ impl DoorClient {
             }
             Err(RecvTimeoutError::Disconnected) => {
                 lock(&self.pending).remove(&id);
-                return Err(Error::Harness(format!(
+                return Err(Error::DoorUnavailable(format!(
                     "the door connection closed while waiting for `{cmd}`: {}",
                     self.closed_reason()
                 )));
@@ -666,10 +666,15 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
             step.id
         )));
     }
+    // An empty harness, model or effort is the engine's choice, not a name to
+    // look up (ADR-0017). The graph reads them the same way when it validates.
+    let harness = step.declared_harness();
+    let model_name = step.declared_model();
+    let effort_name = step.declared_effort();
     // The graph refuses this pair before a run begins; this function must not
     // guess which of the model's variants was meant when it is handed one.
-    if step.effort.is_some() && step.model.is_none() {
-        let effort = step.effort.as_deref().unwrap_or_default();
+    if effort_name.is_some() && model_name.is_none() {
+        let effort = effort_name.unwrap_or_default();
         return Err(Error::Harness(format!(
             "step `{}` names the effort `{effort}` but no model; an effort is one of a model's \
              variants, so name the model it belongs to",
@@ -678,7 +683,7 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
     }
 
     let ranked = preferred(catalog);
-    let chosen = match step.harness.as_deref() {
+    let chosen = match harness {
         Some(id) => {
             let harness = catalog
                 .iter()
@@ -702,7 +707,7 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
             }
             harness
         }
-        None => match step.model.as_deref() {
+        None => match model_name {
             Some(model) => ranked
                 .iter()
                 .copied()
@@ -724,7 +729,7 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
         },
     };
 
-    let model = match step.model.as_deref() {
+    let model = match model_name {
         Some(key) => chosen
             .models
             .iter()
@@ -752,7 +757,7 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
         })?,
     };
 
-    let effort = match step.effort.as_deref() {
+    let effort = match effort_name {
         Some(effort) => {
             if !model.variants.iter().any(|variant| variant == effort) {
                 let variants: Vec<&str> = model.variants.iter().map(String::as_str).collect();
@@ -902,26 +907,85 @@ impl DoorHarness {
             Ok(session) => session,
             Err(error) => {
                 let _ = self.client.unsubscribe(&create_subscription);
-                return Err(error);
+                // `harness create` itself was acknowledged, so the session may
+                // exist even though its id never reached us: a transport loss
+                // from here on is a failed attempt, not an unavailable door.
+                return Err(session_error(error));
             }
         };
 
-        self.client.unsubscribe(&create_subscription)?;
+        if let Err(error) = self.client.unsubscribe(&create_subscription) {
+            return self.fail_session(request, harness, &session, &directory, None, error);
+        }
         let run_subscription = unique_name("warp-flow-run");
-        self.client
-            .subscribe(&run_subscription, harness, Some(&session))?;
+        if let Err(error) = self
+            .client
+            .subscribe(&run_subscription, harness, Some(&session))
+        {
+            return self.fail_session(request, harness, &session, &directory, None, error);
+        }
+
+        // A session that was just created may already have pushed its initial
+        // `idle` or `error` status. Those predate the prompt and must not
+        // finish this turn before the prompt's own answer arrives: after the
+        // narrow subscription, discard everything queued before `send_prompt`.
+        if let Err(error) = self.discard_pre_prompt_events() {
+            return self.fail_session(
+                request,
+                harness,
+                &session,
+                &directory,
+                Some(&run_subscription),
+                error,
+            );
+        }
 
         // `ok` here is only the adapter's acceptance, not a finished turn;
         // completion is the `session-status` `idle` push below.
-        self.call(
+        if let Err(error) = self.call(
             "send_prompt",
             prompt_params(&choice, &session, &directory, &request.prompt),
-        )?;
+        ) {
+            return self.fail_session(
+                request,
+                harness,
+                &session,
+                &directory,
+                Some(&run_subscription),
+                error,
+            );
+        }
 
-        match self.await_idle(harness, &session)? {
+        let status = match self.await_idle(harness, &session) {
+            Ok(status) => status,
+            Err(error) => {
+                return self.fail_session(
+                    request,
+                    harness,
+                    &session,
+                    &directory,
+                    Some(&run_subscription),
+                    error,
+                );
+            }
+        };
+        match status {
             Status::Idle => {
-                let text = self.transcript_text(harness, &session, &directory)?;
+                let text = match self.transcript_text(harness, &session, &directory) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        return self.fail_session(
+                            request,
+                            harness,
+                            &session,
+                            &directory,
+                            Some(&run_subscription),
+                            error,
+                        );
+                    }
+                };
                 self.leave_session(request, harness, &session, "done", &text);
+                let _ = self.client.unsubscribe(&run_subscription);
                 Ok(StepOutcome::Done {
                     wrote: Vec::new(),
                     text,
@@ -935,6 +999,7 @@ impl DoorHarness {
                 };
                 let reason = with_partial_text(message, transcript);
                 self.leave_session(request, harness, &session, "failed", &recorded);
+                let _ = self.client.unsubscribe(&run_subscription);
                 Ok(StepOutcome::Blocked { reason })
             }
             Status::TimedOut(cap) => {
@@ -967,9 +1032,57 @@ impl DoorHarness {
                 };
                 let reason = with_partial_text(interrupted, transcript);
                 self.leave_session(request, harness, &session, "timed-out", &recorded);
+                let _ = self.client.unsubscribe(&run_subscription);
                 Ok(StepOutcome::Blocked { reason })
             }
         }
+    }
+
+    /// Discard pushes already queued before the prompt is sent.
+    ///
+    /// A pushed `subscribe-overflow` is not discarded: it says the stream we
+    /// are about to wait on already lost events, so waiting would only run out
+    /// the silence or turn ceiling.
+    fn discard_pre_prompt_events(&self) -> Result<()> {
+        loop {
+            let Some(event) = self.client.next_event(Duration::ZERO) else {
+                return Ok(());
+            };
+            if let Some(error) = overflow_error(&event) {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Record a failed post-create session and return its error.
+    ///
+    /// Once `harness create` has succeeded the session exists whether or not
+    /// its work can be trusted: interrupt it best effort, leave a failed
+    /// [`SessionRecord`] for the scheduler to write, and drop the session
+    /// subscription before returning the error that becomes the attempt's
+    /// repair.
+    fn fail_session<T>(
+        &self,
+        request: &StepRequest,
+        harness: &str,
+        session: &str,
+        directory: &str,
+        subscription: Option<&str>,
+        error: Error,
+    ) -> Result<T> {
+        let error = session_error(error);
+        let text = error.to_string();
+        let interrupt = json!({
+            "harness": harness,
+            "session": session,
+            "directory": directory,
+        });
+        let _ = self.call("interrupt", interrupt);
+        self.leave_session(request, harness, session, "failed", &text);
+        if let Some(subscription) = subscription {
+            let _ = self.client.unsubscribe(subscription);
+        }
+        Err(error)
     }
 
     /// Leave the session's record on the request for the scheduler to write.
@@ -1028,6 +1141,9 @@ impl DoorHarness {
                 }
                 break;
             };
+            if let Some(error) = overflow_error(&event) {
+                return Err(error);
+            }
             if !event.is_harness_event() || event.harness() != Some(harness) {
                 continue;
             }
@@ -1089,6 +1205,9 @@ impl DoorHarness {
                 }
                 continue;
             };
+            if let Some(error) = overflow_error(&event) {
+                return Err(error);
+            }
             if !event.is_harness_event()
                 || event.harness() != Some(harness)
                 || event.session() != Some(session)
@@ -1324,15 +1443,23 @@ fn read_endpoint_value(path: &Path) -> Result<String> {
                     }
                 }
                 Err(_) => {
-                    return Err(Error::Harness(format!("{} is not UTF-8", path.display())));
+                    return Err(Error::DoorUnavailable(format!(
+                        "the door endpoint file {} is not UTF-8",
+                        path.display()
+                    )));
                 }
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::io(path, error)),
+            Err(error) => {
+                return Err(Error::DoorUnavailable(format!(
+                    "the door endpoint file {} cannot be read: {error}",
+                    path.display()
+                )));
+            }
         }
         if Instant::now() >= deadline {
-            return Err(Error::Harness(format!(
-                "the door is not published: {} is missing or empty",
+            return Err(Error::DoorUnavailable(format!(
+                "the door endpoint file {} is missing or empty",
                 path.display()
             )));
         }
@@ -1411,6 +1538,38 @@ fn fingerprint(event: &Event) -> String {
         "data": event.data(),
     })
     .to_string()
+}
+
+/// A post-create transport failure stays a failed attempt.
+///
+/// The door being unavailable before a session is created is a wait (ADR-0011);
+/// once the session exists, losing its connection or stream means the session's
+/// work cannot be trusted and its attempt fails with a repair.
+fn session_error(error: Error) -> Error {
+    match error {
+        Error::DoorUnavailable(reason) => Error::Harness(reason),
+        other => other,
+    }
+}
+
+/// The error a `subscribe-overflow` push carries, if the event is one.
+///
+/// The door emits this when its broadcast stream lagged and events for the
+/// subscription were lost. Waiting for an `idle` that may already have been
+/// dropped would waste the whole silence or turn ceiling, so the step fails
+/// quickly with a repair naming the lost stream.
+fn overflow_error(event: &Event) -> Option<Error> {
+    if event.name() != Some("subscribe-overflow") {
+        return None;
+    }
+    let detail = event
+        .frame()
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("the door did not say why");
+    Some(Error::Harness(format!(
+        "the door reported `subscribe-overflow` and the session event stream was lost: {detail}"
+    )))
 }
 
 /// The `data.message` of an error event, as `: message` or empty.
@@ -1644,6 +1803,49 @@ mod tests {
         assert!(
             choice.effort.is_none(),
             "an unpicked effort leaves the model's default"
+        );
+    }
+
+    #[test]
+    fn empty_harness_model_and_effort_read_as_unset() {
+        for (harness, model, effort) in [
+            (Some(""), Some(""), Some("")),
+            (Some("   "), Some(" "), Some("\t")),
+        ] {
+            let choice = choose(&catalog(), &picked(harness, model, effort))
+                .expect("empty picks delegate to the engine");
+            assert_eq!(choice.harness, "dsh");
+            assert_eq!(choice.model, "opencode-go/deepseek-v4.1-flash");
+            assert!(
+                choice.effort.is_none(),
+                "an empty effort leaves the model's default"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_harness_lets_a_named_model_choose_it() {
+        let choice = choose(
+            &catalog(),
+            &picked(Some(""), Some("opencode-v2/free-model"), Some("")),
+        )
+        .expect("an empty harness is unset");
+        assert_eq!(choice.harness, "opencode-v2");
+        assert_eq!(choice.model, "opencode-v2/free-model");
+    }
+
+    #[test]
+    fn an_empty_model_still_leaves_an_effort_without_a_model_refused() {
+        let error = choose(&catalog(), &picked(Some(""), Some(""), Some("high")))
+            .expect_err("an empty model is no model");
+        let text = error.to_string();
+        assert!(
+            text.contains("step `code`") && text.contains("`high`"),
+            "the refusal names the step and effort: {text}"
+        );
+        assert!(
+            text.contains("no model"),
+            "the refusal says what is missing: {text}"
         );
     }
 

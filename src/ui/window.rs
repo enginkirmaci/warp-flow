@@ -182,6 +182,11 @@ pub(crate) struct DocSlot {
 pub(crate) struct RunScreenState {
     /// The open question's rendered markdown.
     pub question: Option<DocSlot>,
+    /// The question the window's shared answer field belongs to. The field is
+    /// one input for every run and every question, so its text is only valid
+    /// for the question it was typed for; when this path changes (or the
+    /// question closes) the draft is cleared before it can be read or sent.
+    pub answer_for: Option<PathBuf>,
     /// Ticked labels of an open `multi` question.
     pub multi: Vec<String>,
     /// The approval question whose `No` was clicked: the card is asking what
@@ -1253,6 +1258,8 @@ impl FlowApp {
         self.screen = Some(Screen::Run);
         self.section = Section::Runs;
         self.run_ui.reset();
+        self.answer_field
+            .update(cx, |state, cx| state.set_value("", window, cx));
         window.focus(&self.board_focus, cx);
         cx.notify();
     }
@@ -1451,6 +1458,13 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn host_snapshot_for_probe(&self) -> &HostSnapshot {
         &self.host_snapshot
+    }
+
+    /// The text the window-level answer field currently holds, so a probe can
+    /// prove one run's draft is not visible for another.
+    #[doc(hidden)]
+    pub fn answer_draft_for_probe(&self, cx: &gpui::App) -> String {
+        self.answer_field.read(cx).value().to_string()
     }
 
     /// The host, so a probe can inspect phases and logs directly.
