@@ -8,7 +8,7 @@ each completed task is marked `resolved`.
 ## Phase 0 — Foundation and contracts
 
 - [x] [01 — Seven-lane run model and store contracts](../.scratch/runs-redesign/issues/01-seven-lane-model.md)
-- [ ] [02 — View state and history models](../.scratch/runs-redesign/issues/02-view-state-and-history-model.md)
+- [x] [02 — View state and history models](../.scratch/runs-redesign/issues/02-view-state-and-history-model.md)
 - [ ] [03 — Shared task and document readers](../.scratch/runs-redesign/issues/03-shared-task-and-document-readers.md)
 
 ### Checkpoint: Foundation

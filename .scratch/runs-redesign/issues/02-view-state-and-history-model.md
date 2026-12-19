@@ -1,6 +1,6 @@
 # 02: View state and history models
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** None
 **Source:** [`SPEC.md`](../../../SPEC.md), [`SPEC-runs-foundation.md`](../../../spec/SPEC-runs-foundation.md)
@@ -25,20 +25,20 @@ Create the pure, memory-only models the Run pages and title-bar Back use:
 
 ## Acceptance criteria
 
-- [ ] View state defaults, clamps and invalid-selection fallbacks are
+- [x] View state defaults, clamps and invalid-selection fallbacks are
       deterministic and unit-tested; rail ratio/collapse and tab choices are
       session-global; a run's selection is available per run.
-- [ ] History dedupes consecutive snapshots (equality ignores scroll), caps at
+- [x] History dedupes consecutive snapshots (equality ignores scroll), caps at
       40, pops newest-first, exposes an empty check, and never touches the
       filesystem or `.scratch`.
-- [ ] No existing UI behavior changes are required by this task.
-- [ ] Module unit tests cover the model contracts.
+- [x] No existing UI behavior changes are required by this task.
+- [x] Module unit tests cover the model contracts.
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow --lib ui::view_state`
-- [ ] `cargo test --locked -p warp-flow --lib ui::history`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow --lib ui::view_state`
+- [x] `cargo test --locked -p warp-flow --lib ui::history`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
@@ -53,3 +53,19 @@ None. Task 09 consumes these models.
 ## Estimated scope
 
 Small — 3 files, pure models and unit tests.
+
+## Comments
+
+- 2026-12-19: added the pure, memory-only `ViewState` (`src/ui/view_state.rs`)
+  with per-run selections and deterministic resolution fallbacks, per-run
+  Steps/Workflow rail view and expansion sets, session-global rail ratio
+  (default 0.40, clamped 0.25–0.60), collapse flag and three-tab `RunTab`
+  contract, plus explicit reset. Added the pure `History<T>` stack
+  (`src/ui/history.rs`) with consecutive-duplicate collapse, newest-first
+  `back`/`pop`, empty/len checks and the 40-entry cap, and declared both
+  modules in `src/ui/mod.rs`. No UI wiring or persistence was added.
+  Verification: `cargo test --locked -p warp-flow --lib ui::view_state` (15
+  passed), `cargo test --locked -p warp-flow --lib ui::history` (7 passed),
+  `cargo test --locked -p warp-flow --lib` (164 passed), `cargo build --locked`,
+  `cargo clippy --locked -p warp-flow --lib --tests -- -D warnings` and
+  `cargo fmt` passed.
