@@ -8,22 +8,34 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString, WindowControlArea, div, px,
+    AnyElement, Context, FontWeight, MouseButton, SharedString, Window, WindowControlArea, div, px,
 };
 
 use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::A11y as _;
 use warpui_kit_core::about::AppId;
 use warpui_kit_core::tooltip::tooltip_text;
-use warpui_kit_core::{icon, motion, shell};
+use warpui_kit_core::{field, icon, motion, shell};
 
 use crate::theme;
 use crate::ui::window::{FlowApp, Section};
 
+/// The title-bar search placeholder on Runs. The field searches the board's
+/// runs, their repositories and gates; the board model owns the matching.
+pub(crate) const SEARCH_RUNS_PLACEHOLDER: &str = "Search runs, repos, gates…";
+
+/// The title-bar search placeholder on Repos. There it narrows only the
+/// configured repository list, by name or path.
+pub(crate) const SEARCH_REPOS_PLACEHOLDER: &str = "Search repositories…";
+
 impl FlowApp {
     /// The title bar. Everything on it is a control island in one drag region:
     /// the controls occlude the bar's press, so a click stays a click.
-    pub(crate) fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_title_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut bar = shell::title_bar()
             .debug_selector(|| "flow-titlebar".into())
             // Windows turns this hitbox into HTCAPTION; the controls on the bar
@@ -94,15 +106,28 @@ impl FlowApp {
                                     })),
                             ),
                     )
-                    // After the app links, before the search field the title
-                    // bar adds later: Back is the shell's one history control.
+                    // After the app links, before the search field: Back is
+                    // the shell's one history control.
                     .child(self.back_button(cx)),
-            )
-            .child(div().flex_1());
-        // The global lane-status group sits after the title-bar search area
-        // (Task 14 owns the field itself) and before the right-hand controls.
+            );
+        // The search field sits between the bar's two flexible columns, so
+        // the kit's symmetric inset keeps it centred. Settings and About show
+        // no field: search there is deferred.
+        if let Some(search) = self.render_search_field(window) {
+            bar = bar.child(search);
+        }
+        let mut right = div()
+            .debug_selector(|| "flow-titlebar-right".into())
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_2();
+        // The global lane-status group sits after the search area and before
+        // the right-hand controls.
         if let Some(status) = self.render_status_group(cx) {
-            bar = bar.child(status);
+            right = right.child(status);
         }
         // The same phrase the OS title carries, so the two cannot disagree.
         let activity = self
@@ -110,7 +135,7 @@ impl FlowApp {
             .driving_label()
             .or_else(|| self.scanning.then(|| "Scanning".to_owned()));
         if let Some(activity) = activity {
-            bar = bar.child(
+            right = right.child(
                 div()
                     .id("flow-activity")
                     .debug_selector(|| "flow-activity".into())
@@ -137,7 +162,7 @@ impl FlowApp {
         // The keyboard-shortcuts control is not on the bar: `Ctrl+/` opens
         // the sheet, and the bar keeps its right side for what the window
         // does. The text size and palette live in Settings for the same reason.
-        bar = bar
+        right = right
             .child(self.list_toggle(cx))
             .child(shell::bar_separator())
             .child(
@@ -183,7 +208,53 @@ impl FlowApp {
                         |_, window, _| window.remove_window(),
                     )),
             );
-        bar.into_any_element()
+        bar.child(right).into_any_element()
+    }
+
+    /// Whether this section has an active title-bar search. Settings and About
+    /// defer search entirely: no field, no Ctrl-K focus and no query surface.
+    pub(crate) fn search_active(&self) -> bool {
+        matches!(self.section, Section::Runs | Section::Repos)
+    }
+
+    /// The placeholder (and accessible name) the field carries on this
+    /// section. Settings is never active, so it falls back to the Runs words.
+    pub(crate) fn search_placeholder(&self) -> &'static str {
+        match self.section {
+            Section::Repos => SEARCH_REPOS_PLACEHOLDER,
+            Section::Runs | Section::Settings => SEARCH_RUNS_PLACEHOLDER,
+        }
+    }
+
+    /// The title-bar search field: the kit's title-height box, its magnifier
+    /// and the `Ctrl K` chip around the window's one search input. The box's
+    /// id is its debug selector (`flow-search`) and the kit input carries the
+    /// section's accessible name. `None` on Settings/About.
+    fn render_search_field(&self, window: &Window) -> Option<AnyElement> {
+        if !self.search_active() {
+            return None;
+        }
+        let field = field::boxed(
+            "flow-search",
+            &self.search_focus,
+            window,
+            field::title_height(),
+        )
+        .debug_selector(|| "flow-search".into())
+        .occlude()
+        .flex_shrink_0()
+        .w(px(theme::scaled(360.)))
+        // The bar starts a window move on its own press; the field is a
+        // control and must keep its press.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(
+            "icons/icon-search.svg",
+            px(theme::icon_small()),
+            theme::text_muted(),
+        ))
+        .child(field::input(&self.search_field).aria_label(self.search_placeholder()))
+        .child(field::kbd("Ctrl K"));
+        Some(field.into_any_element())
     }
 
     /// The list toggle: the pane the shell folds away, and the one `Ctrl+\`

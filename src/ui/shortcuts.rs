@@ -72,6 +72,10 @@ fn shortcut_groups() -> Vec<Group> {
                     SharedString::from("Go back to the previous view"),
                 ),
                 (
+                    SharedString::from("Ctrl+K"),
+                    SharedString::from("Focus the title-bar search"),
+                ),
+                (
                     SharedString::from("Ctrl+\\"),
                     SharedString::from("Fold the list pane away, or bring it back"),
                 ),

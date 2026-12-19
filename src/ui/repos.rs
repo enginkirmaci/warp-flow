@@ -23,6 +23,7 @@ use crate::store::{self, Column};
 use crate::theme;
 use crate::ui::plural;
 use crate::ui::runs::{state_hue, state_icon};
+use crate::ui::search;
 use crate::ui::window::FlowApp;
 
 /// The name a row's group gets, so its children can react to the row's hover.
@@ -32,15 +33,30 @@ impl FlowApp {
     /// The Repos section's list pane: the head, the summary and the rows.
     pub(crate) fn render_list_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let width = shell::clamp_list_width(self.list_width);
-        let favorite_paths: Vec<std::path::PathBuf> = self
+        // The title-bar query narrows the repository rows by name or path with
+        // the same all-terms matcher Runs uses. The rows keep their configured
+        // order, and clearing the query restores every one of them.
+        let query = self.query.as_str();
+        let favorites: Vec<&store::RepoView> = self
             .snapshot
             .repos
             .iter()
             .filter(|repo| self.settings.is_favorite(&repo.path))
-            .map(|repo| repo.path.clone())
+            .filter(|repo| search::matches_repository(&repo.name, &repo.path, query))
             .collect();
-        let gates: usize = self.snapshot.repos.iter().map(|repo| repo.gates).sum();
-        let repositories = self.snapshot.repos.len();
+        let rest: Vec<&store::RepoView> = self
+            .snapshot
+            .repos
+            .iter()
+            .filter(|repo| !self.settings.is_favorite(&repo.path))
+            .filter(|repo| search::matches_repository(&repo.name, &repo.path, query))
+            .collect();
+        let gates: usize = favorites
+            .iter()
+            .chain(rest.iter())
+            .map(|repo| repo.gates)
+            .sum();
+        let repositories = favorites.len() + rest.len();
 
         let mut rows = div()
             .id("flow-list-scroll")
@@ -55,22 +71,16 @@ impl FlowApp {
 
         // Favorites first and only when there are any; the rest under their
         // own band, which is every configured repository either way.
-        if !favorite_paths.is_empty() {
-            rows = rows
-                .child(band("Favorites", favorite_paths.len()))
-                .children(favorite_paths.iter().filter_map(|path| {
-                    self.snapshot
-                        .repo(path)
-                        .map(|repo| self.render_repo_row(repo, true, cx))
-                }));
+        if !favorites.is_empty() {
+            rows = rows.child(band("Favorites", favorites.len())).children(
+                favorites
+                    .iter()
+                    .map(|repo| self.render_repo_row(repo, true, cx)),
+            );
         }
-        let rest: Vec<usize> = (0..self.snapshot.repos.len())
-            .filter(|index| !favorite_paths.contains(&self.snapshot.repos[*index].path))
-            .collect();
         if !rest.is_empty() {
             rows = rows.child(band("Repositories", rest.len()));
-            for index in rest {
-                let repo = &self.snapshot.repos[index];
+            for repo in &rest {
                 rows = rows.child(self.render_repo_row(repo, false, cx));
             }
         }

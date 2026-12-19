@@ -1,6 +1,6 @@
 # 14: Title-bar search (Ctrl K)
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 09, 11, 13
 **Source:** [`SPEC-runs-shell.md`](../../../spec/SPEC-runs-shell.md)
@@ -28,20 +28,20 @@ Add the global, section-aware title-bar search:
 
 ## Acceptance criteria
 
-- [ ] Ctrl+K focuses the field; typing filters Runs cards/header while the
+- [x] Ctrl+K focuses the field; typing filters Runs cards/header while the
       repository list keeps all repos, and filters the Repos list on Repos.
-- [ ] Clearing restores matches; the exact empty messages are shown; no
+- [x] Clearing restores matches; the exact empty messages are shown; no
       Settings/About search behavior is added.
-- [ ] Search doesn't create history entries; Back restores query/results; the
+- [x] Search doesn't create history entries; Back restores query/results; the
       shortcut sheet lists Ctrl K.
-- [ ] Accessible name, placeholder and keyboard focus work; no network or
+- [x] Accessible name, placeholder and keyboard focus work; no network or
       fixture data is involved.
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow --test search_probe --test history_probe`
-- [ ] `cargo test --locked -p warp-flow --test shortcuts_probe --test board_probe`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow --test search_probe --test history_probe`
+- [x] `cargo test --locked -p warp-flow --test shortcuts_probe --test board_probe`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
@@ -62,3 +62,47 @@ Add the global, section-aware title-bar search:
 ## Estimated scope
 
 Medium-large — 7 files, title-bar control + two list integrations + probe.
+
+## Comments
+
+### 2026-12-19 — resolved
+
+Added the section-aware title-bar search:
+
+- `src/ui/chrome.rs`: the kit field (`field::boxed` at `field::title_height`,
+  `field::input`, search glyph and `Ctrl K` chip) sits between the title bar's
+  two flexible columns. Placeholder and accessible name are
+  "Search runs, repos, gates…" on Runs and "Search repositories…" on Repos;
+  the box id is the `flow-search` debug selector. Settings/About render no
+  field and expose no search.
+- `src/ui/search.rs` (new): the pure, case-insensitive all-terms matcher and
+  the repository name/path matcher, with unit tests for empty, multi-term and
+  path matching. `src/ui/repos.rs` filters Favorites/Repositories rows through
+  it; the existing unconfigured empty state is unchanged and clearing restores
+  every row.
+- `src/ui/window.rs`: one `InputState` (`search_field`, `search_focus`) whose
+  `Change` events write the existing `query` through `set_query` as view state
+  only; `FocusSearch` action focuses and selects it; Back's `apply_view` syncs
+  the field text and placeholder from the restored snapshot. `open_screen` /
+  `open_run` keep the placeholder on the active section. The Repos detail
+  wrapper now tracks `board_focus` so the window's key actions still dispatch
+  while Repos is shown. Probe accessor: `search_field_for_probe`.
+- `src/app.rs`: `Ctrl+K` and `Cmd+K` bind `FocusSearch`. `src/ui/shortcuts.rs`:
+  the Window group lists `Ctrl+K` / "Focus the title-bar search".
+- `tests/search_probe.rs` (new): 7 tests cover Ctrl+K focus/select/replace,
+  click focus, Runs card/header/count/row filtering with the complete Runs
+  repository list, Task 10's three exact empty messages, Repos name/path
+  filtering, clear-and-restore, the existing unconfigured Repos empty message,
+  history non-push and Back field/query/filtered-view restore, Settings/About
+  inactivity and the shortcut row. No fixture run data is rendered.
+
+Verification: `cargo test --locked -p warp-flow --test search_probe --test
+history_probe` (7 + 7 passed), `cargo test --locked -p warp-flow --test
+shortcuts_probe --test board_probe` (1 + 15 passed), `cargo test --locked -p
+warp-flow` (all green, 204 unit tests plus every probe), `cargo test --locked
+-p warp-flow-core` (all green), `cargo build --locked`, `cargo fmt --all
+--check`, `cargo clippy --locked --all-targets -- -D warnings` (clean; only
+the pre-existing unused `warpui-kit-picker` manifest warning). A task-local
+`CARGO_TARGET_DIR` was used because concurrent worktrees share the suite
+target and produced a stale `warp-flow-core` artifact (a missing
+`restore_last_good` field) unrelated to this change.

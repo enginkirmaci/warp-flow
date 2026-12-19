@@ -38,7 +38,7 @@ each completed task is marked `resolved`.
 - [x] [11 — Runs board UI](../.scratch/runs-redesign/issues/11-runs-board-ui.md)
 - [x] [12 — Runs list layout and auto-fold](../.scratch/runs-redesign/issues/12-runs-list-layout.md)
 - [x] [13 — Title-bar lane-status group and detail](../.scratch/runs-redesign/issues/13-titlebar-lane-status-group.md)
-- [ ] [14 — Title-bar search (Ctrl K)](../.scratch/runs-redesign/issues/14-titlebar-search.md)
+- [x] [14 — Title-bar search (Ctrl K)](../.scratch/runs-redesign/issues/14-titlebar-search.md)
 
 ### Checkpoint: Runs shell
 - [ ] Board, reveal, history, status and search probes pass

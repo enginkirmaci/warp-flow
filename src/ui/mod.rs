@@ -16,6 +16,7 @@ pub mod repos;
 pub mod run;
 pub mod runs;
 pub mod screens;
+pub mod search;
 pub mod select;
 pub mod shortcuts;
 pub mod status_group;

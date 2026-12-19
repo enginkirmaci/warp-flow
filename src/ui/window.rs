@@ -23,7 +23,7 @@ use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
     ScrollHandle, SharedString, Window, div, px, relative,
 };
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use warpui_kit_core::list_nav::ListKey;
 use warpui_kit_core::pane_nav::PaneNav;
 use warpui_kit_core::shell;
@@ -53,6 +53,9 @@ gpui::actions!(
         ToggleList,
         /// Shows the keyboard-reference sheet; `Ctrl+/` answers to it.
         ShowShortcuts,
+        /// Focuses and selects the title-bar search field on Runs and Repos;
+        /// `Ctrl/Cmd+K` answers to it.
+        FocusSearch,
     ]
 );
 
@@ -353,6 +356,12 @@ pub struct FlowApp {
     /// The title-bar search query; empty until the search UI (Task 14) writes
     /// it. Never persisted.
     pub(crate) query: String,
+    /// The title-bar search's one kit input. Its Change events write `query`
+    /// as view state; `Ctrl/Cmd+K` focuses it and selects its text.
+    pub(crate) search_field: Entity<InputState>,
+    /// The search input's focus handle, stored once so the chord and the
+    /// paint path read the same handle the kit widget owns.
+    pub(crate) search_focus: FocusHandle,
     /// Whether the title bar's Run statuses popover is open. It is memory-only
     /// and never part of the history snapshot or disk state.
     pub(crate) status: crate::ui::status_group::StatusState,
@@ -538,6 +547,19 @@ impl FlowApp {
         let detail_focus = cx.focus_handle();
         let answer_field =
             cx.new(|cx| InputState::new(window, cx).placeholder("Or write the answer yourself"));
+        let search_field = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::ui::chrome::SEARCH_RUNS_PLACEHOLDER)
+        });
+        let search_focus = search_field.read(cx).focus_handle(cx);
+        // Typing in the title-bar field is a view-state change: it writes the
+        // window query and never pushes history.
+        cx.subscribe(&search_field, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = this.search_field.read(cx).value().to_string();
+                this.set_query(query, cx);
+            }
+        })
+        .detach();
         let pane_nav = Rc::new(PaneNav::new());
         let text_menu = text_menu::install(cx);
         let shortcuts_focus = cx.focus_handle();
@@ -570,6 +592,8 @@ impl FlowApp {
             view_state: ViewState::new(),
             filter: RunFilter::default(),
             query: String::new(),
+            search_field,
+            search_focus,
             status: crate::ui::status_group::StatusState::default(),
             filter_open: false,
             filter_anchor: Rc::new(RefCell::new(None)),
@@ -1049,6 +1073,7 @@ impl FlowApp {
         self.run_scroll.set_offset(saved.run_scroll);
         self.screens
             .restore_documents_scroll(saved.documents_scroll, cx);
+        self.sync_search_field(window, cx);
         if self.selected_run != previous_run {
             self.run_ui.reset();
             self.answer_field
@@ -1087,6 +1112,7 @@ impl FlowApp {
         self.screen = screen;
         self.sync_selected_tab();
         self.refresh_screens(cx);
+        self.sync_search_placeholder(window, cx);
         self.focus_screen(window, cx);
         cx.notify();
     }
@@ -1322,6 +1348,29 @@ impl FlowApp {
         self.toggle_list(window, cx);
     }
 
+    /// Focus and select the title-bar search field. Only Runs and Repos have
+    /// an active search; a blocking New run form keeps the keyboard.
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_active() || self.new_run.is_some() {
+            return;
+        }
+        window.focus(&self.search_focus, cx);
+        let field = self.search_field.clone();
+        field.update(cx, |state, cx| state.select_all(window, cx));
+        cx.notify();
+    }
+
+    /// The `Ctrl/Cmd+K` binding's handler: the same focus/select the field's
+    /// shortcut promises.
+    fn focus_search_action(
+        &mut self,
+        _: &FocusSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_search(window, cx);
+    }
+
     /// The `Alt+←` binding's handler: the same pop the title bar's Back takes.
     fn back_action(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         self.go_back(window, cx);
@@ -1357,6 +1406,35 @@ impl FlowApp {
         self.query = query;
         self.reconcile_selection();
         cx.notify();
+    }
+
+    /// Keep the title-bar field's text and placeholder in step with the
+    /// section and the restored query. `set_value` emits no Change event, so
+    /// restoring a captured view cannot write the query back into the window.
+    fn sync_search_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_search_placeholder(window, cx);
+        let query = self.query.clone();
+        let field = self.search_field.clone();
+        field.update(cx, |state, cx| {
+            if state.value().as_ref() != query.as_str() {
+                state.set_value(query, window, cx);
+            }
+        });
+    }
+
+    /// Keep the field's placeholder — and with it its accessible name — on
+    /// the section the window is showing. Settings/About render no field.
+    fn sync_search_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_active() {
+            return;
+        }
+        let placeholder = self.search_placeholder();
+        let field = self.search_field.clone();
+        field.update(cx, |state, cx| {
+            if state.presentation().placeholder().as_ref() != placeholder {
+                state.set_placeholder(placeholder, window, cx);
+            }
+        });
     }
 
     /// Scan now instead of at the next tick: the run column's Refresh and the
@@ -1738,6 +1816,7 @@ impl FlowApp {
         self.screen = Some(Screen::Run);
         self.section = Section::Runs;
         self.sync_selected_tab();
+        self.sync_search_placeholder(window, cx);
         self.run_ui.reset();
         self.answer_field
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1979,6 +2058,13 @@ impl FlowApp {
         self.set_query(query, cx);
     }
 
+    /// The title-bar search field, for the search probe to read its text,
+    /// selection and focus handle.
+    #[doc(hidden)]
+    pub fn search_field_for_probe(&self) -> Entity<InputState> {
+        self.search_field.clone()
+    }
+
     /// How many views the Back stack holds.
     #[doc(hidden)]
     pub fn history_len_for_probe(&self) -> usize {
@@ -2176,6 +2262,8 @@ impl Render for FlowApp {
             // wherever the focus sits in the window.
             .on_action(cx.listener(Self::toggle_list_action))
             .on_action(cx.listener(Self::show_shortcuts_action))
+            // `Ctrl/Cmd+K` focuses and selects the title-bar search field.
+            .on_action(cx.listener(Self::focus_search_action))
             // `Alt+←` and the title bar's Back button pop one history entry.
             .on_action(cx.listener(Self::back_action))
             // Esc closes the status popover before any focused pane sees it.
@@ -2202,7 +2290,7 @@ impl Render for FlowApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.finish_list_resize(cx)),
             )
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(window, cx))
             .when(self.about_license_open, |root| {
                 let editor = self.about_license.clone();
                 let body = match editor {
@@ -2395,10 +2483,24 @@ impl FlowApp {
     /// The Repos section's detail: the selected repository's head and its
     /// workflow editor.
     fn render_repos_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.settings.repos.is_empty() {
-            return self.render_empty();
-        }
-        self.render_repo_detail(window, cx)
+        let body = if self.settings.repos.is_empty() {
+            self.render_empty()
+        } else {
+            self.render_repo_detail(window, cx)
+        };
+        // The section's keyboard target: focus_screen parks focus on
+        // `board_focus`, so the window's actions (Ctrl/Cmd+K, Back, Ctrl+\)
+        // still dispatch while Repos is showing. Without a rendered node for
+        // the handle the keystroke has nowhere to start.
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .track_focus(&self.board_focus)
+            .child(body)
+            .into_any_element()
     }
 
     /// The Settings section: this window's own knobs, one group at a time. The
