@@ -1,0 +1,1084 @@
+//! The workflow screen's frame: the graph column, the inspector and the
+//! read-only reading of a run's pinned revision.
+//!
+//! The rows the inspector draws live in `fields`; the screen's own state and
+//! the graph mutations stay in `workflow`. This module only decides what the
+//! screen looks like at a given state.
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, Context, Entity, FontWeight, IntoElement, Render, SharedString, Window, div, px,
+    relative,
+};
+use gpui_kit::component::input::InputState;
+use warp_flow_core::graph::{StepKind, Workflow};
+use warpui_kit_core::settings as kit;
+use warpui_kit_core::shell;
+use warpui_kit_core::{A11y, icon, tooltip::tooltip_text};
+
+use crate::store;
+use crate::theme;
+use crate::ui::screens::placeholder;
+
+use super::helpers::{
+    action_link, empty_state, icon_action, kind_glyph, kind_word, mono_or_dash, primary_button,
+    quiet_word, state_pill, value_word,
+};
+use super::{
+    CARD_HEAD_HEIGHT, CATALOG_FIELDS, DIAGRAM_MAX_SHARE, DIAGRAM_MIN_WIDTH, INSPECTOR_MIN_WIDTH,
+    LABEL_WIDTH, LIST_HEAD_HEIGHT, Place, REVISION_ROW_HEIGHT, StepFacts, VALUE_ROW_HEIGHT,
+    WorkflowScreen,
+};
+
+impl WorkflowScreen {
+    /// The 320 step list, in document order.
+    fn render_list(&self, facts: &[StepFacts], cx: &mut Context<Self>) -> AnyElement {
+        // The read-only head names the revision the run uses; when the folder
+        // no longer carries it, `run.md`'s own record is the only name there is.
+        let version = match &self.graph {
+            Some(graph) => format!("{}@{}", graph.name, graph.revision),
+            None => self
+                .run
+                .as_ref()
+                .map(|run| run.run.workflow.clone())
+                .filter(|workflow| !workflow.trim().is_empty() && workflow != "—")
+                .unwrap_or_else(|| "workflow.toml".to_owned()),
+        };
+        let mut head = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(theme::scaled(LIST_HEAD_HEIGHT)))
+            .px(px(14.))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .debug_selector(|| "flow-screen-workflow".into())
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_dim())
+                    .child(format!("{} steps", facts.len())),
+            )
+            .child(div().flex_1());
+        if self.read_only {
+            head = head.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child(version),
+            );
+        } else {
+            head = head
+                .child(action_link(
+                    "flow-workflow-add-front",
+                    "At the start",
+                    Some("Add a step that waits for nothing."),
+                    cx.listener(|this, _, _, cx| this.add_step(Place::Front, cx)),
+                ))
+                .child(action_link(
+                    "flow-workflow-add",
+                    "After",
+                    Some("Add a step that waits for the selected one."),
+                    cx.listener(|this, _, _, cx| this.add_step(Place::After, cx)),
+                ))
+                .child(action_link(
+                    "flow-workflow-add-end",
+                    "At the end",
+                    Some("Add a step that waits for the current leaves."),
+                    cx.listener(|this, _, _, cx| this.add_step(Place::End, cx)),
+                ));
+        }
+
+        // The picture decides the column's width: a fork the file draws must
+        // not be clipped by a number chosen for the shipped pipeline. The
+        // inspector keeps the rest of the pane, and a graph wider than that
+        // share scrolls sideways rather than squeezing the form beside it.
+        let (diagram, diagram_width) = match &self.graph {
+            Some(graph) => {
+                // The picture is built at the shell's scale: a larger text size
+                // grows the labels inside the boxes, so the boxes, the gaps and
+                // the lanes grow with them.
+                let layout = crate::ui::graph::live_layout(graph);
+                let width = layout.column_width();
+                (self.render_diagram(&layout, cx), width)
+            }
+            None => (
+                empty_state(
+                    "icons/icon-flow.svg",
+                    "No graph",
+                    "The file could not be read, so there is no picture to draw.",
+                ),
+                theme::scaled(DIAGRAM_MIN_WIDTH),
+            ),
+        };
+        div()
+            .id("flow-workflow-column")
+            .debug_selector(|| "flow-workflow-column".into())
+            .flex()
+            .flex_col()
+            .flex_shrink(1.)
+            .w(px(diagram_width))
+            .min_w(px(theme::scaled(DIAGRAM_MIN_WIDTH)))
+            .max_w(relative(DIAGRAM_MAX_SHARE))
+            .h_full()
+            .min_h_0()
+            .bg(theme::surface())
+            .border_r_1()
+            .border_color(theme::hairline())
+            .child(head)
+            .child(
+                div()
+                    .id("flow-workflow-steps")
+                    .debug_selector(|| "flow-workflow-steps".into())
+                    .role(gpui::Role::List)
+                    .track_focus(&self.focus)
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.list_scroll)
+                    .px(px(theme::scaled(crate::ui::graph::DIAGRAM_PADDING)))
+                    .py(px(theme::scaled(crate::ui::graph::DIAGRAM_PADDING)))
+                    .child(diagram),
+            )
+            .into_any_element()
+    }
+
+    /// The graph as a picture: a node per step, an arrow per dependency, and a
+    /// loop per edge.
+    ///
+    /// The picture is the editor's list. A node is the row: pressing it selects
+    /// the step and the inspector beside it becomes that step's fields. A
+    /// disabled step is drawn muted, and a loop is drawn in the accent colour
+    /// because it is the one thing the node's position does not say.
+    fn render_diagram(
+        &self,
+        layout: &crate::ui::graph::Layout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let metrics = layout.metrics();
+        let mut stage = div()
+            .debug_selector(|| "flow-workflow-diagram".into())
+            .relative()
+            .w(px(layout.width))
+            .h(px(layout.height))
+            .child(crate::ui::graph::paint(layout.clone(), (0., 0.), |link| {
+                if link.back {
+                    theme::accent().into()
+                } else {
+                    theme::line_strong().into()
+                }
+            }));
+        for node in &layout.nodes {
+            let index = node.index;
+            let selected = index == self.selected;
+            let enabled = node.enabled;
+            let state = self
+                .run
+                .as_ref()
+                .and_then(|run| run.run.steps.iter().find(|step| step.id == node.id))
+                .map(|step| step.state);
+            let selector = format!("flow-workflow-step-{index}");
+            let label = format!(
+                "Step {}, {}{}",
+                node.id,
+                kind_word(node.kind),
+                if enabled { "" } else { ", disabled" }
+            );
+            let mut card = div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .a11y_option(label, selected)
+                .absolute()
+                .left(px(node.x))
+                .top(px(node.y))
+                .w(px(metrics.node_w))
+                .h(px(metrics.node_h))
+                .px(px(metrics.node_padding))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if selected {
+                    theme::accent()
+                } else {
+                    theme::hairline()
+                })
+                .bg(if selected {
+                    theme::raised()
+                } else {
+                    theme::surface()
+                })
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(2.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.selected = index;
+                    this.error = None;
+                    this.refill_fields(window, cx);
+                    cx.notify();
+                }));
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon(
+                        kind_glyph(node.kind),
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_label()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if enabled {
+                                theme::text()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(node.id.clone()),
+                    ),
+            );
+            if let Some(state) = state {
+                card = card.child(
+                    div()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(crate::ui::run::state_color_public(state))
+                        .child(state.label()),
+                );
+            } else {
+                // The compact vocabulary the box fits: one word of kind, and at
+                // most one marker. The long sentence the list rows use is
+                // truncated at this width, and an ellipsis is not a label.
+                card = card.child(
+                    div()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(node.meta()),
+                );
+            }
+            // The selection mark is the last child, so it paints over the
+            // canvas, over the node's border and over its text.
+            if selected {
+                card = card.child(
+                    div()
+                        .debug_selector(move || format!("flow-workflow-selected-{index}"))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(theme::ROW_MARK))
+                        .rounded_l(px(8.))
+                        .bg(theme::accent()),
+                );
+            }
+            stage = stage.child(card);
+        }
+        stage.into_any_element()
+    }
+
+    /// The editable editor: the selected step's fields and the Revisions card.
+    fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.read_only {
+            return self.render_read_only(cx);
+        }
+        let Some(step) = self.step().cloned() else {
+            return div()
+                .id("flow-workflow")
+                .debug_selector(|| "flow-workflow".into())
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .bg(theme::surface())
+                .child(self.render_list(&self.facts(), cx))
+                .child(
+                    div()
+                        .id("flow-workflow-inspector")
+                        .debug_selector(|| "flow-workflow-inspector".into())
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(theme::scaled(INSPECTOR_MIN_WIDTH)))
+                        .bg(theme::panel())
+                        .child(match &self.error {
+                            // A file that would not parse: say so, and never
+                            // the "add a step" invitation — that one leads to a
+                            // save that would overwrite the file.
+                            Some(error) if self.graph.is_none() => div()
+                                .debug_selector(|| "flow-workflow-unreadable".into())
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .px(px(theme::scaled(shell::DETAIL_PADDING)))
+                                .py(px(24.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme::font_screen_title()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child("workflow.toml could not be read"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::code_font())
+                                        .text_size(px(theme::font_mono_meta()))
+                                        .text_color(theme::DANGER)
+                                        .child(error.clone()),
+                                )
+                                .into_any_element(),
+                            _ => empty_state(
+                                "icons/icon-flow.svg",
+                                "No steps",
+                                "Add a step to give the repository's runs something to do.",
+                            ),
+                        }),
+                )
+                .into_any_element();
+        };
+        let fields = self.ensure_fields(window, cx);
+        let path = self
+            .path()
+            .map(|path| store::display_path(&path))
+            .unwrap_or_else(|| "workflow.toml".to_owned());
+
+        let mut actions = div().flex_shrink_0().flex().items_center().gap(px(6.));
+        actions = actions
+            .child(icon_action(
+                "flow-workflow-up",
+                "Move the step up among its siblings",
+                "icons/icon-arrow-up.svg",
+                self.can_move(-1),
+                cx.listener(|this, _, _, cx| this.move_step(-1, cx)),
+            ))
+            .child(icon_action(
+                "flow-workflow-down",
+                "Move the step down among its siblings",
+                "icons/icon-arrow-down.svg",
+                self.can_move(1),
+                cx.listener(|this, _, _, cx| this.move_step(1, cx)),
+            ));
+        let save_enabled = self.dirty;
+        actions = actions
+            .child(primary_button(
+                "flow-workflow-save",
+                "Save",
+                save_enabled,
+                cx.listener(|this, _, _, cx| this.save(cx)),
+            ))
+            .child(icon_action(
+                "flow-workflow-remove",
+                "Remove the step",
+                "icons/icon-trash.svg",
+                true,
+                cx.listener(|this, _, _, cx| this.remove_step(cx)),
+            ));
+
+        let mut head = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .pt(px(16.))
+            .pb(px(12.))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon(
+                        kind_glyph(step.kind),
+                        px(theme::icon_medium()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_screen_title()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(relative(1.27))
+                            .text_color(theme::text())
+                            .child(if step.id.trim().is_empty() {
+                                "A step with no id".to_owned()
+                            } else {
+                                step.id.clone()
+                            }),
+                    )
+                    .child(actions),
+            )
+            .child(
+                // The path is its own line, truncated: a deep checkout made
+                // the one flex row wider than the inspector and pushed the
+                // sentence off the right edge. The sentence follows under it,
+                // so neither has to shrink to an unreadable measure.
+                div()
+                    .debug_selector(|| "flow-workflow-path".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(
+                        div()
+                            .id("flow-workflow-path-line")
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme::code_font())
+                            .tooltip(tooltip_text(path.clone()))
+                            .child(path),
+                    )
+                    .child(div().min_w_0().whitespace_normal().child(
+                        "a save appends a revision; a run keeps the revision it started on",
+                    )),
+            );
+        if self.dirty {
+            head = head.child(
+                div()
+                    .debug_selector(|| "flow-workflow-dirty".into())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child(format!(
+                        "unsaved · revision {} in the file · commit before a merge",
+                        self.graph.as_ref().map(|graph| graph.revision).unwrap_or(0),
+                    )),
+            );
+        }
+
+        let mut body = div().flex().flex_col().gap(px(12.));
+        if self.loaded.is_none() {
+            body = body.child(
+                div()
+                    .debug_selector(|| "flow-workflow-missing".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(
+                        "This run has no workflow.toml yet: Save writes the shape below as the \
+                         first revision.",
+                    ),
+            );
+        }
+        // How many steps a run may have in flight at once. It belongs to the
+        // graph, not to the selected step, so it sits above the fields rather
+        // than among them.
+        body = body.child(self.parallel_row(cx));
+        body = body.child(self.kind_row(&step, cx));
+        // A disabled step stays in the graph and never runs; its dependents
+        // inherit its own dependencies, so switching it off closes the pipeline
+        // over it instead of breaking it.
+        body = body.child(
+            kit::switch_row(
+                "flow-step-enabled",
+                "Enabled",
+                "flow-step-enabled",
+                step.enabled,
+                false,
+                {
+                    let sheet = cx.entity();
+                    move |checked: &bool, _window, cx| {
+                        let checked = *checked;
+                        sheet.update(cx, |this, cx| {
+                            this.edit_step(cx, |step| step.enabled = checked);
+                            cx.notify();
+                        });
+                    }
+                },
+            )
+            .into_any_element(),
+        );
+        let mut rows: Vec<(&'static str, &'static str, Option<Entity<InputState>>)> =
+            vec![("Id", "id", fields.as_ref().map(|fields| fields.id.clone()))];
+        if step.kind == StepKind::Harness {
+            rows.push((
+                "Skill",
+                "skill",
+                fields.as_ref().map(|fields| fields.skill.clone()),
+            ));
+        }
+        for (label, key, input) in rows {
+            body = body.child(self.field_row(label, key, input, window, cx));
+        }
+        // What the step runs on is picked from the door's catalog rather than
+        // typed, and the three cascade: an effort belongs to a model, and a
+        // model to a harness, so a name that nothing publishes would be a run
+        // that blocks at dispatch instead of a graph that saves.
+        if step.kind == StepKind::Harness {
+            for field in CATALOG_FIELDS {
+                body = body.child(self.catalog_row(field, &step, window, cx));
+            }
+        }
+        let mut rows: Vec<(&'static str, &'static str, Option<Entity<InputState>>)> = Vec::new();
+        if step.kind == StepKind::Gate {
+            rows.push((
+                "Command",
+                "command",
+                fields.as_ref().map(|fields| fields.command.clone()),
+            ));
+            rows.push((
+                "Folder",
+                "cwd",
+                fields.as_ref().map(|fields| fields.cwd.clone()),
+            ));
+            rows.push((
+                "Timeout, seconds",
+                "timeout",
+                fields.as_ref().map(|fields| fields.timeout.clone()),
+            ));
+        }
+        rows.push((
+            "Produces",
+            "produces",
+            fields.as_ref().map(|fields| fields.produces.clone()),
+        ));
+        // What a conflicted merge hands the branch to (ADR-0020): the named
+        // step is declared after the merge and runs inside its turn.
+        if step.kind == StepKind::Merge {
+            rows.push((
+                "On conflict",
+                "on-conflict",
+                fields.as_ref().map(|fields| fields.on_conflict.clone()),
+            ));
+            rows.push((
+                "On gate failure",
+                "on-gate-failed",
+                fields.as_ref().map(|fields| fields.on_gate_failed.clone()),
+            ));
+        }
+        for (label, key, input) in rows {
+            body = body.child(self.field_row(label, key, input, window, cx));
+        }
+        // A step's place is its dependencies (ADR-0018), so they are picked
+        // from the graph's own steps rather than typed: a mistyped id is a
+        // graph the engine refuses, and the fix is a name a person cannot see.
+        body = body.child(self.dependency_row(&step, cx));
+        // A rework edge is the one loop the graph allows (ADR-0016): it is not
+        // a dependency, so it lives beside them and never in the list's shape.
+        // Its target is a step this one waits for, and the budget says how many
+        // times the run may walk back before the step fails.
+        body = body.child(self.edges_row(&step, cx));
+        if let Some(error) = &self.error {
+            body = body.child(
+                div()
+                    .debug_selector(|| "flow-workflow-error".into())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::DANGER)
+                    .child(error.clone()),
+            );
+        }
+        if let Some(status) = &self.status {
+            body = body.child(
+                div()
+                    .debug_selector(|| "flow-workflow-status".into())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::ADD)
+                    .child(status.clone()),
+            );
+        }
+        body = body.child(self.render_revisions());
+
+        // the open catalog list is a child of the pane, not of the form: it has
+        // to paint over the scroller and be able to reach past the pane's edge
+        let panel = self.select_panel(cx);
+
+        div()
+            .id("flow-workflow")
+            .debug_selector(|| "flow-workflow".into())
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .bg(theme::surface())
+            .child(self.render_list(&self.facts(), cx))
+            .child(
+                div()
+                    .id("flow-workflow-inspector")
+                    .debug_selector(|| "flow-workflow-inspector".into())
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(theme::scaled(INSPECTOR_MIN_WIDTH)))
+                    .h_full()
+                    .min_h_0()
+                    .relative()
+                    .bg(theme::panel())
+                    .child(head)
+                    .child(
+                        div()
+                            .id("flow-workflow-body")
+                            .debug_selector(|| "flow-workflow-body".into())
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+                            .py(px(20.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_w(px(shell::READING_WIDTH))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.))
+                                    .child(body),
+                            ),
+                    )
+                    .children(panel),
+            )
+            .into_any_element()
+    }
+
+    /// The read-only reading: the run's revision, its steps, and one step's
+    /// values with a note that says where the template is edited.
+    fn render_read_only(&self, cx: &mut Context<Self>) -> AnyElement {
+        let facts = self.facts();
+        let selected = facts.get(self.selected);
+        let graph = self.graph.as_ref();
+        let recorded = self.recorded_revision();
+        // A revision is missing when the folder has no workflow at all, or when
+        // the file on disk is older than the one `run.md` names. A run that
+        // started on an older revision is not missing anything: it is older.
+        let missing = match (graph, recorded) {
+            (None, Some(recorded)) => Some(recorded),
+            (Some(graph), Some(recorded)) if recorded > graph.revision => Some(recorded),
+            _ => None,
+        };
+
+        let mut head = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .pt(px(16.))
+            .pb(px(12.))
+            .border_b_1()
+            .border_color(theme::hairline());
+        if let Some(step) = selected {
+            head = head.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon(
+                        kind_glyph(step.kind),
+                        px(theme::icon_medium()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_screen_title()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(relative(1.27))
+                            .text_color(theme::text())
+                            .child(step.id.clone()),
+                    )
+                    .child(match (missing, step.state) {
+                        (Some(_), _) => quiet_word("missing"),
+                        (None, Some(state)) => state_pill(state, &step.id),
+                        (None, None) => quiet_word("not run yet"),
+                    }),
+            );
+        } else {
+            head = head.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon(
+                        "icons/icon-flow.svg",
+                        px(theme::icon_medium()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_screen_title()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(relative(1.27))
+                            .text_color(theme::text())
+                            .child("No steps"),
+                    ),
+            );
+        }
+        head = head.child(
+            div()
+                .text_size(px(theme::font_sub()))
+                .text_color(theme::text_muted())
+                .child(
+                    "The revision this run uses. A save in the repository appends a new one; \
+                     this run keeps its own.",
+                ),
+        );
+
+        let mut body = div().flex().flex_col().gap(px(16.));
+        match (graph, &selected) {
+            (Some(graph), Some(step)) => {
+                body = body.child(self.render_step_card(graph, step, cx));
+                if let Some(recorded) = recorded.filter(|recorded| *recorded < graph.revision) {
+                    body = body.child(
+                        div()
+                            .debug_selector(|| "flow-run-workflow-older".into())
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_dim())
+                            .child(format!(
+                                "Revision {recorded} is older than the file's revision {}. A run \
+                                 keeps the revision it started on.",
+                                graph.revision
+                            )),
+                    );
+                }
+            }
+            (None, _) if missing.is_some() => {
+                body = body.child(
+                    div()
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_dim())
+                        .child(
+                            "The steps below are the ones this run recorded; the file that named \
+                             them is no longer in the folder.",
+                        ),
+                );
+            }
+            _ => {}
+        }
+        if facts.is_empty() {
+            body = body.child(empty_state(
+                "icons/icon-flow.svg",
+                "No steps",
+                "This run has no workflow to read.",
+            ));
+        }
+        body = body.child(self.render_read_only_note(missing));
+
+        div()
+            .id("flow-run-workflow")
+            .debug_selector(|| "flow-run-workflow".into())
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .bg(theme::surface())
+            .child(self.render_list(&facts, cx))
+            .child(
+                div()
+                    .id("flow-workflow-inspector")
+                    .debug_selector(|| "flow-workflow-inspector".into())
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(theme::scaled(INSPECTOR_MIN_WIDTH)))
+                    .h_full()
+                    .min_h_0()
+                    .bg(theme::panel())
+                    .child(head)
+                    .child(
+                        div()
+                            .id("flow-workflow-body")
+                            .debug_selector(|| "flow-workflow-body".into())
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+                            .py(px(20.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_w(px(shell::READING_WIDTH))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(16.))
+                                    .child(body),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The selected step as values: what the run reads, with no field.
+    fn render_step_card(
+        &self,
+        graph: &Workflow,
+        step: &StepFacts,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = if graph.name.is_empty() {
+            "workflow.toml".to_owned()
+        } else {
+            format!("workflow.toml@{}", graph.revision)
+        };
+        let mut card = div()
+            .id("flow-run-workflow-step")
+            .debug_selector(|| "flow-run-workflow-step".into())
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::surface())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(theme::scaled(CARD_HEAD_HEIGHT)))
+                    .px(px(16.))
+                    .border_b_1()
+                    .border_color(theme::border_light())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_heading()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Step"),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_mono_meta()))
+                            .text_color(theme::text_muted())
+                            .child(name),
+                    ),
+            );
+        let runs = if step.per_task {
+            "once per task"
+        } else {
+            "once, at the start"
+        };
+        // Three states in the reading too: the file's order, nothing, or names.
+        let depends = match &step.depends_on {
+            None => Some("every step above it".to_owned()),
+            Some(named) if named.is_empty() => Some("nothing: it starts with the run".to_owned()),
+            Some(named) => Some(named.join(", ")),
+        };
+        let mut rows: Vec<(&str, AnyElement)> = vec![
+            ("Kind", value_word(kind_word(step.kind))),
+            ("Produces", mono_or_dash(step.produces.as_deref())),
+            ("Runs", value_word(runs)),
+            ("Depends on", mono_or_dash(depends.as_deref())),
+        ];
+        if !step.enabled {
+            rows.insert(0, ("Enabled", value_word("no")));
+        }
+        if step.kind == StepKind::Harness {
+            rows.insert(1, ("Skill", mono_or_dash(step.skill.as_deref())));
+            // What the step asked to run on, from the graph rather than the
+            // row's summary: the reading shows the revision this run carries,
+            // and a step that named a harness is worth seeing as it was written.
+            if let Some(real) = graph.step(&step.id) {
+                rows.insert(2, ("Harness", mono_or_dash(real.harness.as_deref())));
+                rows.insert(3, ("Model", mono_or_dash(real.model.as_deref())));
+                rows.insert(4, ("Effort", mono_or_dash(real.effort.as_deref())));
+            }
+        }
+        if step.kind == StepKind::Gate {
+            rows.insert(1, ("Command", mono_or_dash(step.command.as_deref())));
+            // The gate's own folder and timeout, from the graph rather than the
+            // row's summary: the read-only tab shows the revision this run
+            // reads, and a gate that measures the wrong tree is worth seeing.
+            if let Some(real) = graph.step(&step.id) {
+                rows.insert(2, ("Folder", mono_or_dash(real.cwd.as_deref())));
+                let timeout = real.timeout_secs.map(|secs| format!("{secs}s"));
+                rows.insert(3, ("Timeout", mono_or_dash(timeout.as_deref())));
+            }
+        }
+        for (label, value) in rows {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .min_h(px(theme::scaled(VALUE_ROW_HEIGHT)))
+                    .px(px(16.))
+                    .border_t_1()
+                    .border_color(theme::border_light())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(theme::scaled(LABEL_WIDTH)))
+                            .text_size(px(theme::font_label()))
+                            .text_color(theme::text_dim())
+                            .child(label.to_owned()),
+                    )
+                    .child(div().flex_1().min_w_0().child(value)),
+            );
+        }
+        card.into_any_element()
+    }
+
+    /// The lock note: where the template is edited, and what happened to the
+    /// revision this run names.
+    fn render_read_only_note(&self, missing: Option<u32>) -> AnyElement {
+        let text = match missing {
+            Some(revision) => format!(
+                "This run names revision {revision}; the repository does not have it any more, so \
+                 the run keeps the steps it recorded. A new template is edited in Repos › \
+                 Workflow."
+            ),
+            None => "The repository's workflow is edited in Repos › Workflow, so a running run \
+                     never reads a file that changes under it."
+                .to_owned(),
+        };
+        div()
+            .id("flow-run-workflow-note")
+            .debug_selector(|| "flow-run-workflow-note".into())
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .bg(theme::well())
+            .px(px(12.))
+            .py(px(8.))
+            .text_size(px(theme::font_sub()))
+            .text_color(theme::text_dim())
+            .child(icon(
+                "icons/icon-lock.svg",
+                px(theme::icon_small()),
+                theme::text_muted(),
+            ))
+            .child(div().flex_1().min_w_0().child(text))
+            .into_any_element()
+    }
+
+    /// The Revisions card: the loaded revision, then every one a save appended.
+    /// Nothing rewrites a row.
+    fn render_revisions(&self) -> AnyElement {
+        let mut card = div()
+            .id("flow-workflow-revisions")
+            .debug_selector(|| "flow-workflow-revisions".into())
+            .flex()
+            .flex_col()
+            .mt(px(18.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::surface())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(theme::scaled(CARD_HEAD_HEIGHT)))
+                    .px(px(16.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_heading()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Revisions"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_dim())
+                            .child("appended, never rewritten"),
+                    ),
+            );
+        let newest = self.revisions.len().saturating_sub(1);
+        for (index, revision) in self.revisions.iter().enumerate() {
+            let selector = format!("flow-workflow-revision-{}", revision.number);
+            card = card.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(theme::scaled(REVISION_ROW_HEIGHT)))
+                    .px(px(16.))
+                    .border_t_1()
+                    .border_color(theme::border_light())
+                    .when(index == newest, |row| row.bg(theme::raised()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_mono_meta()))
+                            .text_color(theme::text())
+                            .child(format!("revision {}", revision.number)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_row_meta()))
+                            .text_color(theme::text_dim())
+                            .child(format!(
+                                "{} {} · {}",
+                                revision.steps,
+                                if revision.steps == 1 { "step" } else { "steps" },
+                                revision.who
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(64.))
+                            .text_align(gpui::TextAlign::Right)
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_mono_meta()))
+                            .text_color(theme::text_muted())
+                            .child(revision.at.clone()),
+                    ),
+            );
+        }
+        card.into_any_element()
+    }
+}
+
+impl Render for WorkflowScreen {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // the editor serves two owners: the repository's template (no run) and
+        // a run's reading (read-only, a run)
+        if self.run.is_none() && self.repo.is_none() {
+            return placeholder("workflow");
+        }
+        if self.read_only {
+            return self.render_read_only(cx);
+        }
+        // No early return for a missing graph: a repository's template that
+        // would not parse has no working copy, and the editor is the one place
+        // that can say so instead of a blank placeholder.
+        self.render_editor(window, cx)
+    }
+}
