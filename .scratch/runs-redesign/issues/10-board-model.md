@@ -1,6 +1,6 @@
 # 10: Board model
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 01
 **Source:** [`SPEC-runs-shell.md`](../../../spec/SPEC-runs-shell.md)
@@ -26,21 +26,21 @@ Create the pure board model that the Runs list/board renders from:
 
 ## Acceptance criteria
 
-- [ ] Rows exist only for repositories with matching cards; every card appears
+- [x] Rows exist only for repositories with matching cards; every card appears
       exactly once in its lane; cells follow workflow order.
-- [ ] Scope, filter and query narrow cards/rows/header summary as specified;
+- [x] Scope, filter and query narrow cards/rows/header summary as specified;
       list summaries remain unfiltered and computed elsewhere from the same
       helper if needed.
-- [ ] Empty reasons distinguish search, filter and no-runs cases; card meta
+- [x] Empty reasons distinguish search, filter and no-runs cases; card meta
       uses the store current-step/task helper with no fixture text.
-- [ ] Unit tests cover orders, counts, row omission, stable ordering and all
+- [x] Unit tests cover orders, counts, row omission, stable ordering and all
       visible-state combinations.
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow --lib ui::board_model`
-- [ ] `cargo test --locked -p warp-flow --lib store::`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow --lib ui::board_model`
+- [x] `cargo test --locked -p warp-flow --lib store::`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
@@ -54,3 +54,23 @@ Create the pure board model that the Runs list/board renders from:
 ## Estimated scope
 
 Small — 2 files, pure model and unit tests.
+
+## Comments
+
+- 2026-12-19: added the pure `src/ui/board_model.rs` model and declared it in
+  `src/ui/mod.rs`. `board`/`board_rows` compute rows only for repositories with
+  visible cards, seven workflow-ordered cells with snapshot-ordered cards,
+  `matching` counts, `total` when a filter or query narrows the row, and the
+  repository's latest age; the header summary and visible count use the visible
+  cards in summary order with zero lanes omitted. Empty reasons are exact and
+  ordered scope-empty, then filter, then search. `card_meta` uses
+  `Run::current_step_and_task` with the run's state-word fallback; query
+  matching covers title, id, repository name, lane/state words and the current
+  step/task; scope is exact path equality. 11 pure unit tests cover orders,
+  counts, row omission, ordering, scope/filter/query combinations, summary,
+  empty reasons and card meta. Verified:
+  `cargo test --locked -p warp-flow --lib ui::board_model` (11 passed),
+  `cargo test --locked -p warp-flow --lib store::` (41 passed),
+  `cargo build --locked`, `cargo fmt --all --check`, and
+  `cargo clippy --locked -p warp-flow --all-targets -- -D warnings`. Only the
+  model, its module declaration and this ticket changed.
