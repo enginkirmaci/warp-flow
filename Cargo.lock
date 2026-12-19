@@ -7928,7 +7928,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow"
-version = "0.1.128"
+version = "0.1.129"
 dependencies = [
  "anyhow",
  "gpui",
@@ -7944,12 +7944,13 @@ dependencies = [
  "warpui-kit-core",
  "warpui-kit-diff",
  "warpui-kit-markdown",
+ "warpui-kit-picker",
  "warpui-kit-platform",
 ]
 
 [[package]]
 name = "warp-flow-core"
-version = "0.1.128"
+version = "0.1.129"
 dependencies = [
  "serde",
  "serde_json",
@@ -8008,6 +8009,16 @@ dependencies = [
  "unicode-segmentation",
  "warpui-kit-core",
  "warpui-kit-diff",
+]
+
+[[package]]
+name = "warpui-kit-picker"
+version = "0.2.203"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+dependencies = [
+ "gpui",
+ "gpui-kit",
+ "warpui-kit-core",
 ]
 
 [[package]]

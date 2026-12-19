@@ -1,6 +1,6 @@
 # 15: New-run source model
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** None
 **Source:** [`SPEC-new-run.md`](../../../spec/SPEC-new-run.md)
@@ -31,23 +31,23 @@ Extract and extend the pure creation layer before the page UI uses it:
 
 ## Acceptance criteria
 
-- [ ] Existing slug/title/spec/attachment/error-cleanup invariants move to
+- [x] Existing slug/title/spec/attachment/error-cleanup invariants move to
       `run_create.rs` with equivalent tests; no duplication remains in the UI.
-- [ ] Repository-document discovery reads only `README.md` and
+- [x] Repository-document discovery reads only `README.md` and
       `docs/**/*.md`, sorted deterministically, with real titles and no fixture
       data.
-- [ ] Source-only creation yields a real title/slug/spec and copies every
+- [x] Source-only creation yields a real title/slug/spec and copies every
       source into `attachments/`; duplicates/colliding basenames are handled.
-- [ ] `ready()` is true for prompt or source and false when both are absent.
-- [ ] `warpui-kit-picker` is pinned and resolves under `--locked`; the current
+- [x] `ready()` is true for prompt or source and false when both are absent.
+- [x] `warpui-kit-picker` is pinned and resolves under `--locked`; the current
       modal probe still passes.
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow --lib run_create::`
-- [ ] `cargo test --locked -p warp-flow --test new_run_probe`
-- [ ] `cargo test --locked -p warp-flow`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow --lib run_create::`
+- [x] `cargo test --locked -p warp-flow --test new_run_probe`
+- [x] `cargo test --locked -p warp-flow`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
@@ -62,3 +62,22 @@ None. Task 16 builds the page on this layer.
 ## Estimated scope
 
 Medium — 4 files, extraction + source model + tests.
+
+## Comments
+
+- 2026-12-19: extracted the pure creation layer from `src/ui/new_run.rs` into
+  `src/run_create.rs` (declared in `src/lib.rs`) and made the modal delegate to
+  it. Added `Source`/`SourceKind` for local files and repository Markdown
+  documents, deterministic `README.md` + `docs/**/*.md` discovery with
+  first-H1/file-stem titles and hidden/git-ignored filtering, kind+path source
+  identity, `ready(request, sources)`, source-only title/slug/spec brief, and
+  atomic creation that copies every source into `attachments/` under unique
+  names. Added the pinned `warpui-kit-picker` dependency at `kits-v0.2.203`;
+  `Cargo.lock` only gains that package entry. Verification: 31 `run_create`
+  tests (20 moved + 11 new), `new_run_probe` (5), full app suite (153 lib, 12
+  CLI, all probes), engine suite (320 + probes), `cargo build --locked`,
+  `cargo clippy --locked -p warp-flow --all-targets -- -D warnings` and
+  `cargo fmt --all --check` pass. `run_create` owns its atomic writer so the
+  pure layer does not depend on `src/ui/screens`; that shared screen writer was
+  left untouched. Cargo notes `warpui-kit-picker` is currently unused until
+  Task 16 builds the page pickers.

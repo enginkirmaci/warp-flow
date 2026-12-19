@@ -1,0 +1,1632 @@
+//! The pure creation layer of a New run: readiness, sources, the folder name,
+//! the attachment bytes and the issue folder's `spec.md`.
+//!
+//! The issue folder is the protocol (ADR-0009), so creating a run means writing
+//! `.scratch/<slug>/spec.md` (and every source under `attachments/`) atomically.
+//! The view decides what to show; this module decides what a valid run is and
+//! writes nothing for an invalid form. No view state or GPUI window is needed
+//! to exercise it.
+//!
+//! A source is either a local file or a repository Markdown document. Sources
+//! are identified by kind and path so selecting the same one twice is a
+//! no-op, while two files that happen to share a basename still become distinct
+//! `attachments/` copies (`README.md`, `README-2.md`, …). A non-empty request
+//! alone, or one or more sources alone, is a valid run; the first source names
+//! a source-only run, and its `spec.md` still carries a real heading and brief.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use crate::store::{self, RunKey};
+
+/// A request's file, already read: the bytes Create writes into the issue
+/// folder and the image a chip draws, decoded once at attach time.
+#[derive(Clone)]
+pub struct Attachment {
+    /// The file's base name, made unique against the files already attached.
+    pub name: String,
+    /// The mime its extension names, for `spec.md` and the chip's glyph.
+    pub mime: &'static str,
+    /// The bytes exactly as they were read, shared with the write and the chip.
+    pub bytes: Arc<Vec<u8>>,
+    /// The decoded image when the bytes are a PNG, never decoded per frame.
+    pub image: Option<Arc<gpui::RenderImage>>,
+}
+
+/// The most one request file may weigh: its bytes are committed inside the
+/// issue folder, so the cap keeps one screenshot from growing a run's history
+/// with every attempt. It is far larger than warp-agent's 512 KB because there
+/// the bytes travel base64 through the door, while here they are written to
+/// disk once.
+pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The longest a title the form derives from a request's first line or a
+/// source's title may be.
+pub const TITLE_LIMIT: usize = 72;
+
+/// Where a source comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    /// A file the person attached from the filesystem, dragged in or pasted.
+    LocalFile,
+    /// A Markdown document discovered under the repository root.
+    RepositoryDocument,
+}
+
+/// One source selected for a run.
+///
+/// Discovery creates repository-document sources without reading their bytes;
+/// [`Source::read`] is what turns a source into the [`Attachment`] copied into
+/// the issue folder. A local source titles from its file name; a repository
+/// document titles from its first H1 or, failing that, its file stem.
+#[derive(Debug, Clone)]
+pub struct Source {
+    kind: SourceKind,
+    path: PathBuf,
+    label: String,
+    title: String,
+}
+
+impl Source {
+    /// A local file as a source, not yet read.
+    ///
+    /// The path must end in a file name: a folder or `..` has no name to copy
+    /// the file under, so it is refused the same way [`read_attachment`] does.
+    pub fn local(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref().to_path_buf();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                format!(
+                    "{} has no file name, so it was not attached.",
+                    store::display_path(&path)
+                )
+            })?;
+        Ok(Self {
+            kind: SourceKind::LocalFile,
+            path,
+            label: name.clone(),
+            title: name,
+        })
+    }
+
+    fn repository_document(root: &Path, relative: PathBuf, title: String) -> Self {
+        let label = relative.to_string_lossy().replace('\\', "/");
+        Self {
+            kind: SourceKind::RepositoryDocument,
+            path: root.join(&relative),
+            label,
+            title,
+        }
+    }
+
+    /// What kind of source this is.
+    pub fn kind(&self) -> SourceKind {
+        self.kind
+    }
+
+    /// The real file on disk the source reads.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// What a person sees in a picker or tab: the relative path for a
+    /// repository document, the file name for a local file.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// The title a source-only run derives from: the first H1 or file stem for
+    /// a repository document, the file name for a local file.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Source identity: kind plus path. Two selections of the same file are
+    /// the same source; a repository document and a local file at the same
+    /// path are two different sources.
+    pub fn same_as(&self, other: &Source) -> bool {
+        self.kind == other.kind && self.path == other.path
+    }
+
+    /// Read the source into an [`Attachment`], named uniquely against `taken`.
+    pub fn read(&self, taken: &[String]) -> Result<Attachment, String> {
+        read_attachment(&self.path, taken)
+    }
+}
+
+/// Append `source` unless its identity is already selected; true when added.
+pub fn add_source(sources: &mut Vec<Source>, source: Source) -> bool {
+    if sources.iter().any(|existing| existing.same_as(&source)) {
+        return false;
+    }
+    sources.push(source);
+    true
+}
+
+/// The Markdown documents a repository offers as sources: the root
+/// `README.md` and every `.md` under `docs/`, sorted by relative path.
+///
+/// Hidden folders and files (a leading `.`) are not walked, and folders ignored
+/// by git are excluded through `git check-ignore`; a repository whose git cannot
+/// answer still discovers the files, minus the ignore rules. Titles come from
+/// the document's first H1 (skipping fenced code blocks) or its file stem.
+pub fn repository_documents(root: &Path) -> Vec<Source> {
+    let mut relative = walk_document_paths(root);
+    if !relative.is_empty() {
+        let ignored = git_ignored_paths(root, &relative);
+        relative.retain(|path| !ignored.contains(&path.to_string_lossy().into_owned()));
+    }
+    relative.sort();
+    relative.dedup();
+    relative
+        .into_iter()
+        .filter_map(|relative| {
+            let path = root.join(&relative);
+            if !regular_file(&path) {
+                return None;
+            }
+            let title = document_title(&path);
+            Some(Source::repository_document(root, relative, title))
+        })
+        .collect()
+}
+
+/// The candidate document paths under `root`, before git ignore filtering.
+fn walk_document_paths(root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let readme = PathBuf::from("README.md");
+    if regular_file(&root.join(&readme)) {
+        paths.push(readme);
+    }
+    collect_markdown(root, Path::new("docs"), &mut paths);
+    paths
+}
+
+/// A file in the repository itself: symlinks are not followed out of the
+/// checkout, and a folder or device is not a document.
+fn regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn collect_markdown(root: &Path, relative: &Path, paths: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root.join(relative)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let child = relative.join(&name);
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_markdown(root, &child, paths);
+        } else if file_type.is_file()
+            && child
+                .extension()
+                .is_some_and(|extension| extension.to_str() == Some("md"))
+        {
+            paths.push(child);
+        }
+    }
+}
+
+/// Relative paths under `root` that git ignores, via one batched
+/// `git check-ignore --no-index`. A failed git call returns no ignored paths,
+/// so discovery still works in a plain checkout.
+fn git_ignored_paths(root: &Path, candidates: &[PathBuf]) -> HashSet<String> {
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+    let Ok(mut child) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "--no-index", "--stdin", "-z"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return HashSet::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        for candidate in candidates {
+            let _ = stdin.write_all(candidate.to_string_lossy().as_bytes());
+            let _ = stdin.write_all(b"\0");
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return HashSet::new();
+    };
+    if !output.status.success() && output.status.code() != Some(1) {
+        return HashSet::new();
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .collect()
+}
+
+/// A document's title: its first H1, else its file stem.
+fn document_title(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| first_h1(&text))
+        .unwrap_or(stem)
+}
+
+/// The first non-empty H1 outside a fenced code block.
+fn first_h1(text: &str) -> Option<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some((marker, length)) = fence {
+            let run = trimmed
+                .chars()
+                .take_while(|character| *character == marker)
+                .count();
+            if run >= length && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opening) = fence_open(trimmed) {
+            fence = Some(opening);
+            continue;
+        }
+        if let Some(title) = h1_text(line) {
+            return Some(title);
+        }
+    }
+    None
+}
+
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let marker = line.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let length = line
+        .chars()
+        .take_while(|character| *character == marker)
+        .count();
+    (length >= 3).then_some((marker, length))
+}
+
+/// An ATX H1 on one line: up to three leading spaces, one `#`, and whitespace
+/// (or nothing) after it. A `#hashtag` or `##` heading is not a title.
+fn h1_text(line: &str) -> Option<String> {
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    if spaces > 3 {
+        return None;
+    }
+    let rest = line[spaces..].strip_prefix('#')?;
+    if rest.starts_with('#') || !(rest.starts_with(' ') || rest.starts_with('\t')) {
+        return None;
+    }
+    let stripped = rest.trim();
+    let without_closing = stripped.trim_end_matches('#');
+    let title = if without_closing.len() != stripped.len()
+        && (without_closing.is_empty()
+            || without_closing.ends_with(' ')
+            || without_closing.ends_with('\t'))
+    {
+        without_closing.trim_end()
+    } else {
+        stripped
+    };
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_owned())
+    }
+}
+
+/// Whether a request alone, or any source alone, is enough to create a run.
+pub fn ready(request: &str, sources: &[Source]) -> bool {
+    !request.trim().is_empty() || !sources.is_empty()
+}
+
+/// The folder name a title becomes: lowercase ASCII words joined by `-`.
+///
+/// The two dozen letters Turkish adds are folded first, so a title someone
+/// typed in their own language still produces a folder they recognize. Every
+/// other non-ASCII character is a word break; an all-punctuation title falls
+/// back to `run`.
+pub fn slugify(title: &str) -> String {
+    let mut slug = String::new();
+    let mut gap = false;
+    for character in title.trim().chars() {
+        let character = match character {
+            'ç' | 'Ç' => 'c',
+            'ğ' | 'Ğ' => 'g',
+            'ı' | 'İ' => 'i',
+            'ö' | 'Ö' => 'o',
+            'ş' | 'Ş' => 's',
+            'ü' | 'Ü' => 'u',
+            other => other,
+        };
+        for lower in character.to_lowercase() {
+            if lower.is_ascii_alphanumeric() {
+                if gap && !slug.is_empty() {
+                    slug.push('-');
+                }
+                gap = false;
+                slug.push(lower);
+            } else {
+                gap = true;
+            }
+        }
+    }
+    // A folder name is a handle people type in a terminal, not a title.
+    let slug: String = slug.chars().take(48).collect();
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "run".to_owned()
+    } else {
+        slug.to_owned()
+    }
+}
+
+/// `base`, or the first free `base-2`, `base-3`, … in `scratch`.
+pub fn unique_slug(scratch: &Path, base: &str) -> String {
+    let taken = |slug: &str| scratch.join(slug).exists();
+    if !taken(base) {
+        return base.to_owned();
+    }
+    for number in 2..=999u32 {
+        let candidate = format!("{base}-{number}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    // A thousand runs of the same title is not a checkout this app meets in
+    // practice; the fallback still keeps the name unique instead of refusing.
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    format!("{base}-{seconds}")
+}
+
+/// The run's title: the request's first non-empty line, cut to [`TITLE_LIMIT`].
+///
+/// A leading `#` is stripped, as [`heading`] does, so a request that already
+/// opens with a markdown heading is not doubled. A line longer than the limit
+/// is cut at its last whitespace inside the limit, or hard at the limit when it
+/// has none. An empty request, or a first line that is only `#`s, becomes
+/// `Run`.
+pub fn title_for(request: &str) -> String {
+    let first = request
+        .trim()
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let title = cut_title(&heading(first));
+    if title.is_empty() {
+        "Run".to_owned()
+    } else {
+        title
+    }
+}
+
+/// The run's title from a request, or from the first source when the request is
+/// empty; a source title is cut to [`TITLE_LIMIT`] and falls back to `Run`.
+pub fn title_for_request_or_sources(request: &str, sources: &[Source]) -> String {
+    if request.trim().is_empty() {
+        sources
+            .first()
+            .map(|source| cut_title(source.title()))
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| "Run".to_owned())
+    } else {
+        title_for(request)
+    }
+}
+
+/// Cut `title` to [`TITLE_LIMIT`] characters, at a word boundary when it has
+/// one inside the limit and hard when it does not.
+fn cut_title(title: &str) -> String {
+    let mut chars = title.chars();
+    let mut kept: String = chars.by_ref().take(TITLE_LIMIT).collect();
+    if chars.next().is_none() {
+        return kept;
+    }
+    let cut = kept
+        .char_indices()
+        .rev()
+        .find(|(_, character)| character.is_whitespace())
+        .map(|(at, _)| at);
+    if let Some(cut) = cut {
+        kept.truncate(cut);
+    }
+    kept.trim_end().to_owned()
+}
+
+/// The folder [`create_issue`] writes for `request`, unique in `scratch`: the
+/// same value the form shows before the folder exists.
+pub fn folder_for(scratch: &Path, request: &str) -> String {
+    unique_slug(scratch, &slugify(&title_for(request)))
+}
+
+/// The folder a source-only (or mixed) request writes for, unique in `scratch`.
+pub fn folder_for_request_or_sources(scratch: &Path, request: &str, sources: &[Source]) -> String {
+    unique_slug(
+        scratch,
+        &slugify(&title_for_request_or_sources(request, sources)),
+    )
+}
+
+/// The `.scratch` folder a new run for `repo` writes.
+///
+/// A repository configured by a subfolder still lives at its git root: the
+/// scanner reads `<root>/.scratch`, so the form's preview and the write must
+/// agree on that folder. A folder that is not a checkout falls back to its own
+/// `.scratch`; Create refuses it with the same words either way, and the form
+/// can still show a folder name before it does.
+pub fn scratch_folder(repo: &Path) -> PathBuf {
+    warp_flow_core::worktree::Repo::open(repo)
+        .map(|opened| opened.root.join(".scratch"))
+        .unwrap_or_else(|_| repo.join(".scratch"))
+}
+
+/// `name`, or `name-2`, `name-3`, … when `taken` already holds it.
+///
+/// The number goes before the extension (`shot.png` → `shot-2.png`), so the
+/// mime still follows the name a person sees. A name with no extension — a
+/// dotfile included — gets the number appended.
+pub fn unique_attachment_name(taken: &[String], name: &str) -> String {
+    if !taken.iter().any(|seen| seen == name) {
+        return name.to_owned();
+    }
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            (stem, Some(extension))
+        }
+        _ => (name, None),
+    };
+    let mut number = 2u32;
+    loop {
+        let candidate = match extension {
+            Some(extension) => format!("{stem}-{number}.{extension}"),
+            None => format!("{stem}-{number}"),
+        };
+        if !taken.iter().any(|seen| seen == &candidate) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+/// Read `path` into an [`Attachment`], named uniquely against `taken`.
+///
+/// The file is a copy's source, not a reference: a folder, a path that cannot
+/// be read and a file over [`MAX_ATTACHMENT_BYTES`] are refused with a
+/// sentence naming the file, and the size is checked from the metadata before
+/// anything is allocated. Anything that is neither a folder nor a regular file
+/// — a socket, a FIFO, a device node — is refused too: `fs::read` on one blocks
+/// instead of failing, so the picker must not be allowed to hand it on.
+pub fn read_attachment(path: &Path, taken: &[String]) -> Result<Attachment, String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            format!(
+                "{} has no file name, so it was not attached.",
+                store::display_path(path)
+            )
+        })?;
+    let metadata =
+        fs::metadata(path).map_err(|error| format!("`{name}` could not be read: {error}."))?;
+    if metadata.is_dir() {
+        return Err(format!("`{name}` is a folder, so it was not attached."));
+    }
+    if !metadata.is_file() {
+        return Err(format!(
+            "`{name}` is not a regular file, so it was not attached."
+        ));
+    }
+    if metadata.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!("`{name}` is over 10 MB, so it was not attached."));
+    }
+    let bytes = fs::read(path).map_err(|error| format!("`{name}` could not be read: {error}."))?;
+    let name = unique_attachment_name(taken, &name);
+    let mime = warpui_kit_core::mime_for_path(&name);
+    let image = if mime.starts_with("image/") {
+        warpui_kit_core::decode_png_render(&bytes)
+    } else {
+        None
+    };
+    Ok(Attachment {
+        name,
+        mime,
+        bytes: Arc::new(bytes),
+        image,
+    })
+}
+
+/// Write a new issue folder for `request` and return the run key.
+///
+/// The folder is `<git-root>/.scratch/<slug>`: `spec.md` and, when the request
+/// carries files, `attachments/` beside it. The configured spelling stays the
+/// returned run key's repository, so a repository added by a subfolder still
+/// matches the board's scan at its git root. Every file is written through a
+/// temporary file and a rename — the scan reads the folder twice a second and
+/// must never see half a document — and `spec.md` is written last, so a folder
+/// without a document is not a half-made run. The request's first line becomes
+/// the document's heading, and the rest of the request its body.
+///
+/// # Errors
+///
+/// The request is empty, an attachment's name is not a plain file name, two
+/// attachments share a name, the repository is not a folder, the folder cannot
+/// be created, or a file cannot be written. A failed write removes the folder
+/// it just made, so the next attempt starts clean.
+pub fn create_issue(
+    repo: &Path,
+    request: &str,
+    attachments: &[Attachment],
+) -> Result<RunKey, String> {
+    create_issue_with_sources(repo, request, attachments, &[])
+}
+
+/// Write a new issue folder for a request, attachments and sources.
+///
+/// Readiness is [`ready`]: a non-empty request or at least one source. A
+/// source-only run takes its title, slug and folder from the first source and
+/// writes a brief naming the selected sources. Every source is read before the
+/// issue folder exists, copied into `attachments/` under a unique name, and
+/// listed under `## Attachments` with its mime. Duplicate source identities are
+/// copied once; a failed read or write leaves no issue folder behind.
+///
+/// # Errors
+///
+/// Neither a request nor a source was given, an attachment's name is not a
+/// plain file name, two attachments share a name, the repository is not a
+/// folder, a source cannot be read, the folder cannot be created, or a file
+/// cannot be written.
+pub fn create_issue_with_sources(
+    repo: &Path,
+    request: &str,
+    attachments: &[Attachment],
+    sources: &[Source],
+) -> Result<RunKey, String> {
+    let request = request.trim();
+    if !ready(request, sources) {
+        return Err("Describe what the run should do.".to_owned());
+    }
+    if !repo.is_dir() {
+        return Err(format!(
+            "{} is not a folder any more.",
+            store::display_path(repo)
+        ));
+    }
+    let root = warp_flow_core::worktree::Repo::open(repo)
+        .map_err(|_| {
+            format!(
+                "{} is not a git repository, so a run there has no branch to merge.",
+                store::display_path(repo)
+            )
+        })?
+        .root;
+    validate_attachment_names(attachments)?;
+
+    let mut unique_sources: Vec<&Source> = Vec::new();
+    for source in sources {
+        if !unique_sources.iter().any(|seen| seen.same_as(source)) {
+            unique_sources.push(source);
+        }
+    }
+    let mut taken: Vec<String> = attachments
+        .iter()
+        .map(|attachment| attachment.name.clone())
+        .collect();
+    let mut resolved = Vec::with_capacity(unique_sources.len());
+    let mut labels = Vec::with_capacity(unique_sources.len());
+    for source in &unique_sources {
+        let attachment = source.read(&taken)?;
+        taken.push(attachment.name.clone());
+        resolved.push(attachment);
+        labels.push(source.label().to_owned());
+    }
+    let mut all_attachments = attachments.to_vec();
+    all_attachments.extend(resolved);
+
+    let title = title_for_request_or_sources(request, sources);
+    let scratch = root.join(".scratch");
+    fs::create_dir_all(&scratch)
+        .map_err(|error| format!("could not create {}: {error}", scratch.display()))?;
+    let slug = folder_for_request_or_sources(&scratch, request, sources);
+    let issue = scratch.join(&slug);
+    fs::create_dir(&issue)
+        .map_err(|error| format!("could not create {}: {error}", issue.display()))?;
+
+    let spec = spec_document_for(&title, request, &labels, &all_attachments);
+    let written = write_attachments(&issue, &all_attachments)
+        .and_then(|()| write_atomic_bytes(&issue.join("spec.md"), spec.as_bytes()));
+    if let Err(error) = written {
+        // A folder that holds `attachments/` needs `remove_dir_all`; one file
+        // of a run is not a run, so nothing of it is left behind.
+        let _ = fs::remove_dir_all(&issue);
+        return Err(error);
+    }
+
+    Ok(RunKey {
+        repo: repo.to_path_buf(),
+        id: slug,
+    })
+}
+
+/// Every attachment name must be a plain, unique file name in the issue folder.
+fn validate_attachment_names(attachments: &[Attachment]) -> Result<(), String> {
+    for (index, attachment) in attachments.iter().enumerate() {
+        let name = attachment.name.as_str();
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+        {
+            return Err(format!(
+                "`{name}` is not a file name, so the run was not created."
+            ));
+        }
+        if attachments[..index]
+            .iter()
+            .any(|earlier| earlier.name == attachment.name)
+        {
+            return Err(format!(
+                "`{name}` is attached twice, so the run was not created."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Write every attachment under `<issue>/attachments`, in attach order.
+fn write_attachments(issue: &Path, attachments: &[Attachment]) -> Result<(), String> {
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let folder = issue.join(warp_flow_core::artifact::ATTACHMENTS_DIR);
+    fs::create_dir(&folder)
+        .map_err(|error| format!("could not create {}: {error}", folder.display()))?;
+    for attachment in attachments {
+        write_atomic_bytes(&folder.join(&attachment.name), attachment.bytes.as_slice())?;
+    }
+    Ok(())
+}
+
+/// The `spec.md` for `request`, whose first line is `title`, and the request's
+/// files when it has any.
+///
+/// When the first line's [`heading`] is the title (nothing was cut), the line
+/// is not repeated: the body is the request after it. When the line was cut to
+/// [`TITLE_LIMIT`], the whole request stays as the body so nothing typed is
+/// lost. An empty body writes the heading alone. `attachments`, when not empty,
+/// follows the body as an `## Attachments` section — one
+/// `` `attachments/<name>` — <mime> `` line per file in attach order — and with
+/// none the document is byte for byte the one the form has always written.
+pub fn spec_document(title: &str, request: &str, attachments: &[Attachment]) -> String {
+    spec_document_for(title, request, &[], attachments)
+}
+
+/// The `spec.md` for a request or source-only run: a source-only run has a
+/// real brief naming its sources between the heading and `## Attachments`.
+fn spec_document_for(
+    title: &str,
+    request: &str,
+    source_labels: &[String],
+    attachments: &[Attachment],
+) -> String {
+    let request = request.trim();
+    let first = request.lines().next().unwrap_or_default();
+    let body = if heading(first) == title {
+        request
+            .split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .trim_start()
+    } else {
+        request
+    };
+    let mut document = if body.is_empty() {
+        if source_labels.is_empty() {
+            format!("# {title}\n")
+        } else {
+            format!("# {title}\n\n{}\n", source_brief(source_labels))
+        }
+    } else {
+        format!("# {title}\n\n{body}\n")
+    };
+    if !attachments.is_empty() {
+        document.push_str("\n## Attachments\n\n");
+        for attachment in attachments {
+            document.push_str(&format!(
+                "- `{}/{}` — {}\n",
+                warp_flow_core::artifact::ATTACHMENTS_DIR,
+                attachment.name,
+                attachment.mime,
+            ));
+        }
+    }
+    document
+}
+
+/// The one-line brief a source-only `spec.md` carries: the selected sources,
+/// named in their selection order.
+fn source_brief(labels: &[String]) -> String {
+    let named = labels
+        .iter()
+        .map(|label| format!("`{label}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if labels.len() == 1 {
+        format!("This run was created from the selected source: {named}.")
+    } else {
+        format!("This run was created from the selected sources: {named}.")
+    }
+}
+
+/// Write `bytes` to `path` through a temporary file in the same folder and a
+/// rename.
+///
+/// The pure creation layer's one writer: the scan reads the issue folder twice
+/// a second, so no reader may see half a file. The parent folder is created
+/// when it is missing and the rename is what makes the file appear whole.
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "artifact".to_owned());
+    let temp = path.with_file_name(format!(".{name}.tmp-warp-flow"));
+    let mut file = fs::File::create(&temp)
+        .map_err(|error| format!("could not write {}: {error}", temp.display()))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| {
+            let _ = fs::remove_file(&temp);
+            format!("could not write {}: {error}", temp.display())
+        })?;
+    fs::rename(&temp, path).map_err(|error| {
+        let _ = fs::remove_file(&temp);
+        format!("could not replace {}: {error}", path.display())
+    })
+}
+
+/// The title as a single heading line: the first line, without the `#` a
+/// person may have typed out of habit.
+fn heading(title: &str) -> String {
+    title
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A 1×1 RGBA PNG: small enough to inline, real enough for the decoder.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc,
+        0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9, 0x8c, 0x21, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// An attachment named `name`: the create's guards run on names the reader
+    /// itself never makes, so the test builds the value by hand.
+    fn attachment(name: &str) -> Attachment {
+        Attachment {
+            name: name.to_owned(),
+            mime: "text/plain",
+            bytes: Arc::new(b"a file".to_vec()),
+            image: None,
+        }
+    }
+
+    /// A throwaway folder under the system temp dir.
+    fn scratch(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "warpflow-new-run-test-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("test folder");
+        path
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .status()
+            .expect("the test needs git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// A repository with real-looking Markdown documents, plus hidden, ignored,
+    /// non-Markdown and outside-`docs` files that discovery must not list.
+    fn docs_repo() -> (PathBuf, PathBuf) {
+        let dir = scratch("docs");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join("README.md"), "# Warp Flow\n\nA run.\n").expect("readme");
+        fs::write(repo.join("notes.md"), "# Root notes\n").expect("root notes");
+        fs::create_dir_all(repo.join("docs/nested")).expect("docs folders");
+        fs::create_dir_all(repo.join("docs/.hidden")).expect("hidden folder");
+        fs::create_dir_all(repo.join("docs/ignored")).expect("ignored folder");
+        fs::write(repo.join("docs/README.md"), "# Docs home\n").expect("docs readme");
+        fs::write(
+            repo.join("docs/guide.md"),
+            "# User guide\n\nHow to use it.\n",
+        )
+        .expect("guide");
+        fs::write(
+            repo.join("docs/levels.md"),
+            "## Section\n\n# Actual title\n",
+        )
+        .expect("levels");
+        fs::write(
+            repo.join("docs/fenced.md"),
+            "```md\n# Not a heading\n```\n\n# Real heading\n",
+        )
+        .expect("fenced");
+        fs::write(repo.join("docs/nested/notes.md"), "No heading here.\n").expect("nested notes");
+        fs::write(repo.join("docs/.hidden/secret.md"), "# Hidden\n").expect("hidden");
+        fs::write(repo.join("docs/nested/.hidden.md"), "# Hidden file\n").expect("hidden file");
+        fs::write(repo.join("docs/ignored/secret.md"), "# Ignored\n").expect("ignored");
+        fs::write(repo.join("docs/notes.txt"), "not markdown\n").expect("not markdown");
+        fs::write(repo.join(".gitignore"), "docs/ignored/\n").expect("gitignore");
+        (dir, repo)
+    }
+
+    fn labels(sources: &[Source]) -> Vec<String> {
+        sources
+            .iter()
+            .map(|source| source.label().to_owned())
+            .collect()
+    }
+
+    fn titles(sources: &[Source]) -> Vec<String> {
+        sources
+            .iter()
+            .map(|source| source.title().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_title_becomes_ascii_words() {
+        assert_eq!(slugify("Fixing the Login Retry!"), "fixing-the-login-retry");
+        assert_eq!(slugify("  Two  spaces  "), "two-spaces");
+    }
+
+    #[test]
+    fn a_turkish_title_keeps_its_words() {
+        assert_eq!(slugify("Giriş ekranını düzelt"), "giris-ekranini-duzelt");
+        assert_eq!(slugify("ÇĞİÖŞÜ"), "cgiosu");
+    }
+
+    #[test]
+    fn an_empty_or_punctuation_title_is_run() {
+        assert_eq!(slugify(""), "run");
+        assert_eq!(slugify("!!!"), "run");
+        assert_eq!(slugify("#"), "run");
+    }
+
+    #[test]
+    fn a_taken_folder_gets_the_next_number() {
+        let dir = scratch("unique");
+        assert_eq!(unique_slug(&dir, "first-run"), "first-run");
+        fs::create_dir(dir.join("first-run")).expect("first");
+        assert_eq!(unique_slug(&dir, "first-run"), "first-run-2");
+        fs::create_dir(dir.join("first-run-2")).expect("second");
+        assert_eq!(unique_slug(&dir, "first-run"), "first-run-3");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_requests_first_line_names_the_run() {
+        assert_eq!(
+            title_for("# Fix the login\nBecause the retry loops."),
+            "Fix the login"
+        );
+        assert_eq!(title_for("\n\n  Second line  \nthird line"), "Second line");
+        assert_eq!(title_for(""), "Run");
+        assert_eq!(title_for(" \n\t\n"), "Run");
+        assert_eq!(title_for("#"), "Run");
+        assert_eq!(title_for("#   \nbody"), "Run");
+    }
+
+    #[test]
+    fn a_long_first_line_is_cut_at_a_word() {
+        let request = "word ".repeat(20);
+        let title = "word ".repeat(13) + "word";
+        assert_eq!(title_for(&request), title);
+        assert_eq!(
+            spec_document(&title_for(&request), &request, &[]),
+            format!("# {title}\n\n{}\n", request.trim())
+        );
+
+        let request = "x".repeat(80);
+        let title = "x".repeat(72);
+        assert_eq!(title_for(&request), title);
+        assert_eq!(
+            spec_document(&title_for(&request), &request, &[]),
+            format!("# {title}\n\n{request}\n")
+        );
+    }
+
+    #[test]
+    fn a_turkish_request_keeps_its_words() {
+        let dir = scratch("turkish-request");
+        assert_eq!(title_for("Giriş ekranını düzelt"), "Giriş ekranını düzelt");
+        assert_eq!(
+            folder_for(&dir, "Giriş ekranını düzelt"),
+            "giris-ekranini-duzelt"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_untransliterable_request_gets_a_unique_folder() {
+        let dir = scratch("japanese-request");
+        assert_eq!(title_for("日本語の依頼"), "日本語の依頼");
+        assert_eq!(folder_for(&dir, "日本語の依頼"), "run");
+        fs::create_dir(dir.join("run")).expect("the first run folder");
+        assert_eq!(folder_for(&dir, "日本語の依頼"), "run-2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_issue_folder_carries_the_request() {
+        let dir = scratch("create");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        let key = create_issue(
+            &repo,
+            "Probe the new run form\nCreate a run from the screen.\n",
+            &[],
+        )
+        .expect("issue created");
+        assert_eq!(key.id, "probe-the-new-run-form");
+        let spec = fs::read_to_string(repo.join(".scratch/probe-the-new-run-form/spec.md"))
+            .expect("spec.md");
+        assert_eq!(
+            spec,
+            "# Probe the new run form\n\nCreate a run from the screen.\n"
+        );
+
+        // a first line that already is a heading is not doubled
+        let key = create_issue(&repo, "# Fix the login\nBecause the retry loops.\n", &[])
+            .expect("heading request");
+        assert_eq!(key.id, "fix-the-login");
+        assert_eq!(
+            fs::read_to_string(repo.join(".scratch/fix-the-login/spec.md")).expect("spec.md"),
+            "# Fix the login\n\nBecause the retry loops.\n"
+        );
+
+        // the same title again lands beside the first, never over it
+        let next = create_issue(&repo, "Probe the new run form\n", &[]).expect("second issue");
+        assert_eq!(next.id, "probe-the-new-run-form-2");
+        assert_eq!(
+            fs::read_to_string(repo.join(".scratch/probe-the-new-run-form-2/spec.md"))
+                .expect("spec.md"),
+            "# Probe the new run form\n"
+        );
+
+        let error = create_issue(&repo, "  ", &[]).expect_err("an empty request is refused");
+        assert_eq!(error, "Describe what the run should do.");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_preview_and_the_write_share_the_folder() {
+        let dir = scratch("share");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        let request = "Probe the new run form\nCreate a run from the screen.";
+        let preview = folder_for(&repo.join(".scratch"), request);
+        let key = create_issue(&repo, request, &[]).expect("issue created");
+        assert_eq!(preview, key.id);
+        assert!(
+            repo.join(".scratch")
+                .join(&key.id)
+                .join("spec.md")
+                .is_file()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_becomes_an_attachment() {
+        let dir = scratch("attachment");
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "the failing log").expect("notes");
+        let attachment = read_attachment(&notes, &[]).expect("text read");
+        assert_eq!(attachment.name, "notes.txt");
+        assert_eq!(attachment.mime, "text/plain");
+        assert_eq!(attachment.bytes.as_slice(), b"the failing log");
+        assert!(attachment.image.is_none());
+
+        let shot = dir.join("shot.png");
+        fs::write(&shot, TINY_PNG).expect("png");
+        let attachment = read_attachment(&shot, &[]).expect("png read");
+        assert_eq!(attachment.name, "shot.png");
+        assert_eq!(attachment.mime, "image/png");
+        assert_eq!(attachment.bytes.as_slice(), TINY_PNG);
+        // decoded once here, so the chip draws a frame without decoding it
+        assert!(attachment.image.is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_file_with_the_same_name_gets_a_number() {
+        let mut taken = Vec::new();
+        assert_eq!(unique_attachment_name(&taken, "shot.png"), "shot.png");
+        taken.push("shot.png".to_owned());
+        assert_eq!(unique_attachment_name(&taken, "shot.png"), "shot-2.png");
+        taken.push("shot-2.png".to_owned());
+        assert_eq!(unique_attachment_name(&taken, "shot.png"), "shot-3.png");
+
+        // a name with no extension, a dotfile included, gets the number appended
+        let no_extension = vec!["notes".to_owned(), "notes-2".to_owned()];
+        assert_eq!(unique_attachment_name(&no_extension, "notes"), "notes-3");
+        assert_eq!(
+            unique_attachment_name(&[".env".to_owned()], ".env"),
+            ".env-2"
+        );
+    }
+
+    #[test]
+    fn a_folder_and_an_oversized_file_are_refused() {
+        let dir = scratch("refused");
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).expect("folder");
+        let error = read_attachment(&folder, &[])
+            .err()
+            .expect("a folder is refused");
+        assert_eq!(error, "`folder` is a folder, so it was not attached.");
+
+        let oversized = dir.join("big.bin");
+        let file = fs::File::create(&oversized).expect("big file");
+        file.set_len(MAX_ATTACHMENT_BYTES + 1).expect("extend");
+        drop(file);
+        // The cap is read from the metadata, so the bytes are never touched:
+        // the refusal is the size sentence, not a read error, even though a
+        // sparse file this size would read fine.
+        let error = read_attachment(&oversized, &[])
+            .err()
+            .expect("an oversized file is refused");
+        assert_eq!(error, "`big.bin` is over 10 MB, so it was not attached.");
+
+        let error = read_attachment(&dir.join("absent.txt"), &[])
+            .err()
+            .expect("missing file");
+        assert!(
+            error.starts_with("`absent.txt` could not be read: "),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_without_a_file_name_is_refused() {
+        // `..` names no file, so there is no name to land the copy under and
+        // the refusal says what was passed rather than naming a made-up file.
+        let error = read_attachment(Path::new(".."), &[])
+            .err()
+            .expect("a path with no file name is refused");
+        assert_eq!(error, ".. has no file name, so it was not attached.");
+
+        let error =
+            Source::local(Path::new("..")).expect_err("a source path with no file name is refused");
+        assert_eq!(error, ".. has no file name, so it was not attached.");
+    }
+
+    /// A socket is the non-regular file a test can make without an external
+    /// command, and `fs::metadata` reports it without blocking — which is the
+    /// point of the refusal: `fs::read` on one would hang the read.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_regular_file_is_refused() {
+        let dir = scratch("non-regular");
+        let socket = dir.join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("socket");
+        let error = read_attachment(&socket, &[])
+            .err()
+            .expect("a socket is refused");
+        assert_eq!(
+            error,
+            "`agent.sock` is not a regular file, so it was not attached."
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_attachment_section_follows_an_empty_body() {
+        assert_eq!(
+            spec_document("A heading", "A heading", &[attachment("notes.txt")]),
+            "# A heading\n\n## Attachments\n\n- `attachments/notes.txt` — text/plain\n"
+        );
+    }
+
+    #[test]
+    fn a_new_issue_folder_carries_its_attachments() {
+        let dir = scratch("attachments-create");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "the failing log").expect("notes");
+        let shot = dir.join("shot.png");
+        fs::write(&shot, TINY_PNG).expect("png");
+        let attachments = vec![
+            read_attachment(&notes, &[]).expect("notes read"),
+            read_attachment(&shot, &[]).expect("png read"),
+        ];
+
+        let key = create_issue(
+            &repo,
+            "Attach the log\nSo the step can read it.",
+            &attachments,
+        )
+        .expect("issue created");
+        let issue = repo.join(".scratch").join(&key.id);
+        assert_eq!(
+            fs::read(issue.join("attachments/notes.txt")).expect("notes bytes"),
+            b"the failing log"
+        );
+        assert_eq!(
+            fs::read(issue.join("attachments/shot.png")).expect("png bytes"),
+            TINY_PNG
+        );
+        assert_eq!(
+            fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
+            "# Attach the log\n\nSo the step can read it.\n\n## Attachments\n\n- `attachments/notes.txt` — text/plain\n- `attachments/shot.png` — image/png\n"
+        );
+        assert_eq!(
+            warp_flow_core::artifact::attachments(&issue),
+            vec![
+                issue
+                    .join(warp_flow_core::artifact::ATTACHMENTS_DIR)
+                    .join("notes.txt"),
+                issue
+                    .join(warp_flow_core::artifact::ATTACHMENTS_DIR)
+                    .join("shot.png"),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_attachment_name_that_is_a_path_is_refused() {
+        let dir = scratch("attachment-path");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        for name in ["", ".", "..", "x/y", "x\\y"] {
+            let error = create_issue(&repo, "A guarded request", &[attachment(name)])
+                .expect_err("a name that is not a file name is refused");
+            assert_eq!(
+                error,
+                format!("`{name}` is not a file name, so the run was not created.")
+            );
+        }
+        assert!(!repo.join(".scratch/a-guarded-request").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_same_attachment_name_twice_is_refused() {
+        let dir = scratch("attachment-twice");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        let error = create_issue(
+            &repo,
+            "A doubled request",
+            &[attachment("notes.txt"), attachment("notes.txt")],
+        )
+        .expect_err("a name attached twice is refused");
+        assert_eq!(
+            error,
+            "`notes.txt` is attached twice, so the run was not created."
+        );
+        assert!(!repo.join(".scratch/a-doubled-request").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_attachment_write_removes_the_folder() {
+        let dir = scratch("failed-write");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        // 300 characters is over the filesystem's name limit, so the write
+        // fails after the folder and its attachments directory exist.
+        let name = format!("{}.txt", "a".repeat(300));
+        let error = create_issue(&repo, "An unwritable request", &[attachment(&name)])
+            .expect_err("the write fails");
+        assert!(error.contains("could not write"), "{error}");
+        assert!(!repo.join(".scratch/an-unwritable-request").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repository_documents_are_readme_and_docs_markdown_in_order() {
+        let (dir, repo) = docs_repo();
+        let documents = repository_documents(&repo);
+        assert_eq!(
+            labels(&documents),
+            vec![
+                "README.md",
+                "docs/README.md",
+                "docs/fenced.md",
+                "docs/guide.md",
+                "docs/levels.md",
+                "docs/nested/notes.md",
+            ],
+            "only README.md and docs/**/*.md, sorted by relative path: no root \
+             notes, hidden folders, ignored folders or non-Markdown files"
+        );
+        assert_eq!(
+            titles(&documents),
+            vec![
+                "Warp Flow",
+                "Docs home",
+                "Real heading",
+                "User guide",
+                "Actual title",
+                "notes",
+            ],
+            "the first H1 names the document; a document without one falls back \
+             to its file stem"
+        );
+        for source in &documents {
+            assert_eq!(source.kind(), SourceKind::RepositoryDocument);
+            assert_eq!(
+                source.path(),
+                repo.join(source.label()),
+                "a repository source points at the real file"
+            );
+        }
+        assert_eq!(labels(&repository_documents(&repo)), labels(&documents));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_source_titles_from_its_file_name() {
+        let dir = scratch("local-source");
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "the failing log\n").expect("notes");
+        let source = Source::local(&notes).expect("local source");
+        assert_eq!(source.kind(), SourceKind::LocalFile);
+        assert_eq!(source.label(), "notes.txt");
+        assert_eq!(source.title(), "notes.txt");
+        assert_eq!(source.path(), notes);
+        assert_eq!(
+            title_for_request_or_sources("", std::slice::from_ref(&source)),
+            "notes.txt"
+        );
+        assert_eq!(
+            folder_for_request_or_sources(&dir, "", std::slice::from_ref(&source)),
+            "notes-txt"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_identity_is_kind_and_path() {
+        let (dir, repo) = docs_repo();
+        let documents = repository_documents(&repo);
+        let document = documents[0].clone();
+        let local = Source::local(repo.join("README.md")).expect("local source");
+        assert!(document.same_as(&document.clone()));
+        assert!(
+            !document.same_as(&local),
+            "the same path picked as a repository document and as a local file \
+             is two different sources"
+        );
+
+        let mut sources = Vec::new();
+        assert!(add_source(&mut sources, document.clone()));
+        assert!(
+            !add_source(&mut sources, document.clone()),
+            "a source already selected is not added again"
+        );
+        assert!(add_source(&mut sources, local));
+        assert_eq!(sources.len(), 2);
+
+        let other = Source::local(repo.join("docs/README.md")).expect("other local");
+        assert!(
+            !document.same_as(&other),
+            "a different path is a different source"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readiness_is_a_prompt_or_a_source() {
+        let dir = scratch("ready");
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "notes").expect("notes");
+        let source = Source::local(&notes).expect("source");
+        assert!(ready("Do the thing", &[]));
+        assert!(ready("", std::slice::from_ref(&source)));
+        assert!(ready("Do the thing", std::slice::from_ref(&source)));
+        assert!(!ready("", &[]));
+        assert!(!ready(" \n\t", &[]));
+        assert_eq!(title_for_request_or_sources("", &[]), "Run");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_only_title_and_slug_come_from_the_first_source() {
+        let (dir, repo) = docs_repo();
+        let documents = repository_documents(&repo);
+        assert_eq!(title_for_request_or_sources("", &documents), "Warp Flow");
+        assert_eq!(
+            folder_for_request_or_sources(&repo.join(".scratch"), "", &documents),
+            "warp-flow"
+        );
+        // A request still names the run when both are present.
+        assert_eq!(
+            title_for_request_or_sources("Fix the login\nbody", &documents),
+            "Fix the login"
+        );
+
+        // A long source title is cut at the same word boundary as a request.
+        fs::create_dir_all(repo.join("docs")).expect("docs");
+        fs::write(
+            repo.join("docs/long.md"),
+            format!("# {}\n", "word ".repeat(20)),
+        )
+        .expect("long");
+        let long = repository_documents(&repo)
+            .into_iter()
+            .find(|source| source.label() == "docs/long.md")
+            .expect("the long document");
+        assert_eq!(
+            title_for_request_or_sources("", std::slice::from_ref(&long)),
+            "word ".repeat(13) + "word"
+        );
+
+        // An untransliterable source title falls back to a unique folder.
+        fs::write(repo.join("docs/japanese.md"), "# 日本語の依頼\n").expect("japanese");
+        let japanese = repository_documents(&repo)
+            .into_iter()
+            .find(|source| source.label() == "docs/japanese.md")
+            .expect("the japanese document");
+        let scratch = repo.join(".scratch");
+        assert_eq!(
+            folder_for_request_or_sources(&scratch, "", std::slice::from_ref(&japanese)),
+            "run"
+        );
+        fs::create_dir_all(scratch.join("run")).expect("the first run folder");
+        assert_eq!(
+            folder_for_request_or_sources(&scratch, "", std::slice::from_ref(&japanese)),
+            "run-2"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_only_creation_copies_every_source_and_names_them() {
+        let dir = scratch("source-only");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join("README.md"), "# Warp Flow\n\nWhat it is.\n").expect("readme");
+        fs::create_dir_all(repo.join("docs")).expect("docs");
+        fs::write(
+            repo.join("docs/guide.md"),
+            "# User guide\n\nHow to use it.\n",
+        )
+        .expect("guide");
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "the failing log\n").expect("notes");
+        let mut sources = repository_documents(&repo);
+        sources.push(Source::local(&notes).expect("notes source"));
+
+        let key = create_issue_with_sources(&repo, "", &[], &sources)
+            .expect("a source alone creates the issue");
+        assert_eq!(key.id, "warp-flow");
+        assert_eq!(key.repo, repo);
+        let issue = repo.join(".scratch/warp-flow");
+        assert_eq!(
+            fs::read(issue.join("attachments/README.md")).expect("readme bytes"),
+            b"# Warp Flow\n\nWhat it is.\n"
+        );
+        assert_eq!(
+            fs::read(issue.join("attachments/guide.md")).expect("guide bytes"),
+            b"# User guide\n\nHow to use it.\n"
+        );
+        assert_eq!(
+            fs::read(issue.join("attachments/notes.txt")).expect("notes bytes"),
+            b"the failing log\n"
+        );
+        assert_eq!(
+            fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
+            "# Warp Flow\n\nThis run was created from the selected sources: `README.md`, `docs/guide.md`, `notes.txt`.\n\n## Attachments\n\n- `attachments/README.md` — text/plain\n- `attachments/guide.md` — text/plain\n- `attachments/notes.txt` — text/plain\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colliding_source_basenames_get_unique_attachment_names() {
+        let dir = scratch("source-collision");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join("README.md"), "# Root readme\n").expect("root");
+        fs::create_dir_all(repo.join("docs")).expect("docs");
+        fs::write(repo.join("docs/README.md"), "# Docs readme\n").expect("docs");
+        let local = dir.join("README.md");
+        fs::write(&local, "# Local readme\n").expect("local");
+        let mut sources = repository_documents(&repo);
+        sources.push(Source::local(&local).expect("local source"));
+        assert_eq!(sources.len(), 3);
+
+        let key = create_issue_with_sources(&repo, "", &[], &sources).expect("issue");
+        assert_eq!(key.id, "root-readme");
+        let issue = repo.join(".scratch/root-readme");
+        assert_eq!(
+            fs::read(issue.join("attachments/README.md")).expect("first"),
+            b"# Root readme\n"
+        );
+        assert_eq!(
+            fs::read(issue.join("attachments/README-2.md")).expect("second"),
+            b"# Docs readme\n"
+        );
+        assert_eq!(
+            fs::read(issue.join("attachments/README-3.md")).expect("third"),
+            b"# Local readme\n"
+        );
+        let spec = fs::read_to_string(issue.join("spec.md")).expect("spec");
+        assert!(spec.contains("- `attachments/README.md` — text/plain"));
+        assert!(spec.contains("- `attachments/README-2.md` — text/plain"));
+        assert!(spec.contains("- `attachments/README-3.md` — text/plain"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_duplicate_source_is_copied_once() {
+        let dir = scratch("duplicate-source");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "once\n").expect("notes");
+        let source = Source::local(&notes).expect("source");
+        let sources = vec![source.clone(), source];
+        assert_eq!(sources.len(), 2);
+
+        let key = create_issue_with_sources(&repo, "Use the notes", &[], &sources).expect("issue");
+        assert_eq!(key.id, "use-the-notes");
+        let issue = repo.join(".scratch/use-the-notes");
+        assert_eq!(
+            fs::read(issue.join("attachments/notes.txt")).expect("bytes"),
+            b"once\n"
+        );
+        let spec = fs::read_to_string(issue.join("spec.md")).expect("spec");
+        assert_eq!(
+            spec.matches("attachments/notes.txt").count(),
+            1,
+            "a duplicate source identity is copied and listed once: {spec}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_request_with_a_source_keeps_the_request_heading_and_copies_the_source() {
+        let dir = scratch("request-source");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "log\n").expect("notes");
+        let source = Source::local(&notes).expect("source");
+
+        let key = create_issue_with_sources(
+            &repo,
+            "# Fix the login\nBecause the retry loops.\n",
+            &[],
+            std::slice::from_ref(&source),
+        )
+        .expect("issue");
+        assert_eq!(key.id, "fix-the-login");
+        let issue = repo.join(".scratch/fix-the-login");
+        assert_eq!(
+            fs::read(issue.join("attachments/notes.txt")).expect("notes"),
+            b"log\n"
+        );
+        assert_eq!(
+            fs::read_to_string(issue.join("spec.md")).expect("spec"),
+            "# Fix the login\n\nBecause the retry loops.\n\n## Attachments\n\n- `attachments/notes.txt` — text/plain\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_request_without_a_source_is_refused() {
+        let dir = scratch("nothing");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        let error =
+            create_issue_with_sources(&repo, "  ", &[], &[]).expect_err("nothing to create");
+        assert_eq!(error, "Describe what the run should do.");
+        assert!(!repo.join(".scratch").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_source_read_leaves_no_partial_folder() {
+        let dir = scratch("source-failure");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        let source = Source::local(dir.join("missing.txt")).expect("source handle");
+        let error = create_issue_with_sources(
+            &repo,
+            "Read the missing file",
+            &[],
+            std::slice::from_ref(&source),
+        )
+        .expect_err("a missing source is refused");
+        assert!(
+            error.starts_with("`missing.txt` could not be read: "),
+            "{error}"
+        );
+        assert!(!repo.join(".scratch/read-the-missing-file").exists());
+        assert!(
+            !repo.join(".scratch").exists(),
+            "nothing is created before every source reads"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -9,6 +9,7 @@ pub mod instance;
 pub mod logging;
 pub mod notify;
 pub mod paths;
+pub mod run_create;
 pub mod store;
 pub mod theme;
 pub mod ui;
