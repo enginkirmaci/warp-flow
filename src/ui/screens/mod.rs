@@ -115,7 +115,7 @@ impl Screens {
         Self {
             artifacts: cx.new(|cx| ArtifactsScreen::new(Arc::clone(&host), cx)),
             diff: cx.new(|cx| DiffScreen::new(Arc::clone(&host), cx)),
-            workflow: cx.new(|cx| WorkflowScreen::new(Arc::clone(&host), cx)),
+            workflow: cx.new(WorkflowScreen::new),
             settings: cx.new(|cx| SettingsScreen::new(settings, cx)),
         }
     }

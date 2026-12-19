@@ -60,7 +60,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // resumed run a second budget it never opened (a person's retry is the
         // ResumeReason that clears the map, not a merge loop).
         let key = (step.id.clone(), Some(task.number));
-        let mut attempt = self.attempts.get(&key).copied().unwrap_or(0) + 1;
+        let mut attempt = self
+            .attempts
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
 
         // A named repair step that already asked a question has no answer yet:
         // the merge waits on that question instead of trying the branch again
@@ -346,7 +351,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     return Ok(StepRun::Blocked);
                 }
             }
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
         }
     }
 

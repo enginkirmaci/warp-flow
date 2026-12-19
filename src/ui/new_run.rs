@@ -602,15 +602,16 @@ impl FlowApp {
             return;
         }
         let mut refusals = Vec::new();
+        let mut taken: Vec<String> = form
+            .attachments
+            .iter()
+            .map(|existing| existing.name.clone())
+            .collect();
         for outcome in outcomes {
             match outcome {
                 Ok(mut attachment) => {
-                    let taken: Vec<String> = form
-                        .attachments
-                        .iter()
-                        .map(|existing| existing.name.clone())
-                        .collect();
                     attachment.name = unique_attachment_name(&taken, &attachment.name);
+                    taken.push(attachment.name.clone());
                     form.attachments.push(attachment);
                 }
                 Err(refusal) => refusals.push(refusal),

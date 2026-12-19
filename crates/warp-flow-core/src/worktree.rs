@@ -122,6 +122,13 @@ impl TaskWorktree {
     /// reattached at the branch's path instead of growing a second `-2` branch;
     /// the commits the task already made stay on it.
     fn recorded(repo: &Repo, task: &Task, branch: &str) -> Result<Self> {
+        if !crate::artifact::valid_task_branch(task.number, branch) {
+            return Err(Error::Run(format!(
+                "task {:02} records `{branch}`, which is not a branch this task may own; \
+                 expected `agent/{:02}-<slug>`",
+                task.number, task.number
+            )));
+        }
         if let Some(existing) = lookup(repo, task.number, branch)? {
             return Ok(existing);
         }
@@ -181,6 +188,13 @@ impl TaskWorktree {
         let Some(branch) = task.branch.as_deref() else {
             return Ok(None);
         };
+        if !crate::artifact::valid_task_branch(task.number, branch) {
+            return Err(Error::Run(format!(
+                "task {:02} records `{branch}`, which is not a branch this task may own; \
+                 expected `agent/{:02}-<slug>`",
+                task.number, task.number
+            )));
+        }
         lookup(repo, task.number, branch)
     }
 
@@ -427,6 +441,29 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("agent/01-deleted"), "{message}");
         assert!(message.contains("**Branch:**"), "{message}");
+    }
+
+    #[test]
+    fn a_recorded_branch_for_another_task_is_never_adopted() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let other = kit::create(&root, "agent/02-other-task").expect("another issue's worktree");
+        let repo = Repo::open(&root).expect("repo opens");
+        let mut task = task(1, "This title");
+        task.branch = Some("agent/02-other-task".to_owned());
+
+        let error = TaskWorktree::create(&repo, &task)
+            .expect_err("another task's branch cannot be adopted");
+
+        assert!(
+            error.to_string().contains("not a branch this task may own"),
+            "{error}"
+        );
+        assert!(
+            TaskWorktree::find(&repo, &task).is_err(),
+            "the invalid record is refused by cleanup lookups too"
+        );
+        assert!(other.path.is_dir(), "the other issue's worktree stays");
     }
 
     #[test]

@@ -138,10 +138,9 @@ impl ArtifactsScreen {
         let same_run = self.run.as_ref().is_some_and(|shown| {
             shown.run.dir == run.run.dir && shown.run.key.repo == run.run.key.repo
         });
-        let content_changed = self
-            .run
-            .as_ref()
-            .is_some_and(|shown| shown.run != run.run || shown.read_only != run.read_only);
+        let content_changed = self.run.as_ref().is_some_and(|shown| {
+            shown.run.scan_stamp != run.run.scan_stamp || shown.read_only != run.read_only
+        });
         let driving_changed = self
             .run
             .as_ref()
@@ -191,11 +190,21 @@ impl ArtifactsScreen {
     fn adopt(&mut self, read: ReadFolder, cx: &mut Context<Self>) {
         self.loading = false;
         self.error = read.error.clone();
+        let active_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
+        let keep_editor = active_path.as_ref().is_some_and(|path| {
+            // An editable tab's `read_only` state follows `driving`; recreate
+            // it so a stop/start can never leave the wrong editability behind.
+            !self.tabs.get(self.active).is_some_and(|tab| tab.editable)
+                && self.loaded.files.get(path) == read.files.get(path)
+                && self.shown.as_ref().is_some_and(|(_, shown)| shown == path)
+        });
         // Preserve a real edit and the active document across a reload of the
         // same run; a clean editor is rebuilt from the new file so a whitespace
         // or content change on disk is not mistaken for a draft.
         let mut drafts = std::mem::take(&mut self.loaded.drafts);
-        if let (Some((_, previous)), Some(editor)) = (self.shown.clone(), self.editor.clone()) {
+        if !keep_editor
+            && let (Some((_, previous)), Some(editor)) = (self.shown.clone(), self.editor.clone())
+        {
             let value = editor.read(cx).value().to_string();
             match self.loaded.files.get(&previous) {
                 Some(file) if file == &value => {
@@ -210,15 +219,17 @@ impl ArtifactsScreen {
                 None => {}
             }
         }
-        let active_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
-        self.loaded.files = read.files.clone();
+        let tabs = tabs_for(&read, self.run.as_ref());
+        self.loaded.files = read.files;
         self.loaded.drafts = drafts;
-        self.tabs = tabs_for(&read, self.run.as_ref());
+        self.tabs = tabs;
         self.active = active_path
             .and_then(|path| self.tabs.iter().position(|tab| tab.path == path))
             .unwrap_or(self.active.min(self.tabs.len().saturating_sub(1)));
-        self.shown = None;
-        self.editor = None;
+        if !keep_editor {
+            self.shown = None;
+            self.editor = None;
+        }
         self.select_wanted(cx);
         cx.notify();
     }
@@ -385,6 +396,13 @@ impl ArtifactsScreen {
                     cx.notify();
                 }
                 Err(error) => {
+                    if this
+                        .run
+                        .as_ref()
+                        .is_none_or(|shown| shown.run.dir != run_dir)
+                    {
+                        return;
+                    }
                     this.error = Some(error);
                     cx.notify();
                 }

@@ -664,6 +664,11 @@ fn handle_connection(inner: Arc<Inner>, id: u64, stream: TcpStream) {
                             issue,
                             lines: lines.clone(),
                         });
+                        // The registry's clone keeps the writer channel open
+                        // while this subscriber is live. Dropping the handler's
+                        // own sender here is what lets `close()` close the
+                        // channel, EOF the client and wake this read loop.
+                        drop(lines);
                         // A subscribed connection is a stream: no more request
                         // lines are handled on it, but the read half is still
                         // watched so the peer's EOF removes its subscriber and

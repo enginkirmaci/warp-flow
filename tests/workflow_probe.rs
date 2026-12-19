@@ -10,7 +10,6 @@ use gpui::{
     Entity, IntoElement, Modifiers, Point, Render, ScrollDelta, ScrollEvent, ScrollSource,
     TestAppContext, TouchPhase, VisualTestContext, Window, div, point, px, size,
 };
-use warp_flow::host::Host;
 use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::screens::{ScreenRun, WorkflowScreen};
@@ -284,9 +283,8 @@ fn screen_run(repo: &Path) -> ScreenRun {
 }
 
 fn open(cx: &mut TestAppContext, run: ScreenRun) -> gpui::WindowHandle<ScreenHost> {
-    let host = Arc::new(Host::new());
     cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
-        let screen = cx.new(|cx| WorkflowScreen::new(Arc::clone(&host), cx));
+        let screen = cx.new(WorkflowScreen::new);
         screen.update(cx, |screen, cx| screen.show(run.clone(), cx));
         ScreenHost(screen)
     })
@@ -313,10 +311,9 @@ fn open_template_sized(
 ) -> gpui::WindowHandle<ScreenHost> {
     std::fs::write(warp_flow_core::layout::workflow_file(repo), template)
         .expect("the repository template");
-    let host = Arc::new(Host::new());
     let repo = repo.to_path_buf();
     cx.open_window(size(px(width), px(height)), |_window, cx| {
-        let screen = cx.new(|cx| WorkflowScreen::new(Arc::clone(&host), cx));
+        let screen = cx.new(WorkflowScreen::new);
         screen.update(cx, |screen, cx| {
             screen.show_repository(repo.clone(), cx);
         });
@@ -480,9 +477,8 @@ fn the_repository_template_is_what_the_repos_tab_edits(cx: &mut TestAppContext) 
     std::fs::write(warp_flow_core::layout::workflow_file(&repo), WORKFLOW)
         .expect("the repository template");
 
-    let host = Arc::new(Host::new());
     let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
-        let screen = cx.new(|cx| WorkflowScreen::new(Arc::clone(&host), cx));
+        let screen = cx.new(WorkflowScreen::new);
         screen.update(cx, |screen, cx| {
             screen.show_repository(repo.clone(), cx);
         });
@@ -554,9 +550,8 @@ fn the_editor_adds_at_both_ends_and_disables_a_step(cx: &mut TestAppContext) {
     std::fs::write(warp_flow_core::layout::workflow_file(&repo), WORKFLOW)
         .expect("the repository template");
 
-    let host = Arc::new(Host::new());
     let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
-        let screen = cx.new(|cx| WorkflowScreen::new(Arc::clone(&host), cx));
+        let screen = cx.new(WorkflowScreen::new);
         screen.update(cx, |screen, cx| {
             screen.show_repository(repo.clone(), cx);
         });
@@ -633,9 +628,8 @@ fn dependencies_are_chips_picked_from_the_graph(cx: &mut TestAppContext) {
     std::fs::write(warp_flow_core::layout::workflow_file(&repo), WORKFLOW)
         .expect("the repository template");
 
-    let host = Arc::new(Host::new());
     let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
-        let screen = cx.new(|cx| WorkflowScreen::new(Arc::clone(&host), cx));
+        let screen = cx.new(WorkflowScreen::new);
         screen.update(cx, |screen, cx| {
             screen.show_repository(repo.clone(), cx);
         });
@@ -867,9 +861,8 @@ fn a_gate_step_edits_its_folder_and_timeout(cx: &mut TestAppContext) {
     std::fs::write(warp_flow_core::layout::workflow_file(&repo), WORKFLOW)
         .expect("the repository template");
 
-    let host = Arc::new(Host::new());
     let handle = cx.open_window(size(px(1200.), px(900.)), |_window, cx| {
-        let screen = cx.new(|cx| WorkflowScreen::new(Arc::clone(&host), cx));
+        let screen = cx.new(WorkflowScreen::new);
         screen.update(cx, |screen, cx| {
             screen.show_repository(repo.clone(), cx);
         });
@@ -923,9 +916,8 @@ fn a_broken_template_is_not_overwritten(cx: &mut TestAppContext) {
                   kind = \"nonsense\"\n";
     std::fs::write(&path, broken).expect("a broken template");
 
-    let host = Arc::new(Host::new());
     let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
-        let screen = cx.new(|cx| WorkflowScreen::new(Arc::clone(&host), cx));
+        let screen = cx.new(WorkflowScreen::new);
         screen.update(cx, |screen, cx| {
             screen.show_repository(repo.clone(), cx);
         });
@@ -964,9 +956,8 @@ fn the_arrows_move_a_step_only_among_its_siblings(cx: &mut TestAppContext) {
     std::fs::write(warp_flow_core::layout::workflow_file(&repo), SIBLINGS)
         .expect("the repository template");
 
-    let host = Arc::new(Host::new());
     let handle = cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
-        let screen = cx.new(|cx| WorkflowScreen::new(Arc::clone(&host), cx));
+        let screen = cx.new(WorkflowScreen::new);
         screen.update(cx, |screen, cx| {
             screen.show_repository(repo.clone(), cx);
         });

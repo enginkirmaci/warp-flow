@@ -197,7 +197,20 @@ impl Task {
         let branch = field("Branch")
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+            .map(|value| {
+                if valid_task_branch(number, value) {
+                    Ok(value.to_owned())
+                } else {
+                    Err(malformed_task(
+                        path,
+                        format!(
+                            "the `**Branch:**` line `{value}` is not a branch for task {number:02}; \
+                             expected `agent/{number:02}-<slug>`"
+                        ),
+                    ))
+                }
+            })
+            .transpose()?;
 
         Ok(Self {
             number,
@@ -209,6 +222,28 @@ impl Task {
             branch,
         })
     }
+}
+
+/// Whether `branch` is a branch record this task may own.
+///
+/// The engine names a task's branch `agent/<NN>-<slug>` (the kit may append a
+/// numeric clash suffix). A branch line is authored by a session's task file
+/// until the engine overwrites it, so accepting an arbitrary ref would let a
+/// session point the task at another issue's worktree, or pass a git option
+/// through the branch argument. Require the task's own number and a plain
+/// slug-shaped name.
+pub(crate) fn valid_task_branch(number: u32, branch: &str) -> bool {
+    let prefix = format!("agent/{number:02}-");
+    let Some(slug) = branch.strip_prefix(&prefix) else {
+        return false;
+    };
+    !slug.is_empty()
+        && slug.split('-').all(|part| !part.is_empty())
+        && slug
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '-')
+        && slug.chars().next().is_some_and(char::is_alphanumeric)
+        && slug.chars().last().is_some_and(char::is_alphanumeric)
 }
 
 /// The number in a task file name (`NN-slug.md`).
@@ -700,6 +735,15 @@ impl Issue {
     /// restart or a worktree re-creation all read it instead of asking the
     /// title again.
     pub fn set_branch(&mut self, number: u32, branch: &str) -> Result<()> {
+        if !valid_task_branch(number, branch) {
+            return Err(Error::malformed(
+                "task",
+                format!(
+                    "`{branch}` is not a branch for task {number:02}; expected \
+                     `agent/{number:02}-<slug>`"
+                ),
+            ));
+        }
         let task = self
             .tasks
             .iter_mut()
@@ -1076,6 +1120,36 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_record_must_name_this_tasks_number() {
+        for branch in [
+            "agent/02-other-task",
+            "refs/heads/agent/01-a-task",
+            "agent/01-..",
+            "agent/01-a--task",
+            "agent/01-",
+            "main",
+        ] {
+            let text = task_text(1, "ready-for-agent", "None").replace(
+                "**Category:** feature\n",
+                &format!("**Category:** feature\n**Branch:** {branch}\n"),
+            );
+            let error = Task::parse(Path::new("issues/01-a-task.md"), &text)
+                .expect_err("a foreign or malformed branch record is refused");
+            assert!(
+                error.to_string().contains("not a branch for task 01"),
+                "{branch}: {error}"
+            );
+        }
+
+        let text = task_text(1, "ready-for-agent", "None").replace(
+            "**Category:** feature\n",
+            "**Category:** feature\n**Branch:** agent/01-a-task-2\n",
+        );
+        let task = Task::parse(Path::new("issues/01-a-task.md"), &text).expect("suffix parses");
+        assert_eq!(task.branch.as_deref(), Some("agent/01-a-task-2"));
+    }
+
+    #[test]
     fn a_task_without_a_branch_line_has_no_branch() {
         let task = Task::parse(
             Path::new("issues/01-a-task.md"),
@@ -1123,6 +1197,23 @@ mod tests {
             first.replace("**Branch:** agent/01-first", "**Branch:** agent/01-second"),
             "only the recorded branch changes"
         );
+    }
+
+    #[test]
+    fn set_branch_refuses_a_branch_for_another_task() {
+        let (_dir, path) = issue_with(&[(1, "ready-for-agent", "None")]);
+        let file = path.join("issues/01-task.md");
+        let before = fs::read_to_string(&file).expect("read before");
+        let mut issue = Issue::open(&path).expect("open");
+        let error = issue
+            .set_branch(1, "agent/02-someone-else")
+            .expect_err("a foreign branch is refused");
+        assert!(
+            error.to_string().contains("not a branch for task 01"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&file).expect("read after"), before);
+        assert_eq!(issue.task(1).expect("task").branch, None);
     }
 
     #[test]

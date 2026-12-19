@@ -15,8 +15,7 @@ use crate::ui::window::{FlowApp, ShowShortcuts, ToggleList};
 
 /// The window's own keys, registered in the bootstrap like every app-wide
 /// table. `Ctrl+\` is the title bar's list toggle from the keyboard, and
-/// `Ctrl+/` the keyboard-reference sheet — the title bar's `?` button is the
-/// other way in.
+/// `Ctrl+/` the keyboard-reference sheet.
 ///
 /// A bare `?` is deliberately not bound: an app-wide printable key is matched
 /// before a field's text input, so `why?` in the request would lose its

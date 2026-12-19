@@ -165,6 +165,13 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
             patch: String::new(),
         });
     };
+    if !crate::artifact::valid_task_branch(task.number, recorded) {
+        return Err(Error::Run(format!(
+            "diff: task {:02} records `{recorded}`, which is not a branch this task may own; \
+             expected `agent/{:02}-<slug>`",
+            task.number, task.number
+        )));
+    }
     let worktrees = kit::list(root).map_err(|error| {
         Error::Run(format!(
             "diff: could not list the worktrees in {}: {error}",

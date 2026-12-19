@@ -1,6 +1,8 @@
 # A graph may loop
 
-_Status: accepted. 2026-11-23. Supersedes
+_Status: accepted. 2026-11-23. Amended 2026-12-19: schema 2 and older schemas
+are refused as unsupported — validation names the supported schema — rather
+than upgraded, with no migration instructions. Supersedes
 [ADR-0016](0016-a-step-may-send-the-work-back.md) in one respect: the rework
 edge was one edge with one trigger, and is now a list with many._
 
@@ -56,9 +58,10 @@ would have to become a fixpoint over a cyclic graph).
 
 Consequences:
 
-- **`rework_to`/`rework_max` are gone**, and schema 2 is refused with a
-  migration sentence rather than upgraded. The upgrade is mechanical —
-  `rework_to = "x"` + `rework_max = n` becomes
+- **`rework_to`/`rework_max` are gone**, and schema 2 and older schemas are
+  refused as unsupported rather than upgraded: validation names the supported
+  schema, and gives no migration instructions. The upgrade would have been
+  mechanical — `rework_to = "x"` + `rework_max = n` becomes
   `edges = [{ to = "x", when = "verdict_changes", max = n }]` — but guessing the
   trigger of a file that never wrote one down is exactly the kind of guess the
   engine must not make.

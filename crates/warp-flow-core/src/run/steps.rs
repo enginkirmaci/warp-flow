@@ -237,7 +237,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     if self.pending_questions.contains_key(&key) {
                         // An answer may have arrived while other work ran; if
                         // it did not, there is nothing to do in this pass.
-                        if self.answered_question(&step, task.as_ref())?.is_none() {
+                        if self
+                            .answered_waiting_question(&step, task.as_ref())?
+                            .is_none()
+                        {
                             continue;
                         }
                         self.pending_questions.remove(&key);
@@ -339,7 +342,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 }
                 busy.insert(workdir.clone());
                 let key = (step.id.clone(), task.as_ref().map(|task| task.number));
-                let attempt = self.attempts.get(&key).copied().unwrap_or(0) + 1;
+                let attempt = self
+                    .attempts
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1);
                 let work = match step.kind {
                     StepKind::Gate => {
                         // A gate step carries its own command (ADR-0015); its
@@ -908,7 +916,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
             StepKind::Question => {
                 // A resumed run must not ask again what a person already
                 // answered; the answer is in the question file, not in run.md.
-                if let Some(path) = self.answered_question(step, task)? {
+                // Require the engine's own waiting row: a pre-planted answered
+                // file is not an answer to a question this run asked.
+                if let Some(path) = self.answered_waiting_question(step, task)? {
                     // The answer is read, not only noticed: an `answer_no` edge
                     // is what lets a rejected plan send the work back to the
                     // step that wrote it (ADR-0023).
@@ -1042,7 +1052,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
 
         let key = (step.id.clone(), task.map(|task| task.number));
-        let mut attempt = self.attempts.get(&key).copied().unwrap_or(0) + 1;
+        let mut attempt = self
+            .attempts
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
         loop {
             match self.attempt_harness(step, task, attempt)? {
                 Attempt::Done => {
@@ -1067,7 +1082,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                             if blocked {
                                 return Ok(StepRun::Blocked);
                             }
-                            attempt += 1;
+                            attempt = attempt.saturating_add(1);
                         }
                     }
                 }
@@ -1084,7 +1099,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     if self.register_failure(step, task, attempt, &failure, Retry::WhileBudget)? {
                         return Ok(StepRun::Blocked);
                     }
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                 }
             }
         }

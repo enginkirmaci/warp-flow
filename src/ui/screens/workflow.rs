@@ -18,7 +18,6 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use gpui::prelude::*;
@@ -36,7 +35,6 @@ use warpui_kit_core::settings as kit;
 use warpui_kit_core::shell;
 use warpui_kit_core::{icon, motion, tooltip::tooltip_text};
 
-use crate::host::Host;
 use crate::store::{self, StepState};
 use crate::theme;
 use crate::ui::select::{self, Anchors, Choice, Select};
@@ -239,7 +237,7 @@ pub struct WorkflowScreen {
 
 impl WorkflowScreen {
     /// A screen with no run.
-    pub fn new(_host: Arc<Host>, cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             run: None,
             repo: None,
@@ -970,6 +968,9 @@ impl WorkflowScreen {
                     cx.notify();
                 }
                 Err(error) => {
+                    if this.path().as_ref() != Some(&saved_path) {
+                        return;
+                    }
                     this.error = Some(error.to_string());
                     cx.notify();
                 }

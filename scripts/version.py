@@ -34,7 +34,7 @@ HOOKS_DIR = ".githooks"
 # repository with its own manifests, and git excludes them, so treating one as
 # a manifest of *this* checkout bumps a version into a tree the engine needs
 # clean and then fails to stage a path git refuses to add.
-SKIP_DIRS = {".git", "target", "out", "dist", ".build", ".worktrees"}
+SKIP_DIRS = {".git", "target", "out", "dist", ".build", ".worktrees", ".scratch"}
 
 SEMVER = re.compile(
     r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
@@ -223,7 +223,8 @@ def manifests() -> list[Path]:
     return sorted(
         path
         for path in ROOT.rglob("Cargo.toml")
-        if SKIP_DIRS.isdisjoint(path.relative_to(ROOT).parts)
+        if not path.is_symlink()
+        and SKIP_DIRS.isdisjoint(path.relative_to(ROOT).parts)
     )
 
 

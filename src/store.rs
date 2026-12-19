@@ -10,6 +10,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,17 @@ pub struct Settings {
     /// Which run events the window announces, and whether the desktop hears
     /// about them too. Additive, so an older document reads the defaults.
     pub notifications: Notifications,
+}
+
+/// Serializes this process's read-modify-write updates. The kit's typed
+/// `Store::update` locks only its write, so the app holds one lock across the
+/// whole load, mutation and save.
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+
+fn settings_guard() -> MutexGuard<'static, ()> {
+    SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Which run events the window announces, and where.
@@ -120,6 +132,7 @@ impl Settings {
     /// Write the settings back, best effort. The document is small and this
     /// runs on launch, never in a frame.
     pub fn save(&self) {
+        let _guard = settings_guard();
         let _ = Self::store().save(self);
     }
 
@@ -130,7 +143,27 @@ impl Settings {
     /// against Settings' motion switch, for example). Every mutation names the
     /// field it owns and lets the store read-modify-write the rest.
     pub fn update(mutate: impl FnOnce(&mut Self)) {
-        let _ = Self::store().update(mutate);
+        let _guard = settings_guard();
+        let store = Self::store();
+        let mut mutate = Some(mutate);
+        let mut applied = false;
+        let result = store.update(|saved| {
+            applied = true;
+            if let Some(mutate) = mutate.take() {
+                mutate(saved);
+            }
+        });
+        if result.is_err() && !applied {
+            // `Store::load` refuses a corrupt, unversioned or older document.
+            // Settings are a best-effort cache of the user's choices: start
+            // from defaults, apply this field, and repair the file. A newer
+            // schema is still protected by `Store::save`'s `ensure_writable`.
+            let mut fresh = Self::default();
+            if let Some(mutate) = mutate.take() {
+                mutate(&mut fresh);
+            }
+            let _ = store.save(&fresh);
+        }
     }
 
     /// Remember the `--repo` arguments, keeping the existing order and adding
@@ -681,6 +714,10 @@ pub struct Run {
     /// When the folder last changed: the age the run row and the run strip
     /// show. `run.md`'s own timestamp when it exists, else the folder's.
     pub updated: Option<SystemTime>,
+    /// A cheap stamp of the folder and template state this reading came from.
+    /// The artifacts screen compares this instead of every transcript string.
+    #[serde(skip)]
+    pub scan_stamp: u64,
 }
 
 impl Run {
@@ -1027,6 +1064,7 @@ impl Scanner {
         // the repository's own gate steps, read once per scan: the Repos list shows
         // the count, and a bad file is a note on the rows rather than a failed scan
         let gates = self.gate_count(&scan_root);
+        let template = template_stamp(root.as_deref());
 
         let scratch = scan_root.join(".scratch");
         let mut runs = Vec::new();
@@ -1040,7 +1078,7 @@ impl Scanner {
                     }
                     let dir = canonical_dir(&dir);
                     seen.insert(dir.clone());
-                    runs.push(self.run(&dir, path, root.as_deref(), note.as_deref()));
+                    runs.push(self.run(&dir, path, root.as_deref(), note.as_deref(), template));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1075,9 +1113,9 @@ impl Scanner {
         repo_path: &Path,
         repo_root: Option<&Path>,
         note: Option<&str>,
+        template: FileStamp,
     ) -> Run {
         let fingerprint = fingerprint(dir);
-        let template = template_stamp(repo_root);
         let repo_root_owned = repo_root.map(Path::to_path_buf);
         let cache_key = (repo_path.to_path_buf(), dir.to_path_buf());
         if let Some(cached) = self.runs.get(&cache_key)
@@ -1089,7 +1127,8 @@ impl Scanner {
         {
             return cached.run.clone();
         }
-        let run = scan_run(dir, repo_path, repo_root, note);
+        let scan_stamp = run_stamp(fingerprint, template, repo_path, repo_root, note);
+        let run = scan_run(dir, repo_path, repo_root, note, scan_stamp);
         self.runs.insert(
             cache_key,
             CachedRun {
@@ -1255,6 +1294,26 @@ fn template_stamp(repo_root: Option<&Path>) -> FileStamp {
         .map(|meta| (meta.len(), meta.modified().ok()))
 }
 
+/// The identity of one scanned reading: folder metadata, template stamp,
+/// repository spelling and the scan's note. Two readings with the same stamp
+/// produced the same `Run` for practical purposes; the screen uses it to avoid
+/// comparing whole transcripts on every refresh.
+fn run_stamp(
+    fingerprint: u64,
+    template: FileStamp,
+    repo_path: &Path,
+    repo_root: Option<&Path>,
+    note: Option<&str>,
+) -> u64 {
+    let mut state = std::collections::hash_map::DefaultHasher::new();
+    fingerprint.hash(&mut state);
+    template.hash(&mut state);
+    repo_path.hash(&mut state);
+    repo_root.hash(&mut state);
+    note.hash(&mut state);
+    state.finish()
+}
+
 /// Whether one log row is an attempt the engine actually spent.
 ///
 /// An "attempt" is work the engine tried, not every log row: a `sent-back` row
@@ -1291,6 +1350,7 @@ fn scan_run(
     repo_path: &Path,
     repo_root: Option<&Path>,
     repo_note: Option<&str>,
+    scan_stamp: u64,
 ) -> Run {
     let dir = &canonical_dir(dir);
     let id = folder_name(dir);
@@ -1404,6 +1464,7 @@ fn scan_run(
         note,
         // the age a row shows: `run.md`'s own write, else the folder's
         updated: modified_at(&dir.join("run.md")).or_else(|| modified_at(dir)),
+        scan_stamp,
     }
 }
 

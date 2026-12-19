@@ -322,16 +322,13 @@ impl HostSnapshot {
 
     /// The run currently being driven in `repo`, if there is one.
     ///
-    /// The repository may be configured as the root or as a folder inside it,
-    /// so a run counts when it lives under the path as well.
+    /// `repo` is the resolved git root of the configured repository. Comparing
+    /// resolved roots matters: a configured child checkout under another
+    /// repository is a different repository, not a run of its parent.
     pub fn active_for(&self, repo: &Path) -> Option<&RunSnapshot> {
-        self.runs.iter().find(|run| {
-            run.is_driving()
-                && (run.repo == repo
-                    || run.issue.starts_with(repo)
-                    || run.repo.starts_with(repo)
-                    || repo.starts_with(&run.repo))
-        })
+        self.runs
+            .iter()
+            .find(|run| run.is_driving() && run.repo == repo)
     }
 
     /// Every run a worker is driving right now.
@@ -750,7 +747,25 @@ pub fn resolve_question(issue: &Path, question: &Path) -> std::result::Result<Pa
             folder.display()
         )
     })?;
-    let questions = folder.join("questions").canonicalize().map_err(|_| {
+    let questions_dir = folder.join("questions");
+    let questions_meta = std::fs::symlink_metadata(&questions_dir).map_err(|_| {
+        format!(
+            "{} is not a question in {}",
+            candidate.display(),
+            folder.display()
+        )
+    })?;
+    // A real `questions/` directory, not a symlink to the issue folder or one
+    // of its neighbours: canonicalizing a symlink would make `spec.md` and
+    // `run.md` "inside questions" and let an answer rewrite them.
+    if !questions_meta.file_type().is_dir() || questions_meta.file_type().is_symlink() {
+        return Err(format!(
+            "{} is not a question in {}",
+            candidate.display(),
+            folder.display()
+        ));
+    }
+    let questions = questions_dir.canonicalize().map_err(|_| {
         format!(
             "{} is not a question in {}",
             candidate.display(),
@@ -1050,6 +1065,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_questions_folder_cannot_reach_documents_beside_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "warp-flow-host-question-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("issue folder");
+        std::fs::write(dir.join("spec.md"), "# Spec\n").expect("spec");
+        std::os::unix::fs::symlink(".", dir.join("questions"))
+            .expect("questions points at the issue folder");
+
+        let error = resolve_question(&dir, Path::new("spec.md"))
+            .expect_err("a symlinked questions folder is not a question directory");
+        assert!(error.contains("is not a question in"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_log_ring_keeps_the_newest_lines_in_order() {
         let ring = LogRing::new(3);
@@ -1108,6 +1143,23 @@ mod tests {
         // A finished run is not driving, so it is not counted.
         snapshot.runs.push(driving_run("004-done", Phase::Done));
         assert_eq!(snapshot.driving_label().as_deref(), Some("Driving 3 runs"));
+    }
+
+    #[test]
+    fn active_for_matches_the_resolved_root_not_a_nested_repository() {
+        let mut snapshot = HostSnapshot::default();
+        snapshot.runs.push(driving_run("001-demo", Phase::Running));
+
+        assert!(
+            snapshot.active_for(Path::new("/repos/demo")).is_some(),
+            "the run's own root is active"
+        );
+        assert!(
+            snapshot
+                .active_for(Path::new("/repos/demo/inner"))
+                .is_none(),
+            "a configured checkout nested inside the running repository is separate"
+        );
     }
 
     #[test]

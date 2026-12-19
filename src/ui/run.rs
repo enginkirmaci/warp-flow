@@ -3098,6 +3098,7 @@ mod tests {
             repairs: Vec::new(),
             note: None,
             updated: None,
+            scan_stamp: 0,
         }
     }
 

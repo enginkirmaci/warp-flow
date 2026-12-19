@@ -88,13 +88,13 @@ pub(crate) fn run_cleanup(repo: &Repo, tasks: &[Task]) -> Result<StepOutcome> {
                 None => continue,
             },
         };
-        let listed = git(&repo.root, &["branch", "--list", &branch])?;
+        let listed = git(&repo.root, &["branch", "--list", "--", &branch])?;
         require_git(&listed, "list the task branch", &repo.root)?;
         if String::from_utf8_lossy(&listed.stdout).trim().is_empty() {
             removed += 1;
             continue;
         }
-        let deleted = git(&repo.root, &["branch", "-d", &branch])?;
+        let deleted = git(&repo.root, &["branch", "-d", "--", &branch])?;
         require_git(
             &deleted,
             &format!("delete the merged branch `{branch}`"),

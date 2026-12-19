@@ -752,6 +752,52 @@ skill = "code"
 }
 
 #[test]
+fn a_max_attempt_row_saturates_instead_of_overflowing() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+         started: 2026-01-01T00:00:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | code | - | 4294967295 | blocked | 2026-01-01T00:00:01Z |\n",
+    )
+    .expect("run.md");
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "done".to_owned(),
+        },
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    let mut runner = Runner::resume(config).expect("resume");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    assert!(
+        run_md(&issue)
+            .body
+            .contains("| code | - | 4294967295 | done |"),
+        "the saturated attempt stays a valid row instead of panicking"
+    );
+}
+
+#[test]
 fn abandoning_a_stalled_run_records_abandoned() {
     // A blocked record with no ready work has no step to dispatch, so the
     // scheduler never reaches the per-step control check. Abandoning it must

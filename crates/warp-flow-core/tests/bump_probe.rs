@@ -431,6 +431,33 @@ fn a_pre_staged_path_is_not_committed_by_the_bump() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_scratch_manifest_symlink_is_not_rewritten_or_committed() {
+    let fixture = Fixture::new();
+    let outside = fixture.empty_config.with_file_name("outside-cargo.toml");
+    let original = "[package]\nname = \"outside\"\nversion = \"0.1.0\"\n";
+    fs::write(&outside, original).expect("outside manifest");
+    std::os::unix::fs::symlink(&outside, fixture.root().join(".scratch/demo/Cargo.toml"))
+        .expect("symlink into the issue folder");
+
+    let output = fixture.bump();
+    success(&output);
+
+    assert_eq!(
+        fs::read_to_string(&outside).expect("outside manifest still readable"),
+        original,
+        "the bump must not follow a symlink under .scratch"
+    );
+    assert!(
+        fixture
+            .tree_files()
+            .iter()
+            .all(|path| !path.starts_with(".scratch/")),
+        "the issue folder never enters the bump commit"
+    );
+}
+
 #[test]
 fn a_branch_that_is_not_main_is_refused() {
     let fixture = Fixture::new();

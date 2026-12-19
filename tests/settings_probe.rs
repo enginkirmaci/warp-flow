@@ -4,6 +4,7 @@
 //! `motion::set_reduced` is process-global, so the scenario takes the one test
 //! in this binary and puts the switch back the way it found it.
 
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
@@ -69,6 +70,23 @@ fn click(cx: &mut VisualTestContext, name: &str) {
     };
     cx.simulate_click(center, Modifiers::default());
     settle(cx);
+}
+
+#[test]
+fn an_update_repairs_a_corrupt_settings_file() {
+    let _guard = hold_home();
+    let home = scratch_home("repair");
+    let path = home.join(".warp/flow/settings.json");
+    fs::create_dir_all(path.parent().expect("settings folder")).expect("settings folder");
+    fs::write(&path, "{not json\n").expect("corrupt settings");
+
+    Settings::update(|saved| saved.reduce_motion = true);
+
+    let written = fs::read_to_string(&path).expect("settings repaired");
+    let value: serde_json::Value = serde_json::from_str(&written).expect("valid settings JSON");
+    assert_eq!(value["schema_version"], 1, "{written}");
+    assert_eq!(value["reduce_motion"], true, "{written}");
+    assert!(Settings::load().reduce_motion);
 }
 
 #[gpui_kit::gpui::test]

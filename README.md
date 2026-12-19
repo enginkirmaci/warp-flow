@@ -28,8 +28,8 @@ cargo test -p warp-flow        # the desktop app's headless probes
 cargo run --bin warp-flow-cli -- run <issue-dir>   # drive a run from a terminal
 ```
 
-The first build fetches GPUI from the zed git repository and takes a while. It
-needs the usual Wayland/Vulkan development packages.
+The first build compiles the pinned crates.io GPUI stack (gpui 0.3.0) and takes
+a while. It needs the usual Wayland/Vulkan development packages.
 
 ## What it does
 

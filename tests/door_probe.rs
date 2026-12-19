@@ -576,6 +576,39 @@ fn a_subscriber_that_disconnects_frees_its_slot() {
 }
 
 #[test]
+fn closing_the_door_ends_a_live_subscriber() {
+    let scratch = ScratchDir::new("subscribe-door-close");
+    let publish = scratch.path().join("publish");
+    let host = Arc::new(Host::new());
+    let server = Door::start_in(publish.clone(), Arc::clone(&host), SharedBoard::new())
+        .expect("the door binds");
+    let (port, token) = kit::read_endpoint_in(&publish).expect("the endpoint is published");
+
+    let mut client = Client::open(port);
+    client.send(&json!({"auth": token}));
+    assert_eq!(
+        client
+            .heard_within(Duration::from_secs(5))
+            .expect("the door welcomes the client"),
+        json!({"ok": true})
+    );
+    let ack = client.request(door::cmd::SUBSCRIBE, json!({}));
+    assert_eq!(ack["ok"], true, "{ack}");
+
+    // A subscribed handler is parked in its read loop. Closing the door must
+    // close its writer channel and let the client see EOF, not leave both
+    // threads blocked for the full shutdown budget.
+    let opened = Instant::now();
+    server.close();
+    assert!(
+        opened.elapsed() < Duration::from_secs(2),
+        "close waited out the shutdown budget with a live subscriber"
+    );
+    client.expect_eof();
+    server.unpublish();
+}
+
+#[test]
 fn a_client_that_trickles_its_auth_line_is_refused_at_the_handshake_deadline() {
     let scratch = ScratchDir::new("slowloris");
     let publish = scratch.path().join("publish");

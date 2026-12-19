@@ -235,7 +235,7 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     );
     let merged = git(
         &repo.root,
-        &["merge", "--no-ff", "-m", &message, &worktree.branch],
+        &["merge", "--no-ff", "-m", &message, "--", &worktree.branch],
     )?;
     if !merged.ok {
         let files = conflicted_files(&repo.root);

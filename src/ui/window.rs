@@ -46,7 +46,7 @@ gpui::actions!(
         /// Folds the list pane away, or brings it back: the act the title bar's
         /// toggle performs, and the one `Ctrl+\` promises.
         ToggleList,
-        /// Shows the keyboard-reference sheet; `?` and `Ctrl+/` answer to it.
+        /// Shows the keyboard-reference sheet; `Ctrl+/` answers to it.
         ShowShortcuts,
     ]
 );
@@ -960,9 +960,14 @@ impl FlowApp {
             };
             // a manual gate run is refused while any run of this repository
             // is being driven
+            let repo_root = self
+                .snapshot
+                .repo(&repo)
+                .and_then(|view| view.root.clone())
+                .unwrap_or_else(|| repo.clone());
             let driving = self
                 .host_snapshot
-                .active_for(&repo)
+                .active_for(&repo_root)
                 .is_some_and(|host_run| host_run.phase.is_driving());
             self.screens
                 .show_repo(screen, ScreenRepo { repo, driving }, cx);
@@ -1755,7 +1760,7 @@ impl FlowApp {
 }
 
 impl FlowApp {
-    /// The `?`/`Ctrl+/` action: the sheet's one entry from the keyboard.
+    /// The `Ctrl+/` action: the sheet's one entry from the keyboard.
     fn show_shortcuts_action(
         &mut self,
         _: &ShowShortcuts,

@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT / "version.toml"
 WRITER = ROOT / "scripts" / "version.py"
 # The directories the version writer skips when it looks for manifests.
-SKIP_DIRS = {".git", "target", "out", "dist", ".build", ".worktrees"}
+SKIP_DIRS = {".git", "target", "out", "dist", ".build", ".worktrees", ".scratch"}
 
 
 def fail(message: str) -> NoReturn:
@@ -126,7 +126,8 @@ def writer_paths() -> list[str]:
     manifests = sorted(
         path
         for path in ROOT.rglob("Cargo.toml")
-        if SKIP_DIRS.isdisjoint(path.relative_to(ROOT).parts)
+        if not path.is_symlink()
+        and SKIP_DIRS.isdisjoint(path.relative_to(ROOT).parts)
     )
     paths = [VERSION_FILE, ROOT / "Cargo.lock", *manifests]
     return [

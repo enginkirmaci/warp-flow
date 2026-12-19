@@ -167,13 +167,44 @@ impl<H: Harness + Send + 'static> Runner<H> {
         Ok(Some(path))
     }
 
-    /// The newest answered question for this step and task, if one exists.
+    /// The newest question for this step and task, if that newest file is
+    /// `state: answered`.
+    ///
+    /// Looking only at the newest file is deliberate: a pre-planted answered
+    /// file with an older number must not stand in for the question this run
+    /// wrote, and a newer open question must not be bypassed by an older answer.
     pub(crate) fn answered_question(
         &self,
         step: &Step,
         task: Option<&Task>,
     ) -> Result<Option<PathBuf>> {
-        self.question_in_state(step, task, "answered")
+        let Some(path) = self.question_paths(step, task)?.into_iter().next() else {
+            return Ok(None);
+        };
+        let document = Document::read(&path)?;
+        Ok((document.front.get("state") == Some("answered")).then_some(path))
+    }
+
+    /// The newest answered question for this step and task, only when the
+    /// record shows that this run was waiting on that question.
+    ///
+    /// A session shares the issue folder, so an unattended `state: answered`
+    /// file left behind by an earlier attempt or planted before the step runs
+    /// is not a person's answer. The engine records a `waiting` row when it
+    /// opens a question or accepts one from a harness; only an answer that
+    /// follows that record is acted on.
+    pub(crate) fn answered_waiting_question(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+    ) -> Result<Option<PathBuf>> {
+        let Some(row) = self.newest_row(&step.id, task.map(|task| task.number)) else {
+            return Ok(None);
+        };
+        if row.outcome != "waiting" {
+            return Ok(None);
+        }
+        self.answered_question(step, task)
     }
 
     /// Mark the newest answered question for this step consumed.
@@ -185,7 +216,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         step: &Step,
         task: Option<&Task>,
     ) -> Result<Option<PathBuf>> {
-        let Some(path) = self.answered_question(step, task)? else {
+        let Some(path) = self.answered_waiting_question(step, task)? else {
             return Ok(None);
         };
         self.mark_question_consumed(&path)?;
@@ -269,38 +300,46 @@ impl<H: Harness + Send + 'static> Runner<H> {
             .find(|row| row.step == step && row.task == task)
     }
 
-    /// The newest question for this step and task whose `state:` is `state`.
+    /// The questions for this step and task, newest first.
     ///
     /// A question file names the step that asked it; a per-task question also
     /// names its task, so two tasks' answers never stand in for one another.
-    pub(crate) fn question_in_state(
-        &self,
-        step: &Step,
-        task: Option<&Task>,
-        state: &str,
-    ) -> Result<Option<PathBuf>> {
+    ///
+    /// A question step's engine-owned files are numbered `NN.md`; ordering
+    /// them by number keeps `100.md` newer than `99.md`, and ignoring non-
+    /// numeric names keeps a session from planting a lexicographically "newer"
+    /// file beside the one the engine wrote.
+    fn question_paths(&self, step: &Step, task: Option<&Task>) -> Result<Vec<PathBuf>> {
         let dir = self.issue.join("questions");
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(Error::io(&dir, error)),
         };
-        let mut paths = Vec::new();
+        let mut paths: Vec<(PathBuf, Option<u32>)> = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|error| Error::io(&dir, error))?;
             let path = entry.path();
-            if path.extension().and_then(|extension| extension.to_str()) == Some("md") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
-        paths.reverse();
-
-        for path in paths {
-            let document = Document::read(&path)?;
-            if document.front.get("state") != Some(state) {
+            if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
                 continue;
             }
+            let number = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<u32>().ok());
+            if step.kind == StepKind::Question && number.is_none() {
+                continue;
+            }
+            paths.push((path, number));
+        }
+        if step.kind == StepKind::Question {
+            paths.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0)));
+        } else {
+            paths.sort_by(|left, right| right.0.cmp(&left.0));
+        }
+        let mut matching = Vec::new();
+        for (path, _) in paths {
+            let document = Document::read(&path)?;
             if document.front.get("asked_by") != Some(step.id.as_str()) {
                 continue;
             }
@@ -311,6 +350,24 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 if !names_task {
                     continue;
                 }
+            }
+            matching.push(path);
+        }
+        Ok(matching)
+    }
+
+    /// The newest question for this step and task whose `state:` is `state`.
+    ///
+    pub(crate) fn question_in_state(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+        state: &str,
+    ) -> Result<Option<PathBuf>> {
+        for path in self.question_paths(step, task)? {
+            let document = Document::read(&path)?;
+            if document.front.get("state") != Some(state) {
+                continue;
             }
             return Ok(Some(path));
         }
