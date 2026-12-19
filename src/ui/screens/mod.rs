@@ -17,20 +17,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, IntoElement, SharedString, WeakEntity, div, px};
+use gpui::{
+    AnyElement, App, Context, Entity, IntoElement, Pixels, Point, ScrollHandle, SharedString,
+    WeakEntity, div, px,
+};
 
 use crate::host::Host;
 use crate::store;
 use crate::theme;
 use crate::ui::window::FlowApp;
 
-pub mod artifacts;
 pub mod changes;
+pub mod documents;
 pub mod settings;
 pub mod workflow;
 
-pub use artifacts::ArtifactsScreen;
 pub use changes::ChangesScreen;
+pub use documents::DocumentsScreen;
 pub use settings::{SettingsGroup, SettingsScreen};
 pub use workflow::WorkflowScreen;
 
@@ -40,7 +43,7 @@ pub use workflow::WorkflowScreen;
 pub enum Screen {
     /// The run's own screen: the workflow, the task strip, the question.
     Run,
-    /// The issue folder's documents, editable.
+    /// The issue folder's real documents: reader first, owner files editable.
     Artifacts,
     /// One task's file and the diff its branch carries.
     Diff,
@@ -95,7 +98,10 @@ pub struct ScreenRepo {
 
 /// The four screen entities, held by the window and told which run they show.
 pub struct Screens {
-    artifacts: Entity<ArtifactsScreen>,
+    documents: Entity<DocumentsScreen>,
+    /// The Documents reader's scroll position, shared with the window's
+    /// history snapshot so Back restores it.
+    documents_scroll: ScrollHandle,
     changes: Entity<ChangesScreen>,
     workflow: Entity<WorkflowScreen>,
     settings: Entity<SettingsScreen>,
@@ -112,8 +118,18 @@ impl Screens {
         window: Option<WeakEntity<FlowApp>>,
         cx: &mut App,
     ) -> Self {
+        let documents_scroll = ScrollHandle::new();
+        let documents = cx.new(|cx| {
+            DocumentsScreen::new_in_window(
+                Arc::clone(&host),
+                window.clone(),
+                documents_scroll.clone(),
+                cx,
+            )
+        });
         Self {
-            artifacts: cx.new(|cx| ArtifactsScreen::new(Arc::clone(&host), cx)),
+            documents,
+            documents_scroll,
             changes: cx.new(|cx| ChangesScreen::new(Arc::clone(&host), window, cx)),
             workflow: cx.new(WorkflowScreen::new),
             settings: cx.new(|cx| SettingsScreen::new(settings, cx)),
@@ -127,10 +143,10 @@ impl Screens {
             .update(cx, |view, cx| view.show_group(group, cx));
     }
 
-    /// The artifacts screen, for a probe that reads the run's documents.
+    /// The documents screen, for a probe that reads the run's documents.
     #[doc(hidden)]
-    pub fn artifacts_for_probe(&self) -> Entity<ArtifactsScreen> {
-        self.artifacts.clone()
+    pub fn documents_for_probe(&self) -> Entity<DocumentsScreen> {
+        self.documents.clone()
     }
 
     /// The Changes screen, for a probe that drives its task/file selection.
@@ -139,13 +155,38 @@ impl Screens {
         self.changes.clone()
     }
 
-    /// Open one document in the artifacts screen.
+    /// Open one document in the Documents screen.
     ///
     /// The window asks for this when a control names a file; the screen keeps
     /// the request until its folder read has the tab, so an in-flight load
     /// does not drop it.
-    pub fn reveal_artifact(&mut self, path: PathBuf, cx: &mut App) {
-        self.artifacts.update(cx, |view, cx| view.reveal(path, cx));
+    pub fn reveal_document(&mut self, path: PathBuf, cx: &mut App) {
+        self.documents.update(cx, |view, cx| view.reveal(path, cx));
+    }
+
+    /// The active document in the Documents screen, for selection history.
+    pub(crate) fn active_document(&self, cx: &App) -> Option<PathBuf> {
+        self.documents
+            .read(cx)
+            .active_document_for_probe()
+            .map(PathBuf::from)
+    }
+
+    /// The Documents reader's scroll offset, for the history snapshot.
+    pub(crate) fn documents_scroll(&self) -> Point<Pixels> {
+        self.documents_scroll.offset()
+    }
+
+    /// Restore the Documents reader's scroll offset from a history snapshot.
+    ///
+    /// The shared handle carries the offset for the screen's next frame, and
+    /// the screen remembers it until the restored document has laid out: the
+    /// read-only renderer reports its height one frame behind, so an offset
+    /// applied before then would be clamped to the top.
+    pub(crate) fn restore_documents_scroll(&mut self, offset: Point<Pixels>, cx: &mut App) {
+        self.documents_scroll.set_offset(offset);
+        self.documents
+            .update(cx, |view, cx| view.queue_scroll_restore(offset, cx));
     }
 
     /// Point `screen` — the repository's editor — at `repo`.
@@ -162,11 +203,19 @@ impl Screens {
 
     /// Point `screen` at `run`. Only the screen being shown is refreshed; the
     /// others catch up when they are opened next.
-    pub fn show(&mut self, screen: Screen, run: ScreenRun, cx: &mut App) {
+    pub fn show(
+        &mut self,
+        screen: Screen,
+        run: ScreenRun,
+        selected_document: Option<PathBuf>,
+        cx: &mut App,
+    ) {
         match screen {
             Screen::Run => {}
             Screen::Artifacts => {
-                self.artifacts.update(cx, |view, cx| view.show(run, cx));
+                self.documents.update(cx, |view, cx| {
+                    view.show_selected(run, selected_document, cx);
+                });
             }
             Screen::Diff => {
                 self.changes.update(cx, |view, cx| view.show(run, cx));
@@ -197,7 +246,7 @@ impl Screens {
     pub fn render(&self, screen: Screen) -> AnyElement {
         match screen {
             Screen::Run => placeholder("run"),
-            Screen::Artifacts => self.artifacts.clone().into_any_element(),
+            Screen::Artifacts => self.documents.clone().into_any_element(),
             Screen::Diff => self.changes.clone().into_any_element(),
             Screen::Workflow => self.workflow.clone().into_any_element(),
             Screen::Settings => self.settings.clone().into_any_element(),

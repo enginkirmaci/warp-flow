@@ -148,7 +148,7 @@ impl RunTab {
         match self {
             Self::Run => "run",
             Self::TaskDiff => "diff",
-            Self::Artifacts => "artifacts",
+            Self::Artifacts => "documents",
             Self::Workflow => "workflow",
         }
     }
@@ -158,7 +158,7 @@ impl RunTab {
         match self {
             Self::Run => "Run",
             Self::TaskDiff => "Task & diff",
-            Self::Artifacts => "Artifacts",
+            Self::Artifacts => "Documents",
             Self::Workflow => "Workflow",
         }
     }
@@ -205,11 +205,11 @@ pub(crate) type OverlayId = Option<&'static str>;
 
 /// One view the Back stack can return to, captured at the window seam.
 ///
-/// Equality is the view's identity: every field except the two scroll offsets
-/// takes part, so scrolling the board or the run never turns the same view
-/// into a second history entry. The pure [`ViewState`] carries the per-run
-/// selections and the rail state, and `overlay` is the extension point for
-/// overlays that join the history later.
+/// Equality is the view's identity: every field except the scroll offsets
+/// takes part, so scrolling the board, the run or a document never turns the
+/// same view into a second history entry. The pure [`ViewState`] carries the
+/// per-run selections and the rail state, and `overlay` is the extension point
+/// for overlays that join the history later.
 #[derive(Clone, Debug)]
 pub(crate) struct ViewSnapshot {
     pub(crate) section: Section,
@@ -226,6 +226,8 @@ pub(crate) struct ViewSnapshot {
     pub(crate) overlay: OverlayId,
     pub(crate) board_scroll: gpui::Point<gpui::Pixels>,
     pub(crate) run_scroll: gpui::Point<gpui::Pixels>,
+    /// The Documents reader's scroll offset, shared with its screen.
+    pub(crate) documents_scroll: gpui::Point<gpui::Pixels>,
 }
 
 impl PartialEq for ViewSnapshot {
@@ -937,6 +939,7 @@ impl FlowApp {
             overlay: None,
             board_scroll: self.board_scroll.offset(),
             run_scroll: self.run_scroll.offset(),
+            documents_scroll: self.screens.documents_scroll(),
         }
     }
 
@@ -1044,6 +1047,8 @@ impl FlowApp {
         self.view_state = saved.view_state;
         self.board_scroll.set_offset(saved.board_scroll);
         self.run_scroll.set_offset(saved.run_scroll);
+        self.screens
+            .restore_documents_scroll(saved.documents_scroll, cx);
         if self.selected_run != previous_run {
             self.run_ui.reset();
             self.answer_field
@@ -1149,7 +1154,7 @@ impl FlowApp {
         self.open_screen(Some(tab.screen()), window, cx);
     }
 
-    /// Open one document of the run's issue folder in the Artifacts tab.
+    /// Open one document of the run's issue folder in the Documents tab.
     ///
     /// A control that names a file — an attempt's "View log", a session's
     /// "Read" — lands on that file, not on whichever tab the screen last
@@ -1161,8 +1166,53 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let already_documents =
+            self.section == Section::Runs && self.screen == Some(Screen::Artifacts);
+        let key = self.selected_run.clone();
         self.open_run_tab(RunTab::Artifacts, window, cx);
-        self.screens.reveal_artifact(path, cx);
+        if let Some(key) = key {
+            let current = self
+                .view_state
+                .selected_document(&key)
+                .map(Path::to_path_buf)
+                .or_else(|| self.screens.active_document(cx));
+            if already_documents && current.as_deref() != Some(path.as_path()) {
+                self.push_history();
+            }
+            self.view_state.select_document(&key, path.clone());
+        }
+        self.screens.reveal_document(path, cx);
+        cx.notify();
+    }
+
+    /// The Documents screen selected a real path by a person's action: push
+    /// the view being left and remember the selection for Back and polls.
+    pub(crate) fn document_selected(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.section != Section::Runs || self.screen != Some(Screen::Artifacts) {
+            return;
+        }
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        if self.view_state.selected_document(&key) == Some(path.as_path()) {
+            return;
+        }
+        self.push_history();
+        self.view_state.select_document(&key, path);
+        cx.notify();
+    }
+
+    /// The Documents screen resolved its active real path (the first entry, a
+    /// reveal landing, or a fallback): remember it without pushing history.
+    pub(crate) fn document_resolved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        if self.view_state.selected_document(&key) == Some(path.as_path()) {
+            return;
+        }
+        self.view_state.select_document(&key, path);
+        cx.notify();
     }
 
     /// Fold the list pane away, or bring it back: the title bar's toggle and
@@ -1377,6 +1427,13 @@ impl FlowApp {
             driving,
             read_only: true,
         };
+        let selected_document = (screen == Screen::Artifacts)
+            .then(|| {
+                self.view_state
+                    .selected_document(&run.key)
+                    .map(Path::to_path_buf)
+            })
+            .flatten();
         if screen == Screen::Diff {
             let (task, file) = self.selected_run.as_ref().map_or((None, None), |key| {
                 (
@@ -1386,7 +1443,7 @@ impl FlowApp {
             });
             self.screens.show_changes(payload, task, file, cx);
         } else {
-            self.screens.show(screen, payload, cx);
+            self.screens.show(screen, payload, selected_document, cx);
         }
     }
 

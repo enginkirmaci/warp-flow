@@ -199,13 +199,18 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
         cx.debug_bounds("flow-runs-all").is_some(),
         "the Runs scope list stays beside the run"
     );
-    for tab in ["run", "diff", "artifacts", "workflow"] {
+    for tab in ["run", "diff", "documents", "workflow"] {
         assert!(
             cx.debug_bounds(selector(&format!("flow-nav-{tab}")))
                 .is_some(),
             "{tab} is one of the run's tabs"
         );
     }
+    assert_eq!(
+        warp_flow::ui::window::RunTab::Artifacts.label(),
+        "Documents",
+        "the issue-folder tab is labelled Documents"
+    );
 
     // a tab swaps the pane's body, never the column
     click(cx, "flow-nav-workflow");

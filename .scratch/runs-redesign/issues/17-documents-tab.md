@@ -1,6 +1,6 @@
 # 17: Documents tab
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 03, 09
 **Source:** [`SPEC-documents.md`](../../../spec/SPEC-documents.md)
@@ -34,25 +34,25 @@ Reshape Artifacts into the design's Documents screen:
 
 ## Acceptance criteria
 
-- [ ] Documents lists only real issue-folder markdown in the approved order,
+- [x] Documents lists only real issue-folder markdown in the approved order,
       with relative-path labels, count, state tags and honest empty/error
       states; no workflow/attachment fixture row appears.
-- [ ] Markdown/task checkboxes render; selection/reveal and Back/scroll restore
+- [x] Markdown/task checkboxes render; selection/reveal and Back/scroll restore
       work through history.
-- [ ] Engine files are read-only; owner files edit only when permitted, with
+- [x] Engine files are read-only; owner files edit only when permitted, with
       atomic save, Cancel semantics and existing draft marks; no engine file is
       written.
-- [ ] Existing Artifacts save/dirty/ownership/reveal tests survive as
+- [x] Existing Artifacts save/dirty/ownership/reveal tests survive as
       `documents_probe`; `screens_probe` expectations are updated only for the
       label.
-- [ ] No tab-count or Workflow-tab change is made here (Task 25 owns that).
+- [x] No tab-count or Workflow-tab change is made here (Task 25 owns that).
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow --test documents_probe`
-- [ ] `cargo test --locked -p warp-flow --test screens_probe`
-- [ ] `cargo test --locked -p warp-flow`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow --test documents_probe`
+- [x] `cargo test --locked -p warp-flow --test screens_probe`
+- [x] `cargo test --locked -p warp-flow`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
@@ -70,3 +70,38 @@ Reshape Artifacts into the design's Documents screen:
 ## Estimated scope
 
 Medium-large — 5 files including the screen move and probe rename.
+
+## Comments
+
+- 2026-12-19: replaced `src/ui/screens/artifacts.rs` with
+  `src/ui/screens/documents.rs` over the shared `document` reader. The 240 px
+  list now shows only real issue-folder markdown in the approved order, with
+  relative-path labels, a real "N documents" count, open-question state tags
+  from front matter, an empty state and a one-line read-error state;
+  `workflow.toml` and `attachments/` are never listed. The 760 px reader is
+  read-only by default through the family markdown renderer (task checkboxes
+  inert), shows `.scratch/<id>/<relative>` with a Read-only tag or an Edit
+  action, and keeps the existing lock notes and engine-driving sentence.
+  Owner files open the existing live editor on Edit, Save uses the atomic
+  `write_artifact` seam, Cancel discards the draft without writing, and
+  per-file draft marks survive switching documents. Selection/reveal now
+  reports through the window so a user select or "Open in Documents" request
+  pushes history, records `view_state.selected_document`, and the new
+  `documents_scroll` snapshot field restores the reader offset on Back
+  (delayed until the restored document reports its height so the first layout
+  frame cannot clamp it to the top). The tab label/key is now Documents, with
+  the four-tab strip unchanged for Task 25; `screens_probe` updates only that
+  expectation. `tests/artifacts_probe.rs` moved to `tests/documents_probe.rs`
+  (8 tests covering approved order, labels/count/state tags, reader and task
+  markdown, Edit/Save/Cancel, drafts, ownership/driving refusals, empty/error
+  states, refresh, reveal while loading, and history/scroll restore including
+  Open in Documents). The shared reader's `DocumentKind::Workflow` and
+  `read_text` are no longer used by the retired Artifacts screen, so they carry
+  targeted `allow(dead_code, reason = ...)` annotations to keep clippy clean
+  for callers that still use the explicit workflow row or single-file reads.
+  Verification: `cargo test --locked -p warp-flow --test documents_probe`
+  (8 passed), `cargo test --locked -p warp-flow --test screens_probe`
+  (6 passed), `cargo test --locked -p warp-flow`, `cargo test --locked -p
+  warp-flow-core`, `cargo build --locked`, `cargo fmt --all --check`, and
+  `cargo clippy --locked --all-targets -- -D warnings` (clean; only the
+  pre-existing unused `warpui-kit-picker` manifest warning).
