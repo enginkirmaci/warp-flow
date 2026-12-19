@@ -342,6 +342,9 @@ pub struct FlowApp {
     /// The title-bar search query; empty until the search UI (Task 14) writes
     /// it. Never persisted.
     pub(crate) query: String,
+    /// Whether the title bar's Run statuses popover is open. It is memory-only
+    /// and never part of the history snapshot or disk state.
+    pub(crate) status: crate::ui::status_group::StatusState,
     /// Whether the run column's filter menu is open.
     pub(crate) filter_open: bool,
     /// Whether the run list's scope menu is open.
@@ -546,6 +549,7 @@ impl FlowApp {
             view_state: ViewState::new(),
             filter: RunFilter::default(),
             query: String::new(),
+            status: crate::ui::status_group::StatusState::default(),
             filter_open: false,
             scope_open: false,
             run_menu: crate::ui::runs::RunMenuState::default(),
@@ -922,6 +926,8 @@ impl FlowApp {
     /// changing the filter and scrolling never do.
     pub(crate) fn push_history(&mut self) {
         self.history.push(self.capture_view());
+        // Any navigation leaves the transient Run statuses popover closed.
+        self.status.open = false;
     }
 
     /// Return to the newest pushed view, consuming exactly one entry, or do
@@ -939,6 +945,7 @@ impl FlowApp {
     /// board/run scroll offsets.
     fn apply_view(&mut self, saved: ViewSnapshot, window: &mut Window, cx: &mut Context<Self>) {
         let previous_run = self.selected_run.clone();
+        self.status.open = false;
         self.section = saved.section;
         self.selected_run = saved.selected_run;
         self.screen = saved.screen.or_else(|| {
@@ -974,6 +981,7 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.status.open = false;
         self.screen = screen;
         self.sync_selected_tab();
         self.refresh_screens(cx);
@@ -1238,6 +1246,10 @@ impl FlowApp {
             self.screen = None;
             self.run_ui.reset();
         }
+        if self.snapshot.runs().next().is_none() {
+            // No runs exist: the title-bar group and its popover are hidden.
+            self.status.open = false;
+        }
     }
 
     /// The keys of every run the list shows, in its order: lane by lane, then
@@ -1461,6 +1473,7 @@ impl FlowApp {
     }
 
     pub(crate) fn open_run(&mut self, key: RunKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.status.open = false;
         // Opening a run pushes the view being left, unless it is already the
         // same run on its Run tab: reopening the same view is not navigation.
         let same = self.section == Section::Runs
@@ -1905,6 +1918,13 @@ impl Render for FlowApp {
             .on_action(cx.listener(Self::show_shortcuts_action))
             // `Alt+←` and the title bar's Back button pop one history entry.
             .on_action(cx.listener(Self::back_action))
+            // Esc closes the status popover before any focused pane sees it.
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if this.status.open && event.keystroke.key == "escape" {
+                    this.set_status_open(false, cx);
+                    cx.stop_propagation();
+                }
+            }))
             // A press anywhere but the armed row's Forget affordance leaves
             // that row alone; the affordance stops its own press, so it is the
             // one exception (ADR-0015: the list pane owns the lifecycle).

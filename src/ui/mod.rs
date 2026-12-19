@@ -16,6 +16,7 @@ pub mod runs;
 pub mod screens;
 pub mod select;
 pub mod shortcuts;
+pub mod status_group;
 pub mod task_read;
 pub mod view_state;
 pub mod window;

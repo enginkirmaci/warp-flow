@@ -1,0 +1,768 @@
+//! Headless probe for the title bar's global lane-status group and the
+//! `Run statuses` popover: counts, ordering, global scope, detail rows, every
+//! close path, opening a run while retaining the list, empty state, accessible
+//! names and title-bar fit.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use gpui::{
+    Bounds, Modifiers, Pixels, Point, Role, TestAppContext, VisualTestContext, WindowHandle, px,
+    size,
+};
+use gpui_kit::test::TestQueryExt as _;
+use warp_flow::app::Launch;
+use warp_flow::store::{Column, RunFilter};
+use warp_flow::theme;
+use warp_flow::ui::window::{Back, FlowApp};
+
+/// `HOME` is process-global and `gpui_kit::init` resolves the shared settings
+/// from it, so the scenarios take turns on one lock.
+static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+fn hold_home() -> MutexGuard<'static, ()> {
+    HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn scratch_home(name: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!(
+        "warpflow-status-probe-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: the probe holds HOME_LOCK for its whole scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    home
+}
+
+fn cleanup(home: PathBuf) {
+    let _ = std::fs::remove_dir_all(home);
+}
+
+fn seed_repo(home: &Path, name: &str) -> PathBuf {
+    let repo = home.join(name);
+    std::fs::create_dir_all(repo.join(".scratch")).expect("repository folder");
+    repo
+}
+
+fn issue_dir(repo: &Path, id: &str) -> PathBuf {
+    let dir = repo.join(".scratch").join(id);
+    std::fs::create_dir_all(&dir).expect("issue folder");
+    dir
+}
+
+fn seed_spec(repo: &Path, id: &str, status: &str, title: &str) {
+    let dir = issue_dir(repo, id);
+    std::fs::write(
+        dir.join("spec.md"),
+        format!("---\nstatus: {status}\n---\n\n# {title}\n\nBody.\n"),
+    )
+    .expect("spec.md");
+}
+
+/// One run with a real spec and run record. `run.md` decides the lane; the last
+/// log row gives the current step and task.
+fn seed_run(repo: &Path, id: &str, status: &str, title: &str, step: &str, task: &str) {
+    seed_spec(repo, id, "ready-for-agent", title);
+    let dir = issue_dir(repo, id);
+    std::fs::write(
+        dir.join("run.md"),
+        format!(
+            "---\nissue: {id}\nworkflow: implement\nrevision: 3\nstatus: {status}\n\
+             started: 2026-11-21 11:00\nupdated: 2026-11-21 12:00\n---\n\
+             # {title}\n\n**Issue:** `{id}`\n\n**Workflow:** `implement` revision 3\n\n\
+             ## Log\n\n| Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n| {step} | {task} | 1 | {status} | 2026-11-21 12:00 |\n"
+        ),
+    )
+    .expect("run.md");
+}
+
+/// Nine runs across two repositories and every non-empty lane:
+/// triage 1, ready 1, running 2, waiting on you 2, blocked 1, paused 1, landed 1.
+fn seed_lanes(repo_a: &Path, repo_b: &Path) {
+    seed_spec(repo_a, "triage-a", "needs-triage", "Triage run");
+    seed_spec(repo_a, "ready-a", "ready-for-agent", "Ready run");
+    seed_run(
+        repo_a,
+        "running-a",
+        "running",
+        "Running run a",
+        "code",
+        "01",
+    );
+    seed_run(
+        repo_a,
+        "waiting-a",
+        "waiting",
+        "Waiting run a",
+        "approve-plan",
+        "-",
+    );
+    seed_run(repo_a, "blocked-a", "blocked", "Blocked run", "review", "-");
+    seed_run(repo_a, "paused-a", "paused", "Paused run", "code", "02");
+    seed_run(repo_a, "landed-a", "merged", "Landed run", "merge", "-");
+    seed_run(
+        repo_b,
+        "waiting-b",
+        "waiting",
+        "Waiting run b",
+        "review",
+        "-",
+    );
+    seed_run(
+        repo_b,
+        "running-b",
+        "running",
+        "Running run b",
+        "code",
+        "01",
+    );
+}
+
+fn open_app(
+    cx: &mut TestAppContext,
+    repos: Vec<PathBuf>,
+    width: f32,
+    height: f32,
+) -> WindowHandle<FlowApp> {
+    cx.open_window(size(px(width), px(height)), |window, cx| {
+        FlowApp::new(Launch { repos }, window, cx)
+    })
+}
+
+fn settle(cx: &mut VisualTestContext) {
+    for _ in 0..5 {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    }
+}
+
+fn selector(name: &str) -> &'static str {
+    Box::leak(name.to_string().into_boxed_str())
+}
+
+fn bounds(cx: &mut VisualTestContext, name: &str) -> Bounds<Pixels> {
+    cx.debug_bounds(selector(name))
+        .unwrap_or_else(|| panic!("{name} is missing from the frame"))
+}
+
+fn click_at(cx: &mut VisualTestContext, bounds: Bounds<Pixels>) {
+    let center = Point {
+        x: bounds.origin.x + bounds.size.width / 2.,
+        y: bounds.origin.y + bounds.size.height / 2.,
+    };
+    cx.simulate_click(center, Modifiers::default());
+    settle(cx);
+}
+
+fn click(cx: &mut VisualTestContext, name: &str) {
+    let bounds = bounds(cx, name);
+    click_at(cx, bounds);
+}
+
+fn state<T>(
+    handle: WindowHandle<FlowApp>,
+    cx: &mut VisualTestContext,
+    read: impl FnOnce(&FlowApp) -> T,
+) -> T {
+    handle
+        .read_with(cx, |app, _| read(app))
+        .expect("the window is open")
+}
+
+fn button_label(cx: &mut VisualTestContext, prefix: &str) -> String {
+    cx.update(|window, _| {
+        window
+            .find_all_by_role(Role::Button)
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .find(|label| label.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no button label starts with {prefix:?}"))
+    })
+}
+
+fn assert_group_label(cx: &mut VisualTestContext, label: &str) {
+    let group = cx.update(|window, _| window.find_by_label(label));
+    assert_eq!(
+        group.role(),
+        Some(Role::Button),
+        "the status group is a button"
+    );
+}
+
+fn run_age(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext, id: &str) -> String {
+    state(handle, cx, |app| {
+        app.snapshot_for_probe()
+            .runs()
+            .find(|run| run.key.id == id)
+            .and_then(|run| run.age())
+            .unwrap_or_else(|| "—".to_owned())
+    })
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("the issue folder is readable")
+        .map(|entry| {
+            entry
+                .expect("the directory entry is readable")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+const ALL_RUNS: &str = "Run statuses: 1 triage, 1 ready, 2 running, 2 waiting on you, \
+                        1 blocked, 1 paused, 1 landed. Open the list.";
+
+#[gpui_kit::gpui::test]
+fn a_board_without_runs_hides_the_status_group(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("empty");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+
+    let handle = open_app(cx, vec![repo], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert!(
+        cx.debug_bounds("flow-status-group").is_none(),
+        "zero runs hides the status group"
+    );
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_none(),
+        "an empty board opens no popover"
+    );
+    let named = cx.update(|window, _| {
+        window
+            .find_all_by_role(Role::Button)
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .filter(|label| label.starts_with("Run statuses"))
+            .count()
+    });
+    assert_eq!(named, 0, "no hidden status control stays in the tree");
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_group_counts_non_empty_lanes_in_workflow_order(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("order");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_lanes(&repo_a, &repo_b);
+
+    let handle = open_app(cx, vec![repo_a, repo_b], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let group = cx.update(|window, _| window.find_by_label(ALL_RUNS));
+    assert_eq!(group.role(), Some(Role::Button));
+    assert_eq!(
+        group.expanded(),
+        Some(false),
+        "the group announces the closed popover"
+    );
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_none(),
+        "the popover starts closed"
+    );
+
+    // Activate the group at the point its accessible name names.
+    click_at(cx, group.bounds());
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_some(),
+        "the accessible point opens the popover"
+    );
+    let open_group = cx.update(|window, _| window.find_by_label(ALL_RUNS));
+    assert_eq!(
+        open_group.expanded(),
+        Some(true),
+        "the group announces the open popover"
+    );
+
+    // Every non-empty lane is one icon+count item in workflow order, left to
+    // right.
+    let mut previous_right = None;
+    for column in Column::ALL {
+        let item = bounds(cx, &format!("flow-status-item-{}", column.key()));
+        if let Some(right) = previous_right {
+            assert!(
+                item.origin.x >= right,
+                "{} is not after the lane before it",
+                column.key()
+            );
+        }
+        previous_right = Some(item.origin.x + item.size.width);
+    }
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_popover_lists_global_sections_and_real_run_rows(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("detail");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_lanes(&repo_a, &repo_b);
+
+    let handle = open_app(cx, vec![repo_a, repo_b], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-status-group");
+
+    let dialog =
+        cx.update(|window, _| window.find_by_label("Run statuses — 9 runs · 2 repositories"));
+    assert_eq!(dialog.role(), Some(Role::Dialog));
+    assert!(
+        cx.debug_bounds("flow-status-title").is_some(),
+        "the popover is titled Run statuses"
+    );
+    let count = cx.update(|window, _| window.find_by_label("9 runs · 2 repositories"));
+    assert_eq!(count.role(), Some(Role::Status));
+    let close = cx.update(|window, _| window.find_by_label("Close the run statuses list"));
+    assert_eq!(close.role(), Some(Role::Button));
+
+    let sections = [
+        (Column::Triage, "Triage: 1"),
+        (Column::Ready, "Ready: 1"),
+        (Column::Running, "Running: 2"),
+        (Column::Waiting, "Waiting on you: 2"),
+        (Column::Blocked, "Blocked: 1"),
+        (Column::Paused, "Paused: 1"),
+        (Column::Merged, "Landed: 1"),
+    ];
+    let mut previous_y = None;
+    for (column, heading) in sections {
+        let element = cx.update(|window, _| window.find_by_label(heading));
+        assert_eq!(element.role(), Some(Role::Heading));
+        let section = bounds(cx, &format!("flow-status-section-{}", column.key()));
+        if let Some(y) = previous_y {
+            assert!(
+                section.origin.y > y,
+                "{} is not in workflow order in the popover",
+                column.key()
+            );
+        }
+        previous_y = Some(section.origin.y);
+    }
+
+    let rows = [
+        ("triage-a", "Triage run", Column::Triage, "repo-a · triage"),
+        ("ready-a", "Ready run", Column::Ready, "repo-a · ready"),
+        (
+            "running-a",
+            "Running run a",
+            Column::Running,
+            "repo-a · code · task 01",
+        ),
+        (
+            "waiting-a",
+            "Waiting run a",
+            Column::Waiting,
+            "repo-a · approve-plan",
+        ),
+        (
+            "blocked-a",
+            "Blocked run",
+            Column::Blocked,
+            "repo-a · review",
+        ),
+        (
+            "paused-a",
+            "Paused run",
+            Column::Paused,
+            "repo-a · code · task 02",
+        ),
+        ("landed-a", "Landed run", Column::Merged, "repo-a · merge"),
+        (
+            "waiting-b",
+            "Waiting run b",
+            Column::Waiting,
+            "repo-b · review",
+        ),
+        (
+            "running-b",
+            "Running run b",
+            Column::Running,
+            "repo-b · code · task 01",
+        ),
+    ];
+    for (id, title, column, meta) in rows {
+        let key = state(handle, cx, |app| {
+            app.snapshot_for_probe()
+                .runs()
+                .find(|run| run.key.id == id)
+                .map(|run| run.key.clone())
+                .unwrap_or_else(|| panic!("{id} was scanned"))
+        });
+        let repo = key
+            .repo
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the repository has a name");
+        let row = bounds(cx, &format!("flow-status-run-{repo}-{id}"));
+        let section = bounds(cx, &format!("flow-status-section-{}", column.key()));
+        assert!(
+            row.origin.y >= section.origin.y
+                && row.origin.y + row.size.height <= section.origin.y + section.size.height,
+            "{id} is not inside its {} section",
+            column.key()
+        );
+        let label = button_label(cx, &format!("Open run: {title}, "));
+        assert!(
+            label.contains(column.label()),
+            "row {id} is named for its lane: {label}"
+        );
+        assert!(label.contains(meta), "row {id} names {meta}: {label}");
+        let age = run_age(handle, cx, id);
+        assert!(
+            label.contains(&age),
+            "row {id} names its age {age}: {label}"
+        );
+    }
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn counts_stay_global_across_sections_scope_filter_query_and_follow_scans(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("global");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_lanes(&repo_a, &repo_b);
+
+    let handle = open_app(cx, vec![repo_a.clone(), repo_b], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert_group_label(cx, ALL_RUNS);
+
+    // Narrow the visible scope to one repository; the counts stay global.
+    click(cx, "flow-runs-scope");
+    click(cx, "flow-scope-repo-repo-a");
+    assert_group_label(cx, ALL_RUNS);
+
+    // A filter and a query narrow the board; the counts stay global.
+    handle
+        .update(cx, |app, _window, cx| {
+            app.set_filter_for_probe(RunFilter::Running, cx);
+        })
+        .expect("the window is open");
+    settle(cx);
+    assert_group_label(cx, ALL_RUNS);
+    handle
+        .update(cx, |app, _window, cx| {
+            app.set_query_for_probe("no run matches this", cx);
+        })
+        .expect("the window is open");
+    settle(cx);
+    assert_group_label(cx, ALL_RUNS);
+
+    // The popover detail is global too: all sections and totals remain while
+    // the board is narrowed.
+    click(cx, "flow-status-group");
+    let dialog =
+        cx.update(|window, _| window.find_by_label("Run statuses — 9 runs · 2 repositories"));
+    assert_eq!(dialog.role(), Some(Role::Dialog));
+    for heading in [
+        "Triage: 1",
+        "Ready: 1",
+        "Running: 2",
+        "Waiting on you: 2",
+        "Blocked: 1",
+        "Paused: 1",
+        "Landed: 1",
+    ] {
+        cx.update(|window, _| {
+            assert!(
+                window.try_find_by_label(heading).is_some(),
+                "the popover keeps the global {heading} section while the board is narrowed"
+            );
+        });
+    }
+    click(cx, "flow-status-close");
+
+    // The group follows the window to every section.
+    click(cx, "flow-rail-repos");
+    assert_group_label(cx, ALL_RUNS);
+    click(cx, "flow-rail-settings");
+    assert_group_label(cx, ALL_RUNS);
+    click(cx, "flow-rail-runs");
+    assert_group_label(cx, ALL_RUNS);
+
+    // A run leaving Waiting on you updates the group on the next scan.
+    seed_run(
+        &repo_a,
+        "waiting-a",
+        "running",
+        "Waiting run a",
+        "code",
+        "01",
+    );
+    click(cx, "flow-runs-refresh");
+    settle(cx);
+    let updated = "Run statuses: 1 triage, 1 ready, 3 running, 1 waiting on you, \
+                   1 blocked, 1 paused, 1 landed. Open the list.";
+    assert_group_label(cx, updated);
+    let counts = state(handle, cx, |app| app.snapshot_for_probe().lane_counts());
+    assert_eq!(
+        counts
+            .iter()
+            .find(|(column, _)| *column == Column::Running)
+            .map(|(_, count)| *count),
+        Some(3)
+    );
+    assert_eq!(
+        counts
+            .iter()
+            .find(|(column, _)| *column == Column::Waiting)
+            .map(|(_, count)| *count),
+        Some(1)
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_popover_closes_on_every_path_and_writes_nothing(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("close");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_lanes(&repo_a, &repo_b);
+
+    let handle = open_app(cx, vec![repo_a.clone(), repo_b], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    let settings_path = home.join(".warp/flow/settings.json");
+    let settings_before = std::fs::read_to_string(&settings_path).expect("launch wrote settings");
+    let issue = repo_a.join(".scratch/waiting-a");
+    let files_before = names(&issue);
+    let run_before = std::fs::read_to_string(issue.join("run.md")).expect("run.md");
+
+    // × closes it.
+    click(cx, "flow-status-group");
+    assert!(cx.debug_bounds("flow-status-popover").is_some());
+    let close = cx.update(|window, _| window.find_by_label("Close the run statuses list"));
+    click_at(cx, close.bounds());
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_none(),
+        "× closes the popover"
+    );
+
+    // A second activation of the group closes it.
+    click(cx, "flow-status-group");
+    assert!(cx.debug_bounds("flow-status-popover").is_some());
+    click(cx, "flow-status-group");
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_none(),
+        "the second activation closes the popover"
+    );
+
+    // Esc closes it and nothing behind it.
+    click(cx, "flow-status-group");
+    assert!(cx.debug_bounds("flow-status-popover").is_some());
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_none(),
+        "Esc closes the popover"
+    );
+    assert!(
+        cx.debug_bounds("flow-board").is_some() && cx.debug_bounds("flow-run").is_none(),
+        "Esc closed only the popover, not the board"
+    );
+
+    // A click outside closes it.
+    click(cx, "flow-status-group");
+    assert!(cx.debug_bounds("flow-status-popover").is_some());
+    click(cx, "flow-runs-title");
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_none(),
+        "a click outside closes the popover"
+    );
+
+    // Navigation closes it.
+    click(cx, "flow-status-group");
+    assert!(cx.debug_bounds("flow-status-popover").is_some());
+    click(cx, "flow-rail-repos");
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_none(),
+        "navigation closes the popover"
+    );
+    assert!(
+        cx.debug_bounds("flow-repo-detail").is_some(),
+        "the navigation still landed"
+    );
+
+    // Memory-only state: neither the settings document nor the issue folder
+    // changed.
+    assert_eq!(
+        std::fs::read_to_string(&settings_path).expect("settings still readable"),
+        settings_before,
+        "opening and closing the popover wrote no settings"
+    );
+    assert_eq!(names(&issue), files_before, "the issue folder is untouched");
+    assert_eq!(
+        std::fs::read_to_string(issue.join("run.md")).expect("run.md still readable"),
+        run_before
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn choosing_a_row_opens_the_run_keeps_the_list_and_pushes_history(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("open");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_lanes(&repo_a, &repo_b);
+
+    let handle = open_app(cx, vec![repo_a, repo_b], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    assert_eq!(state(handle, cx, |app| app.history_len_for_probe()), 0);
+
+    click(cx, "flow-status-group");
+    let label = button_label(cx, "Open run: Waiting run a, ");
+    let row = cx.update(|window, _| window.find_by_label(&label));
+    click_at(cx, row.bounds());
+
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_none(),
+        "choosing a row closes the popover"
+    );
+    assert!(
+        cx.debug_bounds("flow-run").is_some(),
+        "the chosen run opened"
+    );
+    assert!(
+        cx.debug_bounds("flow-list").is_some(),
+        "the Runs list is retained beside the open run"
+    );
+    assert_eq!(
+        state(handle, cx, |app| {
+            app.selected_run_for_probe().map(|key| key.id.clone())
+        }),
+        Some("waiting-a".to_owned())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.history_len_for_probe()),
+        1,
+        "opening the run pushed the previous view"
+    );
+
+    // Reopen the popover over the open run, then navigate with Back: the
+    // popover closes and the run's view is restored to the board.
+    click(cx, "flow-status-group");
+    assert!(cx.debug_bounds("flow-status-popover").is_some());
+    cx.dispatch_action(Back);
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_none(),
+        "navigation closes the popover"
+    );
+    assert!(
+        cx.debug_bounds("flow-run").is_none(),
+        "Back returned to the board"
+    );
+    assert!(cx.debug_bounds("flow-list").is_some());
+    assert_eq!(state(handle, cx, |app| app.history_len_for_probe()), 0);
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_title_bar_fits_the_group_between_back_and_the_window_controls(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("fit");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_lanes(&repo_a, &repo_b);
+
+    // 1180 is the shell's compact threshold: the tightest standard width.
+    let handle = open_app(cx, vec![repo_a, repo_b], 1180., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let bar = bounds(cx, "flow-titlebar");
+    let back = bounds(cx, "flow-back");
+    let group = bounds(cx, "flow-status-group");
+    let toggle = bounds(cx, "flow-list-toggle");
+    let close = bounds(cx, "close-window");
+
+    for (name, item) in [
+        ("Back", back),
+        ("status group", group),
+        ("list toggle", toggle),
+        ("close control", close),
+    ] {
+        assert!(
+            item.origin.x >= bar.origin.x
+                && item.origin.x + item.size.width <= bar.origin.x + bar.size.width,
+            "the {name} is inside the title bar"
+        );
+    }
+    for (name, item) in [
+        ("Back", back),
+        ("status group", group),
+        ("list toggle", toggle),
+    ] {
+        assert!(
+            item.origin.y >= bar.origin.y
+                && item.origin.y + item.size.height <= bar.origin.y + bar.size.height,
+            "the {name} is inside the title bar's height"
+        );
+    }
+    assert!(
+        back.origin.x + back.size.width <= group.origin.x,
+        "Back and the status group do not overlap"
+    );
+    assert!(
+        group.origin.x + group.size.width <= toggle.origin.x,
+        "the status group and the list toggle do not overlap"
+    );
+    assert!(
+        toggle.origin.x + toggle.size.width <= close.origin.x,
+        "the list toggle and the window controls do not overlap"
+    );
+    let search_room = group.origin.x - (back.origin.x + back.size.width);
+    assert!(
+        search_room >= px(360.),
+        "the bar keeps room for the future search area between Back and the status group \
+         ({} px)",
+        f32::from(search_room)
+    );
+
+    cleanup(home);
+}

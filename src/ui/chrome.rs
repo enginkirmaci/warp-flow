@@ -99,6 +99,11 @@ impl FlowApp {
                     .child(self.back_button(cx)),
             )
             .child(div().flex_1());
+        // The global lane-status group sits after the title-bar search area
+        // (Task 14 owns the field itself) and before the right-hand controls.
+        if let Some(status) = self.render_status_group(cx) {
+            bar = bar.child(status);
+        }
         // The same phrase the OS title carries, so the two cannot disagree.
         let activity = self
             .host_snapshot
