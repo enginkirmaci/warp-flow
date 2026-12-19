@@ -1,71 +1,193 @@
-//! The New run form: a request becomes the issue folder the board scans.
+//! The New run page: the Runs list stays beside it and a request, local files
+//! and real repository documents become the issue folder the board scans.
 //!
 //! The issue folder is the protocol (ADR-0009), so creating a run is creating
-//! `.scratch/<slug>/spec.md`. The run column's one filled primary asks only for
-//! the request; its first line names the run, that file is written atomically,
-//! and the window is handed the run's key; the next scan lands the run in
-//! Triage and the window opens it, with Start run one click away.
+//! `.scratch/<slug>/spec.md` plus every source under `attachments/`. The page
+//! only decides what is shown and collects the real sources; the pure creation
+//! layer in [`crate::run_create`] decides readiness, title, slug, the source
+//! brief, attachment naming and the atomic write. A prompt alone or a source
+//! alone is enough, and after a successful Create the page inserts no fake run:
+//! the next scan reads the new folder and opens it in Triage.
 //!
-//! The request may carry files: every one attached in the form is copied into
-//! the folder beside `spec.md`, under `attachments/`, so a step session reads
-//! the screenshot or the log where the request lives.
-//!
-//! The slug is derived, not typed: the request's first line becomes the run's
-//! heading and an ASCII folder name, and a name the checkout already uses gets
-//! `-2`, `-3`, … so a second run never overwrites the first. The folder is
-//! shown in the form before it is made.
-//!
-//! The pure creation layer — slug, title, attachments, sources and the atomic
-//! issue-folder write — lives in [`crate::run_create`]; this view only calls it.
+//! Sources live in the right column as tabs with a large preview. Repository
+//! documents are discovered from the chosen repository's real `README.md` and
+//! `docs/**/*.md` and opened with the family picker; local files keep the OS
+//! picker, drag/drop and image paste. Preview classification and rendering live
+//! in [`crate::ui::source_preview`].
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Entity, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString,
-    Window, div, px, relative,
+    AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, SharedString,
+    WeakEntity, Window, div, px,
 };
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use warpui_kit_core::tooltip::tooltip_text;
-use warpui_kit_core::{controls, field, icon};
+use warpui_kit_core::{A11y as _, FontTokens, controls, field, fonts, icon, shell};
+use warpui_kit_markdown::LiveEditorState;
+use warpui_kit_picker::{
+    FilteredPicker, OverlayAnchor, PanelChrome, PickerBody, PickerData, PickerIcons, PickerItem,
+    PickerRow, PickerSpec, PickerTarget, Selection, TriggerScale,
+};
 
 use crate::run_create::{
-    Attachment, MAX_ATTACHMENT_BYTES, create_issue, folder_for, read_attachment, scratch_folder,
+    Attachment, MAX_ATTACHMENT_BYTES, Source, create_issue_with_sources, folder_for,
+    folder_for_request_or_sources, ready, repository_documents, scratch_folder,
     unique_attachment_name,
 };
 use crate::store;
 use crate::theme;
+use crate::ui::plural;
+use crate::ui::source_preview::{self, PreviewKind};
 use crate::ui::window::{FlowApp, repo_label};
 
-/// The form a New run is filled in: the repository it lands in, the request —
-/// the only field — the files attached to it, and the folder the request
-/// currently resolves to.
+/// The history overlay key while the New run page is the detail route.
+pub(crate) const NEW_RUN_OVERLAY: &str = "new-run";
+
+/// The kit picker's asset paths; the family ships the glyphs the shell paints.
+const PICKER_ICONS: PickerIcons = PickerIcons {
+    check: "icons/icon-check.svg",
+    chevron_down: "icons/icon-chevron-down.svg",
+    trash: "icons/icon-close.svg",
+    refresh: "icons/icon-refresh.svg",
+};
+
+/// One selected source: its real origin (local file or repository document)
+/// when it has a path, its already-read bytes under a unique attachment name,
+/// and the one identity a remove button uses.
+pub(crate) struct NewRunSource {
+    /// `None` is a pasted image: bytes with no path, still copied durably.
+    pub(crate) source: Option<Source>,
+    /// The bytes read when the source was selected — never re-read for a
+    /// preview, so the preview shows exactly what Create will copy.
+    pub(crate) attachment: Attachment,
+    /// Unique among this page's selected sources, for preview keys.
+    pub(crate) id: u64,
+}
+
+impl NewRunSource {
+    /// What the tab and preview header call it: the relative path for a
+    /// repository document, the file name otherwise.
+    fn label(&self) -> &str {
+        self.source
+            .as_ref()
+            .map_or(self.attachment.name.as_str(), Source::label)
+    }
+
+    fn is_pasted(&self) -> bool {
+        self.source.is_none()
+    }
+}
+
+/// One row of the repository-document picker, refreshed from the form's real
+/// discovered documents and selected sources.
+#[derive(Clone)]
+struct NewRunDocumentRow {
+    label: String,
+    title: String,
+    selected: bool,
+}
+
+/// The Markdown editor the current source preview renders, keyed by the
+/// selection it was built from so a tab switch rebuilds it and a repaint does
+/// not.
+struct PreviewDoc {
+    key: String,
+    editor: Entity<LiveEditorState>,
+}
+
+/// The page a New run is filled in: the repository it lands in, the request,
+/// the selected sources and their preview, the document picker and the folder
+/// the form currently resolves to.
 pub(crate) struct NewRunForm {
-    /// Which open form this is; an attachment read started for a closed form
+    /// Which open page this is; an attachment read started for a closed page
     /// must not land in a later one.
     pub(crate) id: u64,
     /// The configured repository the run is filed under: its spelling is the
     /// run's identity and what the board's pending-run lookup matches.
     pub(crate) repo: PathBuf,
     /// The `.scratch/` folder the issue folder lands in: the configured
-    /// repository's git root, resolved once when the form opens or the pick
-    /// changes.
+    /// repository's git root, resolved when the page opens or the pick changes.
     pub(crate) scratch: PathBuf,
     /// The request itself: its first line becomes `spec.md`'s heading and the
-    /// rest of the document its body.
+    /// rest of the document its body when it is non-empty.
     pub(crate) request: Entity<TextareaState>,
-    /// The files attached to the request, in attach order. Each holds copies of
-    /// its bytes, so the source may move or vanish before Create writes them.
-    pub(crate) attachments: Vec<Attachment>,
-    /// The folder name the request resolves to right now, unique in the checkout.
+    /// The selected sources in selection order. Each holds its bytes, so the
+    /// source may move or vanish before Create attempts the copy.
+    pub(crate) sources: Vec<NewRunSource>,
+    /// The tab whose preview is shown; `None` is the empty state.
+    pub(crate) selected: Option<usize>,
+    /// The folder name the current request/sources resolve to.
     pub(crate) slug: String,
-    /// Why the last attach or create did not land, in the filesystem's words.
+    /// Whether the pure creation layer sees a request or source.
+    pub(crate) ready: bool,
+    /// Why the last attach, source read or create did not land.
     pub(crate) error: Option<String>,
     /// How many images have been pasted, so removing one does not reuse its
     /// name on the next paste.
     pub(crate) paste_count: u32,
+    /// The repository's real Markdown documents, discovered from `README.md`
+    /// and `docs/**/*.md`.
+    pub(crate) documents: Vec<Source>,
+    /// The kit picker the Document control renders; its data is refreshed from
+    /// `document_rows` every frame.
+    pub(crate) document_picker: Entity<FilteredPicker>,
+    /// The row data the picker's data closure reads, kept in step with the
+    /// form's documents and selected sources.
+    document_rows: Rc<RefCell<Vec<NewRunDocumentRow>>>,
+    /// The Markdown editor for the selected source's preview.
+    preview: Option<PreviewDoc>,
+    /// Source ids are unique for this page's lifetime, so a re-read after a
+    /// remove never reuses a preview key.
+    next_source_id: u64,
+}
+
+impl NewRunForm {
+    /// The path-backed sources, in selection order, as the pure layer wants
+    /// them for title, slug, source brief and attachment copies.
+    fn path_sources(&self) -> Vec<Source> {
+        self.sources
+            .iter()
+            .filter_map(|source| source.source.clone())
+            .collect()
+    }
+
+    /// Pasted images have no path source; they travel as pre-read attachments
+    /// beside the path-backed sources.
+    fn pasted_attachments(&self) -> Vec<Attachment> {
+        self.sources
+            .iter()
+            .filter(|source| source.is_pasted())
+            .map(|source| source.attachment.clone())
+            .collect()
+    }
+
+    fn selected_source(&self) -> Option<&NewRunSource> {
+        self.selected.and_then(|index| self.sources.get(index))
+    }
+
+    /// Append one source under a unique attachment name and select it.
+    fn push_source(&mut self, source: Option<Source>, mut attachment: Attachment) {
+        let taken: Vec<String> = self
+            .sources
+            .iter()
+            .map(|existing| existing.attachment.name.clone())
+            .collect();
+        attachment.name = unique_attachment_name(&taken, &attachment.name);
+        let id = self.next_source_id;
+        self.next_source_id += 1;
+        self.sources.push(NewRunSource {
+            source,
+            attachment,
+            id,
+        });
+        self.selected = Some(self.sources.len() - 1);
+    }
 }
 
 fn next_form_id() -> u64 {
@@ -73,9 +195,18 @@ fn next_form_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The git root whose `README.md` and `docs/**/*.md` the document picker
+/// offers; a repository configured by a subfolder still reads the checkout's
+/// documents, like it writes the checkout's `.scratch/`.
+fn document_root(repo: &Path) -> PathBuf {
+    warp_flow_core::worktree::Repo::open(repo)
+        .map(|opened| opened.root)
+        .unwrap_or_else(|_| repo.to_path_buf())
+}
+
 impl FlowApp {
     /// The repository a New run opens on: the one the runs list is scoped to,
-    /// else the first configured one. Over every repository the form itself
+    /// else the first configured one. Over every repository the page itself
     /// offers the pick, so the list's one primary is never parked.
     pub(crate) fn new_run_target(&self) -> Option<PathBuf> {
         self.selected_repo
@@ -83,21 +214,25 @@ impl FlowApp {
             .or_else(|| self.settings.repos.first().cloned())
     }
 
-    /// Move the open form to `repo`: the folder it will write, and the slug it
-    /// shows, follow.
+    /// Move the open page to `repo`: the folder it will write, the slug it
+    /// shows and the repository documents its picker lists follow.
     fn pick_new_run_repository(&mut self, repo: PathBuf, cx: &mut Context<Self>) {
         let scratch = scratch_folder(&repo);
+        let documents = repository_documents(&document_root(&repo));
         if let Some(form) = self.new_run.as_mut() {
             form.repo = repo;
             form.scratch = scratch;
+            form.documents = documents;
+            form.error = None;
         }
+        self.update_new_run_document_rows();
         self.refresh_new_run_slug(cx);
         cx.notify();
     }
 
-    /// The repository line of the form: one chip per configured repository with
-    /// the picked one filled, or the one repository's path when there is only
-    /// it to name.
+    /// The repository line of the page: one chip per configured repository
+    /// with the picked one filled, or the one repository's path when there is
+    /// only it to name.
     fn new_run_repositories(&self, picked: &Path, cx: &mut Context<Self>) -> AnyElement {
         if self.settings.repos.len() < 2 {
             return div()
@@ -144,7 +279,8 @@ impl FlowApp {
         row.into_any_element()
     }
 
-    /// Open the New run form for `repo`, on the request.
+    /// Open the New run page for `repo`, on the request, pushing the view the
+    /// page replaces so Back/Cancel/Esc restore exactly that view.
     pub(crate) fn open_new_run(
         &mut self,
         repo: PathBuf,
@@ -154,6 +290,7 @@ impl FlowApp {
         if self.new_run.is_some() {
             return;
         }
+        self.push_history();
         let request =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("What should the run do?"));
         // a keystroke changes the derived folder and arms Create
@@ -162,69 +299,109 @@ impl FlowApp {
             cx.notify();
         })
         .detach();
+        let request_focus = request.read(cx).focus_handle(cx);
         let scratch = scratch_folder(&repo);
         let slug = folder_for(&scratch, "");
         let id = next_form_id();
+        let documents = repository_documents(&document_root(&repo));
+        let document_rows: Rc<RefCell<Vec<NewRunDocumentRow>>> = Rc::new(RefCell::new(
+            documents
+                .iter()
+                .map(|document| NewRunDocumentRow {
+                    label: document.label().to_owned(),
+                    title: document.title().to_owned(),
+                    selected: false,
+                })
+                .collect(),
+        ));
+        let document_picker = build_document_picker(
+            document_rows.clone(),
+            request_focus.clone(),
+            cx.entity().downgrade(),
+            window,
+            cx,
+        );
         self.new_run = Some(NewRunForm {
             id,
             repo,
             scratch,
             request: request.clone(),
-            attachments: Vec::new(),
+            sources: Vec::new(),
+            selected: None,
             slug,
+            ready: false,
             error: None,
             paste_count: 0,
+            documents,
+            document_picker,
+            document_rows,
+            preview: None,
+            next_source_id: 1,
         });
-        let handle = request.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
+        window.focus(&request_focus, cx);
         cx.notify();
     }
 
-    /// Close the form without writing anything.
+    /// Leave the page and restore the view it was opened over through history.
+    /// Back, Cancel and a second Esc all take this one path, so they cannot
+    /// disagree about what the previous view was.
     pub(crate) fn close_new_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.new_run.take().is_some() {
-            window.focus(&self.board_focus, cx);
-            cx.notify();
+        if self.new_run.take().is_none() {
+            return;
         }
+        if self.history.is_empty() {
+            window.focus(&self.board_focus, cx);
+        } else {
+            self.go_back(window, cx);
+        }
+        cx.notify();
     }
 
-    /// Keep the shown folder in step with the request's first line.
+    /// Keep the shown folder and readiness in step with the request and the
+    /// selected path-backed sources.
     fn refresh_new_run_slug(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.new_run.as_ref() else {
             return;
         };
         let request = form.request.read(cx).value().to_string();
-        let slug = folder_for(&form.scratch, &request);
+        let sources = form.path_sources();
+        let ready = ready(&request, &sources);
+        let slug = folder_for_request_or_sources(&form.scratch, &request, &sources);
         if let Some(form) = self.new_run.as_mut() {
+            form.ready = ready;
             form.slug = slug;
         }
     }
 
     /// Attach `paths` to the open request, reading each one off the UI thread.
     ///
-    /// The names already on the form go into the read, so two files with the
-    /// same base name land as `shot.png` and `shot-2.png` in the order they
-    /// were attached. A 10 MiB file must not stall a frame, so the reads run on
-    /// the background executor and only the outcomes come back to the form; the
-    /// form may have closed by then, and then nothing is adopted.
+    /// The names already on the page go into the read, so two files with the
+    /// same base name land as `shot.png` and `shot-2.png` in attach order. A
+    /// 10 MiB file must not stall a frame, so the reads run on the background
+    /// executor and only the outcomes come back to the page; the page may have
+    /// closed by then, and then nothing is adopted.
     pub(crate) fn attach_new_run_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(form) = self.new_run.as_ref() else {
             return;
         };
         let form_id = form.id;
-        let mut taken: Vec<String> = form
-            .attachments
+        let taken: Vec<String> = form
+            .sources
             .iter()
-            .map(|attachment| attachment.name.clone())
+            .map(|source| source.attachment.name.clone())
             .collect();
         cx.spawn(async move |this, cx| {
             let outcomes = cx
                 .background_executor()
                 .spawn(async move {
                     let mut outcomes = Vec::with_capacity(paths.len());
+                    let mut taken = taken;
                     for path in paths {
-                        let outcome = read_attachment(&path, &taken);
-                        if let Ok(attachment) = &outcome {
+                        let outcome = Source::local(&path).and_then(|source| {
+                            let attachment = source.read(&taken)?;
+                            Ok((source, attachment))
+                        });
+                        if let Ok((_, attachment)) = &outcome {
                             taken.push(attachment.name.clone());
                         }
                         outcomes.push(outcome);
@@ -233,48 +410,45 @@ impl FlowApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.adopt_new_run_attachments(form_id, outcomes, cx)
+                this.adopt_new_run_sources(form_id, outcomes, cx)
             });
         })
         .detach();
     }
 
     /// Take the reads [`attach_new_run_paths`] finished: the files that landed
-    /// join the strip in order, and the refusals become the form's message.
-    ///
-    /// A closed form adopts nothing — the reads were started for a request that
-    /// no longer exists, and Create is what writes a folder.
-    fn adopt_new_run_attachments(
+    /// join the sources in order, duplicates are ignored, and the refusals
+    /// become the page's message.
+    fn adopt_new_run_sources(
         &mut self,
         form_id: u64,
-        outcomes: Vec<Result<Attachment, String>>,
+        outcomes: Vec<Result<(Source, Attachment), String>>,
         cx: &mut Context<Self>,
     ) {
         let Some(form) = self.new_run.as_mut() else {
             return;
         };
         if form.id != form_id {
-            // The read belonged to a form that has since closed or been
+            // The read belonged to a page that has since closed or been
             // replaced; a new request must not receive another one's files.
             return;
         }
         let mut refusals = Vec::new();
-        let mut taken: Vec<String> = form
-            .attachments
-            .iter()
-            .map(|existing| existing.name.clone())
-            .collect();
         for outcome in outcomes {
             match outcome {
-                Ok(mut attachment) => {
-                    attachment.name = unique_attachment_name(&taken, &attachment.name);
-                    taken.push(attachment.name.clone());
-                    form.attachments.push(attachment);
+                Ok((source, attachment)) => {
+                    if form.sources.iter().any(|existing| {
+                        existing.source.as_ref().is_some_and(|s| s.same_as(&source))
+                    }) {
+                        continue;
+                    }
+                    form.push_source(Some(source), attachment);
                 }
                 Err(refusal) => refusals.push(refusal),
             }
         }
         form.error = (!refusals.is_empty()).then(|| refusals.join(" "));
+        self.refresh_new_run_slug(cx);
         cx.notify();
     }
 
@@ -302,8 +476,8 @@ impl FlowApp {
     ///
     /// The bytes are kept as they arrived — a pasted PNG is written into the
     /// issue folder exactly as the clipboard held it — and the name counts the
-    /// strip, so a second paste lands as `paste-2.png` even after one was
-    /// removed. A closed form adopts nothing: the paste was for a request that
+    /// page, so a second paste lands as `paste-2.png` even after one was
+    /// removed. A closed page adopts nothing: the paste was for a request that
     /// no longer exists.
     fn attach_new_run_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if bytes.len() > MAX_ATTACHMENT_BYTES as usize {
@@ -318,66 +492,242 @@ impl FlowApp {
             return;
         };
         let taken: Vec<String> = form
-            .attachments
+            .sources
             .iter()
-            .map(|attachment| attachment.name.clone())
+            .map(|source| source.attachment.name.clone())
             .collect();
         form.paste_count = form.paste_count.saturating_add(1);
         let name = unique_attachment_name(&taken, &format!("paste-{}.png", form.paste_count));
         let image = warpui_kit_core::decode_png_render(&bytes);
-        form.attachments.push(Attachment {
-            name,
-            mime: "image/png",
-            bytes: Arc::new(bytes),
-            image,
-        });
+        form.push_source(
+            None,
+            Attachment {
+                name,
+                mime: "image/png",
+                bytes: Arc::new(bytes),
+                image,
+            },
+        );
         form.error = None;
+        self.refresh_new_run_slug(cx);
         cx.notify();
     }
 
-    /// Take one file back out of the request.
-    fn remove_new_run_attachment(&mut self, name: &str, cx: &mut Context<Self>) {
+    /// Take one source back out; removing the selected tab picks a remaining
+    /// source, or the empty state when none is left.
+    fn remove_new_run_source(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(form) = self.new_run.as_mut() else {
             return;
         };
-        form.attachments
-            .retain(|attachment| attachment.name != name);
+        let Some(index) = form
+            .sources
+            .iter()
+            .position(|source| source.attachment.name == name)
+        else {
+            return;
+        };
+        form.sources.remove(index);
+        form.selected = if form.sources.is_empty() {
+            None
+        } else {
+            match form.selected {
+                None => Some(0),
+                Some(selected) if selected == index => Some(index.min(form.sources.len() - 1)),
+                Some(selected) if selected > index => Some(selected - 1),
+                Some(selected) => Some(selected.min(form.sources.len() - 1)),
+            }
+        };
+        self.refresh_new_run_slug(cx);
         cx.notify();
     }
 
-    /// The strip's file names in order, for the headless probe.
-    #[doc(hidden)]
-    pub fn new_run_attachments_for_probe(&self) -> Vec<String> {
-        self.new_run
-            .as_ref()
-            .map(|form| {
-                form.attachments
-                    .iter()
-                    .map(|attachment| attachment.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+    fn select_new_run_source(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_mut() else {
+            return;
+        };
+        let Some(index) = form
+            .sources
+            .iter()
+            .position(|source| source.attachment.name == name)
+        else {
+            return;
+        };
+        if form.selected != Some(index) {
+            form.selected = Some(index);
+            cx.notify();
+        }
     }
 
-    /// The request's text, for the paste probe: a pasted image must not land in
-    /// the field as text.
-    #[doc(hidden)]
-    pub fn new_run_request_for_probe(&self, cx: &gpui::App) -> Option<String> {
+    /// Add the repository document `label` from the current repository, once.
+    fn add_new_run_document(&mut self, label: &str, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_ref() else {
+            return;
+        };
+        let Some(source) = form
+            .documents
+            .iter()
+            .find(|document| document.label() == label)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(index) = form.sources.iter().position(|existing| {
+            existing
+                .source
+                .as_ref()
+                .is_some_and(|selected| selected.same_as(&source))
+        }) {
+            if let Some(form) = self.new_run.as_mut() {
+                form.selected = Some(index);
+                form.error = None;
+            }
+            cx.notify();
+            return;
+        }
+        let taken: Vec<String> = form
+            .sources
+            .iter()
+            .map(|existing| existing.attachment.name.clone())
+            .collect();
+        match source.read(&taken) {
+            Ok(attachment) => {
+                if let Some(form) = self.new_run.as_mut() {
+                    form.push_source(Some(source), attachment);
+                    form.error = None;
+                }
+                self.refresh_new_run_slug(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                if let Some(form) = self.new_run.as_mut() {
+                    form.error = Some(error);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Whether the form can create: a configured repository and a prompt or a
+    /// path-backed source, the very rule the pure layer applies.
+    fn new_run_can_create(&self, request: &str) -> bool {
+        let Some(form) = self.new_run.as_ref() else {
+            return false;
+        };
+        let configured = self
+            .settings
+            .repos
+            .iter()
+            .any(|repo| store::same_path(repo, &form.repo));
+        configured && ready(request, &form.path_sources())
+    }
+
+    /// Whether the open document picker is up, for the page's Esc precedence.
+    fn new_run_document_picker_open(&self, cx: &gpui::App) -> bool {
         self.new_run
             .as_ref()
-            .map(|form| form.request.read(cx).value().to_string())
+            .is_some_and(|form| form.document_picker.read(cx).is_open())
+    }
+
+    /// Close the open document picker without leaving the page; returns false
+    /// when no picker was open.
+    fn close_new_run_document_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(form) = self.new_run.as_ref() else {
+            return false;
+        };
+        let picker = form.document_picker.clone();
+        if !picker.read(cx).is_open() {
+            return false;
+        }
+        picker.update(cx, |picker, cx| {
+            picker.dismiss(cx);
+        });
+        if let Some(form) = self.new_run.as_ref() {
+            let focus = form.request.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Keep the document picker's row data in step with this frame's form.
+    fn update_new_run_document_rows(&self) {
+        let Some(form) = self.new_run.as_ref() else {
+            return;
+        };
+        let rows: Vec<NewRunDocumentRow> = form
+            .documents
+            .iter()
+            .map(|document| NewRunDocumentRow {
+                label: document.label().to_owned(),
+                title: document.title().to_owned(),
+                selected: form.sources.iter().any(|source| {
+                    source
+                        .source
+                        .as_ref()
+                        .is_some_and(|selected| selected.same_as(document))
+                }),
+            })
+            .collect();
+        *form.document_rows.borrow_mut() = rows;
+    }
+
+    /// Build and keep the Markdown preview editor for the selected source.
+    fn ensure_new_run_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_ref() else {
+            return;
+        };
+        let Some(source) = form.selected_source() else {
+            if let Some(form) = self.new_run.as_mut() {
+                form.preview = None;
+            }
+            return;
+        };
+        let kind = source_preview::preview_kind(&source.attachment);
+        if kind != PreviewKind::Markdown {
+            if let Some(form) = self.new_run.as_mut() {
+                form.preview = None;
+            }
+            return;
+        }
+        let Some(text) = source_preview::markdown_text(&source.attachment) else {
+            if let Some(form) = self.new_run.as_mut() {
+                form.preview = None;
+            }
+            return;
+        };
+        let key = format!("{}:{}:{}", source.id, kind.key(), text.len());
+        let needs_new = form
+            .preview
+            .as_ref()
+            .is_none_or(|preview| preview.key != key);
+        if !needs_new {
+            return;
+        }
+        let editor = warpui_kit_markdown::read_only_document(SharedString::from(text), window, cx);
+        if let Some(form) = self.new_run.as_mut() {
+            form.preview = Some(PreviewDoc { key, editor });
+        }
     }
 
     /// Write the issue folder, then ask for the scan that lands it on the
     /// board. The window opens the new run when that scan adopts it, so the
-    /// person sees the row and its Start run rather than a form that vanished.
+    /// person sees the row and its Start run rather than a page that vanished.
     pub(crate) fn create_new_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.new_run.as_ref() else {
             return;
         };
         let repo = form.repo.clone();
         let request = form.request.read(cx).value().to_string();
-        match create_issue(&repo, &request, &form.attachments) {
+        let sources = form.path_sources();
+        let attachments = form.pasted_attachments();
+        if !self.new_run_can_create(&request) {
+            return;
+        }
+        match create_issue_with_sources(&repo, &request, &attachments, &sources) {
             Ok(key) => {
                 self.pending_run = Some(key);
                 self.new_run = None;
@@ -397,46 +747,202 @@ impl FlowApp {
         }
     }
 
-    /// The form itself: the family's scrim card over the window.
-    pub(crate) fn render_new_run(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The page itself: header with Back to runs, title/subtitle, Cancel and
+    /// Create run; the request and context on the left and the Sources tabs
+    /// with the large preview on the right.
+    pub(crate) fn render_new_run(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_new_run_preview(window, cx);
+        self.update_new_run_document_rows();
         let Some(form) = self.new_run.as_ref() else {
             return div().into_any_element();
         };
         let request = form.request.clone();
-        let slug = form.slug.clone();
-        let error = form.error.clone();
-        let repo = form.repo.clone();
         let request_value = request.read(cx).value().to_string();
-        let armed = !request_value.trim().is_empty();
-        let folder = if request_value.trim().is_empty() {
+        let path_sources = form.path_sources();
+        let armed = self.new_run_can_create(&request_value);
+        let folder = if !ready(&request_value, &path_sources) {
             ".scratch/…".to_owned()
         } else {
-            format!(".scratch/{slug}")
+            format!(
+                ".scratch/{}",
+                folder_for_request_or_sources(&form.scratch, &request_value, &path_sources)
+            )
         };
+        let repo_configured = self
+            .settings
+            .repos
+            .iter()
+            .any(|repo| store::same_path(repo, &form.repo));
 
-        let mut body = div()
-            .id("flow-new-run-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+        let header = div()
+            .debug_selector(|| "flow-new-run-head".into())
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .px(px(16.))
-            .py(px(14.))
-            .child(label("Repository"))
-            .child(self.new_run_repositories(&repo, cx))
+            .gap(px(2.))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .pt(px(16.))
+            .pb(px(12.))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .bg(theme::panel())
             .child(
                 div()
                     .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().debug_selector(|| "flow-new-run-back".into()).child(
+                        controls::button(
+                            "flow-new-run-back-btn",
+                            "Back to runs",
+                            controls::BtnKind::Chip,
+                            theme::accent(),
+                            theme::font_control(),
+                            true,
+                            cx.listener(|this, _, window, cx| this.close_new_run(window, cx)),
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| "flow-new-run-title".into())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_screen_title()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("New run"),
+                    )
+                    .child(div().debug_selector(|| "flow-new-run-cancel".into()).child(
+                        controls::button(
+                            "flow-new-run-cancel-btn",
+                            "Cancel",
+                            controls::BtnKind::Chip,
+                            theme::accent(),
+                            theme::font_control(),
+                            true,
+                            cx.listener(|this, _, window, cx| this.close_new_run(window, cx)),
+                        ),
+                    ))
+                    .child(div().debug_selector(|| "flow-new-run-create".into()).child(
+                        controls::button(
+                            "flow-new-run-create-btn",
+                            "Create run",
+                            controls::BtnKind::Primary(theme::on_accent()),
+                            theme::accent(),
+                            theme::font_control(),
+                            armed,
+                            cx.listener(|this, _, window, cx| this.create_new_run(window, cx)),
+                        ),
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-subtitle".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(
+                        "Describe what the run should do; attach files or repository documents \
+                         as context.",
+                    ),
+            );
+
+        let request_focus = form.request.read(cx).focus_handle(cx);
+        let flow = cx.entity();
+        let request_area = field::boxed(
+            "flow-new-run-request",
+            &request_focus,
+            window,
+            px(theme::scaled(170.)),
+        )
+        .min_h(px(0.))
+        .flex_col()
+        .pt(px(theme::scaled(9.)))
+        .pb(px(theme::scaled(9.)))
+        .px(px(theme::scaled(6.)))
+        .child(
+            // `field::area` exposes no paste hook, so the request is the same
+            // public pieces: the design's box and the chrome-less editor.
+            field::bare_area(&request).h_full().on_paste(
+                move |item: &gpui::ClipboardItem, _, cx| {
+                    for entry in item.entries() {
+                        match entry {
+                            gpui::ClipboardEntry::Image(image) => {
+                                let bytes = image.bytes.clone();
+                                flow.update(cx, |this, cx| this.attach_new_run_image(bytes, cx));
+                                return true;
+                            }
+                            gpui::ClipboardEntry::ExternalPaths(paths) => {
+                                let paths = paths.paths().to_vec();
+                                flow.update(cx, |this, cx| this.attach_new_run_paths(paths, cx));
+                                return true;
+                            }
+                            gpui::ClipboardEntry::String(_) => {}
+                        }
+                    }
+                    false
+                },
+            ),
+        );
+
+        let picker_element = form.document_picker.clone().into_any_element();
+        let mut left = div()
+            .id("flow-new-run-left-scroll")
+            .debug_selector(|| "flow-new-run-left".into())
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(theme::scaled(shell::DETAIL_PADDING)))
+            .child(label("Repository"))
+            .child(self.new_run_repositories(&form.repo, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(
+                        div()
+                            .debug_selector(|| "flow-new-run-branch".into())
+                            .font_family(theme::code_font())
+                            .child(format!(
+                                "Base branch: {}",
+                                warp_flow_core::diff::BASE_BRANCH
+                            )),
+                    )
+                    .when(!repo_configured, |row| {
+                        row.child(
+                            div()
+                                .text_color(theme::DANGER)
+                                .child("Add a repository first."),
+                        )
+                    }),
+            )
+            .child(label("Request"))
+            .child(request_area)
+            .child(label("Context"))
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-context".into())
+                    .flex()
+                    .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(label("Request"))
-                    .child(div().flex_1())
                     .child(div().debug_selector(|| "flow-new-run-attach".into()).child(
                         controls::button(
                             "flow-new-run-attach-btn",
-                            "Attach files",
+                            "Attach file",
                             controls::BtnKind::Chip,
                             theme::accent(),
                             theme::font_control(),
@@ -445,278 +951,558 @@ impl FlowApp {
                                 this.pick_new_run_attachments(window, cx)
                             }),
                         ),
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .w(px(theme::scaled(240.)))
+                            .min_w_0()
+                            .child(picker_element),
+                    ),
             )
             .child(
-                // `field::area` seats its Textarea internally and exposes no
-                // paste hook, so the request is built from the same public
-                // pieces: `field::boxed` for the design's box and `bare_area`
-                // for the chrome-less editor. The 9/10 padding mirrors
-                // `field::area`; the paste hook is the one thing that function
-                // cannot give.
-                {
-                    let focus = request.read(cx).focus_handle(cx);
-                    let flow = cx.entity();
-                    field::boxed(
-                        "flow-new-run-request",
-                        &focus,
-                        window,
-                        px(theme::scaled(140.)),
-                    )
-                    .min_h(px(0.))
-                    .flex_col()
-                    .pt(px(theme::scaled(9.)))
-                    .pb(px(theme::scaled(9.)))
-                    .px(px(theme::scaled(6.)))
-                    .child(field::bare_area(&request).h_full().on_paste(
-                        move |item: &gpui::ClipboardItem, _, cx| {
-                            for entry in item.entries() {
-                                match entry {
-                                    gpui::ClipboardEntry::Image(image) => {
-                                        let bytes = image.bytes.clone();
-                                        flow.update(cx, |this, cx| {
-                                            this.attach_new_run_image(bytes, cx)
-                                        });
-                                        return true;
-                                    }
-                                    gpui::ClipboardEntry::ExternalPaths(paths) => {
-                                        let paths = paths.paths().to_vec();
-                                        flow.update(cx, |this, cx| {
-                                            this.attach_new_run_paths(paths, cx)
-                                        });
-                                        return true;
-                                    }
-                                    gpui::ClipboardEntry::String(_) => {}
-                                }
-                            }
-                            false
-                        },
+                div()
+                    .debug_selector(|| "flow-new-run-triage-note".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .bg(theme::well())
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(icon(
+                        "icons/icon-info.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
                     ))
-                },
+                    .child("The run starts in Triage. Nothing executes until you press Start"),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-folder".into())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child(folder),
             );
-        if !form.attachments.is_empty() {
-            let mut strip = div()
-                .debug_selector(|| "flow-new-run-attachments".into())
-                .flex()
-                .flex_wrap()
-                .gap(px(6.));
-            for attachment in &form.attachments {
-                strip = strip.child(self.new_run_attachment_chip(attachment, cx));
-            }
-            body = body.child(strip);
-        }
-        let body = body.child(
-            div()
-                .debug_selector(|| "flow-new-run-folder".into())
-                .font_family(theme::code_font())
-                .text_size(px(theme::font_mono_meta()))
-                .text_color(theme::text_muted())
-                .child(folder),
-        );
-        let body = match error {
-            Some(error) => body.child(
+        if let Some(error) = form.error.clone() {
+            left = left.child(
                 div()
                     .debug_selector(|| "flow-new-run-error".into())
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::DANGER)
                     .child(error),
-            ),
-            None => body,
-        };
+            );
+        }
+
+        let mut right = div()
+            .debug_selector(|| "flow-new-run-sources".into())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .border_l_1()
+            .border_color(theme::hairline())
+            .bg(theme::panel())
+            .p(px(theme::scaled(shell::DETAIL_PADDING)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(label("Sources"))
+                    .child(
+                        div()
+                            .debug_selector(|| "flow-new-run-source-count".into())
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_muted())
+                            .child(plural(form.sources.len(), "source")),
+                    ),
+            );
+
+        if form.sources.is_empty() {
+            right = right.child(
+                div()
+                    .debug_selector(|| "flow-new-run-sources-empty".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .flex_1()
+                    .min_h_0()
+                    .justify_center()
+                    .items_center()
+                    .p(px(24.))
+                    .child(
+                        div()
+                            .text_size(px(theme::font_heading()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("No sources yet"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(360.))
+                            .text_center()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text_dim())
+                            .child(
+                                "Pick a file or repository document to preview it here. A typed \
+                                 prompt alone is enough to create a run.",
+                            ),
+                    ),
+            );
+        } else {
+            let mut tabs = div()
+                .debug_selector(|| "flow-new-run-source-tabs".into())
+                .flex()
+                .flex_wrap()
+                .gap(px(4.));
+            for (index, source) in form.sources.iter().enumerate() {
+                let name = source.attachment.name.clone();
+                let tab_name = name.clone();
+                let label = source.label().to_owned();
+                let selected = form.selected == Some(index);
+                let tab_selector = format!("flow-new-run-source-tab-{name}");
+                let remove_selector = format!("flow-new-run-source-remove-{name}");
+                let remove_name = name.clone();
+                let tab_debug = tab_selector.clone();
+                let remove_debug = remove_selector.clone();
+                tabs = tabs.child(
+                    div()
+                        .id(SharedString::from(tab_selector.clone()))
+                        .debug_selector(move || tab_debug.clone())
+                        .a11y_tab(label.clone(), selected)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if selected {
+                            theme::accent()
+                        } else {
+                            theme::hairline()
+                        })
+                        .bg(if selected {
+                            theme::raised()
+                        } else {
+                            theme::panel()
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_new_run_source(&tab_name, cx)
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(180.))
+                                .truncate()
+                                .text_size(px(theme::font_sub()))
+                                .text_color(theme::text_dim())
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(remove_selector.clone()))
+                                .debug_selector(move || remove_debug.clone())
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("Remove source {name}"))
+                                .cursor_pointer()
+                                .p(px(2.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_new_run_source(&remove_name, cx);
+                                }))
+                                .child(icon(
+                                    "icons/icon-close.svg",
+                                    px(theme::icon_tiny()),
+                                    theme::text_muted(),
+                                )),
+                        ),
+                );
+            }
+            right = right.child(tabs);
+
+            let preview = if let Some(source) = form.selected_source() {
+                let kind = source_preview::preview_kind(&source.attachment);
+                let meta = div()
+                    .debug_selector(|| "flow-new-run-preview-meta".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_sub()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_dim())
+                            .child(source.label().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_muted())
+                            .child(source_preview::meta_text(&source.attachment)),
+                    );
+                let editor = form.preview.as_ref().map(|preview| &preview.editor);
+                div()
+                    .id("flow-new-run-preview-scroll")
+                    .debug_selector(|| "flow-new-run-preview".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(meta)
+                    .child(source_preview::render(&source.attachment, kind, editor, cx))
+                    .into_any_element()
+            } else {
+                div()
+                    .debug_selector(|| "flow-new-run-sources-empty".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .flex_1()
+                    .min_h_0()
+                    .justify_center()
+                    .items_center()
+                    .p(px(24.))
+                    .child(
+                        div()
+                            .text_size(px(theme::font_heading()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("No sources yet"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(360.))
+                            .text_center()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text_dim())
+                            .child(
+                                "Pick a file or repository document to preview it here. A typed \
+                                 prompt alone is enough to create a run.",
+                            ),
+                    )
+                    .into_any_element()
+            };
+            right = right.child(preview);
+        }
 
         div()
             .id("flow-new-run")
             .debug_selector(|| "flow-new-run".into())
-            .role(gpui::Role::Dialog)
             .aria_label("New run")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(theme::SCRIM)
             .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_new_run(window, cx)),
-            )
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme::panel())
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                this.attach_new_run_paths(paths.paths().to_vec(), cx)
+            }))
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.border_color(theme::accent()))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.close_new_run_document_picker(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    this.close_new_run(window, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "enter"
+                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                {
+                    this.create_new_run(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(header)
             .child(
                 div()
-                    .id("flow-new-run-card")
-                    .debug_selector(|| "flow-new-run-card".into())
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // the card is the drop target, so the field, the strip and
-                    // the folder line all accept a file dragged from the file
-                    // manager; the scrim outside still closes the form
-                    .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
-                        style.border_color(theme::accent())
-                    })
-                    .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
-                        this.attach_new_run_paths(paths.paths().to_vec(), cx)
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            this.close_new_run(window, cx);
-                            cx.stop_propagation();
-                        } else if event.keystroke.key == "enter"
-                            && event.keystroke.modifiers.control
-                        {
-                            this.create_new_run(window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .w(px(theme::scaled(560.)))
-                    .max_w(relative(1.))
-                    .max_h(relative(0.92))
+                    .id("flow-new-run-body")
+                    .debug_selector(|| "flow-new-run-body".into())
                     .flex()
-                    .flex_col()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(theme::line_strong())
-                    .bg(theme::popup())
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .h(px(theme::scaled(44.)))
-                            .px(px(16.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .border_b_1()
-                            .border_color(theme::hairline())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(theme::font_brand()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child("New run"),
-                            )
-                            .child(div().debug_selector(|| "flow-new-run-cancel".into()).child(
-                                controls::button(
-                                    "flow-new-run-cancel-btn",
-                                    "Cancel",
-                                    controls::BtnKind::Chip,
-                                    theme::accent(),
-                                    theme::font_control(),
-                                    true,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.close_new_run(window, cx)
-                                    }),
-                                ),
-                            )),
-                    )
-                    .child(body)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .h(px(theme::scaled(44.)))
-                            .px(px(16.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .border_t_1()
-                            .border_color(theme::hairline())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(theme::font_sub()))
-                                    .text_color(theme::text_muted())
-                                    .child("The first line names the run; Start run drives it."),
-                            )
-                            .child(field::kbd("Esc"))
-                            .child(div().debug_selector(|| "flow-new-run-create".into()).child(
-                                controls::button(
-                                    "flow-new-run-create-btn",
-                                    "Create run",
-                                    controls::BtnKind::Primary(theme::on_accent()),
-                                    theme::accent(),
-                                    theme::font_control(),
-                                    armed,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.create_new_run(window, cx)
-                                    }),
-                                ),
-                            )),
-                    ),
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(left)
+                    .child(right),
             )
             .into_any_element()
     }
 
-    /// One file in the request's strip: the thumbnail when the bytes decode as
-    /// an image, a document glyph otherwise, the name cut to 200 px with the
-    /// whole of it as a tooltip, and the X that takes the file back out.
-    fn new_run_attachment_chip(
-        &self,
-        attachment: &Attachment,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let name = attachment.name.clone();
-        let selector = format!("flow-new-run-attachment-{name}");
-        let remove = format!("flow-new-run-attachment-remove-{name}");
-        let glyph = match &attachment.image {
-            Some(image) => gpui::img(image.clone())
-                .size(px(20.))
-                .rounded(px(3.))
-                .object_fit(gpui::ObjectFit::Cover)
-                .into_any_element(),
-            None => icon(
-                "icons/icon-file.svg",
-                px(theme::icon_tiny()),
-                theme::text_muted(),
-            )
-            .into_any_element(),
+    /// The strip's source attachment names in order, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_attachments_for_probe(&self) -> Vec<String> {
+        self.new_run
+            .as_ref()
+            .map(|form| {
+                form.sources
+                    .iter()
+                    .map(|source| source.attachment.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The selected sources' visible labels (relative paths for repository
+    /// documents), for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_source_labels_for_probe(&self) -> Vec<String> {
+        self.new_run
+            .as_ref()
+            .map(|form| {
+                form.sources
+                    .iter()
+                    .map(|source| source.label().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The selected source's attachment name, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_selected_source_for_probe(&self) -> Option<String> {
+        self.new_run
+            .as_ref()
+            .and_then(|form| form.selected_source())
+            .map(|source| source.attachment.name.clone())
+    }
+
+    /// The request's text, for the paste probe: a pasted image must not land in
+    /// the field as text.
+    #[doc(hidden)]
+    pub fn new_run_request_for_probe(&self, cx: &gpui::App) -> Option<String> {
+        self.new_run
+            .as_ref()
+            .map(|form| form.request.read(cx).value().to_string())
+    }
+
+    /// The repository the page will file into, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_repo_for_probe(&self) -> Option<PathBuf> {
+        self.new_run.as_ref().map(|form| form.repo.clone())
+    }
+
+    /// The folder line the page shows, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_folder_for_probe(&self) -> Option<String> {
+        self.new_run.as_ref().map(|form| {
+            if form.ready {
+                format!(".scratch/{}", form.slug)
+            } else {
+                ".scratch/…".to_owned()
+            }
+        })
+    }
+
+    /// Whether the form would create right now, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_ready_for_probe(&self, cx: &gpui::App) -> bool {
+        let Some(form) = self.new_run.as_ref() else {
+            return false;
         };
-        let remove_name = name.clone();
-        div()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector.clone())
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(28.))
-            .px(px(6.))
-            .rounded(px(6.))
-            .bg(theme::well())
-            .border_1()
-            .border_color(theme::hairline())
-            .child(glyph)
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "flow-new-run-attachment-name-{name}"
-                    )))
-                    .max_w(px(200.))
-                    .truncate()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
-                    .tooltip(tooltip_text(name.clone()))
-                    .child(name.clone()),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(remove.clone()))
-                    .debug_selector(move || remove.clone())
-                    .role(gpui::Role::Button)
-                    .aria_label(format!("Remove attachment {name}"))
-                    .cursor_pointer()
-                    .p(px(2.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.remove_new_run_attachment(&remove_name, cx)
-                    }))
-                    .child(icon(
-                        "icons/icon-close.svg",
-                        px(theme::icon_tiny()),
-                        theme::text_muted(),
-                    )),
-            )
-            .into_any_element()
+        let request = form.request.read(cx).value().to_string();
+        self.new_run_can_create(&request)
+    }
+
+    /// The selected source's preview kind, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_preview_kind_for_probe(&self) -> Option<&'static str> {
+        self.new_run
+            .as_ref()
+            .and_then(|form| form.selected_source())
+            .map(|source| source_preview::preview_kind(&source.attachment).key())
+    }
+
+    /// The selected source's rendered text content, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_preview_text_for_probe(&self) -> Option<String> {
+        let source = self.new_run.as_ref()?.selected_source()?;
+        match source_preview::preview_kind(&source.attachment) {
+            PreviewKind::Markdown => source_preview::markdown_text(&source.attachment),
+            PreviewKind::Text => source_preview::utf8_text(&source.attachment),
+            PreviewKind::Image | PreviewKind::Notice => None,
+        }
+    }
+
+    /// The notice text for an unknown/binary source, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_preview_notice_for_probe(&self) -> Option<String> {
+        let source = self.new_run.as_ref()?.selected_source()?;
+        (source_preview::preview_kind(&source.attachment) == PreviewKind::Notice)
+            .then(|| source_preview::notice_text(&source.attachment))
+    }
+
+    /// Whether the Markdown preview editor is read-only, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_preview_read_only_for_probe(&self, cx: &gpui::App) -> bool {
+        self.new_run
+            .as_ref()
+            .and_then(|form| form.preview.as_ref())
+            .is_some_and(|preview| preview.editor.read(cx).read_only())
+    }
+
+    /// The real repository documents the picker offers, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_document_labels_for_probe(&self) -> Vec<String> {
+        self.new_run
+            .as_ref()
+            .map(|form| {
+                form.documents
+                    .iter()
+                    .map(|document| document.label().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The picker's document rows with their checked state, for the headless
+    /// probe.
+    #[doc(hidden)]
+    pub fn new_run_document_rows_for_probe(&self) -> Vec<(String, bool)> {
+        self.new_run
+            .as_ref()
+            .map(|form| {
+                form.documents
+                    .iter()
+                    .map(|document| {
+                        let selected = form.sources.iter().any(|source| {
+                            source
+                                .source
+                                .as_ref()
+                                .is_some_and(|selected| selected.same_as(document))
+                        });
+                        (document.label().to_owned(), selected)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether the document picker is open, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_document_picker_open_for_probe(&self, cx: &gpui::App) -> bool {
+        self.new_run_document_picker_open(cx)
+    }
+
+    /// The last inline error, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_error_for_probe(&self) -> Option<String> {
+        self.new_run.as_ref().and_then(|form| form.error.clone())
+    }
+}
+
+/// The kit picker the Document control is: a filtered list of the chosen
+/// repository's real Markdown documents, with already-added sources checked.
+fn build_document_picker(
+    rows: Rc<RefCell<Vec<NewRunDocumentRow>>>,
+    request_focus: FocusHandle,
+    owner: WeakEntity<FlowApp>,
+    window: &mut Window,
+    cx: &mut Context<FlowApp>,
+) -> Entity<FilteredPicker> {
+    let spec = PickerSpec {
+        key: "new-run-document",
+        trigger_label: "Document",
+        filter_placeholder: "Filter repository documents",
+        icons: PICKER_ICONS,
+        trigger_icon: Some("icons/icon-file.svg"),
+        provider_badge: false,
+        refresh: false,
+        refresh_label: "",
+        stop_trigger_mousedown: true,
+        visible_rows: 8,
+        selected_accent: true,
+        overlay: true,
+        anchor: OverlayAnchor::Field,
+        trigger_scale: TriggerScale::Compact,
+        trigger_rounded_lg: false,
+        trigger_min_h: Some(shell::CONTROL_HEIGHT),
+        panel_chrome: PanelChrome::Menus,
+        trigger_id: Some("flow-new-run-document"),
+        panel_id: Some("flow-new-run-document-panel"),
+        filter_selector: Some("flow-new-run-document-filter"),
+        list_id: Some("flow-new-run-document-list"),
+    };
+    let pick_owner = owner;
+    let data_rows = rows;
+    cx.new(move |cx| {
+        FilteredPicker::new(
+            spec,
+            PickerTarget::Callback(Box::new(move |value, window, cx| {
+                let value = value.to_owned();
+                let _ = pick_owner.update(cx, |app, cx| app.add_new_run_document(&value, cx));
+                window.focus(&request_focus, cx);
+            })),
+            Box::new(move |filter, window, _cx| {
+                document_picker_data(&data_rows.borrow(), filter, window)
+            }),
+            window,
+            cx,
+        )
+    })
+}
+
+/// One render's worth of the document picker: real rows filtered by the kit
+/// picker's search string, already-added documents checked and dimmed.
+fn document_picker_data(rows: &[NewRunDocumentRow], filter: &str, _window: &Window) -> PickerData {
+    let needle = filter.trim().to_lowercase();
+    let mut picker_rows = Vec::new();
+    for row in rows {
+        if !needle.is_empty()
+            && !row.label.to_lowercase().contains(&needle)
+            && !row.title.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        picker_rows.push(PickerRow::Item(PickerItem {
+            id: format!("new-run-document-{}", row.label),
+            selector: format!("flow-new-run-document-row-{}", row.label),
+            value: row.label.clone(),
+            label: row.label.clone(),
+            selected: row.selected,
+            muted: row.selected,
+            trailing_delete: None,
+        }));
+    }
+    if picker_rows.is_empty() {
+        picker_rows.push(PickerRow::Message {
+            id: "new-run-document-empty".into(),
+            label: if rows.is_empty() {
+                "No repository documents found.".into()
+            } else {
+                "No documents match this filter.".into()
+            },
+        });
+    }
+    let fonts: FontTokens = fonts::active_tokens();
+    PickerData {
+        body: PickerBody::Rows(picker_rows),
+        selected: Selection {
+            value: String::new(),
+            label: "Document".into(),
+            badge: None,
+        },
+        footer: None,
+        fonts,
+        accent: theme::accent(),
+        show_tooltips: false,
+        refreshing: false,
     }
 }
 
@@ -732,7 +1518,7 @@ fn label(text: &'static str) -> AnyElement {
 
 /// The New run button in the runs list's head: the Runs section's one filled
 /// primary, the family's shared button. It is live whenever a repository is
-/// configured — over every repository the form offers the pick.
+/// configured — over every repository the page offers the pick.
 pub(crate) fn button(app: &FlowApp, cx: &mut Context<FlowApp>) -> AnyElement {
     let target = app.new_run_target();
     let (enabled, tip) = if target.is_some() {

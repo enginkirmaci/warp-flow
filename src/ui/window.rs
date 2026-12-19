@@ -958,9 +958,13 @@ impl FlowApp {
             query: self.query.clone(),
             list_hidden: self.list_hidden,
             view_state: self.view_state.clone(),
-            // Overlays join the history in later tasks; every current surface
-            // is a plain page.
-            overlay: None,
+            // The New run page is a route in the detail pane; its snapshot
+            // records the overlay identity so navigation cannot confuse it
+            // with the plain view it replaced.
+            overlay: self
+                .new_run
+                .as_ref()
+                .map(|_| crate::ui::new_run::NEW_RUN_OVERLAY),
             board_scroll: self.board_scroll.offset(),
             run_scroll: self.run_scroll.offset(),
             documents_scroll: self.screens.documents_scroll(),
@@ -1056,6 +1060,10 @@ impl FlowApp {
     fn apply_view(&mut self, saved: ViewSnapshot, window: &mut Window, cx: &mut Context<Self>) {
         let previous_run = self.selected_run.clone();
         self.status.open = false;
+        // Back/Cancel/Esc all restore through history; a restored view is
+        // never the page, which owns a form that cannot be recreated from a
+        // snapshot.
+        self.new_run = None;
         self.section = saved.section;
         self.selected_run = saved.selected_run;
         self.screen = saved.screen.or_else(|| {
@@ -1138,6 +1146,10 @@ impl FlowApp {
             window.focus(&self.board_focus, cx);
             return;
         }
+        // Leaving the Runs section abandons an open New run page. The page's
+        // entry on the Back stack is the view it replaced, so clearing the
+        // form before the section push keeps Back restoring that view.
+        self.new_run = None;
         self.push_history();
         self.section = section;
         if section == Section::Settings && self.settings_group == SettingsGroup::About {
@@ -1802,6 +1814,9 @@ impl FlowApp {
 
     pub(crate) fn open_run(&mut self, key: RunKey, window: &mut Window, cx: &mut Context<Self>) {
         self.status.open = false;
+        if self.new_run.is_some() {
+            self.new_run = None;
+        }
         // Opening a run pushes the view being left, unless it is already the
         // same run on its Run tab: reopening the same view is not navigation.
         let same = self.section == Section::Runs
@@ -2246,12 +2261,6 @@ impl Render for FlowApp {
         if let Some(list) = list {
             stage = stage.child(list);
         }
-        // The New run form is a blocking surface over the whole window, so it
-        // is a root child after the stage: it paints over the panes it stops.
-        let new_run = self
-            .new_run
-            .is_some()
-            .then(|| self.render_new_run(window, cx));
         div()
             .size_full()
             .flex()
@@ -2318,7 +2327,6 @@ impl Render for FlowApp {
                     .child(self.render_rail(cx))
                     .child(stage.child(detail)),
             )
-            .children(new_run)
             .when(!self.notices.is_empty(), |root| {
                 root.child(self.render_notices(cx))
             })
@@ -2442,16 +2450,20 @@ impl FlowApp {
     /// open. The runs list is the pane beside it, so the detail takes every
     /// pixel the list leaves.
     fn render_runs_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.settings.repos.is_empty() {
+        let page_open = self.new_run.is_some();
+        if !page_open && self.settings.repos.is_empty() {
             return self.render_empty();
         }
-        let open = self.run_tab().is_some()
+        let open = !page_open
+            && self.run_tab().is_some()
             && self
                 .selected_run
                 .as_ref()
                 .and_then(|key| self.snapshot.find(key))
                 .is_some();
-        let pane = if open {
+        let pane = if page_open {
+            self.render_new_run(window, cx)
+        } else if open {
             self.render_run_pane(window, cx)
         } else {
             self.render_board(window, cx)
@@ -2460,10 +2472,14 @@ impl FlowApp {
         // Run tab, the detail wrapper on the run's other tabs, and the board
         // when no run is open. The Runs list registers first, in its own
         // render, so the order is left to right.
-        match self.screen {
-            Some(Screen::Run) => self.pane_nav.register(&self.run_focus),
-            Some(_) => self.pane_nav.register(&self.detail_focus),
-            None => self.pane_nav.register(&self.board_focus),
+        if page_open {
+            self.pane_nav.register(&self.detail_focus);
+        } else {
+            match self.screen {
+                Some(Screen::Run) => self.pane_nav.register(&self.run_focus),
+                Some(_) => self.pane_nav.register(&self.detail_focus),
+                None => self.pane_nav.register(&self.board_focus),
+            }
         }
         shell::detail_pane()
             .track_focus(&self.detail_focus)

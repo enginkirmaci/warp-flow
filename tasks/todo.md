@@ -49,7 +49,7 @@ each completed task is marked `resolved`.
 ## Phase 3 — New run and Documents
 
 - [x] [15 — New-run source model](../.scratch/runs-redesign/issues/15-new-run-source-model.md)
-- [ ] [16 — New run page](../.scratch/runs-redesign/issues/16-new-run-page.md)
+- [x] [16 — New run page](../.scratch/runs-redesign/issues/16-new-run-page.md)
 - [x] [17 — Documents tab](../.scratch/runs-redesign/issues/17-documents-tab.md)
 
 ### Checkpoint: New run and Documents
