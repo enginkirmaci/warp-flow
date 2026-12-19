@@ -6,6 +6,7 @@ pub mod actions;
 pub mod board_model;
 pub mod chrome;
 pub mod detail;
+pub mod document;
 pub mod graph;
 pub mod history;
 pub mod new_run;
@@ -15,6 +16,7 @@ pub mod runs;
 pub mod screens;
 pub mod select;
 pub mod shortcuts;
+pub mod task_read;
 pub mod view_state;
 pub mod window;
 

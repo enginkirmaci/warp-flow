@@ -6,10 +6,11 @@
 //! the task's head, its switcher, the Task and Gates cards in a capped scroller,
 //! the conflict bar and the diff's 44 path bar over `warpui-kit-diff`.
 //!
-//! The screen is read-only. Git, the task file, the run's conflict record and
-//! the repository's `.flow/workflow.toml` are read on the background executor when `show`
-//! hands the screen a new [`ScreenRun`] or the task cursor moves; a frame only
-//! reads loaded state. The picker owns its cursor and arrows in the screen's own
+//! The screen is read-only. The task file, the branch's diff, the run's
+//! conflict record and the repository's gates are read through the shared
+//! [`task_read`] loader on the background executor when `show` hands the screen
+//! a new [`ScreenRun`] or the task cursor moves; a frame only reads loaded
+//! state. The picker owns its cursor and arrows in the screen's own
 //! [`FocusHandle`], never a window-level handler.
 //!
 //! The gates card is read-only here: the run's gates are shown from the same
@@ -21,8 +22,6 @@
 //! danger frame.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::prelude::*;
@@ -30,10 +29,8 @@ use gpui::{
     AnyElement, ClipboardItem, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, Render, ScrollHandle, SharedString, Window, div, px, relative,
 };
-use warp_flow_core::artifact::{Document, Issue, Status, Task};
-use warp_flow_core::diff::{BASE_BRANCH, FileChange, FileStatus, TaskDiff, task_diff};
-use warp_flow_core::graph::StepKind;
-use warp_flow_core::worktree::Repo;
+use warp_flow_core::artifact::Status;
+use warp_flow_core::diff::{BASE_BRANCH, FileChange, FileStatus, TaskDiff};
 use warpui_kit_core::list_nav::{self, ListKey};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, icon, motion, palette, shell};
@@ -41,8 +38,11 @@ use warpui_kit_diff::{DiffMode, DiffOptions, DiffScrollHandles, render_diff_with
 use warpui_kit_markdown::LiveEditorState;
 
 use crate::host::Host;
-use crate::store::{self, Column, StepState, TaskRow};
+use crate::store::{Column, StepState, TaskRow};
 use crate::theme;
+use crate::ui::task_read::{
+    self, GateView, PatchKind, PatchLine, ReadGeneration, parse_patch_section, patch_section,
+};
 
 use super::ScreenRun;
 
@@ -72,46 +72,6 @@ const CONFLICT_BLOCK_MAX_HEIGHT: f32 = 420.;
 const CONFLICT_LINE_HEIGHT: f32 = 21.;
 const CONFLICT_GUTTER_WIDTH: f32 = 48.;
 const CONFLICT_MARKER_WIDTH: f32 = 18.;
-
-/// One picked task's loaded panel.
-struct LoadedTask {
-    /// The branch reading, including the `exists: false` state.
-    diff: TaskDiff,
-    /// The task file's markdown body.
-    body: Option<String>,
-    /// The task file's path inside the issue folder (`issues/01-demo.md`).
-    file: Option<String>,
-    /// The file paths the run's latest conflict record names for this task.
-    conflicts: ConflictRead,
-    /// The run's gates, read with the engine's own reader.
-    gates: GateRead,
-}
-
-/// The run's conflict record for one task, as the repair file keeps it.
-#[derive(Default)]
-struct ConflictRead {
-    paths: Vec<String>,
-    /// Why a record exists but names no file.
-    note: Option<String>,
-}
-
-/// The run's gates plus what this run last did with each.
-#[derive(Default)]
-struct GateRead {
-    gates: Vec<GateView>,
-    /// Why there are no gates to draw, in one line.
-    note: Option<String>,
-}
-
-/// One gate row: the run's gate and the run's last outcome for it.
-struct GateView {
-    name: String,
-    command: String,
-    timeout_secs: u64,
-    /// `Done` = the last run passed, `Failed` = it failed, `Idle` = not run.
-    state: StepState,
-    outcome: String,
-}
 
 /// The read-only markdown editor and the source it was built from, so an
 /// unchanged file keeps its laid-out editor across frames.
@@ -153,8 +113,8 @@ pub struct DiffScreen {
     error: Option<String>,
     /// Whether a background load is in flight.
     loading: bool,
-    /// Bumped on every load, so a slow answer for an older task is dropped.
-    generation: u64,
+    /// Stamped on every load, so a slow answer for an older task is dropped.
+    generation: ReadGeneration,
     /// The screen's own focus: the picker's arrows belong to it.
     focus: FocusHandle,
     /// Whether the first frame after this screen appeared still has to take
@@ -201,7 +161,7 @@ impl DiffScreen {
             issue_document: None,
             error: None,
             loading: false,
-            generation: 0,
+            generation: ReadGeneration::default(),
             focus: cx.focus_handle(),
             take_focus: true,
             diff_scroll: DiffScrollHandles::default(),
@@ -321,8 +281,7 @@ impl DiffScreen {
     /// Read the selected task's file, branch, conflict record and the
     /// repository's gates away from the frame.
     fn load(&mut self, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+        let token = self.generation.begin();
         let (Some(run), Some(number)) = (self.run.clone(), self.cursor) else {
             self.loading = false;
             cx.notify();
@@ -335,10 +294,10 @@ impl DiffScreen {
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move { load_task(repo, issue, number, store_run) })
+                .spawn(async move { task_read::read_task(&repo, &issue, number, &store_run) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
+                if !this.generation.is_current(token) {
                     return;
                 }
                 this.loading = false;
@@ -1802,317 +1761,6 @@ impl Render for DiffScreen {
             }))
             .child(self.render_screen(window, cx))
     }
-}
-
-// ---- reading ---------------------------------------------------------------
-
-/// Read the selected task's file, branch, conflict record and the run's
-/// gates. This is the only place that touches the filesystem or git for this
-/// screen, and it runs on the background executor.
-fn load_task(
-    repo: PathBuf,
-    issue: PathBuf,
-    number: u32,
-    run: Arc<store::Run>,
-) -> std::result::Result<LoadedTask, String> {
-    let opened = Issue::open(&issue).map_err(|error| error.to_string())?;
-    let task: &Task = opened
-        .task(number)
-        .ok_or_else(|| format!("task {number:02} is not in this issue folder"))?;
-    let body = task_body(&task.path);
-    let file = relative_to(&issue, &task.path);
-    let repo = Repo::open(&repo).map_err(|error| error.to_string())?;
-    let diff = task_diff(&repo, task).map_err(|error| error.to_string())?;
-    let mut conflicts = read_conflicts(&issue, number);
-    for file in &diff.files {
-        if file.status == FileStatus::Unmerged && !conflicts.paths.contains(&file.path) {
-            conflicts.paths.push(file.path.clone());
-        }
-    }
-    // A `resolved` task's work has landed, so no conflict can be current: not
-    // the newest repair's, because the attempt that merged writes no repair of
-    // its own to outrank the conflicted one, and not an unmerged file's, because
-    // work already in the base branch leaves no merge in progress.
-    if task.status.is_resolved() {
-        conflicts = ConflictRead::default();
-    }
-    conflicts.paths.sort();
-    conflicts.paths.dedup();
-    let gates = read_gate_views(&repo.root, &run);
-    Ok(LoadedTask {
-        diff,
-        body,
-        file,
-        conflicts,
-        gates,
-    })
-}
-
-/// `path` as the issue folder sees it: `issues/01-demo.md`, when it sits under
-/// the folder at all.
-fn relative_to(issue: &Path, path: &Path) -> Option<String> {
-    path.strip_prefix(issue)
-        .ok()
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-}
-
-/// The task file's markdown body, or the raw text when its front matter is
-/// malformed; a missing file is simply no body.
-fn task_body(path: &Path) -> Option<String> {
-    match Document::read(path) {
-        Ok(document) => Some(document.body),
-        Err(_) => fs::read_to_string(path).ok(),
-    }
-}
-
-/// The run's conflict record for `task`: the newest `repairs/NN.md` that names
-/// it, when the engine recorded a conflict there. A later repair for the task
-/// means the conflict was retried and is no longer the run's state. A `resolved`
-/// task outranks the whole record — see `load_task`, because the merge that
-/// lands the work writes no repair.
-fn read_conflicts(issue: &Path, task: u32) -> ConflictRead {
-    let dir = issue.join("repairs");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return ConflictRead::default();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
-        .collect();
-    paths.sort();
-    paths.reverse();
-    for path in paths {
-        let Ok(document) = Document::read(&path) else {
-            continue;
-        };
-        if let Some(recorded) = document.front.get("task") {
-            let Ok(recorded) = recorded.trim().parse::<u32>() else {
-                continue;
-            };
-            if recorded != task {
-                continue;
-            }
-        }
-        let conflicted = document
-            .front
-            .get("outcome")
-            .is_some_and(|outcome| outcome.trim() == "conflicted");
-        if !conflicted {
-            return ConflictRead::default();
-        }
-        let paths = conflict_paths(&document.body);
-        return ConflictRead {
-            note: paths
-                .is_empty()
-                .then(|| "the engine recorded a conflict without naming the file".to_owned()),
-            paths,
-        };
-    }
-    ConflictRead::default()
-}
-
-/// The `~~~` block a repair's body carries: the conflicting paths, one per
-/// line.
-fn conflict_paths(body: &str) -> Vec<String> {
-    let mut inside = false;
-    let mut paths = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed == "~~~" {
-            inside = !inside;
-            continue;
-        }
-        if inside && !trimmed.is_empty() {
-            paths.push(trimmed.trim_start_matches("./").to_owned());
-        }
-    }
-    paths.sort();
-    paths.dedup();
-    paths
-}
-
-/// The run's gate steps joined with this run's last outcome for each.
-///
-/// A gate is a step (ADR-0015), so the card reads the same graph the run does
-/// rather than a second file that could disagree with it: the run's pinned
-/// copy when it has one, the repository template only for a run that was
-/// started without a pinned copy. Editing `.flow/workflow.toml` after a run
-/// starts must not change that run's gate rows.
-fn read_gate_views(repo: &Path, run: &store::Run) -> GateRead {
-    let pinned = warp_flow_core::layout::pinned_workflow(&run.dir);
-    let path = if pinned.is_file() {
-        pinned
-    } else {
-        run.workflow_path
-            .clone()
-            .unwrap_or_else(|| warp_flow_core::layout::workflow_file(repo))
-    };
-    let workflow = match run.graph.as_ref() {
-        Some(workflow) => workflow.clone(),
-        None => match warp_flow_core::graph::Workflow::read(&path) {
-            Ok(workflow) => workflow,
-            Err(error) => {
-                return GateRead {
-                    gates: Vec::new(),
-                    note: Some(format!("{}", error)),
-                };
-            }
-        },
-    };
-    let gates: Vec<GateView> = workflow
-        .steps
-        .iter()
-        .filter(|step| step.kind == StepKind::Gate)
-        .map(|step| {
-            let (state, outcome) = gate_outcome(run, &step.id);
-            GateView {
-                name: step.id.clone(),
-                command: step.command.clone().unwrap_or_default(),
-                timeout_secs: step.timeout_secs.unwrap_or(900),
-                state,
-                outcome,
-            }
-        })
-        .collect();
-    if gates.is_empty() {
-        GateRead {
-            gates,
-            note: Some("No gate steps in .flow/workflow.toml yet.".to_owned()),
-        }
-    } else {
-        GateRead { gates, note: None }
-    }
-}
-
-/// What the run last did with `gate`: the newest log row of a step that names
-/// it, classified the way the run screen classifies outcomes.
-fn gate_outcome(run: &store::Run, gate: &str) -> (StepState, String) {
-    let mut latest: Option<&store::RunRow> = None;
-    for step in &run.steps {
-        if step.kind != Some(StepKind::Gate) || step.id != gate {
-            continue;
-        }
-        for row in &run.rows {
-            if row.step == step.id {
-                latest = Some(row);
-            }
-        }
-    }
-    match latest {
-        Some(row) => (store::outcome_state(&row.outcome), row.outcome.clone()),
-        None => (StepState::Idle, "not run yet".to_owned()),
-    }
-}
-
-// ---- patch helpers ---------------------------------------------------------
-
-/// One line of a single file's patch, with the line numbers both sides reach.
-struct PatchLine {
-    kind: PatchKind,
-    old_no: Option<usize>,
-    new_no: Option<usize>,
-    text: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PatchKind {
-    Context,
-    Added,
-    Removed,
-}
-
-/// The part of a multi-file patch that belongs to `path`, header included.
-fn patch_section(patch: &str, path: &str) -> Option<String> {
-    let mut section = String::new();
-    let mut inside = false;
-    for line in patch.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            if inside {
-                break;
-            }
-            inside = line.contains(&format!(" b/{path}")) || line.contains(&format!(" a/{path}"));
-        }
-        if inside {
-            section.push_str(line);
-        }
-    }
-    (!section.is_empty()).then_some(section)
-}
-
-/// Parse one file's unified patch into numbered lines, so a conflict block can
-/// draw each side in the gutter widths the design asks for.
-fn parse_patch_section(section: &str) -> Vec<PatchLine> {
-    let mut lines = Vec::new();
-    let mut old = 0usize;
-    let mut new = 0usize;
-    for line in section.lines() {
-        if line.starts_with("@@") {
-            if let Some((old_start, new_start)) = hunk_numbers(line) {
-                old = old_start;
-                new = new_start;
-            }
-            continue;
-        }
-        if line.starts_with("diff --git")
-            || line.starts_with("index ")
-            || line.starts_with("--- ")
-            || line.starts_with("+++ ")
-            || line.starts_with("new file mode")
-            || line.starts_with("deleted file mode")
-            || line.starts_with("old mode")
-            || line.starts_with("new mode")
-            || line.starts_with("similarity index")
-            || line.starts_with("dissimilarity index")
-            || line.starts_with("rename from")
-            || line.starts_with("rename to")
-            || line.starts_with("\\ No newline")
-        {
-            continue;
-        }
-        if let Some(text) = line.strip_prefix('+') {
-            lines.push(PatchLine {
-                kind: PatchKind::Added,
-                old_no: None,
-                new_no: Some(new),
-                text: text.to_owned(),
-            });
-            new += 1;
-        } else if let Some(text) = line.strip_prefix('-') {
-            lines.push(PatchLine {
-                kind: PatchKind::Removed,
-                old_no: Some(old),
-                new_no: None,
-                text: text.to_owned(),
-            });
-            old += 1;
-        } else if let Some(text) = line.strip_prefix(' ') {
-            lines.push(PatchLine {
-                kind: PatchKind::Context,
-                old_no: Some(old),
-                new_no: Some(new),
-                text: text.to_owned(),
-            });
-            old += 1;
-            new += 1;
-        }
-    }
-    lines
-}
-
-/// The `-a,b +c,d` numbers of a `@@` header.
-fn hunk_numbers(line: &str) -> Option<(usize, usize)> {
-    let rest = &line[line.find('-')? + 1..];
-    let mut parts = rest.split(' ');
-    let old = parts.next()?.split(',').next()?.parse().ok()?;
-    let new = parts
-        .next()?
-        .trim_start_matches('+')
-        .split(',')
-        .next()?
-        .parse()
-        .ok()?;
-    Some((old, new))
 }
 
 // ---- small helpers ---------------------------------------------------------

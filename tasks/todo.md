@@ -9,7 +9,7 @@ each completed task is marked `resolved`.
 
 - [x] [01 — Seven-lane run model and store contracts](../.scratch/runs-redesign/issues/01-seven-lane-model.md)
 - [x] [02 — View state and history models](../.scratch/runs-redesign/issues/02-view-state-and-history-model.md)
-- [ ] [03 — Shared task and document readers](../.scratch/runs-redesign/issues/03-shared-task-and-document-readers.md)
+- [x] [03 — Shared task and document readers](../.scratch/runs-redesign/issues/03-shared-task-and-document-readers.md)
 
 ### Checkpoint: Foundation
 - [ ] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core` pass

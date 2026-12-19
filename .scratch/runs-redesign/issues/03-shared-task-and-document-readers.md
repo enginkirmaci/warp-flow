@@ -1,6 +1,6 @@
 # 03: Shared task and document readers
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 01, 02
 **Source:** [`SPEC.md`](../../../SPEC.md), [`SPEC-runs-foundation.md`](../../../spec/SPEC-runs-foundation.md)
@@ -29,21 +29,21 @@ Extract the read paths the new Run workspace, Changes and Documents share:
 
 ## Acceptance criteria
 
-- [ ] `task_read` returns the same task/diff/gate/conflict data the current
+- [x] `task_read` returns the same task/diff/gate/conflict data the current
       diff screen read, with no git writes and stale-result protection.
-- [ ] `document` returns the real issue-folder markdown list in the approved
+- [x] `document` returns the real issue-folder markdown list in the approved
       order, preserving editability/permission and readable text; workflow and
       attachments are not in its default document list.
-- [ ] Existing `diff_probe` and `artifacts_probe` pass unchanged; new pure
+- [x] Existing `diff_probe` and `artifacts_probe` pass unchanged; new pure
       reader tests cover real scratch folders and branch data.
-- [ ] No new dependency and no UI redesign is introduced here.
+- [x] No new dependency and no UI redesign is introduced here.
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow --test diff_probe --test artifacts_probe`
-- [ ] `cargo test --locked -p warp-flow --lib ui::task_read`
-- [ ] `cargo test --locked -p warp-flow --lib ui::document`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow --test diff_probe --test artifacts_probe`
+- [x] `cargo test --locked -p warp-flow --lib ui::task_read`
+- [x] `cargo test --locked -p warp-flow --lib ui::document`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
@@ -61,3 +61,28 @@ Extract the read paths the new Run workspace, Changes and Documents share:
 ## Estimated scope
 
 Medium — 5 files, extraction with existing probes as regression proof.
+
+## Comments
+
+- 2026-12-19: extracted the read-only task loader into `src/ui/task_read.rs`
+  (`read_task`: task file/body and scanned intent, `TaskDiff` against the
+  recorded branch, per-file `patch_section`/`parse_patch_section` data,
+  conflict records with the resolved-task rule, pinned-workflow gates with
+  last outcomes, plus the shared `ReadGeneration` stale-read guard) and the
+  issue-folder reader into `src/ui/document.rs` (`read_folder` in the approved
+  order with whole text, labels, editability/lock notes,
+  `Document::edit_permission`/`lock_note_for`, `engine_owns`, `read_text` and
+  `order_documents`; `workflow.toml` and `attachments/` excluded). Declared
+  both modules in `src/ui/mod.rs`; `screens/diff.rs` and
+  `screens/artifacts.rs` now load through the readers with their behavior and
+  selectors unchanged (the legacy Artifacts strip keeps its old order and
+  appends its Spec/Run/workflow rows explicitly). Added 6 `ui::task_read` and
+  7 `ui::document` unit tests over scratch git repositories and issue folders
+  (approved order, absent files, editability/permission, stale guard, branch
+  data, conflicts, pinned gates, read errors). Verified: `diff_probe` (8) and
+  `artifacts_probe` (7) unchanged and passing; full `cargo test --locked -p
+  warp-flow` (199 lib tests + all probes) and `cargo test --locked -p
+  warp-flow-core` (all tests) pass; `cargo build --locked` and `cargo fmt --all
+  --check` pass; `cargo clippy --locked --all-targets -- -D warnings` passes
+  for the code (only the pre-existing manifest warning about unused
+  `warpui-kit-picker` remains).

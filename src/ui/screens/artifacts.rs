@@ -26,6 +26,11 @@
 //! read-only case is said in the head and in the lock line: the engine drives
 //! the run (this window's host, or a record that says `running` while a CLI or
 //! another process owns it), or the file itself is the engine's record.
+//!
+//! The folder listing, the document text and the editability rules come from
+//! the shared [`document`] reader. This screen keeps only its legacy strip
+//! order, the explicit workflow row it appends, the draft/dirty state and the
+//! editor.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,7 +41,6 @@ use gpui::{
     AnyElement, ClipboardItem, Context, Entity, FocusHandle, FontWeight, IntoElement, Render,
     ScrollHandle, SharedString, Window, div, px,
 };
-use warp_flow_core::artifact::Document;
 use warpui_kit_core::controls::{self, BtnKind};
 use warpui_kit_core::icon;
 use warpui_kit_core::motion;
@@ -45,6 +49,7 @@ use warpui_kit_markdown::{LiveEditor, LiveEditorState};
 
 use crate::host::Host;
 use crate::theme;
+use crate::ui::document::{self, Document, DocumentKind, FolderRead, ReadGeneration};
 
 use super::{ScreenRun, placeholder, write_artifact};
 
@@ -53,22 +58,6 @@ const RAIL_HEAD_HEIGHT: f32 = 40.;
 
 /// One file row's height, as §7 draws it.
 const FILE_ROW_HEIGHT: f32 = 58.;
-
-/// One tab: a file in the issue folder, and whether a person may change it.
-struct Tab {
-    path: PathBuf,
-    /// What the strip shows; the probe reads it back, so it keeps the file's
-    /// role name rather than its path.
-    label: String,
-    /// The rail row's one-line meaning.
-    description: String,
-    /// `spec.md` and the task files are a person's; `run.md` is the engine's
-    /// record, the workflow has its own editor, a question is answered on the
-    /// run screen.
-    editable: bool,
-    /// Why the tab is read-only, shown in one line under the head.
-    lock_note: Option<&'static str>,
-}
 
 /// The screen's data, as read from the folder off the render path.
 #[derive(Default)]
@@ -83,14 +72,14 @@ struct Loaded {
 /// driving the run, or its record says `running` (a CLI or another process
 /// owns it). A paused, blocked or terminal record with no driver is editable.
 fn engine_owns(run: &ScreenRun) -> bool {
-    run.driving || run.run.status.is_running()
+    document::engine_owns(&run.run, run.driving)
 }
 
 /// The artifacts tab: the issue folder's own documents.
 pub struct ArtifactsScreen {
     host: Arc<Host>,
     run: Option<ScreenRun>,
-    tabs: Vec<Tab>,
+    tabs: Vec<Document>,
     active: usize,
     loaded: Loaded,
     /// The run and tab the editor currently holds, so a poll that changed
@@ -106,7 +95,7 @@ pub struct ArtifactsScreen {
     error: Option<String>,
     loading: bool,
     /// The newest folder read; an older read that lands late is ignored.
-    generation: u64,
+    generation: ReadGeneration,
     /// The document a control asked for, while the folder read that will hold
     /// it is still in flight. Cleared once the tab is selected.
     wanted: Option<PathBuf>,
@@ -131,7 +120,7 @@ impl ArtifactsScreen {
             status: None,
             error: None,
             loading: false,
-            generation: 0,
+            generation: ReadGeneration::default(),
             wanted: None,
             scroll: ScrollHandle::new(),
             rail_scroll: ScrollHandle::new(),
@@ -185,34 +174,48 @@ impl ArtifactsScreen {
             .workflow_path
             .clone()
             .unwrap_or_else(|| warp_flow_core::layout::pinned_workflow(&issue));
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+        let token = self.generation.begin();
         self.loading = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let read = cx
+            let (read, workflow_text) = cx
                 .background_executor()
-                .spawn(async move { read_folder(&issue, workflow) })
+                .spawn(async move {
+                    let mut read = document::read_folder(&issue);
+                    let workflow_text = match document::read_text(&workflow) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            read.error.get_or_insert(error);
+                            None
+                        }
+                    };
+                    (read, workflow_text)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.generation == generation {
-                    this.adopt(read, cx);
+                if this.generation.is_current(token) {
+                    this.adopt(read, workflow_text, cx);
                 }
             });
         })
         .detach();
     }
 
-    fn adopt(&mut self, read: ReadFolder, cx: &mut Context<Self>) {
+    fn adopt(&mut self, read: FolderRead, workflow_text: Option<String>, cx: &mut Context<Self>) {
         self.loading = false;
         self.error = read.error.clone();
         let active_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
+        let tabs = tabs_for(&read, workflow_text.as_deref(), self.run.as_ref());
+        let files: BTreeMap<PathBuf, String> = tabs
+            .iter()
+            .map(|tab| (tab.path.clone(), tab.text.clone()))
+            .collect();
         let keep_editor = active_path.as_ref().is_some_and(|path| {
             // An editable tab's `read_only` state follows the engine's
             // ownership; recreate it so a stop/start can never leave the wrong
             // editability behind.
             !self.tabs.get(self.active).is_some_and(|tab| tab.editable)
-                && self.loaded.files.get(path) == read.files.get(path)
+                && self.loaded.files.get(path) == files.get(path)
                 && self.shown.as_ref().is_some_and(|(_, shown)| shown == path)
         });
         // Preserve a real edit and the active document across a reload of the
@@ -236,8 +239,7 @@ impl ArtifactsScreen {
                 None => {}
             }
         }
-        let tabs = tabs_for(&read, self.run.as_ref());
-        self.loaded.files = read.files;
+        self.loaded.files = files;
         self.loaded.drafts = drafts;
         self.tabs = tabs;
         self.active = active_path
@@ -289,7 +291,7 @@ impl ArtifactsScreen {
         let run = self.run.clone()?;
         let tab = self.tabs.get(self.active)?;
         let key = (run.run.dir.clone(), tab.path.clone());
-        let editable = tab.editable && !engine_owns(&run);
+        let editable = tab.edit_permission(engine_owns(&run)).is_ok();
         if self.shown.as_ref() == Some(&key)
             && let Some(editor) = self.editor.clone()
         {
@@ -443,7 +445,7 @@ impl ArtifactsScreen {
     }
 
     /// Whether any tab holds an unsaved draft, for the rail's marks.
-    fn drafted(&self, tab: &Tab) -> bool {
+    fn drafted(&self, tab: &Document) -> bool {
         self.loaded
             .drafts
             .get(&tab.path)
@@ -520,7 +522,7 @@ impl ArtifactsScreen {
     }
 
     /// One file row: the file glyph, its name in mono and the one-line meaning.
-    fn render_rail_row(&self, index: usize, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+    fn render_rail_row(&self, index: usize, tab: &Document, cx: &mut Context<Self>) -> AnyElement {
         let selected = index == self.active;
         let drafted = self.drafted(tab);
         // A nested document keeps its folder, so `sessions/analyze.md` is not
@@ -613,7 +615,12 @@ impl ArtifactsScreen {
 
     /// The document's head: the file at 15/600 with Copy, then the folder
     /// path, the meaning and who owns the file.
-    fn render_doc_head(&self, run: &ScreenRun, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+    fn render_doc_head(
+        &self,
+        run: &ScreenRun,
+        tab: &Document,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let name = file_name(&tab.path);
         let folder = folder_label(run);
         let relative = match tab.path.strip_prefix(run.issue()) {
@@ -814,13 +821,7 @@ impl ArtifactsScreen {
     /// Why the open document cannot be edited right now, in one line.
     fn lock_note(&self) -> Option<&'static str> {
         let tab = self.tabs.get(self.active)?;
-        if tab.editable && self.run.as_ref().is_some_and(engine_owns) {
-            Some(
-                "Read-only: Warp Flow is driving this run; its folder is the engine's until it stops at a step boundary.",
-            )
-        } else {
-            tab.lock_note
-        }
+        tab.lock_note_for(self.run.as_ref().is_some_and(engine_owns))
     }
 
     /// The document body: the editor for a person's file while the engine is
@@ -828,14 +829,16 @@ impl ArtifactsScreen {
     /// file that is not prose.
     fn render_body(
         &mut self,
-        tab: &Tab,
+        tab: &Document,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let editable = tab.editable && !self.run.as_ref().is_some_and(engine_owns);
+        let editable = tab
+            .edit_permission(self.run.as_ref().is_some_and(engine_owns))
+            .is_ok();
         let path = tab.path.clone();
         let editor = self.ensure_editor(window, cx);
-        let content = if tab.editable || is_markdown(&path) {
+        let content = if tab.editable || document::is_markdown(&path) {
             if editable {
                 match editor.as_ref() {
                     Some(editor) => LiveEditor::new(editor)
@@ -1005,13 +1008,7 @@ impl Render for ArtifactsScreen {
         let Some(run) = self.run.clone() else {
             return placeholder("artifacts").into_any_element();
         };
-        let Some(tab) = self.tabs.get(self.active).map(|tab| Tab {
-            path: tab.path.clone(),
-            label: tab.label.clone(),
-            description: tab.description.clone(),
-            editable: tab.editable,
-            lock_note: tab.lock_note,
-        }) else {
+        let Some(tab) = self.tabs.get(self.active).cloned() else {
             return div()
                 .id("flow-screen-artifacts")
                 .debug_selector(|| "flow-screen-artifacts".into())
@@ -1056,280 +1053,94 @@ impl Render for ArtifactsScreen {
     }
 }
 
-// ---- reading the folder ----------------------------------------------------
+// ---- the strip's legacy order ----------------------------------------------
 
-/// What reading the issue folder produced.
-#[derive(Default)]
-struct ReadFolder {
-    files: BTreeMap<PathBuf, String>,
-    error: Option<String>,
-}
-
-/// Read every document the screen shows, plus the workflow file the run reads
-/// (which may sit outside the issue folder as the repository template). Pure
-/// filesystem work: it runs on the background executor, never in a frame.
-fn read_folder(issue: &Path, workflow: PathBuf) -> ReadFolder {
-    let mut read = ReadFolder::default();
-    // The folder is the protocol, so the screen lists what is there: the
-    // person's plan, the documents steps wrote (`summary.md`, `review-NN.md`,
-    // …), the record, the graph and the harness's own files. A hardcoded
-    // list is how a review or a session goes missing.
-    match std::fs::read_dir(issue) {
-        Ok(entries) => {
-            for path in documents(entries, is_document) {
-                read_one(&mut read, path);
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            read.error = Some(format!("{}: {error}", issue.display()));
-        }
-    }
-    for folder in ["issues", "questions", "sessions", "repairs"] {
-        let dir = issue.join(folder);
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                read.error
-                    .get_or_insert_with(|| format!("{}: {error}", dir.display()));
-                continue;
-            }
-        };
-        for path in documents(entries, is_markdown) {
-            read_one(&mut read, path);
-        }
-    }
-    read_one(&mut read, workflow);
-    read
-}
-
-/// One folder's sorted files, keeping those `keep` accepts.
-fn documents(entries: std::fs::ReadDir, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && keep(path))
-        .collect();
-    paths.sort();
-    paths
-}
-
-/// Read one document into the map; a file that cannot be read is the screen's
-/// one error line, not a failed folder.
-fn read_one(read: &mut ReadFolder, path: PathBuf) {
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            read.files.insert(path, text);
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            read.error
-                .get_or_insert_with(|| format!("{}: {error}", path.display()));
-        }
-    }
-}
-
-/// Whether a file is a document this screen reads.
-fn is_document(path: &Path) -> bool {
-    is_markdown(path) || path.extension().and_then(|ext| ext.to_str()) == Some("toml")
-}
-
-/// Whether a file is markdown.
-fn is_markdown(path: &Path) -> bool {
-    path.extension().and_then(|ext| ext.to_str()) == Some("md")
-}
-
-/// The files for what the folder holds, in the run's own order: the person's
-/// plan, the documents the steps wrote, the engine's record, what the harness
-/// sessions said, why attempts stopped, the graph, and the questions.
-fn tabs_for(read: &ReadFolder, run: Option<&ScreenRun>) -> Vec<Tab> {
+/// The strip's documents: the shared reader's real issue-folder files, the
+/// Spec and Run record rows the screen keeps even before their files exist
+/// (the first save creates `spec.md`), and the workflow row it shows in
+/// Repos' place. This legacy order is the one the Artifacts probes pin; the
+/// Documents screen renders the reader's approved order directly.
+fn tabs_for(
+    read: &FolderRead,
+    workflow_text: Option<&str>,
+    run: Option<&ScreenRun>,
+) -> Vec<Document> {
     let Some(run) = run else {
         return Vec::new();
     };
     let issue = run.issue();
-    let mut plan = vec![Tab {
+    let mut tabs = read.files.clone();
+    if !tabs.iter().any(|tab| tab.kind == DocumentKind::Spec) {
         // a spec tab with no file yet is still the first tab: the first save
         // creates it
-        path: issue.join("spec.md"),
-        label: "Spec".to_owned(),
-        description: "the ticket, as triaged".to_owned(),
-        editable: true,
-        lock_note: None,
-    }];
-    let mut produced = Vec::new();
-    let mut record = vec![Tab {
-        path: issue.join("run.md"),
-        label: "Run record".to_owned(),
-        description: "the engine's own record".to_owned(),
-        editable: false,
-        lock_note: Some(
-            "Read-only: `run.md` is the engine's record of what happened; this screen never writes it.",
-        ),
-    }];
-    let mut sessions = Vec::new();
-    let mut repairs = Vec::new();
-    let mut questions = Vec::new();
-
-    for (path, text) in &read.files {
-        let Ok(relative) = path.strip_prefix(issue) else {
-            continue;
-        };
-        let name = relative
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let folder = relative
-            .parent()
-            .map(|parent| parent.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match (name.as_str(), folder.as_str()) {
-            ("spec.md", "") | ("run.md", "") => {}
-            ("tasks.md", "") => plan.push(Tab {
-                path: path.clone(),
-                label: "Tasks".to_owned(),
-                description: match run.run.task_rows.len() {
-                    0 => "the task list, in order".to_owned(),
-                    1 => "1 task, in order".to_owned(),
-                    other => format!("{other} tasks, in order"),
-                },
-                editable: true,
-                lock_note: None,
-            }),
-            ("workflow.toml", "") => {}
-            (_, "issues") => plan.push(Tab {
-                path: path.clone(),
-                label: format!("Task {}", name.split('-').next().unwrap_or(&name)),
-                description: "the task, as planned".to_owned(),
-                editable: true,
-                lock_note: None,
-            }),
-            (_, "questions") => questions.push(Tab {
-                path: path.clone(),
-                label: format!("Q{}", file_stem(path)),
-                description: "the open question".to_owned(),
-                editable: false,
-                lock_note: Some(
-                    "Read-only: a question is answered on the Run tab, which writes the answer the engine reads.",
-                ),
-            }),
-            (_, "sessions") => sessions.push(session_tab(path, text)),
-            (_, "repairs") => repairs.push(repair_tab(path, text)),
-            (_, "") => produced.push(produced_tab(path)),
-            _ => {}
-        }
+        tabs.push(Document {
+            path: issue.join("spec.md"),
+            relative: "spec.md".to_owned(),
+            kind: DocumentKind::Spec,
+            label: "Spec".to_owned(),
+            description: "the ticket, as triaged".to_owned(),
+            text: String::new(),
+            editable: true,
+            lock_note: None,
+        });
     }
-
-    let mut tabs = plan;
-    tabs.append(&mut produced);
-    tabs.append(&mut record);
-    tabs.append(&mut sessions);
-    tabs.append(&mut repairs);
-    tabs.push(Tab {
-        path: run
-            .run
-            .workflow_path
-            .clone()
-            .unwrap_or_else(|| warp_flow_core::layout::pinned_workflow(issue)),
+    if !tabs.iter().any(|tab| tab.kind == DocumentKind::Run) {
+        tabs.push(Document {
+            path: issue.join("run.md"),
+            relative: "run.md".to_owned(),
+            kind: DocumentKind::Run,
+            label: "Run record".to_owned(),
+            description: "the engine's own record".to_owned(),
+            text: String::new(),
+            editable: false,
+            lock_note: Some(
+                "Read-only: `run.md` is the engine's record of what happened; this screen never writes it.",
+            ),
+        });
+    }
+    let workflow = run
+        .run
+        .workflow_path
+        .clone()
+        .unwrap_or_else(|| warp_flow_core::layout::pinned_workflow(issue));
+    let relative = workflow
+        .strip_prefix(issue)
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| {
+            workflow
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+    tabs.push(Document {
+        path: workflow,
+        relative,
+        kind: DocumentKind::Workflow,
         label: "Workflow file".to_owned(),
         description: "the revision this run reads".to_owned(),
+        text: workflow_text.unwrap_or_default().to_owned(),
         editable: false,
         lock_note: Some(
             "Read-only here: `.flow/workflow.toml` is edited in Repos › Workflow, which appends the next revision on save.",
         ),
     });
-    tabs.append(&mut questions);
+    tabs.sort_by_key(|tab| legacy_rank(tab.kind));
     tabs
 }
 
-/// One top-level document a step wrote: `summary.md`, `review-01.md`, or a
-/// name this build has not heard of yet.
-fn produced_tab(path: &Path) -> Tab {
-    let stem = file_stem(path);
-    let (label, description) = match stem.strip_prefix("review-") {
-        Some(number) if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) => (
-            format!("Review {number}"),
-            format!("task {number}'s review"),
-        ),
-        _ if stem == "summary" => (
-            "Summary".to_owned(),
-            "what the run did, in the harness's words".to_owned(),
-        ),
-        _ => (
-            title_word(&stem.replace('-', " ")),
-            "a document a step wrote".to_owned(),
-        ),
-    };
-    Tab {
-        path: path.to_path_buf(),
-        label,
-        description,
-        editable: false,
-        lock_note: Some("Read-only: a step wrote this file; it is the run's output, not a draft."),
-    }
-}
-
-/// One harness session's own record, named by the step and task it ran for.
-fn session_tab(path: &Path, text: &str) -> Tab {
-    let document = Document::parse(text).ok();
-    let field = |key: &str| document.as_ref().and_then(|doc| doc.front.get(key));
-    let step = field("step")
-        .map(str::to_owned)
-        .unwrap_or_else(|| title_word(&file_stem(path).replace('-', " ")));
-    let task = field("task");
-    let label = match task {
-        Some(task) => format!("Session {step} · task {task}"),
-        None => format!("Session {step}"),
-    };
-    let description = match (field("attempt"), field("status")) {
-        (Some(attempt), Some(status)) => format!("attempt {attempt} · {status}"),
-        (_, Some(status)) => status.to_owned(),
-        _ => "the harness's account of this step".to_owned(),
-    };
-    Tab {
-        path: path.to_path_buf(),
-        label,
-        description,
-        editable: false,
-        lock_note: Some(
-            "Read-only: what the harness said in this step; the engine writes it when the session settles.",
-        ),
-    }
-}
-
-/// One repair record, named by the attempt it belongs to.
-fn repair_tab(path: &Path, text: &str) -> Tab {
-    let document = Document::parse(text).ok();
-    let field = |key: &str| document.as_ref().and_then(|doc| doc.front.get(key));
-    let step = field("step").unwrap_or("—");
-    let description = match (field("attempt"), field("outcome")) {
-        (Some(attempt), Some(outcome)) => format!("{step} attempt {attempt} · {outcome}"),
-        (_, Some(outcome)) => format!("{step} · {outcome}"),
-        _ => "why this attempt stopped".to_owned(),
-    };
-    Tab {
-        path: path.to_path_buf(),
-        label: format!("Repair {}", file_stem(path)),
-        description,
-        editable: false,
-        lock_note: Some("Read-only: the engine's record of why this attempt stopped."),
-    }
-}
-
-/// A file's stem, as a string.
-fn file_stem(path: &Path) -> String {
-    path.file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-/// A word at the start of a sentence: `review 01` stays as it is, `summary`
-/// becomes `Summary`.
-fn title_word(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
+/// The strip's pre-Documents order: spec, tasks, task files, produced files,
+/// the record, sessions, repairs, the workflow row, then the questions.
+fn legacy_rank(kind: DocumentKind) -> usize {
+    match kind {
+        DocumentKind::Spec => 0,
+        DocumentKind::Tasks => 1,
+        DocumentKind::Task => 2,
+        DocumentKind::Produced => 3,
+        DocumentKind::Run => 4,
+        DocumentKind::Session => 5,
+        DocumentKind::Repair => 6,
+        DocumentKind::Workflow => 7,
+        DocumentKind::Question => 8,
     }
 }
 
