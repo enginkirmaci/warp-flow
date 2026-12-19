@@ -14,12 +14,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use warp_flow_core::artifact::{Document, Issue, Status};
+use warp_flow_core::diff::task_diff;
 use warp_flow_core::graph::Workflow;
 use warp_flow_core::harness::{FakeHarness, Scripted, StepRequest};
 use warp_flow_core::layout;
 use warp_flow_core::review::{
     RequestChangesEligibility, RequestChangesOutcome, RestartFromCodeEligibility,
-    RestartFromCodeOutcome, eligibility, request_changes, restart_from_code,
+    RestartFromCodeOutcome, RestoreLastGoodApplied, RestoreLastGoodEligibility,
+    RestoreLastGoodOutcome, eligibility, request_changes, restart_from_code, restore_last_good,
 };
 use warp_flow_core::run::{MemoryLog, RunStatus, Runner, RunnerConfig, is_closed_status};
 use warp_flow_core::worktree::{Repo, TaskWorktree};
@@ -297,8 +299,50 @@ impl RepoWorld {
         Runner::new(config).expect("runner")
     }
 
+    fn resumed_runner(&self, harness: FakeHarness, max_attempts: u32) -> Runner<FakeHarness> {
+        let workflow =
+            Workflow::read(layout::pinned_workflow(&self.issue)).expect("workflow parses");
+        let mut config = RunnerConfig::new(&self.issue, workflow, harness);
+        config.workdir = self.root.clone();
+        config.repo = Some(self.repo());
+        config.max_attempts = max_attempts;
+        config.log = Box::new(MemoryLog::new());
+        Runner::resume(config).expect("resume")
+    }
+
     fn run_md(&self) -> Document {
         Document::read(self.issue.join("run.md")).expect("run.md parses")
+    }
+
+    /// The commit `dir`'s `HEAD` points at.
+    fn head(&self, dir: &Path) -> String {
+        self.git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+    }
+
+    /// The commit a branch points at.
+    fn branch_head(&self, branch: &str) -> String {
+        self.git(&self.root, &["rev-parse", branch])
+            .trim()
+            .to_owned()
+    }
+
+    /// Every ref and worktree registration: a refusal must leave git untouched.
+    fn git_state(&self) -> String {
+        let refs = self.git(
+            &self.root,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        );
+        let worktrees = self.git(&self.root, &["worktree", "list", "--porcelain"]);
+        format!("{refs}\n{worktrees}")
+    }
+
+    /// The worktree registered for `task`'s recorded branch.
+    fn worktree_for(&self, task: u32) -> TaskWorktree {
+        let issue = Issue::open(&self.issue).expect("issue opens");
+        let record = issue.task(task).expect("the task exists");
+        TaskWorktree::find(&self.repo(), record)
+            .expect("worktree lookup")
+            .expect("the task has a worktree")
     }
 
     /// Write a minimal open run record with `rows` as its log table.
@@ -529,6 +573,13 @@ fn restart_applied(
     }
 }
 
+fn restore_applied(outcome: RestoreLastGoodOutcome) -> RestoreLastGoodApplied {
+    match outcome {
+        RestoreLastGoodOutcome::Applied(applied) => applied,
+        other => panic!("expected the restore to apply, got {other:?}"),
+    }
+}
+
 /// The files under `dir`, relative to `dir`, for exact before/after snapshots.
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -654,6 +705,195 @@ fn assert_restart_refused_without_mutation(issue: &Path, task: u32, needles: &[&
         "a refusal mutated the issue folder"
     );
     action_reason
+}
+
+/// Assert both the read-only query and the action refuse Restore last good with
+/// `needles` in their sentence and leave every file under `issue` untouched.
+fn assert_restore_refused_without_mutation(issue: &Path, task: u32, needles: &[&str]) -> String {
+    let before = snapshot(issue);
+    let query = eligibility(issue, task).expect("eligibility query");
+    let RestoreLastGoodEligibility::Refused { reason } = &query.restore_last_good else {
+        panic!(
+            "expected a restore refusal, got {:?}",
+            query.restore_last_good
+        );
+    };
+    for needle in needles {
+        assert!(
+            reason.contains(needle),
+            "eligibility reason `{reason}` is missing `{needle}`"
+        );
+    }
+    let outcome = restore_last_good(issue, task).expect("restore last good");
+    let RestoreLastGoodOutcome::Refused {
+        reason: action_reason,
+    } = outcome
+    else {
+        panic!("expected a refusal, got {outcome:?}");
+    };
+    for needle in needles {
+        assert!(
+            action_reason.contains(needle),
+            "action reason `{action_reason}` is missing `{needle}`"
+        );
+    }
+    assert_eq!(
+        action_reason, *reason,
+        "the query and the action give the same refusal sentence"
+    );
+    assert_eq!(
+        snapshot(issue),
+        before,
+        "a refusal mutated the issue folder"
+    );
+    action_reason
+}
+
+/// [`assert_restore_refused_without_mutation`] for a repository fixture: the
+/// refs and worktree registrations must be untouched too.
+fn assert_restore_refused_in_repo(world: &RepoWorld, task: u32, needles: &[&str]) -> String {
+    let before = world.git_state();
+    let reason = assert_restore_refused_without_mutation(&world.issue, task, needles);
+    assert_eq!(
+        world.git_state(),
+        before,
+        "a refused restore mutated branches or worktrees"
+    );
+    reason
+}
+
+/// A reviewed two-task repository with a recorded branch and worktree for each
+/// task, ready for a Restore last good.
+fn restore_ready_world() -> RepoWorld {
+    let world = RepoWorld::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "First task");
+    world.task(2, "Second task");
+    world.commit_fixture();
+    let harness = script_reviewed_harness(&world.issue, 2);
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("initial run"), RunStatus::Blocked);
+    world
+}
+
+/// The state a restore test needs before the action runs.
+struct RestoreSetup {
+    branch_one: String,
+    branch_two: String,
+    worktree_one: TaskWorktree,
+    worktree_two: TaskWorktree,
+    base: String,
+    main_head: String,
+    task_two_head: String,
+    rows_before: usize,
+    before_run: Document,
+    issue_before: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+/// Give task 01 a committed and an uncommitted change, task 02 its own
+/// committed and uncommitted work, advance `main` past both branch points, and
+/// add a review finding and a repair the restore must preserve.
+fn prepare_restore(world: &RepoWorld) -> RestoreSetup {
+    let issue = Issue::open(&world.issue).expect("issue opens");
+    let branch_one = issue
+        .task(1)
+        .expect("task 01")
+        .branch
+        .clone()
+        .expect("task 01 recorded a branch");
+    let branch_two = issue
+        .task(2)
+        .expect("task 02")
+        .branch
+        .clone()
+        .expect("task 02 recorded a branch");
+    let worktree_one = world.worktree_for(1);
+    let worktree_two = world.worktree_for(2);
+    assert_eq!(worktree_one.branch, branch_one);
+    assert_eq!(worktree_two.branch, branch_two);
+
+    fs::write(
+        worktree_one.path.join("committed.txt"),
+        "task one committed\n",
+    )
+    .expect("task one committed file");
+    world.git(&worktree_one.path, &["add", "committed.txt"]);
+    world.git(
+        &worktree_one.path,
+        &["commit", "--quiet", "-m", "task one work"],
+    );
+    fs::write(
+        worktree_one.path.join("dirty.txt"),
+        "task one uncommitted\n",
+    )
+    .expect("task one uncommitted file");
+
+    fs::write(worktree_two.path.join("task-two.txt"), "task two work\n")
+        .expect("task two committed file");
+    world.git(&worktree_two.path, &["add", "task-two.txt"]);
+    world.git(
+        &worktree_two.path,
+        &["commit", "--quiet", "-m", "task two work"],
+    );
+    fs::write(
+        worktree_two.path.join("task-two-dirty.txt"),
+        "task two uncommitted\n",
+    )
+    .expect("task two uncommitted file");
+
+    // `main` advances after both branches forked: the restore resets the task
+    // branch to its fork point and never moves or rewrites `main`.
+    fs::write(world.root.join("main-only.txt"), "only on main\n").expect("main-only file");
+    world.git(&world.root, &["add", "main-only.txt"]);
+    world.git(&world.root, &["commit", "--quiet", "-m", "main advances"]);
+    let main_head = world.head(&world.root);
+    let base = world
+        .git(&world.root, &["merge-base", "main", &branch_one])
+        .trim()
+        .to_owned();
+    let task_two_head = world.branch_head(&branch_two);
+
+    applied(request_changes(&world.issue, 1, "Keep the finding.").expect("request changes"));
+    assert!(world.issue.join("findings/01.md").is_file());
+    assert!(
+        world.issue.join("repairs").is_dir(),
+        "the failed stop gate left a repair"
+    );
+    let before_run = world.run_md();
+    let rows_before = log_rows(&before_run).len();
+    let issue_before = snapshot(&world.issue);
+    RestoreSetup {
+        branch_one,
+        branch_two,
+        worktree_one,
+        worktree_two,
+        base,
+        main_head,
+        task_two_head,
+        rows_before,
+        before_run,
+        issue_before,
+    }
+}
+
+/// The files under `dir` that differ between two snapshots.
+fn changed_paths(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Vec<PathBuf> {
+    let mut changed: Vec<PathBuf> = Vec::new();
+    for (path, bytes) in before {
+        if after.get(path) != Some(bytes) {
+            changed.push(path.clone());
+        }
+    }
+    for path in after.keys() {
+        if !before.contains_key(path) {
+            changed.push(path.clone());
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    changed
 }
 
 #[test]
@@ -1189,6 +1429,547 @@ fn restart_from_code_refuses_an_in_flight_merge_without_mutation() {
         .write_atomic(world.issue.join("run.md"))
         .expect("run.md written");
     assert_restart_refused_without_mutation(&world.issue, 1, &["merge", "in flight"]);
+}
+
+#[test]
+fn restore_last_good_discards_committed_and_uncommitted_changes_and_pauses_at_code() {
+    let world = restore_ready_world();
+    let setup = prepare_restore(&world);
+
+    let issue_before_query = snapshot(&world.issue);
+    let git_before_query = world.git_state();
+    let query = eligibility(&world.issue, 1).expect("eligibility");
+    assert_eq!(
+        query.restore_last_good,
+        RestoreLastGoodEligibility::Eligible {
+            branch: setup.branch_one.clone(),
+            code_step: "code".to_owned(),
+            reopened: vec!["code".to_owned(), "test".to_owned(), "review".to_owned()],
+        }
+    );
+    assert!(
+        matches!(
+            query.request_changes,
+            RequestChangesEligibility::Refused { .. }
+        ),
+        "the finding un-completed task 01's review: {:?}",
+        query.request_changes
+    );
+    assert!(
+        matches!(
+            query.restart_from_code,
+            RestartFromCodeEligibility::Eligible { .. }
+        ),
+        "Restart from code stays eligible for the recorded branch: {:?}",
+        query.restart_from_code
+    );
+    assert_eq!(
+        snapshot(&world.issue),
+        issue_before_query,
+        "the restore eligibility query mutated the issue folder"
+    );
+    assert_eq!(
+        world.git_state(),
+        git_before_query,
+        "the restore eligibility query mutated git state"
+    );
+
+    let applied = restore_applied(restore_last_good(&world.issue, 1).expect("restore"));
+    assert_eq!(applied.task, 1);
+    assert_eq!(applied.branch, setup.branch_one);
+    assert_eq!(applied.base, setup.base);
+    assert_eq!(applied.code_step, "code");
+    assert_eq!(
+        applied.reopened,
+        vec!["code".to_owned(), "test".to_owned(), "review".to_owned()]
+    );
+    assert_eq!(
+        applied.attempt_window, setup.rows_before,
+        "the window starts after the rows the record already holds"
+    );
+    assert!(
+        applied.record.contains("code@01") && applied.record.contains("restore last good"),
+        "the durable record names the task and the reason: {}",
+        applied.record
+    );
+    assert_eq!(
+        applied.removed_worktree.as_ref(),
+        Some(&setup.worktree_one.path),
+        "the task's worktree was removed"
+    );
+
+    // The selected task's branch is back at its base and no diff remains; its
+    // worktree and registration are gone.
+    assert_eq!(
+        world.branch_head(&setup.branch_one),
+        setup.base,
+        "the recorded branch points at its base again"
+    );
+    let repo = world.repo();
+    let issue = Issue::open(&world.issue).expect("issue opens");
+    let task_one = issue.task(1).expect("task 01").clone();
+    assert!(
+        TaskWorktree::find(&repo, &task_one)
+            .expect("worktree lookup")
+            .is_none(),
+        "the task's worktree registration is gone"
+    );
+    assert!(
+        !setup.worktree_one.path.exists(),
+        "the task's worktree folder is gone"
+    );
+    let diff = task_diff(&repo, &task_one).expect("task diff");
+    assert!(diff.exists, "the recorded branch still exists at its base");
+    assert_eq!(diff.commits, 0, "no task commits remain over `main`");
+    assert!(
+        diff.files.is_empty(),
+        "no task files remain: {:?}",
+        diff.files
+    );
+    assert_eq!(diff.worktree, None, "the task has no checked-out worktree");
+
+    // `main` and every other task keep their work and their refs.
+    assert_eq!(
+        world.head(&world.root),
+        setup.main_head,
+        "`main` moved during the restore"
+    );
+    assert_eq!(
+        world
+            .git(&world.root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .trim(),
+        "main"
+    );
+    assert!(
+        world.root.join("main-only.txt").is_file(),
+        "the `main` file was discarded"
+    );
+    assert_eq!(
+        world.branch_head(&setup.branch_two),
+        setup.task_two_head,
+        "task 02's branch moved"
+    );
+    assert!(setup.worktree_two.path.join("task-two.txt").is_file());
+    assert!(setup.worktree_two.path.join("task-two-dirty.txt").is_file());
+    assert_eq!(
+        world.worktree_for(2).path,
+        setup.worktree_two.path,
+        "task 02's worktree is still registered"
+    );
+
+    // Only `run.md` changed under the issue folder: findings, repairs, review
+    // artifacts, spec, pinned graph and task files are byte-for-byte intact.
+    let after_issue = snapshot(&world.issue);
+    assert_eq!(
+        changed_paths(&setup.issue_before, &after_issue),
+        vec![PathBuf::from("run.md")],
+        "the restore rewrote a durable file other than run.md"
+    );
+
+    // The run is durably paused at task 01's code step, with the restored
+    // decision and task window recorded and every journal row kept.
+    let run = world.run_md();
+    assert_eq!(run.front.get("status"), Some("paused"));
+    assert_eq!(
+        run.front.get("running"),
+        Some("code@01"),
+        "the paused position names the task's code step"
+    );
+    assert_eq!(
+        run.front.get("task_attempt_windows"),
+        Some(format!("code@01={}", setup.rows_before).as_str()),
+        "the fresh task window is durable"
+    );
+    assert!(
+        run.front
+            .get("restored")
+            .is_some_and(|value| value.contains("code@01") && value.contains("restore last good")),
+        "the restore decision is durable: {:?}",
+        run.front.get("restored")
+    );
+    assert_eq!(
+        log_rows(&run),
+        log_rows(&setup.before_run),
+        "the restore writes no log row and keeps every prior row"
+    );
+    assert_eq!(
+        rows_for_task(&run, 2),
+        rows_for_task(&setup.before_run, 2),
+        "task 02's rows are untouched: {}",
+        run.body
+    );
+    assert!(
+        run.body
+            .contains("| review | 01 | 1 | sent-back:code:verdict_changes |"),
+        "the review round stays in the journal: {}",
+        run.body
+    );
+    assert!(
+        run.body.contains("| code | 01 | 1 | done |"),
+        "the prior code attempt stays in the journal: {}",
+        run.body
+    );
+    assert!(
+        run.body.contains("**Run stopped:**") && run.body.to_ascii_lowercase().contains("restor"),
+        "the paused record says what happened: {}",
+        run.body
+    );
+
+    // The paused record has un-completed task 01's review until code reruns.
+    let RequestChangesEligibility::Refused { reason } = eligibility(&world.issue, 1)
+        .expect("eligibility after restore")
+        .request_changes
+    else {
+        panic!("task 01's review is un-completed until code reruns");
+    };
+    assert!(reason.contains("no completed review step"), "{reason}");
+}
+
+#[test]
+fn restore_last_good_resume_recreates_the_recorded_branch_at_base_and_runs_code_fresh() {
+    let world = restore_ready_world();
+    let setup = prepare_restore(&world);
+    let applied = restore_applied(restore_last_good(&world.issue, 1).expect("restore"));
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: vec![(PathBuf::from("fresh.txt"), "fresh code\n".to_owned())],
+            text: "coded fresh".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(world.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed fresh".to_owned(),
+        },
+    );
+    let observer = harness.clone();
+    let mut runner = world.resumed_runner(harness, 1);
+    assert_eq!(runner.run().expect("resumed restore"), RunStatus::Blocked);
+    let calls = observer.calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "only task 01's code and review reran: {calls:?}"
+    );
+    assert_eq!(calls[0].step.id, "code");
+    assert_eq!(calls[0].task, Some(1));
+    assert_eq!(
+        calls[0].attempt, 1,
+        "the restored window starts code again at attempt 1"
+    );
+    assert_eq!(
+        calls[0].workdir, setup.worktree_one.path,
+        "code runs in the recreated worktree of the recorded branch"
+    );
+    assert_eq!(calls[1].step.id, "review");
+    assert_eq!(calls[1].task, Some(1));
+    assert!(
+        !calls.iter().any(|call| call.task == Some(2)),
+        "task 02 must not run again: {calls:?}"
+    );
+
+    // The recorded branch is reattached at its base: discarded committed and
+    // uncommitted files are gone and the new session starts from the base tree.
+    let repo = world.repo();
+    let issue = Issue::open(&world.issue).expect("issue opens");
+    let task_one = issue.task(1).expect("task 01");
+    let worktree = TaskWorktree::find(&repo, task_one)
+        .expect("worktree lookup")
+        .expect("the recorded branch was reattached");
+    assert_eq!(worktree.branch, setup.branch_one);
+    assert_eq!(worktree.path, setup.worktree_one.path);
+    assert_eq!(
+        world.head(&worktree.path),
+        setup.base,
+        "the recreated worktree starts at the branch base"
+    );
+    assert!(
+        !worktree.path.join("committed.txt").exists(),
+        "the discarded commit's file is gone"
+    );
+    assert!(
+        !worktree.path.join("dirty.txt").exists(),
+        "the discarded uncommitted file is gone"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.path.join("fresh.txt")).expect("fresh file"),
+        "fresh code\n"
+    );
+    assert!(
+        worktree.path.join("readme.md").is_file(),
+        "the base tree is present"
+    );
+    assert_eq!(
+        world.branch_head(&setup.branch_one),
+        setup.base,
+        "the branch carries none of the discarded commit"
+    );
+
+    // `main` and task 02 are untouched by the resume.
+    assert_eq!(world.head(&world.root), setup.main_head, "`main` moved");
+    assert!(world.root.join("main-only.txt").is_file());
+    assert_eq!(world.branch_head(&setup.branch_two), setup.task_two_head);
+    assert!(setup.worktree_two.path.join("task-two.txt").is_file());
+    assert!(setup.worktree_two.path.join("task-two-dirty.txt").is_file());
+    assert_eq!(
+        fs::read(world.issue.join("review-02.md")).expect("review 02"),
+        setup.issue_before[&PathBuf::from("review-02.md")],
+        "task 02's review artifact stayed"
+    );
+    assert_eq!(
+        applied.base, setup.base,
+        "the applied payload named the base the resume used"
+    );
+
+    // The journal keeps the prior attempt, the review round and the restore's
+    // durable decision; the fresh code attempt starts at attempt 1.
+    let run = world.run_md();
+    assert_eq!(run.front.get("status"), Some("blocked"));
+    assert_eq!(
+        run.front.get("running"),
+        None,
+        "the resumed run clears the paused position when it stops"
+    );
+    assert_eq!(
+        run.front.get("task_attempt_windows"),
+        Some(format!("code@01={}", setup.rows_before).as_str()),
+        "the window survives the resume"
+    );
+    assert!(
+        run.front
+            .get("restored")
+            .is_some_and(|value| value.contains("code@01") && value.contains("restore last good")),
+        "the restore decision survives the resume: {:?}",
+        run.front.get("restored")
+    );
+    assert!(
+        run.body
+            .contains("| review | 01 | 1 | sent-back:code:verdict_changes |"),
+        "the earlier review round stays in the journal: {}",
+        run.body
+    );
+    assert_eq!(
+        run.body.matches("| code | 01 | 1 | done |").count(),
+        2,
+        "the old attempt and the fresh attempt are both recorded: {}",
+        run.body
+    );
+    assert!(
+        run.body.contains("| review | 01 | 1 | done |"),
+        "the fresh review row is recorded: {}",
+        run.body
+    );
+    assert_eq!(
+        rows_for_task(&run, 2),
+        rows_for_task(&setup.before_run, 2),
+        "task 02's rows changed after the resume: {}",
+        run.body
+    );
+    let workflow_relative = layout::pinned_workflow(&world.issue)
+        .strip_prefix(&world.issue)
+        .expect("the pinned workflow is under the issue folder")
+        .to_path_buf();
+    for (relative, bytes) in &setup.issue_before {
+        let preserved = relative == &PathBuf::from("spec.md")
+            || relative == &PathBuf::from("findings/01.md")
+            || relative.starts_with("repairs")
+            || relative.starts_with("issues")
+            || relative == &workflow_relative;
+        if preserved {
+            assert_eq!(
+                fs::read(world.issue.join(relative)).expect("preserved file"),
+                *bytes,
+                "{} was rewritten by the restore or its resume",
+                relative.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn restore_last_good_refuses_a_never_started_run_without_mutation() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "Only task");
+    assert_restore_refused_without_mutation(&world.issue, 1, &["no run record"]);
+}
+
+#[test]
+fn restore_last_good_refuses_an_unknown_task_without_mutation() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "Only task");
+    world.run_reviewed(1, RunStatus::Blocked);
+    assert_restore_refused_without_mutation(&world.issue, 99, &["task 99", "not in"]);
+}
+
+#[test]
+fn restore_last_good_refuses_a_closed_record_without_mutation() {
+    let world = World::new(&workflow(Some(2), ""));
+    world.task(1, "Only task");
+    world.run_reviewed(1, RunStatus::Done);
+    assert_restore_refused_without_mutation(&world.issue, 1, &["closed", "done"]);
+}
+
+#[test]
+fn restore_last_good_refuses_an_open_question_without_mutation() {
+    let world = World::new(&workflow(Some(2), QUESTION_TAIL));
+    world.task(1, "Only task");
+    world.run_reviewed(1, RunStatus::Waiting);
+    assert!(
+        world.issue.join("questions/01.md").is_file(),
+        "the run is waiting on a real open question"
+    );
+    assert_restore_refused_without_mutation(&world.issue, 1, &["question", "open"]);
+}
+
+#[test]
+fn restore_last_good_refuses_a_missing_code_step_without_mutation() {
+    let world = World::new(NO_CODE_WORKFLOW);
+    world.task(1, "Only task");
+    world.write_run("blocked", "");
+    assert_restore_refused_without_mutation(
+        &world.issue,
+        1,
+        &["pinned workflow", "code step", "restoring"],
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_task_with_no_recorded_branch_without_mutation() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "Only task");
+    world.write_run(
+        "blocked",
+        "| code | 01 | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | test | 01 | 1 | passed | 2026-01-01T00:02:00Z |\n\
+         | review | 01 | 1 | done | 2026-01-01T00:03:00Z |",
+    );
+    assert_restore_refused_without_mutation(&world.issue, 1, &["no recorded branch", "restoring"]);
+}
+
+#[test]
+fn restore_last_good_refuses_a_task_with_no_code_work_without_mutation() {
+    let world = RepoWorld::new(&workflow(Some(2), STOP_TAIL));
+    world.task_with_branch(1, "Only task", "agent/01-only-task");
+    world.commit_fixture();
+    world.git(&world.root, &["branch", "agent/01-only-task"]);
+    world.write_run("blocked", "");
+    assert_restore_refused_in_repo(&world, 1, &["no code work", "restoring"]);
+}
+
+#[test]
+fn restore_last_good_never_adopts_an_unrecorded_branch_named_for_the_task() {
+    let world = RepoWorld::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "Only task");
+    world.commit_fixture();
+    // A branch whose name is exactly what task 01's title would give, and a
+    // worktree checking it out, are not this task's without the record on its
+    // task file: the restore must neither adopt nor reset them.
+    let repo = world.repo();
+    let issue = Issue::open(&world.issue).expect("issue opens");
+    let task = issue.task(1).expect("task 01");
+    let unrecorded = TaskWorktree::create(&repo, task).expect("unrecorded worktree");
+    assert_eq!(unrecorded.branch, "agent/01-only-task");
+    fs::write(unrecorded.path.join("unowned.txt"), "unrecorded work\n").expect("unowned file");
+    world.git(&unrecorded.path, &["add", "unowned.txt"]);
+    world.git(
+        &unrecorded.path,
+        &["commit", "--quiet", "-m", "unrecorded work"],
+    );
+    let unrecorded_head = world.head(&unrecorded.path);
+    world.write_run("blocked", "| code | 01 | 1 | done | 2026-01-01T00:01:00Z |");
+    let reason = assert_restore_refused_in_repo(&world, 1, &["no recorded branch", "restoring"]);
+    assert!(reason.contains("no recorded branch"), "{reason}");
+    assert_eq!(
+        world.branch_head("agent/01-only-task"),
+        unrecorded_head,
+        "the unrecorded branch moved"
+    );
+    assert!(
+        unrecorded.path.join("unowned.txt").is_file(),
+        "the unrecorded worktree was removed"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_missing_recorded_branch_without_mutation() {
+    let world = RepoWorld::new(&workflow(Some(2), STOP_TAIL));
+    world.task_with_branch(1, "Only task", "agent/01-missing");
+    world.commit_fixture();
+    world.write_run("blocked", "| code | 01 | 1 | done | 2026-01-01T00:01:00Z |");
+    assert_restore_refused_in_repo(
+        &world,
+        1,
+        &["agent/01-missing", "does not exist", "restoring"],
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_task_without_a_repository_without_mutation() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task_with_branch(1, "Only task", "agent/01-only-task");
+    world.write_run("blocked", "| code | 01 | 1 | done | 2026-01-01T00:01:00Z |");
+    assert_restore_refused_without_mutation(
+        &world.issue,
+        1,
+        &["not a git repository", "restoring"],
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_merge_that_started_without_mutation() {
+    let world = RepoWorld::new(&workflow(Some(2), MERGE_TAIL));
+    world.task(1, "Merge started");
+    world.commit_fixture();
+    let harness = script_reviewed_harness(&world.issue, 1);
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let run = world.run_md();
+    assert!(
+        run.body.contains("| merge | 01 | 1 | empty |"),
+        "the merge started and failed on an empty branch:\n{}",
+        run.body
+    );
+    assert_restore_refused_in_repo(&world, 1, &["merge", "started"]);
+}
+
+#[test]
+fn restore_last_good_refuses_a_landed_merge_without_mutation() {
+    let world = RepoWorld::new(&workflow(Some(2), MERGE_TAIL));
+    world.task(1, "First task");
+    world.task(2, "Second task");
+    world.commit_fixture();
+    world.branch_task_one();
+    let harness = script_reviewed_harness(&world.issue, 2);
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let issue = Issue::open(&world.issue).expect("issue opens");
+    assert_eq!(
+        issue.task(1).expect("task 01").status,
+        Status::Resolved,
+        "task 01 landed on `main`"
+    );
+    assert_restore_refused_in_repo(&world, 2, &["merge", "landed"]);
+}
+
+#[test]
+fn restore_last_good_refuses_an_in_flight_merge_without_mutation() {
+    let tail = format!("{STOP_TAIL}\n{MERGE_AFTER_STOP_TAIL}");
+    let world = RepoWorld::new(&workflow(Some(2), &tail));
+    world.task(1, "Merge in flight");
+    world.commit_fixture();
+    let harness = script_reviewed_harness(&world.issue, 1);
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let mut document = Document::read(world.issue.join("run.md")).expect("run.md parses");
+    document.front.set("running", "merge@01");
+    document
+        .write_atomic(world.issue.join("run.md"))
+        .expect("run.md written");
+    assert_restore_refused_in_repo(&world, 1, &["merge", "in flight"]);
 }
 
 #[test]

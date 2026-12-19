@@ -20,11 +20,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use warp_flow::host::{
     Driver, DriverContext, Host, Phase, RequestChangesEligibility, RestartFromCodeEligibility,
-    ReviewActionError, ReviewEligibility,
+    RestoreLastGoodEligibility, ReviewActionError, ReviewEligibility,
 };
 use warp_flow_core::harness::{FakeHarness, Harness, Scripted, StepOutcome, StepRequest};
 use warp_flow_core::run::{RunStatus, Runner};
-use warp_flow_core::{Document, Error};
+use warp_flow_core::worktree::{Repo, TaskWorktree};
+use warp_flow_core::{Document, Error, Issue};
 
 /// A temp directory that removes itself.
 struct ScratchDir {
@@ -757,6 +758,125 @@ fn restart_eligible(host: &Host, issue: &Path, task: u32) -> RestartFromCodeElig
         .restart_from_code
 }
 
+fn restore_eligible(host: &Host, issue: &Path, task: u32) -> RestoreLastGoodEligibility {
+    host.review_eligibility(issue, task)
+        .expect("eligibility query")
+        .restore_last_good
+}
+
+/// One git command's stdout, failing the probe when it fails.
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Every ref and worktree registration of the fixture repository.
+fn repo_state(repo: &Path) -> String {
+    format!(
+        "{}\n{}",
+        git_stdout(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+        git_stdout(repo, &["worktree", "list", "--porcelain"])
+    )
+}
+
+/// The parsed log-table rows of a `run.md` document, oldest first.
+fn log_rows(document: &Document) -> Vec<String> {
+    document
+        .body
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.starts_with("| ") && !line.starts_with("| Step ") && !line.starts_with("| --- ")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Give `task` a real branch and worktree and record the branch on its task
+/// file, as the engine's code step does.
+fn create_task_worktree(fixture: &Fixture, task: u32) -> (String, PathBuf) {
+    let issue = Issue::open(&fixture.issue).expect("issue opens");
+    let repo = Repo::open(&fixture.repo).expect("repo opens");
+    let record = issue.task(task).expect("the task exists");
+    assert!(
+        record.branch.is_none(),
+        "task {task:02} already has a recorded branch"
+    );
+    let worktree = TaskWorktree::create(&repo, record).expect("task worktree");
+    fixture.set_branch(task, &worktree.branch);
+    (worktree.branch, worktree.path)
+}
+
+/// Assert Restore last good refuses with an engine `Refused` sentence, that the
+/// issue folder and the repository's refs/worktrees are byte-for-byte
+/// unchanged, and that no driver or host slot leaked.
+fn restore_refused_action(
+    host: &Host,
+    issue: &Path,
+    repo: &Path,
+    task: u32,
+    counts: &ProbeCounts,
+) -> String {
+    let before_issue = snapshot(issue);
+    let before_git = repo_state(repo);
+    let drivers = counts.drivers();
+    let query = restore_eligible(host, issue, task);
+    let RestoreLastGoodEligibility::Refused {
+        reason: query_reason,
+    } = query
+    else {
+        panic!("the eligibility query should refuse the restore, got {query:?}");
+    };
+    let error = host
+        .restore_last_good(issue, task)
+        .expect_err("the restore should be refused");
+    let reason = match error {
+        ReviewActionError::Refused { reason } => reason,
+        other => panic!("expected an engine refusal, got {other:?}"),
+    };
+    assert_eq!(
+        reason, query_reason,
+        "the action and the eligibility query give the same sentence"
+    );
+    assert_eq!(
+        snapshot(issue),
+        before_issue,
+        "a refused restore mutated the issue folder"
+    );
+    assert_eq!(
+        repo_state(repo),
+        before_git,
+        "a refused restore mutated branches or worktrees"
+    );
+    assert_eq!(
+        counts.drivers(),
+        drivers,
+        "a refused restore built a driver"
+    );
+    assert_eq!(counts.live(), 0, "a refused restore left a driver running");
+    assert_eq!(
+        host.snapshot().driving().count(),
+        0,
+        "a refused restore left a worker driving"
+    );
+    assert!(
+        host.snapshot().runs.is_empty(),
+        "a refused restore left a host slot behind"
+    );
+    reason
+}
+
 /// Assert Restart from code refuses with an engine `Refused` sentence, that the
 /// issue folder is byte-for-byte unchanged and that no driver or host slot
 /// leaked.
@@ -864,6 +984,11 @@ fn eligibility_is_read_only_and_matches_the_engine_answer() {
             restart_from_code: RestartFromCodeEligibility::Eligible {
                 code_step: "code".to_owned(),
                 reopened: vec!["code".to_owned(), "test".to_owned(), "review".to_owned()],
+            },
+            restore_last_good: RestoreLastGoodEligibility::Refused {
+                reason: "task 01 has no recorded branch yet; run code for it before restoring its \
+                         last good state."
+                    .to_owned(),
             },
         }
     );
@@ -1313,6 +1438,25 @@ fn a_driving_worker_refuses_request_changes_and_the_eligibility_query_reports_it
         other => panic!("expected a driving refusal, got {other:?}"),
     };
     assert_eq!(restart_driving_reason, reason);
+    let restore_query = restore_eligible(&host, &fixture.issue, 1);
+    let RestoreLastGoodEligibility::Refused {
+        reason: restore_reason,
+    } = restore_query
+    else {
+        panic!("a driving worker makes the restore unavailable; got {restore_query:?}");
+    };
+    assert_eq!(
+        restore_reason, reason,
+        "the restore eligibility query reports the same in-flight refusal"
+    );
+    let restore_error = host
+        .restore_last_good(&fixture.issue, 1)
+        .expect_err("the driving worker refuses the restore");
+    let restore_driving_reason = match restore_error {
+        ReviewActionError::Driving { reason } => reason,
+        other => panic!("expected a driving refusal, got {other:?}"),
+    };
+    assert_eq!(restore_driving_reason, reason);
     assert_eq!(
         fs::read(fixture.issue.join("run.md")).expect("run.md"),
         run_before,
@@ -1394,6 +1538,22 @@ fn a_driving_worker_in_the_same_repository_refuses_another_issues_action_until_i
         other => panic!("expected a driving refusal, got {other:?}"),
     };
     assert_eq!(driving_reason, reason);
+    let restore_query = restore_eligible(&host, &fixture.issue, 1);
+    let RestoreLastGoodEligibility::Refused {
+        reason: restore_reason,
+    } = restore_query
+    else {
+        panic!("the repository's worker makes the restore unavailable; got {restore_query:?}");
+    };
+    assert_eq!(restore_reason, reason);
+    let restore_error = host
+        .restore_last_good(&fixture.issue, 1)
+        .expect_err("another issue's worker refuses the restore");
+    let restore_driving_reason = match restore_error {
+        ReviewActionError::Driving { reason } => reason,
+        other => panic!("expected a driving refusal, got {other:?}"),
+    };
+    assert_eq!(restore_driving_reason, reason);
     assert_eq!(
         snapshot(&fixture.issue),
         first_before,
@@ -1852,6 +2012,476 @@ fn restart_from_code_refuses_an_in_flight_merge_without_mutation_or_a_worker() {
     fixture.set_running("merge@01");
     let (host, counts) = review_host(FakeHarness::new(), None);
     let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(
+        reason.contains("merge") && reason.contains("in flight"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_applies_through_a_worker_pauses_at_code_and_survives_a_new_host() {
+    let fixture = Fixture::new("restore-success", REVIEW_WORKFLOW);
+    fixture.task(2, "Second task");
+    fixture.seed_reviewed_run(2);
+    let (branch_one, worktree_one) = create_task_worktree(&fixture, 1);
+    let (branch_two, worktree_two) = create_task_worktree(&fixture, 2);
+
+    fs::write(worktree_one.join("committed.txt"), "task one committed\n")
+        .expect("task one committed file");
+    run_git(&worktree_one, &["add", "committed.txt"]);
+    run_git(&worktree_one, &["commit", "--quiet", "-m", "task one work"]);
+    fs::write(worktree_one.join("dirty.txt"), "task one uncommitted\n")
+        .expect("task one uncommitted file");
+
+    fs::write(worktree_two.join("task-two.txt"), "task two work\n")
+        .expect("task two committed file");
+    run_git(&worktree_two, &["add", "task-two.txt"]);
+    run_git(&worktree_two, &["commit", "--quiet", "-m", "task two work"]);
+    fs::write(
+        worktree_two.join("task-two-dirty.txt"),
+        "task two uncommitted\n",
+    )
+    .expect("task two uncommitted file");
+
+    // `main` advances after both branches forked: the restore resets task 01's
+    // branch to its fork point and never moves `main`.
+    fs::write(fixture.repo.join("main-only.txt"), "only on main\n").expect("main-only file");
+    run_git(&fixture.repo, &["add", "main-only.txt"]);
+    run_git(&fixture.repo, &["commit", "--quiet", "-m", "main advances"]);
+    let main_head = git_stdout(&fixture.repo, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    let base = git_stdout(&fixture.repo, &["merge-base", "main", &branch_one])
+        .trim()
+        .to_owned();
+    let task_two_head = git_stdout(&fixture.repo, &["rev-parse", &branch_two])
+        .trim()
+        .to_owned();
+
+    // A durable review finding the restore must preserve.
+    match warp_flow_core::review::request_changes(&fixture.issue, 1, "Keep the finding.")
+        .expect("request changes")
+    {
+        warp_flow_core::review::RequestChangesOutcome::Applied(_) => {}
+        other => panic!("expected the finding to be written, got {other:?}"),
+    }
+    let before_issue = snapshot(&fixture.issue);
+    let before_run = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    let rows_before = log_rows(&before_run).len();
+    let task_two_rows = rows_for_task(&before_run, 2);
+
+    let harness = FakeHarness::new();
+    let observer = harness.clone();
+    let (host, counts) = review_host(harness, None);
+    assert_eq!(
+        restore_eligible(&host, &fixture.issue, 1),
+        RestoreLastGoodEligibility::Eligible {
+            branch: branch_one.clone(),
+            code_step: "code".to_owned(),
+            reopened: vec!["code".to_owned(), "test".to_owned(), "review".to_owned()],
+        }
+    );
+    assert_eq!(
+        snapshot(&fixture.issue),
+        before_issue,
+        "the restore eligibility query wrote the issue folder"
+    );
+    let applied = host
+        .restore_last_good(&fixture.issue, 1)
+        .expect("the restore applies");
+    assert_eq!(applied.task, 1);
+    assert_eq!(applied.branch, branch_one);
+    assert_eq!(applied.base, base);
+    assert_eq!(applied.code_step, "code");
+    assert_eq!(
+        applied.reopened,
+        vec!["code".to_owned(), "test".to_owned(), "review".to_owned()]
+    );
+    assert_eq!(
+        applied.attempt_window, rows_before,
+        "the window starts after the rows the record already holds"
+    );
+    assert!(
+        applied.record.contains("code@01") && applied.record.contains("restore last good"),
+        "the applied record names the task and the reason: {}",
+        applied.record
+    );
+    assert_eq!(
+        applied.removed_worktree.as_ref(),
+        Some(&worktree_one),
+        "the task's worktree was removed"
+    );
+
+    // No session starts: no driver, no harness call, no worker driving; the
+    // host is paused at task 01's code step.
+    assert_eq!(counts.drivers(), 0, "the restore built a driver");
+    assert_eq!(counts.live(), 0, "the restore left a driver alive");
+    assert!(
+        observer.calls().is_empty(),
+        "the restore started a session: {:?}",
+        observer.calls()
+    );
+    assert_eq!(host.phase(&fixture.issue), Some(Phase::Paused));
+    let host_snapshot = host.snapshot();
+    assert_eq!(host_snapshot.driving().count(), 0);
+    let run_snapshot = host_snapshot
+        .run(&fixture.issue)
+        .expect("the restore leaves the paused run in the host snapshot");
+    assert_eq!(run_snapshot.phase, Phase::Paused);
+    assert_eq!(
+        run_snapshot.status,
+        Some(warp_flow::store::RunState::Paused)
+    );
+    assert_eq!(run_status(&fixture.issue).as_deref(), Some("paused"));
+
+    // The branch is at its base, its worktree and old files are gone; `main`
+    // and task 02 keep their refs, worktrees and files.
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", &branch_one]).trim(),
+        base
+    );
+    assert_eq!(
+        git_stdout(
+            &fixture.repo,
+            &["rev-list", "--count", &format!("main..{branch_one}")]
+        )
+        .trim(),
+        "0",
+        "the task branch carries no commits over `main`"
+    );
+    assert!(!worktree_one.exists(), "the task worktree folder is gone");
+    assert!(
+        !git_stdout(&fixture.repo, &["worktree", "list", "--porcelain"])
+            .contains(&worktree_one.display().to_string()),
+        "the task worktree is still registered"
+    );
+    let repo = Repo::open(&fixture.repo).expect("repo opens");
+    let issue = Issue::open(&fixture.issue).expect("issue opens");
+    let task_one = issue.task(1).expect("task 01").clone();
+    assert!(
+        TaskWorktree::find(&repo, &task_one)
+            .expect("worktree lookup")
+            .is_none()
+    );
+    let diff = warp_flow_core::diff::task_diff(&repo, &task_one).expect("task diff");
+    assert!(
+        diff.files.is_empty(),
+        "the task still has a diff: {:?}",
+        diff.files
+    );
+    assert_eq!(diff.commits, 0);
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", "HEAD"]).trim(),
+        main_head,
+        "`main` moved during the restore"
+    );
+    assert!(
+        fixture.repo.join("main-only.txt").is_file(),
+        "the `main` file was discarded"
+    );
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", &branch_two]).trim(),
+        task_two_head,
+        "task 02's branch moved"
+    );
+    assert!(worktree_two.join("task-two.txt").is_file());
+    assert!(worktree_two.join("task-two-dirty.txt").is_file());
+
+    // Only run.md changed under the issue folder: findings, review artifacts,
+    // spec, pinned graph and task files are byte-for-byte intact.
+    let after_issue = snapshot(&fixture.issue);
+    for (path, bytes) in &before_issue {
+        if path == &PathBuf::from("run.md") {
+            continue;
+        }
+        assert_eq!(
+            after_issue.get(path),
+            Some(bytes),
+            "the restore rewrote {}",
+            path.display()
+        );
+    }
+    for path in after_issue.keys() {
+        assert!(
+            before_issue.contains_key(path) || path == &PathBuf::from("run.md"),
+            "the restore added {}",
+            path.display()
+        );
+    }
+    assert!(fixture.issue.join("findings/01.md").is_file());
+
+    let run = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    assert_eq!(run.front.get("status"), Some("paused"));
+    assert_eq!(
+        run.front.get("running"),
+        Some("code@01"),
+        "the paused position names the task's code step"
+    );
+    assert_eq!(
+        run.front.get("task_attempt_windows"),
+        Some(format!("code@01={rows_before}").as_str())
+    );
+    assert!(
+        run.front
+            .get("restored")
+            .is_some_and(|value| value.contains("code@01") && value.contains("restore last good")),
+        "the restore decision is durable: {:?}",
+        run.front.get("restored")
+    );
+    assert_eq!(
+        log_rows(&run),
+        log_rows(&before_run),
+        "the restore wrote a log row"
+    );
+    assert_eq!(
+        rows_for_task(&run, 2),
+        task_two_rows,
+        "task 02's rows changed: {}",
+        run.body
+    );
+    host.shutdown_within(Duration::from_millis(500));
+
+    // A fresh host (the app restarted) resumes from the durable record: the
+    // recorded branch is recreated at its base and code runs freshly in it.
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: vec![(PathBuf::from("fresh.txt"), "fresh code\n".to_owned())],
+            text: "coded fresh".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(fixture.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed fresh".to_owned(),
+        },
+    );
+    let observer = harness.clone();
+    let (second, second_counts) = review_host(harness, None);
+    second
+        .resume(&fixture.issue)
+        .expect("resume the restored run");
+    wait_for_phase(&second, &fixture.issue, Phase::Blocked);
+    assert_eq!(second_counts.drivers(), 1, "the resume used one driver");
+    assert_eq!(second_counts.live(), 0);
+    let calls = observer.calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "only task 01's code and review reran: {calls:?}"
+    );
+    assert_eq!(calls[0].step.id, "code");
+    assert_eq!(calls[0].task, Some(1));
+    assert_eq!(calls[0].attempt, 1, "the fresh code attempt starts at 1");
+    assert_eq!(
+        calls[0].workdir, worktree_one,
+        "code ran in the recreated worktree of the recorded branch"
+    );
+    assert_eq!(calls[1].step.id, "review");
+    assert_eq!(calls[1].task, Some(1));
+    let worktree = TaskWorktree::find(&repo, &task_one)
+        .expect("worktree lookup")
+        .expect("the recorded branch was reattached");
+    assert_eq!(worktree.branch, branch_one);
+    assert_eq!(worktree.path, worktree_one);
+    assert_eq!(
+        git_stdout(&worktree.path, &["rev-parse", "HEAD"]).trim(),
+        base,
+        "the recreated worktree starts at the branch base"
+    );
+    assert!(!worktree.path.join("committed.txt").exists());
+    assert!(!worktree.path.join("dirty.txt").exists());
+    assert_eq!(
+        fs::read_to_string(worktree.path.join("fresh.txt")).expect("fresh file"),
+        "fresh code\n"
+    );
+    assert!(worktree.path.join("readme.md").is_file());
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", "HEAD"]).trim(),
+        main_head,
+        "the resume moved `main`"
+    );
+    assert_eq!(
+        git_stdout(&fixture.repo, &["rev-parse", &branch_two]).trim(),
+        task_two_head
+    );
+    assert!(worktree_two.join("task-two.txt").is_file());
+    assert_eq!(
+        fs::read(fixture.issue.join("review-02.md")).expect("review 02"),
+        before_issue[&PathBuf::from("review-02.md")],
+        "task 02's review artifact was rewritten"
+    );
+    assert!(fixture.issue.join("findings/01.md").is_file());
+    let after = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    assert_eq!(after.front.get("status"), Some("blocked"));
+    assert_eq!(
+        after.front.get("task_attempt_windows"),
+        Some(format!("code@01={rows_before}").as_str()),
+        "the task window survives the resume"
+    );
+    assert!(
+        after
+            .front
+            .get("restored")
+            .is_some_and(|value| value.contains("code@01") && value.contains("restore last good")),
+        "the restore decision survives the resume: {:?}",
+        after.front.get("restored")
+    );
+    assert!(
+        after
+            .body
+            .contains("| review | 01 | 1 | sent-back:code:verdict_changes |"),
+        "the earlier review round stays in the journal: {}",
+        after.body
+    );
+    assert_eq!(
+        after.body.matches("| code | 01 | 1 | done |").count(),
+        2,
+        "the old attempt and the fresh attempt are both recorded: {}",
+        after.body
+    );
+    assert_eq!(
+        rows_for_task(&after, 2),
+        task_two_rows,
+        "task 02's rows changed after the resume: {}",
+        after.body
+    );
+    second.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn restore_last_good_refuses_an_unstarted_run_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-no-run", REVIEW_WORKFLOW);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
+    assert!(reason.contains("no run record"), "{reason}");
+}
+
+#[test]
+fn restore_last_good_refuses_an_unknown_task_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-unknown-task", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 99, &counts);
+    assert!(
+        reason.contains("task 99") && reason.contains("not in"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_closed_record_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-closed", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.set_run_status("done");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
+    assert!(
+        reason.contains("closed") && reason.contains("done"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_an_open_question_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-open-question", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.open_question();
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
+    assert!(
+        reason.contains("question") && reason.contains("open"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_task_without_a_recorded_branch_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-no-branch", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
+    assert!(
+        reason.contains("no recorded branch") && reason.contains("restoring"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_wrong_branch_state_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-wrong-branch", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.set_branch(1, "agent/01-missing");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
+    assert!(
+        reason.contains("agent/01-missing")
+            && reason.contains("does not exist")
+            && reason.contains("restoring"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_task_with_no_code_work_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-no-code", REVIEW_WORKFLOW);
+    let _ = create_task_worktree(&fixture, 1);
+    fixture.write_run("blocked", "");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
+    assert!(
+        reason.contains("no code work") && reason.contains("restoring"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_workflow_without_a_code_step() {
+    let fixture = Fixture::new("restore-no-code-step", REVIEW_NO_CODE_WORKFLOW);
+    fixture.write_run("blocked", "");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
+    assert!(
+        reason.contains("pinned workflow") && reason.contains("code step"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_started_merge_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-merge-started", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.append_row("| merge | 01 | 1 | empty | 2026-01-01T00:04:00Z |");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
+    assert!(
+        reason.contains("merge") && reason.contains("started"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_a_landed_merge_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-merge-landed", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.append_row("| merge | 01 | 1 | merged | 2026-01-01T00:04:00Z |");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
+    assert!(
+        reason.contains("merge") && reason.contains("landed"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restore_last_good_refuses_an_in_flight_merge_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restore-merge-in-flight", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.set_running("merge@01");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
     assert!(
         reason.contains("merge") && reason.contains("in flight"),
         "{reason}"

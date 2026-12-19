@@ -297,6 +297,10 @@ pub(crate) const TASK_WINDOWS_KEY: &str = "task_attempt_windows";
 /// The run record field that says why each task's fresh attempt window opened.
 pub(crate) const RESTARTED_KEY: &str = "restarted";
 
+/// The run record field that says which tasks were restored to last good, and
+/// why their fresh attempt windows opened.
+pub(crate) const RESTORED_KEY: &str = "restored";
+
 /// The fresh attempt window a Restart from code opened for one task's lane.
 ///
 /// The window is the row boundary the action recorded before it wrote
@@ -746,6 +750,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.pending_questions.clear();
         self.retried.clear();
         self.restarted.clear();
+        self.restored.clear();
         self.task_windows.clear();
         self.edge_floor = 0;
         self.record.clear();
@@ -858,6 +863,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
         if let Some(list) = document.front.get(RESTARTED_KEY) {
             self.restarted = list
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(list) = document.front.get(RESTORED_KEY) {
+            self.restored = list
                 .split(',')
                 .map(str::trim)
                 .filter(|entry| !entry.is_empty())

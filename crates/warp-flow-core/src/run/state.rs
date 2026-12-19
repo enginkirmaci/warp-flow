@@ -333,6 +333,13 @@ pub struct Runner<H> {
     /// not the whole run; this list is the durable record that says why the
     /// window opened and keeps earlier windows' history readable.
     pub(crate) restarted: Vec<String>,
+    /// Restores to last good, oldest first, as `step@task @ timestamp (reason)`.
+    ///
+    /// A Restore last good resets one task's branch to its base and opens a
+    /// fresh attempt window for its lane; this list is the durable record of
+    /// the decision, separate from Restart from code's list so a replay can
+    /// tell what discarded the work.
+    pub(crate) restored: Vec<String>,
     /// Fresh per-task attempt windows opened by Restart from code, by task.
     ///
     /// Each window names the code step and the row boundary before which the
@@ -589,6 +596,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             resumed: false,
             retried: Vec::new(),
             restarted: Vec::new(),
+            restored: Vec::new(),
             task_windows: BTreeMap::new(),
             resume,
             edge_floor: 0,

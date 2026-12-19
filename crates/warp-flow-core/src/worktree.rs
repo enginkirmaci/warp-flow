@@ -24,6 +24,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use warpui_kit_worktree as kit;
 
@@ -104,6 +105,169 @@ pub fn branch_exists(repo: &Repo, branch: &str) -> Result<bool> {
         )));
     }
     Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+/// One task branch restored to its last good state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskBranchRestore {
+    /// The recorded branch that was reset.
+    pub branch: String,
+    /// The commit the branch now points at: its fork point with `main`.
+    pub base: String,
+    /// The task worktree folder that was removed, when one was attached.
+    pub removed_worktree: Option<PathBuf>,
+}
+
+/// Whether a task's recorded branch carries work a Restore would discard: any
+/// commit over its base, or any uncommitted change in its worktree.
+///
+/// This is read-only. It reads the exact branch the task file records, never a
+/// branch guessed from the task's title, and it never touches the worktree.
+///
+/// # Errors
+///
+/// Returns [`Error::Run`] when the task has no valid recorded branch, the
+/// branch or `main` is missing, the base cannot be found, or git cannot read
+/// the branch or its worktree.
+pub fn task_has_changes(repo: &Repo, task: &Task) -> Result<bool> {
+    let branch = recorded_branch(task, "checking its task branch")?;
+    if !branch_exists(repo, branch)? {
+        return Err(Error::Run(format!(
+            "task {:02} records branch `{branch}`, but that branch does not exist in `{}`",
+            task.number,
+            repo.root.display()
+        )));
+    }
+    let base = base_commit(repo, branch)?;
+    if branch_commit_count(repo, &base, branch)? > 0 {
+        return Ok(true);
+    }
+    if let Some(worktree) = lookup(repo, task.number, branch)?
+        && worktree_has_changes(&worktree.path)?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Why a task's recorded branch cannot be safely reset right now, if it cannot.
+///
+/// A branch checked out in the main checkout, or in a worktree outside this
+/// repository's task worktrees folder, is not the engine's debris to remove.
+/// The check is read-only and uses only the recorded branch.
+pub(crate) fn restore_blocker(repo: &Repo, task: &Task) -> Result<Option<String>> {
+    let branch = recorded_branch(task, "restoring its last good state")?;
+    let entries = kit::list(&repo.root).map_err(|error| kit_error("list the worktrees", error))?;
+    for entry in entries {
+        if entry.branch.as_deref() != Some(branch) {
+            continue;
+        }
+        if entry.main {
+            return Ok(Some(format!(
+                "the main checkout is on task branch `{branch}`; check out `{}` before restoring \
+                 the last good state.",
+                crate::diff::BASE_BRANCH
+            )));
+        }
+        if root_of(&entry.path).ok() != Some(repo.root.as_path()) {
+            return Ok(Some(format!(
+                "branch `{branch}` is checked out at {}, outside this repository's task \
+                 worktrees; remove that checkout before restoring the last good state.",
+                entry.path.display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Discard a task's uncommitted and committed changes back to its base state.
+///
+/// Only the branch the task file records is touched and only `main`'s merge
+/// base with it is used as the base: another branch, another task's worktree,
+/// `main` and the normal checkout are never modified. The task's worktree is
+/// force-removed (which discards its uncommitted changes) and the recorded
+/// branch is reset to its base with `git branch -f`; the branch record stays on
+/// the task file, so a later resume reattaches the same branch at its base.
+/// Nothing is pushed.
+///
+/// # Errors
+///
+/// Returns [`Error::Run`] when the task has no valid recorded branch, the
+/// branch is missing, the base cannot be found, the branch is checked out
+/// somewhere the engine may not remove, or git refuses the removal or reset.
+pub fn restore_task_branch(repo: &Repo, task: &Task) -> Result<TaskBranchRestore> {
+    let branch = recorded_branch(task, "restoring its last good state")?;
+    if branch == crate::diff::BASE_BRANCH {
+        return Err(Error::Run(format!(
+            "task {:02} records the base branch `{branch}`; the engine never resets `{branch}`",
+            task.number
+        )));
+    }
+    if !branch_exists(repo, branch)? {
+        return Err(Error::Run(format!(
+            "task {:02} records branch `{branch}`, but that branch does not exist in `{}`; \
+             restore the branch or clear the `**Branch:**` line in {}",
+            task.number,
+            repo.root.display(),
+            task.path.display()
+        )));
+    }
+    if let Some(reason) = restore_blocker(repo, task)? {
+        return Err(Error::Run(reason));
+    }
+    let base = base_commit(repo, branch)?;
+    let entries = kit::list(&repo.root).map_err(|error| kit_error("list the worktrees", error))?;
+    let mut paths: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|entry| !entry.main && entry.branch.as_deref() == Some(branch))
+        .map(|entry| entry.path)
+        .collect();
+    paths.sort();
+    let mut removed_worktree = None;
+    for path in paths {
+        if root_of(&path).ok() != Some(repo.root.as_path()) {
+            return Err(Error::Run(format!(
+                "branch `{branch}` is checked out at {}, outside this repository's task \
+                 worktrees; remove that checkout before restoring the last good state.",
+                path.display()
+            )));
+        }
+        kit::remove(&repo.root, &path, true)
+            .map_err(|error| kit_error("remove the task worktree", error))?;
+        removed_worktree = Some(path);
+    }
+    // A folder left behind at the recorded branch's exact worktree path is
+    // this task's debris too: git no longer lists it, and keeping it would
+    // stop the resume from reattaching the branch at that path.
+    let expected = kit::path_for(&repo.root, branch);
+    if expected.exists() {
+        if root_of(&expected).ok() != Some(repo.root.as_path()) {
+            return Err(Error::Run(format!(
+                "{} is not a task worktree under this repository's {}/; remove it before \
+                 restoring the last good state.",
+                expected.display(),
+                kit::WORKTREES_DIR
+            )));
+        }
+        std::fs::remove_dir_all(&expected).map_err(|error| {
+            Error::Run(format!(
+                "could not remove the stale task worktree {}: {error}",
+                expected.display()
+            ))
+        })?;
+        removed_worktree.get_or_insert(expected);
+    }
+    let output = git(&repo.root, &["branch", "-f", branch, &base])?;
+    require_git(
+        &output,
+        &format!("reset task branch `{branch}` to its base"),
+        &repo.root,
+    )?;
+    Ok(TaskBranchRestore {
+        branch: branch.to_owned(),
+        base,
+        removed_worktree,
+    })
 }
 
 /// One task's worktree: its branch, its folder and the task it belongs to.
@@ -293,6 +457,104 @@ fn lookup(repo: &Repo, task_number: u32, branch: &str) -> Result<Option<TaskWork
                 path: entry.path,
             })
         }))
+}
+
+/// The branch a task file records, validated before any git command sees it.
+fn recorded_branch<'a>(task: &'a Task, action: &str) -> Result<&'a str> {
+    let Some(branch) = task.branch.as_deref() else {
+        return Err(Error::Run(format!(
+            "task {:02} has no recorded branch; run code for it before {action}",
+            task.number
+        )));
+    };
+    if !crate::artifact::valid_task_branch(task.number, branch) {
+        return Err(Error::Run(format!(
+            "task {:02} records `{branch}`, which is not a branch this task may own; fix the \
+             `**Branch:**` line in {} before {action}",
+            task.number,
+            task.path.display()
+        )));
+    }
+    Ok(branch)
+}
+
+/// The commit `branch` forked from: `main`'s merge base with it.
+fn base_commit(repo: &Repo, branch: &str) -> Result<String> {
+    let base_branch = crate::diff::BASE_BRANCH;
+    let output = git(&repo.root, &["merge-base", base_branch, branch])?;
+    if !output.status.success() {
+        let reason = git_reason(&output);
+        return Err(Error::Run(format!(
+            "git could not find the base of task branch `{branch}` against `{base_branch}` in \
+             {}: {reason}",
+            repo.root.display()
+        )));
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if sha.is_empty() {
+        return Err(Error::Run(format!(
+            "git found no base commit for task branch `{branch}` against `{base_branch}` in {}",
+            repo.root.display()
+        )));
+    }
+    Ok(sha)
+}
+
+/// How many commits `branch` carries over `base`.
+fn branch_commit_count(repo: &Repo, base: &str, branch: &str) -> Result<u32> {
+    let range = format!("{base}..{branch}");
+    let output = git(&repo.root, &["rev-list", "--count", &range])?;
+    require_git(&output, &format!("count commits on `{branch}`"), &repo.root)?;
+    let count = String::from_utf8_lossy(&output.stdout);
+    count.trim().parse::<u32>().map_err(|_| {
+        Error::Run(format!(
+            "git reported `{}` commits for task branch `{branch}` in {}",
+            count.trim(),
+            repo.root.display()
+        ))
+    })
+}
+
+/// Whether a task worktree has tracked or untracked uncommitted changes.
+fn worktree_has_changes(path: &Path) -> Result<bool> {
+    let output = git(path, &["status", "--porcelain", "--untracked-files=all"])?;
+    require_git(&output, "read the task worktree status", path)?;
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+/// Run one git command in `dir` with no terminal prompt.
+fn git(dir: &Path, args: &[&str]) -> Result<Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| Error::Run(format!("could not run git in {}: {error}", dir.display())))
+}
+
+/// Turn a failed git invocation into a refusal with git's last line.
+fn require_git(output: &Output, action: &str, dir: &Path) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(Error::Run(format!(
+        "git could not {action} in {}: {}",
+        dir.display(),
+        git_reason(output)
+    )))
+}
+
+/// The last non-empty stderr line of a failed git invocation.
+fn git_reason(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("git failed")
+        .to_owned()
 }
 
 /// The repository root that owns `<root>/.worktrees/<slug>`.
@@ -558,5 +820,107 @@ mod tests {
             found.as_ref().map(|found| &found.path),
             Some(&leftover.path)
         );
+    }
+
+    #[test]
+    fn restoring_a_task_branch_resets_it_to_its_fork_point_and_removes_its_worktree() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let repo = Repo::open(&root).expect("repo opens");
+        let mut task = task(1, "This title");
+        let worktree = TaskWorktree::create(&repo, &task).expect("created");
+        task.branch = Some(worktree.branch.clone());
+        let base = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        commit_in(&worktree.path, "feature.txt");
+        fs::write(worktree.path.join("dirty.txt"), "dirty\n").expect("dirty file");
+        fs::write(root.join("main.txt"), "main\n").expect("main file");
+        run_git(&root, &["add", "main.txt"]);
+        run_git(&root, &["commit", "--quiet", "-m", "main advances"]);
+        let main_head = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        let restored = restore_task_branch(&repo, &task).expect("restored");
+
+        assert_eq!(restored.branch, worktree.branch);
+        assert_eq!(
+            restored.base, base,
+            "the fork point is the base, not main's tip"
+        );
+        assert_eq!(
+            restored.removed_worktree.as_deref(),
+            Some(worktree.path.as_path())
+        );
+        assert!(!worktree.path.exists());
+        assert_eq!(
+            run_git(&root, &["rev-parse", &restored.branch]).trim(),
+            base
+        );
+        assert_eq!(run_git(&root, &["rev-parse", "HEAD"]).trim(), main_head);
+        assert!(root.join("main.txt").is_file());
+        assert!(TaskWorktree::find(&repo, &task).expect("lookup").is_none());
+
+        let again = TaskWorktree::create(&repo, &task).expect("reattached");
+        assert_eq!(again.branch, restored.branch);
+        assert_eq!(again.path, worktree.path);
+        assert_eq!(run_git(&again.path, &["rev-parse", "HEAD"]).trim(), base);
+        assert!(!again.path.join("feature.txt").exists());
+        assert!(!again.path.join("dirty.txt").exists());
+    }
+
+    #[test]
+    fn restoring_refuses_when_the_main_checkout_is_on_the_task_branch() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let repo = Repo::open(&root).expect("repo opens");
+        let mut task = task(1, "This title");
+        let worktree = TaskWorktree::create(&repo, &task).expect("created");
+        task.branch = Some(worktree.branch.clone());
+        let branch = worktree.branch.clone();
+        worktree.remove(true).expect("removed");
+        run_git(&root, &["checkout", "--quiet", &branch]);
+        let before = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        let error = restore_task_branch(&repo, &task).expect_err("the main checkout is protected");
+
+        assert!(error.to_string().contains("main checkout"), "{error}");
+        assert_eq!(run_git(&root, &["rev-parse", "HEAD"]).trim(), before);
+        assert_eq!(run_git(&root, &["rev-parse", &branch]).trim(), before);
+        assert!(TaskWorktree::find(&repo, &task).expect("lookup").is_none());
+    }
+
+    #[test]
+    fn restoring_refuses_a_task_branch_checked_out_outside_the_task_worktrees_folder() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let repo = Repo::open(&root).expect("repo opens");
+        let mut task = task(1, "This title");
+        let worktree = TaskWorktree::create(&repo, &task).expect("created");
+        task.branch = Some(worktree.branch.clone());
+        let branch = worktree.branch.clone();
+        let head = commit_in(&worktree.path, "feature.txt");
+        worktree.remove(true).expect("removed");
+        let outside = dir.path().join("outside");
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                outside.to_str().expect("utf-8"),
+                &branch,
+            ],
+        );
+        fs::write(outside.join("dirty.txt"), "dirty\n").expect("dirty file");
+
+        let error =
+            restore_task_branch(&repo, &task).expect_err("the outside checkout is protected");
+
+        assert!(
+            error
+                .to_string()
+                .contains("outside this repository's task worktrees"),
+            "{error}"
+        );
+        assert_eq!(run_git(&root, &["rev-parse", &branch]).trim(), head);
+        assert!(outside.join("dirty.txt").is_file());
     }
 }

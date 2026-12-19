@@ -22,7 +22,7 @@ each completed task is marked `resolved`.
 - [x] [04 — Review-action core and Request changes](../.scratch/runs-redesign/issues/04-review-core-and-request-changes.md)
 - [x] [05 — Host review-action API](../.scratch/runs-redesign/issues/05-host-review-action-api.md)
 - [x] [06 — Restart from code](../.scratch/runs-redesign/issues/06-restart-from-code.md)
-- [ ] [07 — Restore last good](../.scratch/runs-redesign/issues/07-restore-last-good.md)
+- [x] [07 — Restore last good](../.scratch/runs-redesign/issues/07-restore-last-good.md)
 - [ ] [08 — Held-result state and later approval](../.scratch/runs-redesign/issues/08-held-result-approval.md)
 
 ### Checkpoint: Review actions

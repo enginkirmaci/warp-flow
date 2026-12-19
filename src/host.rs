@@ -25,7 +25,8 @@ use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::prepare::{Prepared, prepare};
 pub use warp_flow_core::review::{
     RequestChangesApplied, RequestChangesEligibility, RequestChangesOutcome,
-    RestartFromCodeApplied, RestartFromCodeEligibility, RestartFromCodeOutcome, ReviewEligibility,
+    RestartFromCodeApplied, RestartFromCodeEligibility, RestartFromCodeOutcome,
+    RestoreLastGoodApplied, RestoreLastGoodEligibility, RestoreLastGoodOutcome, ReviewEligibility,
 };
 use warp_flow_core::run::{
     LogSink, ResumeReason, RunStatus, closed_record_refusal, is_closed_status, timestamp,
@@ -572,7 +573,10 @@ impl Host {
                 request_changes: RequestChangesEligibility::Refused {
                     reason: reason.clone(),
                 },
-                restart_from_code: RestartFromCodeEligibility::Refused { reason },
+                restart_from_code: RestartFromCodeEligibility::Refused {
+                    reason: reason.clone(),
+                },
+                restore_last_good: RestoreLastGoodEligibility::Refused { reason },
             });
         }
         warp_flow_core::review::eligibility(&issue, task)
@@ -610,7 +614,7 @@ impl Host {
         )
         .map(|applied| match applied {
             ReviewActionApplied::RequestChanges(applied) => applied,
-            ReviewActionApplied::RestartFromCode(_) => {
+            ReviewActionApplied::RestartFromCode(_) | ReviewActionApplied::RestoreLastGood(_) => {
                 unreachable!("request_changes dispatches the Request changes verb")
             }
         })
@@ -634,8 +638,33 @@ impl Host {
         self.review_action(issue, ReviewAction::RestartFromCode { task })
             .map(|applied| match applied {
                 ReviewActionApplied::RestartFromCode(applied) => applied,
-                ReviewActionApplied::RequestChanges(_) => {
+                ReviewActionApplied::RequestChanges(_)
+                | ReviewActionApplied::RestoreLastGood(_) => {
                     unreachable!("restart_from_code dispatches the Restart from code verb")
+                }
+            })
+    }
+
+    /// Discard one task's uncommitted and committed work back to its base
+    /// state and leave the run paused at code, through the engine.
+    ///
+    /// The action runs on a host worker under the host's per-repository lock:
+    /// the worker prepares the run and invokes the engine's Restore last good
+    /// action. An accepted action is already durable and Paused in `run.md`;
+    /// the worker records the paused phase and returns without building a
+    /// driver or starting a session. A refused action, a busy worker and a
+    /// preparation/engine failure are returned to the caller.
+    pub fn restore_last_good(
+        &self,
+        issue: &Path,
+        task: u32,
+    ) -> std::result::Result<RestoreLastGoodApplied, ReviewActionError> {
+        self.review_action(issue, ReviewAction::RestoreLastGood { task })
+            .map(|applied| match applied {
+                ReviewActionApplied::RestoreLastGood(applied) => applied,
+                ReviewActionApplied::RequestChanges(_)
+                | ReviewActionApplied::RestartFromCode(_) => {
+                    unreachable!("restore_last_good dispatches the Restore last good verb")
                 }
             })
     }
@@ -905,6 +934,8 @@ enum ReviewAction {
     RequestChanges { task: u32, note: String },
     /// Restart one task's code lane with a fresh attempt window.
     RestartFromCode { task: u32 },
+    /// Discard one task's work back to its base and pause at code.
+    RestoreLastGood { task: u32 },
 }
 
 impl ReviewAction {
@@ -931,6 +962,16 @@ impl ReviewAction {
                     }
                 }
             }
+            Self::RestoreLastGood { task } => {
+                match warp_flow_core::review::restore_last_good(issue, *task)? {
+                    RestoreLastGoodOutcome::Applied(applied) => Ok(ReviewActionDecision::Paused(
+                        ReviewActionApplied::RestoreLastGood(applied),
+                    )),
+                    RestoreLastGoodOutcome::Refused { reason } => {
+                        Ok(ReviewActionDecision::Refused { reason })
+                    }
+                }
+            }
         }
     }
 }
@@ -939,6 +980,8 @@ impl ReviewAction {
 enum ReviewActionDecision {
     /// The action applied and the run should be driven on.
     Continue(ReviewActionApplied),
+    /// The action applied and left the run paused at code: no driver starts.
+    Paused(ReviewActionApplied),
     /// The engine refused and wrote nothing.
     Refused { reason: String },
 }
@@ -947,6 +990,7 @@ enum ReviewActionDecision {
 enum ReviewActionApplied {
     RequestChanges(RequestChangesApplied),
     RestartFromCode(RestartFromCodeApplied),
+    RestoreLastGood(RestoreLastGoodApplied),
 }
 
 /// What the review worker reports to the caller before driving (or exiting).
@@ -995,6 +1039,19 @@ fn review_worker(
             return;
         }
         ReviewActionDecision::Continue(applied) => applied,
+        ReviewActionDecision::Paused(applied) => {
+            // The engine already recorded the run Paused at the task's code
+            // step. Publish that state and return without a driver: Restore
+            // last good starts no session; a later Resume is what reruns code.
+            worker.set_repo(&prepared.repo.root);
+            worker.set_title(&prepared.title);
+            worker.restart();
+            worker.set_status(Some(RunStatus::Paused));
+            worker.set_phase(Phase::Paused);
+            worker.finish();
+            let _ = report.send(ReviewWorkerReport::Applied(applied));
+            return;
+        }
     };
     // The engine action already required the pinned workflow (it refuses
     // before writing when the copy is missing), so only the drive's own

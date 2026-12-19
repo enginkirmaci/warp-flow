@@ -755,6 +755,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if !self.restarted.is_empty() {
             front.set(RESTARTED_KEY, self.restarted.join(", "));
         }
+        if !self.restored.is_empty() {
+            front.set(RESTORED_KEY, self.restored.join(", "));
+        }
         if !self.task_windows.is_empty() {
             front.set(TASK_WINDOWS_KEY, format_task_windows(&self.task_windows));
         }

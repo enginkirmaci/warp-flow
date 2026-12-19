@@ -41,8 +41,8 @@ use crate::run::graph::{
 use crate::run::session::{next_number, timestamp};
 use crate::run::state::{LogRow, is_closed_status};
 use crate::run::steps::{artifact_name_for, running_label};
-use crate::run::{NullLog, Runner, RunnerConfig};
-use crate::worktree::Repo;
+use crate::run::{NullLog, RunStatus, Runner, RunnerConfig};
+use crate::worktree::{Repo, TaskBranchRestore};
 use crate::{Error, Result};
 
 /// The engine's answer to which review actions apply to one task of a run.
@@ -54,6 +54,8 @@ pub struct ReviewEligibility {
     pub request_changes: RequestChangesEligibility,
     /// Whether Restart from code is available for that task, and if not why.
     pub restart_from_code: RestartFromCodeEligibility,
+    /// Whether Restore last good is available for that task, and if not why.
+    pub restore_last_good: RestoreLastGoodEligibility,
 }
 
 /// Whether Request changes applies to a task, with the engine's reason.
@@ -154,6 +156,62 @@ pub struct RestartFromCodeApplied {
     /// The durable entry written to `run.md`'s `restarted:` list, naming the
     /// task and the reason the window opened.
     pub record: String,
+}
+
+/// Whether Restore last good applies to a task, with the engine's reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreLastGoodEligibility {
+    /// The action can be applied now.
+    Eligible {
+        /// The recorded branch whose work will be discarded.
+        branch: String,
+        /// The per-task code step the run pauses at for this task.
+        code_step: String,
+        /// The per-task steps the restore reopens for the selected task, in
+        /// declaration order, starting with the code step itself.
+        reopened: Vec<String>,
+    },
+    /// The action cannot be applied; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What the engine did with a Restore last good action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreLastGoodOutcome {
+    /// The task's worktree and branch were reset to the task's base state and
+    /// the run was left paused at code; no session was started.
+    Applied(RestoreLastGoodApplied),
+    /// Nothing was written; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What an applied Restore last good action recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreLastGoodApplied {
+    /// The task whose work was discarded.
+    pub task: u32,
+    /// The recorded branch that was reset to its base.
+    pub branch: String,
+    /// The commit the branch now points at: its fork point with `main`.
+    pub base: String,
+    /// The per-task code step the run is paused at for this task.
+    pub code_step: String,
+    /// The per-task steps reopened for the selected task, in declaration order.
+    pub reopened: Vec<String>,
+    /// The log-row boundary the fresh attempt window starts at: the number of
+    /// rows already in `run.md` before the action.
+    pub attempt_window: usize,
+    /// The durable entry written to `run.md`'s `restored:` list, naming the
+    /// task and the reason the window opened.
+    pub record: String,
+    /// The task worktree folder that was removed, when one was attached.
+    pub removed_worktree: Option<PathBuf>,
 }
 
 /// A harness that is never run: the review action only replays and updates the
@@ -654,6 +712,123 @@ fn restart_from_code_plan(view: &RunView, task: u32) -> Result<RestartFromCodeEl
     })
 }
 
+/// The engine's Restore last good decision for one task of a loaded run view.
+///
+/// The conditions are ordered as the spec states them: open record, no open
+/// question, no merge started/landed/in flight, an existing task, an enabled
+/// per-task code step in the pinned graph, the task's recorded branch (and its
+/// repository) existing, and code work already started for that task. The
+/// recorded branch is the only branch considered; nothing is guessed from the
+/// task's title and nothing is mutated.
+fn restore_last_good_plan(view: &RunView, task: u32) -> Result<RestoreLastGoodEligibility> {
+    if let Some(status) = view.document.front.get("status")
+        && is_closed_status(status.trim())
+    {
+        return Ok(RestoreLastGoodEligibility::Refused {
+            reason: closed_record(&view.issue, status.trim()),
+        });
+    }
+    if let Some(path) = open_question(view)? {
+        let name = path.strip_prefix(&view.issue).unwrap_or(&path).display();
+        return Ok(RestoreLastGoodEligibility::Refused {
+            reason: format!(
+                "question `{name}` is still open; answer it before restoring the last good state."
+            ),
+        });
+    }
+    if let Some(reason) = merge_refusal(view, "restoring the last good state") {
+        return Ok(RestoreLastGoodEligibility::Refused { reason });
+    }
+    let Some(task_record) = view.tasks.task(task) else {
+        return Ok(RestoreLastGoodEligibility::Refused {
+            reason: format!(
+                "task {task:02} is not in `{}`; choose a task this run has.",
+                view.issue.display()
+            ),
+        });
+    };
+    let Some(code_step) = view.workflow.steps.iter().find(|step| is_code_step(step)) else {
+        return Ok(RestoreLastGoodEligibility::Refused {
+            reason: "the pinned workflow has no enabled per-task code step; add a `code` harness \
+                     step to the pinned workflow before restoring the last good state."
+                .to_owned(),
+        });
+    };
+    let Some(branch) = task_record.branch.as_deref() else {
+        return Ok(RestoreLastGoodEligibility::Refused {
+            reason: format!(
+                "task {task:02} has no recorded branch yet; run code for it before restoring its \
+                 last good state."
+            ),
+        });
+    };
+    if !valid_task_branch(task_record.number, branch) {
+        return Ok(RestoreLastGoodEligibility::Refused {
+            reason: format!(
+                "task {task:02} records `{branch}`, which is not a branch this task may own; fix \
+                 the `**Branch:**` line in `{}` before restoring its last good state.",
+                task_record.path.display()
+            ),
+        });
+    }
+    let repo = match Repo::open(&view.issue) {
+        Ok(repo) => repo,
+        Err(_) => {
+            return Ok(RestoreLastGoodEligibility::Refused {
+                reason: format!(
+                    "task {task:02} records branch `{branch}`, but the issue folder `{}` is not \
+                     a git repository; open the task branch's repository before restoring the \
+                     last good state.",
+                    view.issue.display()
+                ),
+            });
+        }
+    };
+    if !crate::worktree::branch_exists(&repo, branch)? {
+        return Ok(RestoreLastGoodEligibility::Refused {
+            reason: format!(
+                "task {task:02} records branch `{branch}`, but that branch does not exist in \
+                 `{}`; restore the branch or clear the `**Branch:**` line before restoring its \
+                 last good state.",
+                repo.root.display()
+            ),
+        });
+    }
+    if let Some(reason) = crate::worktree::restore_blocker(&repo, task_record)? {
+        return Ok(RestoreLastGoodEligibility::Refused { reason });
+    }
+    let has_code_row = view
+        .replay
+        .rows
+        .iter()
+        .filter_map(|line| LogRow::parse(line))
+        .any(|row| row.step == code_step.id && row.task == Some(task));
+    let has_changes = match crate::worktree::task_has_changes(&repo, task_record) {
+        Ok(changes) => changes,
+        Err(error) => {
+            return Ok(RestoreLastGoodEligibility::Refused {
+                reason: format!(
+                    "task {task:02}'s branch `{branch}` cannot be read for restoring its last \
+                     good state: {error}"
+                ),
+            });
+        }
+    };
+    if !has_code_row && !has_changes {
+        return Ok(RestoreLastGoodEligibility::Refused {
+            reason: format!(
+                "task {task:02} has no code work to restore yet on branch `{branch}`; run code \
+                 for it before restoring its last good state."
+            ),
+        });
+    }
+    Ok(RestoreLastGoodEligibility::Eligible {
+        branch: branch.to_owned(),
+        code_step: code_step.id.clone(),
+        reopened: view.workflow.per_task_downstream_of(&code_step.id),
+    })
+}
+
 /// The read-only eligibility query for one task of one run.
 ///
 /// It reads the pinned workflow, `run.md`, the task files and the open question
@@ -665,6 +840,7 @@ pub fn eligibility(issue: &Path, task: u32) -> Result<ReviewEligibility> {
             task,
             request_changes: request_changes_plan(&view, task)?,
             restart_from_code: restart_from_code_plan(&view, task)?,
+            restore_last_good: restore_last_good_plan(&view, task)?,
         }),
         None => Ok(ReviewEligibility {
             task,
@@ -673,6 +849,9 @@ pub fn eligibility(issue: &Path, task: u32) -> Result<ReviewEligibility> {
             },
             restart_from_code: RestartFromCodeEligibility::Refused {
                 reason: no_run_record_for(issue, "restarting from code"),
+            },
+            restore_last_good: RestoreLastGoodEligibility::Refused {
+                reason: no_run_record_for(issue, "restoring the last good state"),
             },
         }),
     }
@@ -812,6 +991,65 @@ pub fn restart_from_code(issue: &Path, task: u32) -> Result<RestartFromCodeOutco
     })?;
     let applied = runner.apply_restart_from_code(&task_record, &code_step)?;
     Ok(RestartFromCodeOutcome::Applied(applied))
+}
+
+/// Discard one task's uncommitted and committed work back to its base state.
+///
+/// Only the branch the task file records is reset, with `main`'s merge base
+/// with that branch as its base state: the task's worktree is removed (with
+/// its uncommitted changes) and the branch is moved back to the base commit.
+/// Every other branch, `main`, the task's branch record, the issue folder's
+/// findings, repairs, attempts and journal rows stay in place. Nothing is
+/// pushed.
+///
+/// The action checks eligibility before taking the run lock and re-checks under
+/// it, so a refusal writes nothing at all (not even the run lock's file) and a
+/// concurrent writer cannot slip between the check and the reset. An accepted
+/// action records its decision in `run.md`'s `restored:` list, opens a fresh
+/// attempt window for the task's lane, un-completes that lane and leaves the
+/// run Paused at the task's code step; it starts no session. A later resume
+/// reattaches the recorded branch at its base and runs code freshly.
+///
+/// The returned [`RestoreLastGoodApplied`] names the branch, its base, the
+/// removed worktree, the reopened lane and the window boundary. The caller must
+/// not drive the run after this action: the engine has already recorded Paused.
+pub fn restore_last_good(issue: &Path, task: u32) -> Result<RestoreLastGoodOutcome> {
+    // Check before acquiring the run lock: a refusal must write no file at all,
+    // including the lock file a runner keeps in its folder.
+    let Some(view) = load_view(issue, "restoring the last good state")? else {
+        return Ok(RestoreLastGoodOutcome::Refused {
+            reason: no_run_record_for(issue, "restoring the last good state"),
+        });
+    };
+    if let RestoreLastGoodEligibility::Refused { reason } = restore_last_good_plan(&view, task)? {
+        return Ok(RestoreLastGoodOutcome::Refused { reason });
+    }
+    let workflow = view.workflow.clone();
+    let mut runner = action_runner(issue, workflow)?;
+
+    // Re-read under the lock: the state that will be mutated is the state the
+    // record holds now, not the state the pre-check saw.
+    let Some(view) = load_view(issue, "restoring the last good state")? else {
+        return Ok(RestoreLastGoodOutcome::Refused {
+            reason: no_run_record_for(issue, "restoring the last good state"),
+        });
+    };
+    let code_step = match restore_last_good_plan(&view, task)? {
+        RestoreLastGoodEligibility::Eligible { code_step, .. } => code_step,
+        RestoreLastGoodEligibility::Refused { reason } => {
+            return Ok(RestoreLastGoodOutcome::Refused { reason });
+        }
+    };
+    let task_record = view.tasks.task(task).cloned().ok_or_else(|| {
+        Error::Run(format!(
+            "task {task:02} is not in `{}`",
+            view.issue.display()
+        ))
+    })?;
+    let repo = Repo::open(issue)?;
+    let restored = crate::worktree::restore_task_branch(&repo, &task_record)?;
+    let applied = runner.apply_restore_last_good(&task_record, &code_step, &restored)?;
+    Ok(RestoreLastGoodOutcome::Applied(applied))
 }
 
 impl<H: Harness + Send + 'static> Runner<H> {
@@ -1041,6 +1279,72 @@ impl<H: Harness + Send + 'static> Runner<H> {
             reopened,
             attempt_window,
             record,
+        })
+    }
+
+    /// Reset one task's lane to its base and leave the run paused at code.
+    ///
+    /// The branch and worktree were already reset by the caller under this
+    /// runner's lock. Only the selected task's code step and the per-task
+    /// steps downstream of it are un-completed, its reopened lane's attempt
+    /// counters start again, and the window boundary, the durable `restored:`
+    /// decision, Paused status and the paused position at the code step are
+    /// written in one `run.md` write. No session is dispatched.
+    fn apply_restore_last_good(
+        &mut self,
+        task: &Task,
+        code_step: &str,
+        restored: &TaskBranchRestore,
+    ) -> Result<RestoreLastGoodApplied> {
+        if !self.workflow.step(code_step).is_some_and(is_code_step) {
+            return Err(Error::Run(format!(
+                "the pinned workflow no longer has enabled per-task code step `{code_step}`"
+            )));
+        }
+        let reopened = self.workflow.per_task_downstream_of(code_step);
+        if reopened.is_empty() || !reopened.iter().any(|id| id == code_step) {
+            return Err(Error::Run(format!(
+                "the pinned workflow's `{code_step}` step is not a per-task step"
+            )));
+        }
+        let attempt_window = self.rows.len();
+        self.uncomplete_span(&reopened, Some(task.number));
+        let lane: BTreeSet<String> = reopened.iter().cloned().collect();
+        self.attempts
+            .retain(|(step, number), _| !(*number == Some(task.number) && lane.contains(step)));
+        let label = running_label(code_step, Some(task.number));
+        let record = format!(
+            "{label} @ {} (restore last good)",
+            timestamp(SystemTime::now())
+        );
+        self.task_windows.insert(
+            task.number,
+            TaskWindow {
+                code_step: code_step.to_owned(),
+                floor: attempt_window,
+                steps: lane,
+            },
+        );
+        self.restored.push(record.clone());
+        self.status = RunStatus::Paused;
+        // The record names where the paused run will continue: the selected
+        // task's code step. `status: paused` is what says no session is
+        // running, and the next resume drains this position before running.
+        self.current_step = Some(label);
+        self.note = Some(format!(
+            "task {:02} restored to its last good state; resume to run `{code_step}` again",
+            task.number
+        ));
+        self.write_run()?;
+        Ok(RestoreLastGoodApplied {
+            task: task.number,
+            branch: restored.branch.clone(),
+            base: restored.base.clone(),
+            code_step: code_step.to_owned(),
+            reopened,
+            attempt_window,
+            record,
+            removed_worktree: restored.removed_worktree.clone(),
         })
     }
 }
