@@ -968,6 +968,51 @@ impl FlowApp {
         cx.notify();
     }
 
+    /// Select a task on the Changes desk, pushing the view being left so Back
+    /// returns to the previous selection. Selecting the already-stored task is
+    /// not navigation and adds no entry.
+    pub(crate) fn select_changes_task(&mut self, task: u32, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        if self.view_state.selected_task(&key) == Some(task) {
+            return;
+        }
+        self.push_history();
+        self.view_state.select_task(&key, task);
+        cx.notify();
+    }
+
+    /// Select a branch file on the Changes desk, pushing the view being left.
+    /// Reselecting the stored file adds no entry.
+    pub(crate) fn select_changes_file(&mut self, path: impl Into<String>, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        let path = path.into();
+        if self.view_state.selected_file(&key) == Some(path.as_str()) {
+            return;
+        }
+        self.push_history();
+        self.view_state.select_file(&key, path);
+        cx.notify();
+    }
+
+    /// Record the file the Changes desk resolved to (its default or a restored
+    /// selection) so later history snapshots capture it. This is not a click
+    /// and pushes no history entry.
+    pub(crate) fn note_changes_file(&mut self, path: impl Into<String>, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        let path = path.into();
+        if self.view_state.selected_file(&key) == Some(path.as_str()) {
+            return;
+        }
+        self.view_state.select_file(&key, path);
+        cx.notify();
+    }
+
     /// Return to the newest pushed view, consuming exactly one entry, or do
     /// nothing when the stack is empty (Back is then disabled). An overlay's
     /// close path calls this same pop/consume seam.
@@ -1332,7 +1377,17 @@ impl FlowApp {
             driving,
             read_only: true,
         };
-        self.screens.show(screen, payload, cx);
+        if screen == Screen::Diff {
+            let (task, file) = self.selected_run.as_ref().map_or((None, None), |key| {
+                (
+                    self.view_state.selected_task(key),
+                    self.view_state.selected_file(key).map(str::to_owned),
+                )
+            });
+            self.screens.show_changes(payload, task, file, cx);
+        } else {
+            self.screens.show(screen, payload, cx);
+        }
     }
 
     /// Keep the filter, cursor and open run attached to things the new

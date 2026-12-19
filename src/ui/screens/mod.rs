@@ -25,12 +25,12 @@ use crate::theme;
 use crate::ui::window::FlowApp;
 
 pub mod artifacts;
-pub mod diff;
+pub mod changes;
 pub mod settings;
 pub mod workflow;
 
 pub use artifacts::ArtifactsScreen;
-pub use diff::DiffScreen;
+pub use changes::ChangesScreen;
 pub use settings::{SettingsGroup, SettingsScreen};
 pub use workflow::WorkflowScreen;
 
@@ -96,7 +96,7 @@ pub struct ScreenRepo {
 /// The four screen entities, held by the window and told which run they show.
 pub struct Screens {
     artifacts: Entity<ArtifactsScreen>,
-    diff: Entity<DiffScreen>,
+    changes: Entity<ChangesScreen>,
     workflow: Entity<WorkflowScreen>,
     settings: Entity<SettingsScreen>,
 }
@@ -109,12 +109,12 @@ impl Screens {
     pub fn new(
         host: Arc<Host>,
         settings: store::Settings,
-        _window: Option<WeakEntity<FlowApp>>,
+        window: Option<WeakEntity<FlowApp>>,
         cx: &mut App,
     ) -> Self {
         Self {
             artifacts: cx.new(|cx| ArtifactsScreen::new(Arc::clone(&host), cx)),
-            diff: cx.new(|cx| DiffScreen::new(Arc::clone(&host), cx)),
+            changes: cx.new(|cx| ChangesScreen::new(Arc::clone(&host), window, cx)),
             workflow: cx.new(WorkflowScreen::new),
             settings: cx.new(|cx| SettingsScreen::new(settings, cx)),
         }
@@ -131,6 +131,12 @@ impl Screens {
     #[doc(hidden)]
     pub fn artifacts_for_probe(&self) -> Entity<ArtifactsScreen> {
         self.artifacts.clone()
+    }
+
+    /// The Changes screen, for a probe that drives its task/file selection.
+    #[doc(hidden)]
+    pub fn changes_for_probe(&self) -> Entity<ChangesScreen> {
+        self.changes.clone()
     }
 
     /// Open one document in the artifacts screen.
@@ -163,7 +169,7 @@ impl Screens {
                 self.artifacts.update(cx, |view, cx| view.show(run, cx));
             }
             Screen::Diff => {
-                self.diff.update(cx, |view, cx| view.show(run, cx));
+                self.changes.update(cx, |view, cx| view.show(run, cx));
             }
             Screen::Workflow => {
                 self.workflow.update(cx, |view, cx| view.show(run, cx));
@@ -174,13 +180,25 @@ impl Screens {
         }
     }
 
+    /// Show Changes with the run's stored task/file selection.
+    pub fn show_changes(
+        &mut self,
+        run: ScreenRun,
+        task: Option<u32>,
+        file: Option<String>,
+        cx: &mut App,
+    ) {
+        self.changes
+            .update(cx, |view, cx| view.show_with_selection(run, task, file, cx));
+    }
+
     /// Render `screen` as the main area's content. `Screen::Run` is the
     /// window's own, so it renders the placeholder here and never in practice.
     pub fn render(&self, screen: Screen) -> AnyElement {
         match screen {
             Screen::Run => placeholder("run"),
             Screen::Artifacts => self.artifacts.clone().into_any_element(),
-            Screen::Diff => self.diff.clone().into_any_element(),
+            Screen::Diff => self.changes.clone().into_any_element(),
             Screen::Workflow => self.workflow.clone().into_any_element(),
             Screen::Settings => self.settings.clone().into_any_element(),
         }

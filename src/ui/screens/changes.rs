@@ -1,33 +1,33 @@
-//! Task & diff: the run's changes rail beside one task's diff.
+//! Changes: the task rail above one task's file list and diff.
 //!
-//! The shape is §6 of the v3 design: a 320 changes rail (220 under a 1500-wide
-//! window) whose groups are **Conflicts first, then Changed**, each a 34-high
-//! row with its status letter, name, folder and `+/−`; then the task column —
-//! the task's head, its switcher, the Task and Gates cards in a capped scroller,
-//! the conflict bar and the diff's 44 path bar over `warpui-kit-diff`.
+//! The layout is the Changes desk of the design: a horizontal task rail of real
+//! cards at the top (number, title, intent, foundation progress and per-task
+//! file count/diffstat), the selected task's head with its branch facts, the
+//! conflict bar when the run recorded a conflict, and a two-column body — a
+//! 320 changes rail (220 under a 1500-wide window) whose groups are **Conflicts
+//! first, then Changed**, each a 34-high row with its status letter, name,
+//! folder and `+/−`, beside the path bar and the `warpui-kit-diff` renderer.
 //!
-//! The screen is read-only. The task file, the branch's diff, the run's
-//! conflict record and the repository's gates are read through the shared
-//! [`task_read`] loader on the background executor when `show` hands the screen
-//! a new [`ScreenRun`] or the task cursor moves; a frame only reads loaded
-//! state. The picker owns its cursor and arrows in the screen's own
-//! [`FocusHandle`], never a window-level handler.
+//! The screen is read-only. The selected task's branch diff and conflict record
+//! are read through the shared [`task_read`] loader on the background executor
+//! with a [`ReadGeneration`] token, so a slow answer for an old task is dropped
+//! instead of painted. Non-selected tasks' cards get their file count and
+//! diffstat from the same reader off the UI thread; until that answer lands a
+//! card shows `—`. Selecting a task or file tells the window so it can push the
+//! view being left through the Task 09 history seam.
 //!
-//! The gates card is read-only here: the run's gates are shown from the same
-//! readers the Repos › Gates editor uses, and "Run once"/"Run all" stay in that
-//! editor. The conflict block is the one shape the app's data can only
-//! approximate: the engine aborts a conflicted merge, so no marker text is kept
-//! — the block draws each side of the file's change from the branch's patch,
-//! marked `ours` (the base) and `theirs` (the run's branch), under the design's
-//! danger frame.
+//! The conflict block is the one shape the app's data can only approximate: the
+//! engine aborts a conflicted merge, so no marker text is kept — the block draws
+//! each side of the file's change from the branch's patch, marked `ours` (the
+//! base) and `theirs` (the run's branch), under the design's danger frame.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, Render, ScrollHandle, SharedString, Window, div, px, relative,
+    AnyElement, ClipboardItem, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Render,
+    ScrollHandle, SharedString, WeakEntity, Window, div, px, relative,
 };
 use warp_flow_core::artifact::Status;
 use warp_flow_core::diff::{BASE_BRANCH, FileChange, FileStatus, TaskDiff};
@@ -35,14 +35,15 @@ use warpui_kit_core::list_nav::{self, ListKey};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, icon, motion, palette, shell};
 use warpui_kit_diff::{DiffMode, DiffOptions, DiffScrollHandles, render_diff_with_scroll};
-use warpui_kit_markdown::LiveEditorState;
 
 use crate::host::Host;
-use crate::store::{Column, StepState, TaskRow};
+use crate::store::{TaskProgress, TaskRow};
 use crate::theme;
+use crate::ui::changes_model::{self, EmptyState, TaskCard, TaskStats};
 use crate::ui::task_read::{
-    self, GateView, PatchKind, PatchLine, ReadGeneration, parse_patch_section, patch_section,
+    self, PatchKind, PatchLine, ReadGeneration, ReadToken, parse_patch_section, patch_section,
 };
+use crate::ui::window::FlowApp;
 
 use super::ScreenRun;
 
@@ -57,13 +58,9 @@ const CONFLICT_BAR_HEIGHT: f32 = 44.;
 /// The Unified|Split and Wrap controls in the path bar.
 const TOGGLE_HEIGHT: f32 = 26.;
 
-/// The task file inside the Task card scrolls on its own past this height, so
-/// the top stack never eats the diff.
-const TASK_FILE_MAX_HEIGHT: f32 = 200.;
-
-/// The top stack (`Task` + `Gates`) takes at most this much of the column, as
-/// §6 caps it.
-const TOP_STACK_FRACTION: f32 = 0.62;
+/// One task-rail card and the rail's own padding.
+const TASK_CARD_WIDTH: f32 = 272.;
+const TASK_CARD_HEIGHT: f32 = 112.;
 
 /// The conflict block's own cap: a long file still scrolls inside its frame.
 const CONFLICT_BLOCK_MAX_HEIGHT: f32 = 420.;
@@ -72,15 +69,6 @@ const CONFLICT_BLOCK_MAX_HEIGHT: f32 = 420.;
 const CONFLICT_LINE_HEIGHT: f32 = 21.;
 const CONFLICT_GUTTER_WIDTH: f32 = 48.;
 const CONFLICT_MARKER_WIDTH: f32 = 18.;
-
-/// The read-only markdown editor and the source it was built from, so an
-/// unchanged file keeps its laid-out editor across frames.
-struct IssueDocument {
-    /// The markdown body the editor holds.
-    source: String,
-    /// The read-only editor.
-    editor: Entity<LiveEditorState>,
-}
 
 /// One row of the changes rail. A conflict the branch's diff does not carry is
 /// still a row — the record is the engine's, not the branch's.
@@ -94,38 +82,41 @@ struct RailRow {
     binary: bool,
 }
 
-/// One task's file and the diff its branch carries against `main`, with the
-/// run's conflict record and the repository's gates beside it.
-pub struct DiffScreen {
+/// The Changes desk: the task rail, one task's file list and its diff.
+pub struct ChangesScreen {
     /// The run this screen shows; `None` until the window opens it.
     run: Option<ScreenRun>,
-    /// The picked task's number, from the scan's `task_rows`.
+    /// The window's back-reference, so a task or file click can push history
+    /// through the Task 09 navigation seam. `None` when a probe builds the
+    /// screen on its own.
+    app: Option<WeakEntity<FlowApp>>,
+    /// The selected task's number, from the scan's `task_rows`.
     cursor: Option<u32>,
     /// The selected task's branch and file, once the background read is done.
     diff: Option<TaskDiff>,
-    /// The selected task file's markdown body.
-    task_body: Option<String>,
-    /// The selected task file's path inside the issue folder.
-    task_file: Option<String>,
-    /// The selected task's file renderer.
-    issue_document: Option<IssueDocument>,
     /// Why the last load failed, in one line.
     error: Option<String>,
     /// Whether a background load is in flight.
     loading: bool,
     /// Stamped on every load, so a slow answer for an older task is dropped.
     generation: ReadGeneration,
-    /// The screen's own focus: the picker's arrows belong to it.
+    /// Loaded task stats for the rail cards. A task missing here shows `—`.
+    stats: BTreeMap<u32, TaskStats>,
+    /// The tasks whose summary read has been requested for the current run.
+    summary_requested: BTreeSet<u32>,
+    /// Monotonic token for the current run's summary reads.
+    summary_generation: ReadGeneration,
+    /// The token of the current run's summary batch, if one started.
+    summary_token: Option<ReadToken>,
+    /// The screen's own focus: the task rail's arrows belong to it.
     focus: FocusHandle,
     /// Whether the first frame after this screen appeared still has to take
-    /// the keyboard, so the picker answers arrows without a click first.
+    /// the keyboard, so the rail answers arrows without a click first.
     take_focus: bool,
     /// The diff's persistent scroll viewports.
     diff_scroll: DiffScrollHandles,
-    /// The task file's own scroll position.
-    issue_scroll: ScrollHandle,
-    /// The top stack's (`Task` + `Gates`) scroll position.
-    top_scroll: ScrollHandle,
+    /// The task rail's own horizontal scroll position.
+    task_rail_scroll: ScrollHandle,
     /// The changes rail's own scroll position.
     files_scroll: ScrollHandle,
     /// The file the diff shows, by branch path. `None` means the whole patch.
@@ -138,80 +129,108 @@ pub struct DiffScreen {
     conflicts: Vec<String>,
     /// Why a conflict record names no file.
     conflict_note: Option<String>,
-    /// The run's gates with the run's last outcome, read-only.
-    gates: Vec<GateView>,
-    /// Why there are no gates to draw, in one line.
-    gates_note: Option<String>,
-    /// Whether the Gates card is open; a blocked run starts with it open.
-    gates_open: bool,
 }
 
-impl DiffScreen {
+impl ChangesScreen {
     /// A screen with no run.
     ///
     /// The host is accepted so every screen has the same constructor; this
-    /// screen is read-only and never calls it.
-    pub fn new(_host: Arc<Host>, cx: &mut Context<Self>) -> Self {
+    /// screen is read-only and never calls it. `app` is the window's weak
+    /// handle, used only to push task/file selection history.
+    pub fn new(_host: Arc<Host>, app: Option<WeakEntity<FlowApp>>, cx: &mut Context<Self>) -> Self {
         Self {
             run: None,
+            app,
             cursor: None,
             diff: None,
-            task_body: None,
-            task_file: None,
-            issue_document: None,
             error: None,
             loading: false,
             generation: ReadGeneration::default(),
+            stats: BTreeMap::new(),
+            summary_requested: BTreeSet::new(),
+            summary_generation: ReadGeneration::default(),
+            summary_token: None,
             focus: cx.focus_handle(),
             take_focus: true,
             diff_scroll: DiffScrollHandles::default(),
-            issue_scroll: ScrollHandle::new(),
-            top_scroll: ScrollHandle::new(),
+            task_rail_scroll: ScrollHandle::new(),
             files_scroll: ScrollHandle::new(),
             selected_file: None,
             mode: DiffMode::Unified,
             wrap: true,
             conflicts: Vec::new(),
             conflict_note: None,
-            gates: Vec::new(),
-            gates_note: None,
-            gates_open: false,
         }
     }
 
-    /// Show `run`. A new run resets the picker; every call reloads the picked
-    /// task's branch on the background executor.
+    /// Show `run` without a stored selection: a standalone probe's path.
     pub fn show(&mut self, run: ScreenRun, cx: &mut Context<Self>) {
+        self.show_with_selection(run, None, None, cx);
+    }
+
+    /// Show `run` and resolve the task/file selection against the run's real
+    /// tasks. The window passes the stored `ViewState` selection so Back, a tab
+    /// switch and a poll all show the same task and file; a missing or invalid
+    /// stored selection falls back to the current task and then the first task.
+    pub fn show_with_selection(
+        &mut self,
+        run: ScreenRun,
+        stored_task: Option<u32>,
+        stored_file: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let switched = self
             .run
             .as_ref()
             .is_none_or(|current| current.run.dir != run.run.dir);
-        self.run = Some(run.clone());
+        let numbers: Vec<u32> = run.run.task_rows.iter().map(|task| task.number).collect();
+        let current = run.run.current_step_and_task().1;
+        self.run = Some(run);
         if switched {
             self.cursor = None;
-            // §6: the gates card is open by default when the run is blocked.
-            self.gates_open = run.run.column == Column::Blocked;
+            self.clear_panel();
+            self.stats.clear();
+            self.summary_requested.clear();
+            self.summary_token = Some(self.summary_generation.begin());
+            self.task_rail_scroll = ScrollHandle::new();
+        }
+
+        let resolved = changes_model::resolve_task_selection(&numbers, stored_task, current);
+        if resolved != self.cursor {
+            self.cursor = resolved;
             self.clear_panel();
         }
 
-        let numbers = self.task_numbers();
-        if self.cursor.is_none_or(|number| !numbers.contains(&number)) {
-            self.cursor = numbers.first().copied();
-            self.clear_panel();
+        // A stored file is the restored selection; without one the rail opens
+        // on the conflict-first default once the diff lands.
+        match stored_file {
+            Some(file) => {
+                if self.selected_file.as_deref() != Some(file.as_str()) {
+                    self.selected_file = Some(file);
+                    self.diff_scroll = DiffScrollHandles::default();
+                }
+            }
+            None => self.selected_file = None,
+        }
+        if self.diff.is_some() {
+            self.select_default_file();
         }
 
         if self.cursor.is_some() {
+            self.start_summary_loads(cx);
             self.load(cx);
         } else {
             self.loading = false;
             self.diff = None;
-            self.task_body = None;
             self.error = None;
+            self.conflicts.clear();
+            self.conflict_note = None;
+            self.selected_file = None;
             cx.notify();
         }
     }
 
-    /// The task under the picker's cursor, for probes.
+    /// The selected task's number, for probes.
     pub fn cursor_for_probe(&self) -> Option<u32> {
         self.cursor
     }
@@ -221,12 +240,29 @@ impl DiffScreen {
         self.diff.as_ref()
     }
 
-    /// The loaded gate rows — name, state and last outcome — for probes.
-    #[doc(hidden)]
-    pub fn gates_for_probe(&self) -> Vec<(String, StepState, String)> {
-        self.gates
-            .iter()
-            .map(|gate| (gate.name.clone(), gate.state, gate.outcome.clone()))
+    /// The task-rail cards, for probes.
+    pub fn cards_for_probe(&self) -> Vec<TaskCard> {
+        self.cards()
+    }
+
+    /// The branch path the diff shows, for probes.
+    pub fn selected_file_for_probe(&self) -> Option<&str> {
+        self.selected_file.as_deref()
+    }
+
+    /// The empty state the screen currently shows, for probes.
+    pub fn empty_state_for_probe(&self) -> Option<EmptyState> {
+        self.empty_state()
+    }
+
+    /// The changes-rail rows as drawn — path, status letter, added, removed —
+    /// for probes.
+    pub fn file_rows_for_probe(&self) -> Vec<(String, &'static str, usize, usize)> {
+        let (conflicts, changed) = self.rail_rows();
+        conflicts
+            .into_iter()
+            .chain(changed)
+            .map(|row| (row.path, row.letter, row.added, row.removed))
             .collect()
     }
 
@@ -243,32 +279,54 @@ impl DiffScreen {
             .unwrap_or_default()
     }
 
-    /// The task the picker has under its cursor.
+    /// The task the rail has selected.
     fn selected_task(&self) -> Option<&TaskRow> {
         let run = self.run.as_ref()?;
         let number = self.cursor?;
         run.run.task_rows.iter().find(|task| task.number == number)
     }
 
+    /// The task-rail cards, built from the run's real tasks and loaded stats.
+    fn cards(&self) -> Vec<TaskCard> {
+        self.run.as_ref().map_or_else(Vec::new, |run| {
+            changes_model::task_cards(&run.run, self.cursor, &self.stats)
+        })
+    }
+
+    /// The empty state the diff body shows, when there is one.
+    fn empty_state(&self) -> Option<EmptyState> {
+        let run = self.run.as_ref()?;
+        if run.run.task_rows.is_empty() {
+            return Some(EmptyState::no_tasks());
+        }
+        let diff = self.diff.as_ref()?;
+        let selected = self.selected_task()?;
+        if !diff.exists && selected.status == Status::Resolved {
+            // A cleaned-up landed task has its own "This task landed" state.
+            return None;
+        }
+        if !diff.exists || diff.files.is_empty() {
+            let cards = self.cards();
+            return Some(EmptyState::no_files(changes_model::planned_task_count(
+                &cards,
+            )));
+        }
+        None
+    }
+
     /// Drop the selected task's loaded state before another one is read.
     fn clear_panel(&mut self) {
         self.diff = None;
-        self.task_body = None;
-        self.task_file = None;
-        self.issue_document = None;
         self.error = None;
         self.conflicts.clear();
         self.conflict_note = None;
-        self.gates.clear();
-        self.gates_note = None;
         self.selected_file = None;
         self.diff_scroll = DiffScrollHandles::default();
-        self.issue_scroll = ScrollHandle::new();
-        self.top_scroll = ScrollHandle::new();
         self.files_scroll = ScrollHandle::new();
     }
 
-    /// Move the picker to `number` and read its branch.
+    /// Move the selection to `number`, push the view being left through the
+    /// window's history seam, and read the task's branch.
     fn select_task(&mut self, number: u32, cx: &mut Context<Self>) {
         if self.cursor == Some(number) {
             return;
@@ -276,14 +334,43 @@ impl DiffScreen {
         self.cursor = Some(number);
         self.clear_panel();
         self.load(cx);
+        if let Some(app) = self.app.clone() {
+            let _ = app.update(cx, |app, cx| app.select_changes_task(number, cx));
+        }
     }
 
-    /// Read the selected task's file, branch, conflict record and the
-    /// repository's gates away from the frame.
+    /// Select `path`, push the view being left through the history seam, and
+    /// let the path bar and diff follow it.
+    fn select_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.selected_file.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        self.selected_file = Some(path.clone());
+        self.diff_scroll = DiffScrollHandles::default();
+        if let Some(app) = self.app.clone() {
+            let _ = app.update(cx, |app, cx| app.select_changes_file(path, cx));
+        }
+        cx.notify();
+    }
+
+    /// Tell the window which file the rail resolved to so a history snapshot
+    /// captures it, without pushing a navigation entry of its own.
+    fn note_selected_file(&self, cx: &mut Context<Self>) {
+        let (Some(app), Some(path)) = (self.app.clone(), self.selected_file.clone()) else {
+            return;
+        };
+        let _ = app.update(cx, |app, cx| app.note_changes_file(path, cx));
+    }
+
+    /// Read the selected task's branch, conflict record and file list away from
+    /// the frame. Starting a read stamps it, so a slow answer for an older
+    /// selection is dropped.
     fn load(&mut self, cx: &mut Context<Self>) {
         let token = self.generation.begin();
         let (Some(run), Some(number)) = (self.run.clone(), self.cursor) else {
             self.loading = false;
+            self.diff = None;
+            self.error = None;
             cx.notify();
             return;
         };
@@ -304,24 +391,19 @@ impl DiffScreen {
                 match loaded {
                     Ok(loaded) => {
                         this.error = None;
-                        this.task_body = loaded.body;
-                        this.task_file = loaded.file;
+                        this.stats
+                            .insert(number, TaskStats::from_diff(&loaded.diff));
                         this.conflicts = loaded.conflicts.paths;
                         this.conflict_note = loaded.conflicts.note;
-                        this.gates = loaded.gates.gates;
-                        this.gates_note = loaded.gates.note;
                         this.diff = Some(loaded.diff);
                         this.select_default_file();
+                        this.note_selected_file(cx);
                     }
                     Err(error) => {
                         this.error = Some(error);
                         this.diff = None;
-                        this.task_body = None;
-                        this.task_file = None;
                         this.conflicts.clear();
                         this.conflict_note = None;
-                        this.gates.clear();
-                        this.gates_note = None;
                         this.selected_file = None;
                     }
                 }
@@ -332,31 +414,104 @@ impl DiffScreen {
         cx.notify();
     }
 
+    /// Load the non-selected tasks' summaries off the UI thread. A task's read
+    /// is requested once per run; its card shows `—` until the answer lands,
+    /// and the selected task's own read always wins over a summary.
+    fn start_summary_loads(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = self.run.clone() else {
+            return;
+        };
+        let Some(token) = self.summary_token else {
+            return;
+        };
+        let selected = self.cursor;
+        let missing: Vec<u32> = run
+            .run
+            .task_rows
+            .iter()
+            .map(|task| task.number)
+            .filter(|number| {
+                Some(*number) != selected
+                    && !self.stats.contains_key(number)
+                    && !self.summary_requested.contains(number)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        self.summary_requested.extend(missing.iter().copied());
+        let repo = run.repo.clone();
+        let issue = run.run.dir.clone();
+        let store_run = Arc::clone(&run.run);
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    missing
+                        .into_iter()
+                        .map(|number| {
+                            let stats = task_read::read_task(&repo, &issue, number, &store_run)
+                                .ok()
+                                .map(|read| TaskStats::from_diff(&read.diff));
+                            (number, stats)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.summary_token != Some(token) {
+                    return;
+                }
+                let selected = this.cursor;
+                let mut changed = false;
+                for (number, stats) in loaded {
+                    // The selected task's own read has priority over a summary
+                    // that started before the selection moved to it.
+                    if Some(number) == selected {
+                        continue;
+                    }
+                    if let Some(stats) = stats {
+                        let previous = this.stats.insert(number, stats);
+                        if previous != Some(stats) {
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Pick the row the rail opens on: the first conflict when there is one,
     /// else the first changed file.
     fn select_default_file(&mut self) {
+        let previous = self.selected_file.clone();
         let Some(diff) = &self.diff else {
             self.selected_file = None;
             return;
         };
         let paths: Vec<&String> = diff.files.iter().map(|file| &file.path).collect();
-        let keep = self
-            .selected_file
-            .as_ref()
-            .is_some_and(|path| paths.contains(&path));
-        if keep {
-            return;
+        let keep = self.selected_file.as_ref().is_some_and(|path| {
+            paths.contains(&path) || self.conflicts.iter().any(|conflict| conflict == path)
+        });
+        if !keep {
+            self.selected_file = self
+                .conflicts
+                .iter()
+                .find(|path| paths.contains(path) || !path.is_empty())
+                .cloned()
+                .or_else(|| paths.first().map(|path| (*path).clone()));
         }
-        self.selected_file = self
-            .conflicts
-            .iter()
-            .find(|path| paths.contains(path) || !path.is_empty())
-            .cloned()
-            .or_else(|| paths.first().map(|path| (*path).clone()));
+        if self.selected_file != previous {
+            self.diff_scroll = DiffScrollHandles::default();
+        }
     }
 
-    /// The picker's keys: arrows step, Home/End jump. The screen owns them
-    /// because it owns the picker's focus.
+    /// The task rail's keys: arrows step, Home/End jump. The screen owns them
+    /// because it owns the rail's focus.
     fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = list_nav::list_key(event) else {
             return;
@@ -446,32 +601,182 @@ impl DiffScreen {
             return state_line("No run is open.", "flow-diff-no-run");
         };
         if run.run.task_rows.is_empty() {
+            let empty = EmptyState::no_tasks();
             return empty_block(
                 "icons/icon-task.svg",
-                "No task yet",
-                "The plan step writes the task list; the diff appears once a task runs.",
+                empty.title,
+                &empty.detail,
                 "flow-diff-empty-tasks",
             );
         }
         let narrow = f32::from(window.bounds().size.width) < theme::NARROW_WINDOW_WIDTH;
+        let cards = self.cards();
+        let task_rail = self.render_task_rail(&cards, cx);
+        let head = self.render_head(&run, cx);
         let (conflicts, changed) = self.rail_rows();
         // A rail with nothing in it is a 320-px column saying what the path bar
         // already says; the diff takes the whole width until a file arrives.
         let rail_empty = conflicts.is_empty() && changed.is_empty() && !self.loading;
         let rail = (!rail_empty).then(|| self.render_rail(narrow, cx));
-        let column = self.render_task_column(&run, window, cx);
+        let bar = self.render_conflict_bar();
+        let path_bar = self.render_path_bar(cx);
+        let body = self.render_diff_body(window, cx);
+        let pane = div()
+            .id("flow-diff-pane")
+            .debug_selector(|| "flow-diff-pane".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(path_bar)
+            .child(body);
         let mut row = div()
             .flex()
             .flex_row()
             .flex_1()
             .w_full()
             .min_w_0()
-            .min_h_0()
-            .h_full();
+            .min_h_0();
         if let Some(rail) = rail {
             row = row.child(rail);
         }
-        row.child(column).into_any_element()
+        row = row.child(pane);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .child(task_rail)
+            .child(head)
+            .children(bar)
+            .child(row)
+            .into_any_element()
+    }
+
+    /// The horizontal task rail: one real card per task, above the selected
+    /// task's head and the diff.
+    fn render_task_rail(&self, cards: &[TaskCard], cx: &mut Context<Self>) -> AnyElement {
+        let mut rail = div()
+            .id("flow-changes-rail")
+            .debug_selector(|| "flow-changes-rail".into())
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(8.))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(10.))
+            .overflow_x_scroll()
+            .track_scroll(&self.task_rail_scroll)
+            .bg(theme::surface())
+            .border_b_1()
+            .border_color(theme::hairline());
+        for card in cards {
+            rail = rail.child(self.render_task_card(card, cx));
+        }
+        rail.into_any_element()
+    }
+
+    /// One task card: number, title, progress, intent and file count/diffstat.
+    fn render_task_card(&self, card: &TaskCard, cx: &mut Context<Self>) -> AnyElement {
+        let number = card.number;
+        let selector = format!("flow-changes-task-{number:02}");
+        let progress_selector = format!("flow-changes-task-progress-{number:02}");
+        let stats_selector = format!("flow-changes-task-stats-{number:02}");
+        let selected = card.selected;
+        let progress = card.progress_label();
+        let stats = card.stats_label();
+        let intent = card.intent.clone().unwrap_or_else(|| "—".to_owned());
+        let label = format!("task {number:02} {} ({progress}, {stats})", card.title);
+        let title = card.title.clone();
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .a11y_option(label, selected)
+            .flex_shrink_0()
+            .cursor_pointer()
+            .w(px(theme::scaled(TASK_CARD_WIDTH)))
+            .h(px(theme::scaled(TASK_CARD_HEIGHT)))
+            .px(px(12.))
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if selected {
+                theme::accent()
+            } else {
+                theme::hairline()
+            })
+            .when(selected, |card| card.bg(theme::raised()))
+            .when(!selected, |card| {
+                card.bg(theme::panel())
+                    .hover(|style| style.bg(theme::raised()))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus, cx);
+                this.select_task(number, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w(px(0.))
+                    .gap(px(8.))
+                    .child(task_chip(number, Some(card.status)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(theme::font_control()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || progress_selector.clone())
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_meta()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(progress_color(card.progress))
+                            .child(progress),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.35))
+                    .text_color(theme::text_muted())
+                    .line_clamp(2)
+                    .child(intent),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(
+                        div()
+                            .debug_selector(move || stats_selector.clone())
+                            .child(task_stats_text(card.stats)),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// The 320 changes rail: Conflicts first, then Changed, each a group head
@@ -598,11 +903,7 @@ impl DiffScreen {
             .when(!selected, |row| row.hover(|style| style.bg(theme::panel())))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus, cx);
-                if this.selected_file.as_deref() != Some(path.as_str()) {
-                    this.selected_file = Some(path.clone());
-                    this.diff_scroll = DiffScrollHandles::default();
-                    cx.notify();
-                }
+                this.select_file(path.clone(), cx);
             }))
             .child(
                 div()
@@ -659,47 +960,6 @@ impl DiffScreen {
             }
         }
         line.child(div().flex_1()).child(counts).into_any_element()
-    }
-
-    /// The task column: the task's head, its switcher, the Task and Gates
-    /// cards, the conflict bar, the path bar and the diff.
-    fn render_task_column(
-        &mut self,
-        run: &ScreenRun,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let head = self.render_head(run, cx);
-        let picker = self.render_picker(run, cx);
-        let top = self.render_top_stack(window, cx);
-        let bar = self.render_conflict_bar();
-        let path_bar = self.render_path_bar(cx);
-        let body = self.render_diff_body(window, cx);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .child(head)
-            .child(picker)
-            .child(top)
-            .children(bar)
-            .child(
-                div()
-                    .id("flow-diff-pane")
-                    .debug_selector(|| "flow-diff-pane".into())
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(path_bar)
-                    .child(body),
-            )
-            .into_any_element()
     }
 
     /// The task column's head: the task chip, its title, the state pill,
@@ -886,346 +1146,6 @@ impl DiffScreen {
                 theme::accent_ink(),
             ))
             .child("Copy branch")
-            .into_any_element()
-    }
-
-    /// The run's tasks as one horizontal switcher: task chip, title, state.
-    /// The cursor is the selected chip.
-    fn render_picker(&self, run: &ScreenRun, cx: &mut Context<Self>) -> AnyElement {
-        if run.run.task_rows.is_empty() {
-            return div().into_any_element();
-        }
-        let mut strip = div()
-            .id("flow-diff-picker")
-            .debug_selector(|| "flow-diff-picker".into())
-            .flex_shrink_0()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            // The task titles are the only long rows here: wrap them under the
-            // head rather than clipping the last tasks off the pane's edge.
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .px(px(theme::scaled(shell::DETAIL_PADDING)))
-            .py(px(6.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    window.focus(&this.focus, cx);
-                }),
-            );
-        for task in &run.run.task_rows {
-            strip = strip.child(self.render_picker_chip(task, cx));
-        }
-        strip.into_any_element()
-    }
-
-    fn render_picker_chip(&self, task: &TaskRow, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.cursor == Some(task.number);
-        let number = task.number;
-        let selector = format!("flow-diff-picker-task-{number:02}");
-        let blocked_text = task
-            .blocked_by
-            .iter()
-            .map(|blocker| format!("{blocker:02}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut chip = div()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector.clone())
-            .a11y_option(
-                format!("{number:02} {} ({})", task.title, task.status.as_str()),
-                selected,
-            )
-            .flex_shrink_0()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(26.))
-            .px(px(6.))
-            .rounded(px(6.))
-            .when(selected, |chip| {
-                chip.bg(theme::raised())
-                    .border_1()
-                    .border_color(theme::accent())
-            })
-            .when(!selected, |chip| {
-                chip.hover(|style| style.bg(theme::raised()))
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.focus, cx);
-                this.select_task(number, cx);
-            }))
-            .child(
-                div()
-                    .min_w(px(24.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(task_status_color(task.status))
-                    .child(format!("{number:02}")),
-            )
-            .child(
-                div()
-                    .max_w(px(180.))
-                    .truncate()
-                    .text_size(px(theme::font_control()))
-                    .text_color(theme::text())
-                    .child(task.title.clone()),
-            );
-        if !task.blocked_by.is_empty() {
-            chip = chip.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_label()))
-                    .text_color(theme::text_muted())
-                    .child(format!("blocked by {blocked_text}")),
-            );
-        }
-        chip.into_any_element()
-    }
-
-    /// The capped top stack: the Task card and the read-only Gates card in one
-    /// 760 column.
-    fn render_top_stack(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let task = self.render_task_card(window, cx);
-        let gates = self.render_gates_card(cx);
-        div()
-            .id("flow-diff-top")
-            .debug_selector(|| "flow-diff-top".into())
-            .flex_shrink_0()
-            .max_h(relative(TOP_STACK_FRACTION))
-            .overflow_y_scroll()
-            .track_scroll(&self.top_scroll)
-            .px(px(theme::scaled(shell::DETAIL_PADDING)))
-            .pt(px(20.))
-            .pb(px(theme::scaled(28.)))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(theme::scaled(shell::READING_WIDTH)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(task)
-                    .child(gates),
-            )
-            .into_any_element()
-    }
-
-    /// The Task card: the task's file, read-only, and the facts beside it.
-    fn render_task_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let task = self.selected_task();
-        let number = self.cursor.unwrap_or(0);
-        let file_meta = match &self.task_file {
-            Some(file) => format!("{file} · {number:02}"),
-            None => format!("task {number:02}"),
-        };
-        let mut facts = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(10.))
-            .text_size(px(theme::font_sub()))
-            .text_color(theme::text_muted());
-        if let Some(task) = task {
-            facts = facts.child(
-                div()
-                    .text_color(task_status_color(task.status))
-                    .child(task.status.as_str().to_owned()),
-            );
-            facts = facts.child(div().text_color(theme::line_strong()).child("·"));
-            facts = facts.child(div().child(if task.blocked_by.is_empty() {
-                "no blockers".to_owned()
-            } else {
-                format!(
-                    "blocked by {}",
-                    task.blocked_by
-                        .iter()
-                        .map(|blocker| format!("{blocker:02}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }));
-        }
-        if let Some(worktree) = self.diff.as_ref().and_then(|diff| diff.worktree.clone()) {
-            facts = facts
-                .child(div().text_color(theme::line_strong()).child("·"))
-                .child(
-                    div()
-                        .debug_selector(|| "flow-diff-worktree".into())
-                        .min_w_0()
-                        .truncate()
-                        .font_family(theme::code_font())
-                        .child(worktree.display().to_string()),
-                );
-        }
-
-        let editor = self.ensure_issue_document(window, cx);
-        let body =
-            div()
-                .px(px(16.))
-                .pt(px(8.))
-                .pb(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(facts)
-                .child(
-                    div()
-                        .id("flow-diff-task-file")
-                        .debug_selector(|| "flow-diff-task-file".into())
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .max_h(px(theme::scaled(TASK_FILE_MAX_HEIGHT)))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.issue_scroll)
-                        .when(editor.is_none(), |body| {
-                            body.child(
-                                div()
-                                    .debug_selector(|| "flow-diff-task-loading".into())
-                                    .child(quiet_line(if self.loading {
-                                        "Loading the task file…"
-                                    } else {
-                                        "This task has no file to read."
-                                    })),
-                            )
-                        })
-                        .children(editor.as_ref().map(|editor| {
-                            warpui_kit_markdown::render_read_only_document(editor, cx)
-                        })),
-                );
-        card(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(theme::font_heading()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child("Task"),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .debug_selector(|| "flow-diff-task-meta".into())
-                        .min_w_0()
-                        .truncate()
-                        .font_family(theme::code_font())
-                        .text_size(px(theme::font_mono_meta()))
-                        .text_color(theme::text_muted())
-                        .child(file_meta),
-                )
-                .into_any_element(),
-            body.into_any_element(),
-        )
-    }
-
-    /// The Gates card: the repository's gates with this run's last outcome, in
-    /// the design's 38 rows. Read-only — the editor is Repos › Gates.
-    fn render_gates_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let passed = self
-            .gates
-            .iter()
-            .filter(|gate| gate.state == StepState::Done)
-            .count();
-        let failed = self
-            .gates
-            .iter()
-            .filter(|gate| gate.state == StepState::Failed)
-            .count();
-        let summary = if self.gates.is_empty() {
-            "no gates".to_owned()
-        } else {
-            let mut parts = vec![crate::ui::plural(self.gates.len(), "gate")];
-            if passed > 0 {
-                parts.push(format!("{passed} passed"));
-            }
-            if failed > 0 {
-                parts.push(format!("{failed} failed"));
-            }
-            parts.join(" · ")
-        };
-        let head = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(theme::font_heading()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child("Gates"),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "flow-diff-gates-summary".into())
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
-                    .child(summary),
-            )
-            .child(div().flex_1())
-            .child(self.render_gates_toggle(cx))
-            .into_any_element();
-        let mut body = div().px(px(16.)).pb(px(12.)).flex().flex_col();
-        if self.gates_open {
-            if self.gates.is_empty() {
-                body = body.child(
-                    div().py(px(8.)).child(quiet_line(
-                        self.gates_note
-                            .as_deref()
-                            .unwrap_or("No gate steps in .flow/workflow.toml yet."),
-                    )),
-                );
-            }
-            for (index, gate) in self.gates.iter().enumerate() {
-                body = body.child(gate_row(index, gate));
-            }
-            body = body.child(
-                div()
-                    .debug_selector(|| "flow-diff-gates-note".into())
-                    .pt(px(8.))
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child(
-                        "Read-only here. The commands live on the gate steps in Repos › Workflow.",
-                    ),
-            );
-        }
-        card(head, body.into_any_element())
-    }
-
-    fn render_gates_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.gates_open;
-        let label = if open { "Hide" } else { "View gates" };
-        div()
-            .id("flow-diff-gates-toggle")
-            .debug_selector(|| "flow-diff-gates-toggle".into())
-            .a11y_toggle("Show the run's gates", open)
-            .flex_shrink_0()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .h(px(TOGGLE_HEIGHT))
-            .px(px(8.))
-            .rounded(px(6.))
-            .text_size(px(theme::font_control()))
-            .text_color(theme::accent_ink())
-            .hover(|style| style.bg(theme::raised()))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.gates_open = !this.gates_open;
-                cx.notify();
-            }))
-            .child(label)
             .into_any_element()
     }
 
@@ -1505,13 +1425,20 @@ impl DiffScreen {
                     "flow-diff-branch-cleaned",
                 );
             }
-            return state_line("This task has no branch yet.", "flow-diff-empty-branch");
-        }
-        if diff.files.is_empty() {
+            let empty = EmptyState::no_files(changes_model::planned_task_count(&self.cards()));
             return empty_block(
                 "icons/icon-file.svg",
-                "Nothing written yet",
-                "The diff appears once a task runs.",
+                empty.title,
+                &empty.detail,
+                "flow-diff-empty-branch",
+            );
+        }
+        if diff.files.is_empty() {
+            let empty = EmptyState::no_files(changes_model::planned_task_count(&self.cards()));
+            return empty_block(
+                "icons/icon-file.svg",
+                empty.title,
+                &empty.detail,
                 "flow-diff-empty-changes",
             );
         }
@@ -1700,43 +1627,12 @@ impl DiffScreen {
             .chain(changed)
             .find(|row| &row.path == selected)
     }
-
-    /// Build (or keep) the read-only editor for the selected task file.
-    fn ensure_issue_document(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Entity<LiveEditorState>> {
-        let source = self.task_body.as_ref()?;
-        if source.trim().is_empty() {
-            return None;
-        }
-        if self
-            .issue_document
-            .as_ref()
-            .is_some_and(|document| &document.source == source)
-        {
-            return self
-                .issue_document
-                .as_ref()
-                .map(|document| document.editor.clone());
-        }
-        let editor =
-            warpui_kit_markdown::read_only_document(SharedString::from(source.clone()), window, cx);
-        self.issue_document = Some(IssueDocument {
-            source: source.clone(),
-            editor,
-        });
-        self.issue_document
-            .as_ref()
-            .map(|document| document.editor.clone())
-    }
 }
 
-impl Render for DiffScreen {
+impl Render for ChangesScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The screen is its own pane: the frame it first appears in takes the
-        // keyboard, so the picker's arrows work before the first click while
+        // keyboard, so the task rail's arrows work before the first click while
         // the keys still belong to the focused pane.
         if self.take_focus {
             self.take_focus = false;
@@ -1811,6 +1707,50 @@ fn letter_color(letter: &str) -> gpui::Rgba {
     }
 }
 
+/// The task-progress hue: planned reads as an open plan, done as landed, and
+/// failed/waiting take the danger/attention colour.
+fn progress_color(progress: Option<TaskProgress>) -> gpui::Rgba {
+    match progress {
+        Some(TaskProgress::Done) => theme::ADD,
+        Some(TaskProgress::Running) => theme::BEHIND,
+        Some(TaskProgress::Waiting) | Some(TaskProgress::Paused) => theme::CHANGES,
+        Some(TaskProgress::Failed) => theme::DANGER,
+        Some(TaskProgress::Planned) => theme::accent_ink(),
+        Some(TaskProgress::NotStarted) | None => theme::text_muted(),
+    }
+}
+
+/// The card's real file count and `+/-` diffstat, or `—` until that task's
+/// read has landed.
+fn task_stats_text(stats: Option<TaskStats>) -> AnyElement {
+    match stats {
+        Some(stats) => div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(
+                div()
+                    .text_color(theme::text_dim())
+                    .child(crate::ui::plural(stats.files, "file")),
+            )
+            .child(
+                div()
+                    .text_color(theme::ADD)
+                    .child(format!("+{}", stats.added)),
+            )
+            .child(
+                div()
+                    .text_color(theme::DANGER)
+                    .child(format!("−{}", stats.removed)),
+            )
+            .into_any_element(),
+        None => div()
+            .text_color(theme::text_muted())
+            .child("—")
+            .into_any_element(),
+    }
+}
+
 /// The task chip: the number in mono at 12/500, its hue from the task's state.
 fn task_chip(number: u32, status: Option<Status>) -> AnyElement {
     let ink = status.map_or(theme::text_dim(), task_status_color);
@@ -1867,98 +1807,6 @@ fn task_status_color(status: Status) -> gpui::Rgba {
         Status::NeedsTriage | Status::NeedsInfo => theme::text_muted(),
         Status::Wontfix => theme::DANGER,
     }
-}
-
-/// One gate row: the outcome glyph, name, command, timeout and the last
-/// outcome's word. A failed row takes the delete wash, as §6 draws it.
-fn gate_row(index: usize, gate: &GateView) -> AnyElement {
-    let hue = match gate.state {
-        StepState::Done => theme::ADD,
-        StepState::Failed => theme::DANGER,
-        StepState::Running => theme::BEHIND,
-        StepState::Waiting => theme::CHANGES,
-        StepState::Idle => theme::text_muted(),
-        StepState::Skipped => theme::text_muted(),
-    };
-    let word = match gate.state {
-        StepState::Done => "passed".to_owned(),
-        StepState::Failed => format!("failed · {}", gate.outcome),
-        StepState::Running => "running".to_owned(),
-        StepState::Waiting => "waiting".to_owned(),
-        StepState::Idle => "not run yet".to_owned(),
-        StepState::Skipped => "skipped".to_owned(),
-    };
-    let mut row = div()
-        .id(SharedString::from(format!("flow-diff-gate-{index}")))
-        .debug_selector(move || format!("flow-diff-gate-{index}"))
-        .a11y_button(format!("{}: {word}", gate.name))
-        .flex_shrink_0()
-        .h(px(theme::scaled(theme::GATE_ROW_HEIGHT)))
-        .px(px(16.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .border_t_1()
-        .border_color(theme::border_light())
-        .when(gate.state == StepState::Failed, |row| {
-            row.bg(palette::DIFF_DEL_BG)
-        });
-    row = row.child(if gate.state == StepState::Running {
-        motion::spinner(
-            format!("flow-diff-gate-spinner-{index}"),
-            "icons/icon-spinner.svg",
-            px(theme::icon_tiny()),
-            hue,
-        )
-        .into_any_element()
-    } else {
-        icon(
-            match gate.state {
-                StepState::Done => "icons/icon-check.svg",
-                StepState::Failed => "icons/icon-close.svg",
-                StepState::Skipped => "icons/icon-minus.svg",
-                _ => "icons/icon-clock.svg",
-            },
-            px(theme::icon_tiny()),
-            hue,
-        )
-        .into_any_element()
-    });
-    row.child(
-        div()
-            .min_w(px(64.))
-            .flex_shrink_0()
-            .text_size(px(theme::font_control()))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::text())
-            .child(gate.name.clone()),
-    )
-    .child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .font_family(theme::code_font())
-            .text_size(px(theme::font_mono_meta()))
-            .text_color(theme::text_muted())
-            .child(gate.command.clone()),
-    )
-    .child(
-        div()
-            .flex_shrink_0()
-            .font_family(theme::code_font())
-            .text_size(px(theme::font_meta()))
-            .text_color(theme::text_muted())
-            .child(format!("{}s", gate.timeout_secs)),
-    )
-    .child(
-        div()
-            .flex_shrink_0()
-            .text_size(px(theme::font_meta()))
-            .text_color(hue)
-            .child(word),
-    )
-    .into_any_element()
 }
 
 /// One line of a conflict side: its number, its marker and its text.
@@ -2070,33 +1918,6 @@ fn conflict_tag(
         .into_any_element()
 }
 
-/// A card: the family's head over a body, on the panel step.
-fn card(head: AnyElement, body: AnyElement) -> AnyElement {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .w_full()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(theme::panel())
-        .child(
-            div()
-                .flex_shrink_0()
-                .h(px(44.))
-                .px(px(16.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .border_b_1()
-                .border_color(theme::border_light())
-                .child(head),
-        )
-        .child(body)
-        .into_any_element()
-}
-
 /// The last path segment.
 fn file_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_owned()
@@ -2138,7 +1959,7 @@ fn state_line(message: &str, selector: &'static str) -> AnyElement {
 fn empty_block(
     glyph: &'static str,
     title: &'static str,
-    sentence: &'static str,
+    sentence: &str,
     selector: &'static str,
 ) -> AnyElement {
     div()
@@ -2168,7 +1989,7 @@ fn empty_block(
                 .text_center()
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_muted())
-                .child(sentence),
+                .child(sentence.to_owned()),
         )
         .into_any_element()
 }
