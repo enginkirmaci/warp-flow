@@ -1,11 +1,12 @@
 name: release
 
 # Tag the commit whose version.toml says v<version>. The shared release
-# pipeline lives in enginkirmaci/warp-suite at main (the only ref carrying the
-# unreleased reusable workflow); this release becomes runnable once those suite
-# changes are pushed. It builds and packages this repository alone through the
-# warp-installer engine's standalone build. Triggers, permissions and concurrency
-# stay here.
+# pipeline lives in enginkirmaci/warp-suite, pinned to suite commit
+# 023ad6cafc79479c69dd5165f97987ff45cc8ef6, which carries the reusable
+# workflow and its release_body input; this release becomes runnable once that
+# suite commit is pushed. It builds and packages this repository alone through
+# the warp-installer engine's standalone build. Triggers, permissions and
+# concurrency stay here.
 on:
   push:
     tags:
@@ -20,7 +21,7 @@ concurrency:
 
 jobs:
   release:
-    uses: enginkirmaci/warp-suite/.github/workflows/app-release.yml@main
+    uses: enginkirmaci/warp-suite/.github/workflows/app-release.yml@023ad6cafc79479c69dd5165f97987ff45cc8ef6
     with:
       app: warp-flow
       release_body: |

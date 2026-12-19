@@ -1,9 +1,10 @@
 name: ci
 
 # The app's own gate. The shared gate is the reusable app-ci workflow in
-# enginkirmaci/warp-suite at main, the only ref carrying the unreleased
-# reusable workflow; this CI becomes runnable once those suite changes are
-# pushed. Triggers, permissions and concurrency stay here.
+# enginkirmaci/warp-suite, pinned to suite commit
+# 023ad6cafc79479c69dd5165f97987ff45cc8ef6, which carries the reusable
+# workflow and its core_crate input; this CI becomes runnable once that suite
+# commit is pushed. Triggers, permissions and concurrency stay here.
 on:
   push:
     branches: [main]
@@ -19,7 +20,7 @@ concurrency:
 
 jobs:
   test:
-    uses: enginkirmaci/warp-suite/.github/workflows/app-ci.yml@main
+    uses: enginkirmaci/warp-suite/.github/workflows/app-ci.yml@023ad6cafc79479c69dd5165f97987ff45cc8ef6
     with:
       # The engine is a path dependency, not a workspace member, so it needs
       # its own fmt, clippy and test pass.
