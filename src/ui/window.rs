@@ -36,13 +36,18 @@ use crate::host::{self, Host, HostSnapshot};
 use crate::notify::{self, NoticeKind};
 use crate::store::{self, Column, RunFilter, RunKey, RunState, Snapshot};
 use crate::theme;
+use crate::ui::history::History;
 use crate::ui::screens::settings::SettingsGroup;
 use crate::ui::screens::{Screen, ScreenRepo, ScreenRun, Screens};
+use crate::ui::view_state::{self, ViewState};
 use warpui_kit_core::icon;
 
 gpui::actions!(
     flow,
     [
+        /// Pops the newest view from the Back stack; the title bar's Back
+        /// button and `Alt+←` both answer to it.
+        Back,
         /// Folds the list pane away, or brings it back: the act the title bar's
         /// toggle performs, and the one `Ctrl+\` promises.
         ToggleList,
@@ -163,6 +168,70 @@ impl RunTab {
     pub fn from_screen(screen: Screen) -> Option<Self> {
         Self::ALL.into_iter().find(|tab| tab.screen() == screen)
     }
+
+    /// This staged tab's counterpart in the pure three-tab contract.
+    ///
+    /// Task 25 replaces the four-tab strip with `view_state::RunTab`'s Run,
+    /// Changes and Documents. Until then `TaskDiff` is the contract's
+    /// `Changes`, `Artifacts` its `Documents`, and the staged `Workflow` tab
+    /// maps to `Run` because the graph the contract keeps lives in the Run
+    /// rail. The snapshot stores the exact staged screen and tab separately, so
+    /// Back still restores a Workflow tab as it was.
+    pub(crate) fn contract_tab(self) -> view_state::RunTab {
+        match self {
+            Self::Run | Self::Workflow => view_state::RunTab::Run,
+            Self::TaskDiff => view_state::RunTab::Changes,
+            Self::Artifacts => view_state::RunTab::Documents,
+        }
+    }
+}
+
+/// The identity of an overlay a view snapshot remembers, by its stable key.
+///
+/// `None` is a plain page. Later tasks give each overlay that joins the history
+/// one key (for example `"open-brief"`, `"review-confirm"`, `"picker"` or
+/// `"new-run"`): opening it pushes the plain view, and closing it through
+/// [`FlowApp::go_back`] consumes exactly that entry.
+pub(crate) type OverlayId = Option<&'static str>;
+
+/// One view the Back stack can return to, captured at the window seam.
+///
+/// Equality is the view's identity: every field except the two scroll offsets
+/// takes part, so scrolling the board or the run never turns the same view
+/// into a second history entry. The pure [`ViewState`] carries the per-run
+/// selections and the rail state, and `overlay` is the extension point for
+/// overlays that join the history later.
+#[derive(Clone, Debug)]
+pub(crate) struct ViewSnapshot {
+    pub(crate) section: Section,
+    pub(crate) selected_run: Option<RunKey>,
+    /// The detail route; for a run it is the staged tab's screen.
+    pub(crate) screen: Option<Screen>,
+    /// The staged four-tab strip's tab while a run is open.
+    pub(crate) run_tab: Option<RunTab>,
+    pub(crate) selected_repo: Option<PathBuf>,
+    pub(crate) filter: RunFilter,
+    pub(crate) query: String,
+    pub(crate) list_hidden: bool,
+    pub(crate) view_state: ViewState,
+    pub(crate) overlay: OverlayId,
+    pub(crate) board_scroll: gpui::Point<gpui::Pixels>,
+    pub(crate) run_scroll: gpui::Point<gpui::Pixels>,
+}
+
+impl PartialEq for ViewSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.section == other.section
+            && self.selected_run == other.selected_run
+            && self.screen == other.screen
+            && self.run_tab == other.run_tab
+            && self.selected_repo == other.selected_repo
+            && self.filter == other.filter
+            && self.query == other.query
+            && self.list_hidden == other.list_hidden
+            && self.view_state == other.view_state
+            && self.overlay == other.overlay
+    }
 }
 
 /// One view of one document: the source it was built from, so a scan that
@@ -263,8 +332,16 @@ pub struct FlowApp {
     pub(crate) host_snapshot: HostSnapshot,
     /// The rail section the window shows.
     pub(crate) section: Section,
+    /// The memory-only Back stack: the views a Back press returns to, newest
+    /// last. Empty exactly when Back is disabled.
+    pub(crate) history: History<ViewSnapshot>,
+    /// The memory-only per-run selections and session rail/tab state.
+    pub(crate) view_state: ViewState,
     /// Which runs the run column lists.
     pub(crate) filter: RunFilter,
+    /// The title-bar search query; empty until the search UI (Task 14) writes
+    /// it. Never persisted.
+    pub(crate) query: String,
     /// Whether the run column's filter menu is open.
     pub(crate) filter_open: bool,
     /// Whether the run list's scope menu is open.
@@ -465,7 +542,10 @@ impl FlowApp {
             board,
             host_snapshot: HostSnapshot::default(),
             section: Section::Runs,
+            history: History::new(),
+            view_state: ViewState::new(),
             filter: RunFilter::default(),
+            query: String::new(),
             filter_open: false,
             scope_open: false,
             run_menu: crate::ui::runs::RunMenuState::default(),
@@ -620,7 +700,7 @@ impl FlowApp {
         // The board the door answers with is the snapshot this window just
         // adopted: one source of truth, and the door never runs a scan.
         self.board.publish(self.snapshot.clone());
-        self.reconcile_selection(cx);
+        self.reconcile_selection();
         self.select_pending_run(cx);
         self.refresh_screens(cx);
         cx.notify();
@@ -751,11 +831,14 @@ impl FlowApp {
         if self.snapshot.find(&key).is_none() {
             return;
         }
+        // A created run opens like any other: push the view the create left.
+        self.push_history();
         self.selected_repo = Some(key.repo.clone());
         self.cursor = Some(key.clone());
         self.selected_run = Some(key);
         self.section = Section::Runs;
         self.screen = Some(Screen::Run);
+        self.sync_selected_tab();
         self.run_ui.reset();
         cx.notify();
     }
@@ -792,6 +875,97 @@ impl FlowApp {
         cx.notify();
     }
 
+    /// The staged Run tab the window is showing, if the Runs section is
+    /// showing one. Repos' workflow editor is not a run tab even though it has
+    /// its own `Screen::Workflow`.
+    fn staged_run_tab(&self) -> Option<RunTab> {
+        if self.section == Section::Runs {
+            self.screen.and_then(RunTab::from_screen)
+        } else {
+            None
+        }
+    }
+
+    /// Keep the pure [`ViewState`]'s session tab in step with the staged strip.
+    /// A repository or Settings screen leaves the last Run tab in place.
+    fn sync_selected_tab(&mut self) {
+        if let Some(tab) = self.staged_run_tab() {
+            self.view_state.set_selected_tab(tab.contract_tab());
+        }
+    }
+
+    /// The view the window is showing, as Back remembers it.
+    fn capture_view(&self) -> ViewSnapshot {
+        ViewSnapshot {
+            section: self.section,
+            selected_run: self.selected_run.clone(),
+            screen: self.screen,
+            run_tab: self.staged_run_tab(),
+            selected_repo: self.selected_repo.clone(),
+            filter: self.filter,
+            query: self.query.clone(),
+            list_hidden: self.list_hidden,
+            view_state: self.view_state.clone(),
+            // Overlays join the history in later tasks; every current surface
+            // is a plain page.
+            overlay: None,
+            board_scroll: self.board_scroll.offset(),
+            run_scroll: self.run_scroll.offset(),
+        }
+    }
+
+    /// Record the current view as the one a Back press returns to.
+    ///
+    /// Consecutive duplicates collapse inside [`History`], and scrolling alone
+    /// changes no field [`ViewSnapshot`] compares. Call this before mutating
+    /// the view, from the navigation entry points only; typing in search,
+    /// changing the filter and scrolling never do.
+    pub(crate) fn push_history(&mut self) {
+        self.history.push(self.capture_view());
+    }
+
+    /// Return to the newest pushed view, consuming exactly one entry, or do
+    /// nothing when the stack is empty (Back is then disabled). An overlay's
+    /// close path calls this same pop/consume seam.
+    pub(crate) fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(saved) = self.history.back() else {
+            return;
+        };
+        self.apply_view(saved, window, cx);
+    }
+
+    /// Restore one captured view exactly: its section, run, screen/tab, scope,
+    /// filter, query, list visibility, per-run selections, rail state and the
+    /// board/run scroll offsets.
+    fn apply_view(&mut self, saved: ViewSnapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let previous_run = self.selected_run.clone();
+        self.section = saved.section;
+        self.selected_run = saved.selected_run;
+        self.screen = saved.screen.or_else(|| {
+            (saved.section == Section::Runs)
+                .then(|| saved.run_tab.map(RunTab::screen))
+                .flatten()
+        });
+        self.selected_repo = saved.selected_repo;
+        self.filter = saved.filter;
+        self.query = saved.query;
+        self.list_hidden = saved.list_hidden;
+        self.view_state = saved.view_state;
+        self.board_scroll.set_offset(saved.board_scroll);
+        self.run_scroll.set_offset(saved.run_scroll);
+        if self.selected_run != previous_run {
+            self.run_ui.reset();
+            self.answer_field
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.refresh_screens(cx);
+        match self.screen {
+            Some(Screen::Run) => window.focus(&self.run_focus, cx),
+            _ => window.focus(&self.board_focus, cx),
+        }
+        cx.notify();
+    }
+
     /// Show `screen` for the selected run, or `None` for the board. The screen
     /// is told which run it shows on the way in, so it never renders stale.
     pub(crate) fn open_screen(
@@ -801,6 +975,7 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) {
         self.screen = screen;
+        self.sync_selected_tab();
         self.refresh_screens(cx);
         match screen {
             Some(Screen::Run) => window.focus(&self.run_focus, cx),
@@ -830,6 +1005,7 @@ impl FlowApp {
             window.focus(&self.board_focus, cx);
             return;
         }
+        self.push_history();
         self.section = section;
         if section == Section::Settings && self.settings_group == SettingsGroup::About {
             // entering Settings from another section opens on its groups, not
@@ -861,6 +1037,10 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let same = self.section == Section::Runs && self.screen == Some(tab.screen());
+        if !same {
+            self.push_history();
+        }
         if self.section != Section::Runs {
             self.section = Section::Runs;
         }
@@ -908,6 +1088,11 @@ impl FlowApp {
         self.toggle_list(window, cx);
     }
 
+    /// The `Alt+←` binding's handler: the same pop the title bar's Back takes.
+    fn back_action(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_back(window, cx);
+    }
+
     /// Star or unstar a repository. The Favorites band follows on the next
     /// frame, and the choice survives a restart.
     pub(crate) fn toggle_favorite(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -924,7 +1109,18 @@ impl FlowApp {
             return;
         }
         self.filter = filter;
-        self.reconcile_selection(cx);
+        self.reconcile_selection();
+        cx.notify();
+    }
+
+    /// Set the title-bar search query. Typing is a view-state change, never a
+    /// history step; the snapshot captures the query, so Back restores it.
+    pub(crate) fn set_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
+        let query = query.into();
+        if self.query == query {
+            return;
+        }
+        self.query = query;
         cx.notify();
     }
 
@@ -1001,7 +1197,7 @@ impl FlowApp {
 
     /// Keep the filter, cursor and open run attached to things the new
     /// snapshot still holds.
-    fn reconcile_selection(&mut self, cx: &mut Context<Self>) {
+    fn reconcile_selection(&mut self) {
         if let Some(path) = &self.selected_repo
             && self.snapshot.repo(path).is_none()
         {
@@ -1028,7 +1224,9 @@ impl FlowApp {
         if let Some(selected) = &self.selected_run
             && self.snapshot.find(selected).is_none()
         {
-            self.close_detail(cx);
+            // The scan lost the run; that is not a navigation step, so the
+            // history stack stays where the person left it.
+            self.clear_detail();
         }
         if self.screen.is_some()
             && self
@@ -1083,6 +1281,15 @@ impl FlowApp {
     /// read this one value. A repository added from the list's `+` is selected
     /// through this too, so the editor moves with the head it sits under.
     pub(crate) fn adopt_repo(&mut self, repo: Option<PathBuf>, cx: &mut Context<Self>) {
+        // A scope change while a run is open is navigation: it may narrow the
+        // board out from under the open run. Pushing before the change lets
+        // Back restore the run, its scope and its selections together.
+        let scope_change_while_open = self.selected_repo != repo
+            && self.section == Section::Runs
+            && self.selected_run.is_some();
+        if scope_change_while_open {
+            self.push_history();
+        }
         self.selected_repo = repo;
         let visible = self.visible_keys();
         self.cursor = visible.first().cloned();
@@ -1103,7 +1310,9 @@ impl FlowApp {
                 .runs_for(self.selected_repo.as_deref())
                 .any(|run| &run.key == selected)
         {
-            self.close_detail(cx);
+            // The scope change was the navigation push above, so closing the
+            // out-of-scope run here must not push a second entry.
+            self.clear_detail();
         }
         cx.notify();
     }
@@ -1252,11 +1461,20 @@ impl FlowApp {
     }
 
     pub(crate) fn open_run(&mut self, key: RunKey, window: &mut Window, cx: &mut Context<Self>) {
+        // Opening a run pushes the view being left, unless it is already the
+        // same run on its Run tab: reopening the same view is not navigation.
+        let same = self.section == Section::Runs
+            && self.selected_run.as_ref() == Some(&key)
+            && self.screen == Some(Screen::Run);
+        if !same {
+            self.push_history();
+        }
         self.cursor = Some(key.clone());
         self.selected_run = Some(key.clone());
         // the run's own tab: opening a run shows what it is doing
         self.screen = Some(Screen::Run);
         self.section = Section::Runs;
+        self.sync_selected_tab();
         self.run_ui.reset();
         self.answer_field
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1264,11 +1482,22 @@ impl FlowApp {
         cx.notify();
     }
 
+    /// Close the open run as a navigation act: push the run view being left,
+    /// then clear it. A scan that loses the run calls [`FlowApp::clear_detail`]
+    /// directly so a scan change never invents a history entry.
     pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
+        if self.selected_run.is_some() || self.staged_run_tab().is_some() {
+            self.push_history();
+            self.clear_detail();
+        }
+        cx.notify();
+    }
+
+    /// Clear the open run without touching the history stack.
+    fn clear_detail(&mut self) {
         self.selected_run = None;
         self.screen = None;
         self.run_ui.reset();
-        cx.notify();
     }
 
     fn sync_window_title(&mut self, window: &mut Window) {
@@ -1448,6 +1677,70 @@ impl FlowApp {
         self.selected_run.as_ref()
     }
 
+    /// The rail section the window shows, for the history probe.
+    #[doc(hidden)]
+    pub fn section_for_probe(&self) -> Section {
+        self.section
+    }
+
+    /// The run column's current filter, for the history probe.
+    #[doc(hidden)]
+    pub fn filter_for_probe(&self) -> RunFilter {
+        self.filter
+    }
+
+    /// Change the filter the way the menu does: a view-state change that
+    /// never pushes history.
+    #[doc(hidden)]
+    pub fn set_filter_for_probe(&mut self, filter: RunFilter, cx: &mut Context<Self>) {
+        self.set_filter(filter, cx);
+    }
+
+    /// The title-bar query, for the history probe before the search field
+    /// exists (Task 14 owns the field). The value is memory-only.
+    #[doc(hidden)]
+    pub fn query_for_probe(&self) -> &str {
+        &self.query
+    }
+
+    /// Set the query the way the search field will: a view-state change that
+    /// never pushes history.
+    #[doc(hidden)]
+    pub fn set_query_for_probe(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_query(query, cx);
+    }
+
+    /// How many views the Back stack holds.
+    #[doc(hidden)]
+    pub fn history_len_for_probe(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Whether Back is enabled: the history stack is non-empty.
+    #[doc(hidden)]
+    pub fn back_enabled_for_probe(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    /// The memory-only view state, for selection-restore assertions.
+    #[doc(hidden)]
+    pub fn view_state_for_probe(&self) -> &ViewState {
+        &self.view_state
+    }
+
+    /// The memory-only view state, for a probe that seeds selections before a
+    /// navigation snapshot.
+    #[doc(hidden)]
+    pub fn view_state_mut_for_probe(&mut self) -> &mut ViewState {
+        &mut self.view_state
+    }
+
+    /// The run screen's scroller offset and viewport, for the scroll probe.
+    #[doc(hidden)]
+    pub fn run_scroll_for_probe(&self) -> (gpui::Point<gpui::Pixels>, Bounds<gpui::Pixels>) {
+        (self.run_scroll.offset(), self.run_scroll.bounds())
+    }
+
     /// The run screen's focus handle, for its own Escape handling.
     #[doc(hidden)]
     pub fn run_focus_handle(&self) -> FocusHandle {
@@ -1610,6 +1903,8 @@ impl Render for FlowApp {
             // wherever the focus sits in the window.
             .on_action(cx.listener(Self::toggle_list_action))
             .on_action(cx.listener(Self::show_shortcuts_action))
+            // `Alt+←` and the title bar's Back button pop one history entry.
+            .on_action(cx.listener(Self::back_action))
             // A press anywhere but the armed row's Forget affordance leaves
             // that row alone; the affordance stops its own press, so it is the
             // one exception (ADR-0015: the list pane owns the lifecycle).

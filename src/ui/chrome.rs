@@ -93,7 +93,10 @@ impl FlowApp {
                                         }
                                     })),
                             ),
-                    ),
+                    )
+                    // After the app links, before the search field the title
+                    // bar adds later: Back is the shell's one history control.
+                    .child(self.back_button(cx)),
             )
             .child(div().flex_1());
         // The same phrase the OS title carries, so the two cannot disagree.
@@ -193,6 +196,42 @@ impl FlowApp {
             .debug_selector(|| "flow-list-toggle".into())
             .on_click(cx.listener(|this, _, window, cx| this.toggle_list(window, cx)))
             .into_any_element()
+    }
+
+    /// The Back control: one pop of the history stack, disabled exactly when
+    /// the stack is empty. `Alt+←` runs the same pop.
+    fn back_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = !self.history.is_empty();
+        let mut button = div()
+            .id("flow-back")
+            .debug_selector(|| "flow-back".into())
+            .a11y_button("Back")
+            .aria_keyshortcuts("Alt+←")
+            .test_support()
+            .occlude()
+            .flex_shrink_0()
+            .w(px(30.))
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(tooltip_text("Back (Alt+←)"))
+            .child(icon(
+                "icons/icon-arrow-left.svg",
+                px(theme::icon_medium()),
+                theme::text_muted(),
+            ));
+        if enabled {
+            button = button
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::raised()))
+                .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)));
+        } else {
+            button = button.opacity(0.45);
+        }
+        button.into_any_element()
     }
 
     /// The rail: the two work sections, then Settings at the foot. The About

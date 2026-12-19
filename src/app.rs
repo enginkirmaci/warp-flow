@@ -11,11 +11,11 @@ use gpui_platform::application;
 
 use crate::door::{Door, SharedBoard};
 use crate::host::Host;
-use crate::ui::window::{FlowApp, ShowShortcuts, ToggleList};
+use crate::ui::window::{Back, FlowApp, ShowShortcuts, ToggleList};
 
 /// The window's own keys, registered in the bootstrap like every app-wide
 /// table. `Ctrl+\` is the title bar's list toggle from the keyboard, and
-/// `Ctrl+/` the keyboard-reference sheet.
+/// `Ctrl+/` the keyboard-reference sheet, `Alt+←` the title bar's Back.
 ///
 /// A bare `?` is deliberately not bound: an app-wide printable key is matched
 /// before a field's text input, so `why?` in the request would lose its
@@ -24,6 +24,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-\\", ToggleList, None),
         KeyBinding::new("ctrl-/", ShowShortcuts, None),
+        KeyBinding::new("alt-left", Back, None),
     ]);
 }
 

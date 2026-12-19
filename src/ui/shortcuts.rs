@@ -39,61 +39,7 @@ impl FlowApp {
     /// The sheet, when it is open. `Escape` is the caller's close path in the
     /// kit's API; the wrapper catches it as it bubbles from the card.
     pub(crate) fn render_shortcuts(&self, cx: &mut Context<Self>) -> AnyElement {
-        let groups = vec![
-            Group::new(
-                "Window",
-                vec![
-                    (
-                        SharedString::from("Ctrl+\\"),
-                        SharedString::from("Fold the list pane away, or bring it back"),
-                    ),
-                    (
-                        SharedString::from("Ctrl+/"),
-                        SharedString::from("Show this sheet"),
-                    ),
-                ],
-            ),
-            Group::new(
-                "Panes and lists",
-                vec![
-                    (
-                        SharedString::from("← / →"),
-                        SharedString::from("Move between the list and the detail"),
-                    ),
-                    (
-                        SharedString::from("Tab / Shift+Tab"),
-                        SharedString::from("The same move, for the tab habit"),
-                    ),
-                    (
-                        SharedString::from("↑ / ↓"),
-                        SharedString::from("Move the focused list's cursor"),
-                    ),
-                    (
-                        SharedString::from("Home / End"),
-                        SharedString::from("First or last row"),
-                    ),
-                    (
-                        SharedString::from("PgUp / PgDn"),
-                        SharedString::from("Move a page at a time"),
-                    ),
-                    (
-                        SharedString::from("Enter"),
-                        SharedString::from("Open the cursor's run"),
-                    ),
-                    (
-                        SharedString::from("C"),
-                        SharedString::from("Copy the cursor's run id"),
-                    ),
-                ],
-            ),
-            Group::new(
-                "Run",
-                vec![(
-                    SharedString::from("Esc"),
-                    SharedString::from("Close the run and go back to the list"),
-                )],
-            ),
-        ];
+        let groups = shortcut_groups();
         let on_close = cx.listener(|this, _, window, cx| this.close_shortcuts(window, cx));
         div()
             .id("flow-shortcuts")
@@ -113,4 +59,79 @@ impl FlowApp {
             ))
             .into_any_element()
     }
+}
+
+/// Every row the keyboard-reference sheet lists, in the sheet's group order.
+fn shortcut_groups() -> Vec<Group> {
+    vec![
+        Group::new(
+            "Window",
+            vec![
+                (
+                    SharedString::from("Alt+←"),
+                    SharedString::from("Go back to the previous view"),
+                ),
+                (
+                    SharedString::from("Ctrl+\\"),
+                    SharedString::from("Fold the list pane away, or bring it back"),
+                ),
+                (
+                    SharedString::from("Ctrl+/"),
+                    SharedString::from("Show this sheet"),
+                ),
+            ],
+        ),
+        Group::new(
+            "Panes and lists",
+            vec![
+                (
+                    SharedString::from("← / →"),
+                    SharedString::from("Move between the list and the detail"),
+                ),
+                (
+                    SharedString::from("Tab / Shift+Tab"),
+                    SharedString::from("The same move, for the tab habit"),
+                ),
+                (
+                    SharedString::from("↑ / ↓"),
+                    SharedString::from("Move the focused list's cursor"),
+                ),
+                (
+                    SharedString::from("Home / End"),
+                    SharedString::from("First or last row"),
+                ),
+                (
+                    SharedString::from("PgUp / PgDn"),
+                    SharedString::from("Move a page at a time"),
+                ),
+                (
+                    SharedString::from("Enter"),
+                    SharedString::from("Open the cursor's run"),
+                ),
+                (
+                    SharedString::from("C"),
+                    SharedString::from("Copy the cursor's run id"),
+                ),
+            ],
+        ),
+        Group::new(
+            "Run",
+            vec![(
+                SharedString::from("Esc"),
+                SharedString::from("Close the run and go back to the list"),
+            )],
+        ),
+    ]
+}
+
+/// Every `(keys, description)` row the sheet lists. The probe reads this same
+/// list the sheet draws, so a new binding cannot be listed in one and missing
+/// from the other.
+#[doc(hidden)]
+pub fn shortcut_rows_for_probe() -> Vec<(String, String)> {
+    shortcut_groups()
+        .into_iter()
+        .flat_map(|group| group.rows)
+        .map(|(keys, description)| (keys.to_string(), description.to_string()))
+        .collect()
 }
