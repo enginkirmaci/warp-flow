@@ -1,7 +1,8 @@
 //! Headless probe for the board cursor's scroll reveal: arrow and End keys walk
 //! the repository-row board, the board scrolls the cursor's card into view on
-//! both axes, the sticky repository column stays pinned, and opening a run
-//! keeps the Runs list and restores the board with its scroll offset.
+//! both axes, the sticky repository column stays pinned, and opening a run at
+//! this narrow width (the Runs list auto-folds below 1180 px) still opens the
+//! run and Back restores the board with its scroll offset.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -258,8 +259,9 @@ fn the_board_reveals_the_card_under_the_cursor_on_both_axes(cx: &mut TestAppCont
         "the Landed card is on the board"
     );
 
-    // Opening the run under the cursor keeps the Runs list, and Back returns
-    // to the board at the scroll offset it left.
+    // Opening the run under the cursor opens it; the Runs scope list is
+    // effectively hidden because this 900 px window is below the 1180 px
+    // auto-fold, and Back returns to the board at the scroll offset it left.
     let saved = offset;
     handle
         .update(cx, |app, window, cx| {
@@ -272,8 +274,8 @@ fn the_board_reveals_the_card_under_the_cursor_on_both_axes(cx: &mut TestAppCont
     assert!(cx.debug_bounds("flow-detail").is_some(), "the run is open");
     assert!(cx.debug_bounds("flow-run").is_some());
     assert!(
-        cx.debug_bounds("flow-runs-all").is_some(),
-        "the Runs scope list stays beside the open run"
+        cx.debug_bounds("flow-runs-all").is_none(),
+        "the Runs scope list auto-folds in this narrow window"
     );
     assert!(
         cx.debug_bounds("flow-board").is_none(),

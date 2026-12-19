@@ -52,8 +52,18 @@ pub fn ok_bg() -> gpui::Hsla {
 /// The title bar's height, from the shared shell.
 pub const TITLEBAR_H: f32 = warpui_kit_core::shell::TITLE_BAR_HEIGHT;
 
-/// The list pane's width when nothing has been dragged: 432, the design's.
+/// The list pane's width when nothing has been dragged, outside Runs: 432,
+/// the design's.
 pub const LIST_WIDTH: f32 = warpui_kit_core::shell::LIST_WIDTH;
+
+/// The Runs list's width when nothing has been dragged: 360, so the board
+/// shows Triage through Waiting on you at a 1500 px window. A saved drag
+/// overrides it.
+pub const RUNS_LIST_WIDTH: f32 = 360.;
+
+/// Below this window width the Runs list folds away on its own. The saved
+/// width and the toggle preference are kept and return when the window widens.
+pub const AUTO_FOLD_WIDTH: f32 = warpui_kit_core::shell::COMPACT_WINDOW_WIDTH;
 
 /// A repository row in the list, and a run row in the runs list.
 pub const ROW_HEIGHT: f32 = 64.;

@@ -1,0 +1,635 @@
+//! Headless probes for the Runs list layout: the 360 px Runs default against
+//! the 432 px shell default, the persisted manual drag override, the 1180 px
+//! auto-fold and the board that keeps its seven lanes and horizontal scroll
+//! when the list folds away. Every repository and run is seeded on disk; no
+//! fixture run is rendered.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use gpui::{
+    Bounds, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, WindowHandle,
+    px, size,
+};
+use warp_flow::app::Launch;
+use warp_flow::store::{Column, Settings};
+use warp_flow::theme;
+use warp_flow::ui::window::{FlowApp, Section};
+
+/// `HOME` is process-global and the settings document resolves from it, so the
+/// scenarios take turns on one lock.
+static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+fn hold_home() -> MutexGuard<'static, ()> {
+    HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A fresh home under the system temp dir, pointed at by `HOME` for the
+/// scenario. Every probe sets its own, so no developer settings are read.
+fn scratch_home(name: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!(
+        "warpflow-list-layout-probe-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: every probe holds HOME_LOCK for its whole scenario, so no other
+    // thread reads the environment while it is changed.
+    unsafe { std::env::set_var("HOME", &home) };
+    home
+}
+
+fn cleanup(home: PathBuf) {
+    let _ = std::fs::remove_dir_all(home);
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .expect("git runs");
+    assert!(
+        status.success(),
+        "git {args:?} failed in {}",
+        repo.display()
+    );
+}
+
+/// A real git repository with an empty `.scratch/`, so the scan sees a clean
+/// repository with no note and no runs.
+fn seed_repo(home: &Path, name: &str) -> PathBuf {
+    let repo = home.join(name);
+    std::fs::create_dir_all(repo.join(".scratch")).expect("repository folder");
+    git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+    repo
+}
+
+fn issue_dir(repo: &Path, id: &str) -> PathBuf {
+    let dir = repo.join(".scratch").join(id);
+    std::fs::create_dir_all(&dir).expect("issue folder");
+    dir
+}
+
+fn seed_spec(repo: &Path, id: &str, status: &str, title: &str, body: &str) {
+    let dir = issue_dir(repo, id);
+    std::fs::write(
+        dir.join("spec.md"),
+        format!("---\nstatus: {status}\n---\n\n# {title}\n\n{body}\n"),
+    )
+    .expect("spec.md");
+}
+
+fn seed_run(repo: &Path, id: &str, status: &str, rows: &[(&str, &str, u32, &str)]) {
+    let dir = issue_dir(repo, id);
+    let mut body = format!(
+        "# Run: implement\n\n**Issue:** `{id}`\n\n**Workflow:** `implement` revision 3\n\n\
+         ## Log\n\n| Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n"
+    );
+    for (step, task, attempt, outcome) in rows {
+        body.push_str(&format!(
+            "| {step} | {task} | {attempt} | {outcome} | 2026-11-21 12:00 |\n"
+        ));
+    }
+    std::fs::write(
+        dir.join("run.md"),
+        format!(
+            "---\nissue: {id}\nworkflow: implement\nrevision: 3\nstatus: {status}\n\
+             started: 2026-11-21 11:00\nupdated: 2026-11-21 12:00\n---\n{body}"
+        ),
+    )
+    .expect("run.md");
+}
+
+/// A running run in a repository seeded with its real spec and record.
+fn seed_repo_with_running_run(home: &Path, name: &str) -> PathBuf {
+    let repo = seed_repo(home, name);
+    seed_spec(&repo, "work", "ready-for-agent", "A running run", "Body.");
+    seed_run(&repo, "work", "running", &[("code", "-", 1, "running")]);
+    repo
+}
+
+/// One repository with a running card and a landed card, so the board has a
+/// card at each end of its horizontal scroll.
+fn seed_repo_with_ends(home: &Path, name: &str) -> PathBuf {
+    let repo = seed_repo(home, name);
+    seed_spec(&repo, "work", "ready-for-agent", "A running run", "Body.");
+    seed_run(&repo, "work", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo, "landed", "done", "A landed run", "Body.");
+    seed_run(&repo, "landed", "merged", &[("merge", "-", 1, "merged")]);
+    repo
+}
+
+fn open_app_at(
+    cx: &mut TestAppContext,
+    repos: Vec<PathBuf>,
+    width: f32,
+    height: f32,
+) -> (WindowHandle<FlowApp>, gpui::Entity<FlowApp>) {
+    let mut page = None;
+    let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
+        let app = FlowApp::new(Launch { repos }, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    (handle, page.expect("the window entity exists"))
+}
+
+fn open_app(
+    cx: &mut TestAppContext,
+    repos: Vec<PathBuf>,
+) -> (WindowHandle<FlowApp>, gpui::Entity<FlowApp>) {
+    open_app_at(cx, repos, 1500., 960.)
+}
+
+/// Let the background scan land, then paint the frame it changed.
+fn settle(cx: &mut VisualTestContext) {
+    for _ in 0..4 {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    }
+}
+
+fn selector(selector: &str) -> &'static str {
+    Box::leak(selector.to_string().into_boxed_str())
+}
+
+fn click(cx: &mut VisualTestContext, name: &str) {
+    let bounds = cx
+        .debug_bounds(selector(name))
+        .unwrap_or_else(|| panic!("{name} is missing from the frame"));
+    let center = Point {
+        x: bounds.origin.x + bounds.size.width / 2.,
+        y: bounds.origin.y + bounds.size.height / 2.,
+    };
+    cx.simulate_click(center, Modifiers::default());
+    settle(cx);
+}
+
+fn list_bounds(cx: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+    cx.debug_bounds(selector("flow-list"))
+}
+
+fn list_width(cx: &mut VisualTestContext) -> f32 {
+    f32::from(
+        list_bounds(cx)
+            .expect("the list pane is on screen")
+            .size
+            .width,
+    )
+}
+
+fn resized(cx: &mut VisualTestContext, width: f32) {
+    cx.simulate_resize(size(px(width), px(960.)));
+    settle(cx);
+}
+
+#[test]
+fn the_shared_layout_constants_hold_the_designed_widths() {
+    assert!((theme::LIST_WIDTH - 432.).abs() < f32::EPSILON);
+    assert!((theme::RUNS_LIST_WIDTH - 360.).abs() < f32::EPSILON);
+    assert!((theme::AUTO_FOLD_WIDTH - 1180.).abs() < f32::EPSILON);
+}
+
+#[gpui_kit::gpui::test]
+fn runs_opens_at_360_and_other_sections_at_432(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("default-widths");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo_with_running_run(&home, "repo-a");
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    assert!(
+        (list_width(cx) - 360.).abs() <= 1.,
+        "the Runs list opens at 360 px: {:?}",
+        list_width(cx)
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.section_for_probe()),
+        Section::Runs
+    );
+
+    // The shell's 432 is still the default elsewhere; switching sections is
+    // not itself a saved drag width and must leave the oversized default unset.
+    click(cx, "flow-rail-repos");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.section_for_probe()),
+        Section::Repos
+    );
+    assert!(
+        (list_width(cx) - 432.).abs() <= 1.,
+        "the Repos list keeps the 432 px shell default: {:?}",
+        list_width(cx)
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.settings_for_probe().list_width),
+        None,
+        "switching sections does not write a manual width"
+    );
+
+    click(cx, "flow-rail-settings");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.section_for_probe()),
+        Section::Settings
+    );
+    assert!(
+        (list_width(cx) - 432.).abs() <= 1.,
+        "the Settings list keeps the 432 px shell default: {:?}",
+        list_width(cx)
+    );
+
+    click(cx, "flow-rail-runs");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.section_for_probe()),
+        Section::Runs
+    );
+    assert!(
+        (list_width(cx) - 360.).abs() <= 1.,
+        "returning to Runs restores the 360 px default: {:?}",
+        list_width(cx)
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.settings_for_probe().list_width),
+        None,
+        "the section defaults never write a manual width"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_dragged_width_overrides_the_default_in_runs_and_persists(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("drag-width");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo_with_running_run(&home, "repo-a");
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    assert!((list_width(cx) - 360.).abs() <= 1.);
+
+    let bar = cx
+        .debug_bounds(selector("flow-list-resize"))
+        .expect("the Runs list carries its resize edge");
+    let from = Point {
+        x: bar.origin.x + bar.size.width / 2.,
+        y: bar.origin.y + bar.size.height / 2.,
+    };
+    // 60 px wider than the 360 px Runs default.
+    let to = Point {
+        x: from.x + px(60.),
+        y: from.y,
+    };
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    settle(cx);
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    settle(cx);
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    settle(cx);
+
+    assert!(
+        (list_width(cx) - 420.).abs() <= 2.,
+        "the drag sets the live width to 420: {:?}",
+        list_width(cx)
+    );
+    let saved = page.read_with(cx, |page, _| page.settings_for_probe().list_width);
+    let saved = saved.expect("releasing the drag saves a manual width");
+    assert!(
+        (saved - 420.).abs() <= 2.,
+        "the window remembers the dragged width: {saved}"
+    );
+    let on_disk = Settings::load()
+        .list_width
+        .expect("the dragged width is persisted");
+    assert!(
+        (on_disk - 420.).abs() <= 2.,
+        "the saved document holds the dragged width: {on_disk}"
+    );
+
+    // A manual width overrides the section defaults both ways.
+    click(cx, "flow-rail-repos");
+    assert!(
+        (list_width(cx) - 420.).abs() <= 2.,
+        "the manual width overrides Repos' 432 default: {:?}",
+        list_width(cx)
+    );
+    click(cx, "flow-rail-runs");
+    assert!(
+        (list_width(cx) - 420.).abs() <= 2.,
+        "the manual width overrides Runs' 360 default: {:?}",
+        list_width(cx)
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_runs_list_auto_folds_below_1180_and_returns_with_its_width_and_preference(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("auto-fold");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo_with_running_run(&home, "repo-a");
+    // A saved manual width makes the restored value distinct from both
+    // section defaults, so widening cannot pass by accident.
+    let mut settings = Settings::load();
+    settings.repos.push(repo.clone());
+    settings.list_width = Some(400.);
+    settings.save();
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    assert!(
+        (list_width(cx) - 400.).abs() <= 1.,
+        "a saved manual width opens the Runs list at 400: {:?}",
+        list_width(cx)
+    );
+
+    // Just below the threshold the Runs list is effectively hidden.
+    resized(cx, 1179.);
+    assert!(
+        list_bounds(cx).is_none(),
+        "below 1180 px the Runs list folds away"
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.section_for_probe(), Section::Runs);
+        assert_eq!(
+            page.settings_for_probe().list_width,
+            Some(400.),
+            "auto-fold keeps the stored width"
+        );
+    });
+    assert_eq!(
+        Settings::load().list_width,
+        Some(400.),
+        "auto-fold writes nothing to disk"
+    );
+
+    // At the threshold itself the list is visible with the stored width.
+    resized(cx, 1180.);
+    assert!(
+        list_bounds(cx).is_some(),
+        "at 1180 px the Runs list returns"
+    );
+    assert!(
+        (list_width(cx) - 400.).abs() <= 1.,
+        "the saved width returns at the threshold: {:?}",
+        list_width(cx)
+    );
+
+    // The auto-fold is the Runs list's alone: at a narrow window Repos keeps
+    // its list and the title-bar toggle still shows and hides it.
+    resized(cx, 1000.);
+    assert!(list_bounds(cx).is_none());
+    click(cx, "flow-rail-repos");
+    assert!(
+        list_bounds(cx).is_some(),
+        "the Repos list does not auto-fold"
+    );
+    click(cx, "flow-list-toggle");
+    assert!(
+        list_bounds(cx).is_none(),
+        "the list toggle works in Repos at a narrow width"
+    );
+    click(cx, "flow-list-toggle");
+    assert!(
+        list_bounds(cx).is_some(),
+        "the toggle brings the Repos list back"
+    );
+
+    // Returning to Runs at 1000 px folds it again even with the visible
+    // preference; widening restores that preference and the saved width.
+    click(cx, "flow-rail-runs");
+    assert!(
+        list_bounds(cx).is_none(),
+        "Runs stays folded at 1000 px with a visible preference"
+    );
+    resized(cx, 1500.);
+    let returned = list_bounds(cx).expect("widening past 1180 restores the list");
+    assert!(
+        (f32::from(returned.size.width) - 400.).abs() <= 1.,
+        "widening restores the saved width: {:?}",
+        returned.size.width
+    );
+
+    // A hidden preference survives an auto-fold cycle too.
+    click(cx, "flow-list-toggle");
+    assert!(list_bounds(cx).is_none());
+    resized(cx, 1000.);
+    resized(cx, 1500.);
+    assert!(
+        list_bounds(cx).is_none(),
+        "a hidden preference stays hidden after widening"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn at_1500_the_360px_list_shows_four_lanes_and_a_wide_window_grows_them(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("four-lanes");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo_with_ends(&home, "repo-a");
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    assert!(
+        (list_width(cx) - 360.).abs() <= 1.,
+        "the list is 360 px at 1500: {:?}",
+        list_width(cx)
+    );
+
+    // The 1500 px visual contract: the four lanes Triage through Waiting on
+    // you fill the board viewport with the 360 px list; Blocked through Landed
+    // wait beyond its right edge.
+    let (offset, viewport, max) = page.read_with(cx, |page, _| {
+        let (offset, viewport) = page.board_scroll_for_probe();
+        (offset, viewport, page.board_max_offset_for_probe())
+    });
+    assert_eq!(offset, Point::default());
+    assert!(
+        max.x > px(0.),
+        "the board overflows horizontally at 1500 px with the 360 list: {max:?}"
+    );
+
+    let visible: Vec<Column> = Column::ALL
+        .into_iter()
+        .filter(|column| {
+            let bounds = cx
+                .debug_bounds(selector(&format!("flow-column-{}", column.key())))
+                .unwrap_or_else(|| panic!("lane {} is missing", column.key()));
+            bounds.left() >= viewport.left() - px(1.) && bounds.right() <= viewport.right() + px(1.)
+        })
+        .collect();
+    assert_eq!(
+        visible,
+        vec![
+            Column::Triage,
+            Column::Ready,
+            Column::Running,
+            Column::Waiting
+        ],
+        "at 1500 px the visible lanes are Triage through Waiting on you"
+    );
+
+    let triage = cx
+        .debug_bounds(selector("flow-column-triage"))
+        .expect("the Triage lane");
+    assert!(
+        (triage.size.width - px(226.)).abs() <= px(1.),
+        "the lane keeps its 226 px minimum: {:?}",
+        triage.size.width
+    );
+    let card = cx
+        .debug_bounds(selector("flow-card-repo-a-work"))
+        .expect("the running card");
+    assert!(
+        (card.size.width - px(210.)).abs() <= px(1.),
+        "the card is 210 px inside the minimum lane: {:?}",
+        card.size.width
+    );
+    let repo_column = cx
+        .debug_bounds(selector("flow-board-repo-cell-repo-a"))
+        .expect("the repository column");
+    assert!(
+        (repo_column.size.width - px(160.)).abs() <= px(1.),
+        "the repository column is 160 px: {:?}",
+        repo_column.size.width
+    );
+
+    // A wider window grows the lanes and removes the horizontal overflow while
+    // the Runs list keeps its 360 px default.
+    resized(cx, 2600.);
+    assert!(
+        (list_width(cx) - 360.).abs() <= 1.,
+        "the Runs list keeps the 360 px default when wide: {:?}",
+        list_width(cx)
+    );
+    let max = page.read_with(cx, |page, _| page.board_max_offset_for_probe());
+    assert_eq!(
+        max.x,
+        px(0.),
+        "a wide window grows the lanes instead of scrolling: {max:?}"
+    );
+    let lane = cx
+        .debug_bounds(selector("flow-column-triage"))
+        .expect("the Triage lane when wide");
+    assert!(
+        lane.size.width > px(226.),
+        "lanes grow past their minimum in a wide window: {:?}",
+        lane.size.width
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn below_1180_the_board_keeps_seven_226px_lanes_and_horizontal_scroll(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("narrow-board");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo_with_ends(&home, "repo-a");
+    let (handle, page) = open_app_at(cx, vec![repo], 1000., 800.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    assert!(
+        list_bounds(cx).is_none(),
+        "the Runs list folds away at 1000 px"
+    );
+    assert!(
+        cx.debug_bounds(selector("flow-board")).is_some(),
+        "the board still fills the detail pane"
+    );
+
+    // All seven lanes stay in the frame at their 226 px minimum, even though
+    // most sit beyond the narrow viewport.
+    for column in Column::ALL {
+        let bounds = cx
+            .debug_bounds(selector(&format!("flow-column-{}", column.key())))
+            .unwrap_or_else(|| panic!("lane {} is missing in the narrow window", column.key()));
+        assert!(
+            bounds.size.width >= px(226.) - px(1.),
+            "lane {} is at least 226 px: {:?}",
+            column.key(),
+            bounds.size.width
+        );
+    }
+    let card = cx
+        .debug_bounds(selector("flow-card-repo-a-work"))
+        .expect("the running card");
+    assert!(
+        (card.size.width - px(210.)).abs() <= px(1.),
+        "the card keeps its 210 px minimum: {:?}",
+        card.size.width
+    );
+
+    // The detail pane takes the folded list's width, and the board still
+    // scrolls horizontally to the last lane.
+    let (_, viewport, max) = page.read_with(cx, |page, _| {
+        let (offset, viewport) = page.board_scroll_for_probe();
+        (offset, viewport, page.board_max_offset_for_probe())
+    });
+    assert!(
+        (f32::from(viewport.origin.x) - 76.).abs() <= 1.,
+        "the board starts after the rail: {:?}",
+        viewport.origin.x
+    );
+    assert!(
+        (f32::from(viewport.size.width) - (1000. - 76.)).abs() <= 1.,
+        "the board takes the whole width the folded list leaves: {:?}",
+        viewport.size.width
+    );
+    assert!(
+        max.x > px(0.),
+        "the seven lanes overflow the narrow board horizontally: {max:?}"
+    );
+
+    let focus = page.read_with(cx, |page, _| page.board_focus_handle());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("end");
+    settle(cx);
+
+    let (offset, viewport) = page.read_with(cx, |page, _| page.board_scroll_for_probe());
+    assert!(
+        offset.x < px(0.),
+        "End scrolls the narrow board horizontally: {offset:?}"
+    );
+    let landed = cx
+        .debug_bounds(selector("flow-card-repo-a-landed"))
+        .expect("the landed card");
+    assert!(
+        landed.left() >= viewport.left() && landed.right() <= viewport.right() + px(1.),
+        "the last lane's card is revealed in the narrow viewport: card {landed:?} viewport {viewport:?}"
+    );
+
+    cleanup(home);
+}

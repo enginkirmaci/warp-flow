@@ -116,6 +116,15 @@ impl Section {
     }
 }
 
+/// The list pane's default width for a section at the live text size: 360 on
+/// Runs and the shell's 432 elsewhere, until a drag saves an override.
+fn default_list_width(section: Section) -> f32 {
+    theme::scaled(match section {
+        Section::Runs => theme::RUNS_LIST_WIDTH,
+        Section::Repos | Section::Settings => theme::LIST_WIDTH,
+    })
+}
+
 /// The open run's four tabs. The design's run pane: what the engine is doing,
 /// the files it wrote, the folder itself, and the workflow revision it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,11 +375,14 @@ pub struct FlowApp {
     /// keyboard while it is.
     pub(crate) shortcuts_open: bool,
     pub(crate) shortcuts_focus: FocusHandle,
-    /// Whether the list pane is folded away (`Ctrl+\`, or the title bar's
-    /// toggle). The detail takes the width it leaves.
+    /// Whether the person folded the list pane away (`Ctrl+\`, or the title
+    /// bar's toggle). This is the preference: the Runs list also folds away on
+    /// its own below [`theme::AUTO_FOLD_WIDTH`] without changing it.
     pub(crate) list_hidden: bool,
-    /// The list pane's width: the design's 432 until the owner drags it, and
-    /// always through `shell::clamp_list_width`.
+    /// The list pane's live width: the owner's dragged width when one is saved,
+    /// else 360 on Runs and 432 elsewhere, always through
+    /// `shell::clamp_list_width`. [`FlowApp::render`] keeps it in step with the
+    /// section before either pane reads it.
     pub(crate) list_width: f32,
     /// The settings group the section's list selected.
     pub(crate) settings_group: SettingsGroup,
@@ -533,9 +545,10 @@ impl FlowApp {
         window.focus(&board_focus, cx);
         let window_handle = cx.entity().downgrade();
         let screens = Screens::new(Arc::clone(&host), settings.clone(), Some(window_handle), cx);
-        let list_width = settings
-            .list_width
-            .map_or_else(|| theme::scaled(theme::LIST_WIDTH), shell::clamp_list_width);
+        let list_width = settings.list_width.map_or_else(
+            || default_list_width(Section::Runs),
+            shell::clamp_list_width,
+        );
         let mut app = Self {
             settings,
             snapshot: Snapshot::default(),
@@ -1116,7 +1129,11 @@ impl FlowApp {
     /// the focus straight back.
     pub(crate) fn toggle_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.list_hidden = !self.list_hidden;
-        if self.list_hidden {
+        // Below the Runs auto-fold threshold the preference can change while
+        // the list stays out of the tree; only move focus to a pane that is
+        // actually drawn.
+        let visible = !self.list_effectively_hidden(window);
+        if !visible {
             if self.runs_list_focus.is_focused(window) {
                 self.focus_screen(window, cx);
             }
@@ -1124,6 +1141,84 @@ impl FlowApp {
             window.focus(&self.runs_list_focus, cx);
         }
         cx.notify();
+    }
+
+    /// The list pane's width for the current section: a saved manual drag
+    /// width when there is one, else the 360 Runs default or the shell's 432.
+    /// While a drag is in flight the live pointer width wins until release
+    /// saves it.
+    fn effective_list_width(&self) -> f32 {
+        if self.list_resizing {
+            return shell::clamp_list_width(self.list_width);
+        }
+        self.settings
+            .list_width
+            .map_or_else(|| default_list_width(self.section), shell::clamp_list_width)
+    }
+
+    /// Whether the window width folds the Runs list away on its own. Only the
+    /// Runs scope list auto-folds; the empty-repositories stand-in is not that
+    /// list and stays available to add the first repository.
+    fn auto_folds_list(&self, window: &Window) -> bool {
+        self.section == Section::Runs
+            && !self.settings.repos.is_empty()
+            && f32::from(window.bounds().size.width) < theme::AUTO_FOLD_WIDTH
+    }
+
+    /// Whether the list pane is effectively hidden in this frame: the person's
+    /// toggle preference or the Runs list's auto-fold. The preference itself is
+    /// never changed by the fold.
+    fn list_effectively_hidden(&self, window: &Window) -> bool {
+        self.list_hidden || self.auto_folds_list(window)
+    }
+
+    /// Move the list edge to the pointer's window position while its drag is
+    /// in flight. The list starts after the rail, so the pane's width is the
+    /// pointer's position less the rail.
+    fn drag_list_edge(&mut self, pointer_x: f32, cx: &mut Context<Self>) {
+        let rail = shell::scaled(shell::RAIL_WIDTH);
+        self.list_width = shell::clamp_list_width(pointer_x - rail);
+        cx.notify();
+    }
+
+    /// Release the list drag: the live width becomes the saved manual override,
+    /// so it persists and overrides the section defaults.
+    fn finish_list_resize(&mut self, cx: &mut Context<Self>) {
+        if !self.list_resizing {
+            return;
+        }
+        self.list_resizing = false;
+        self.settings.list_width = Some(self.list_width);
+        let width = self.list_width;
+        store::Settings::update(|saved| saved.list_width = Some(width));
+        cx.notify();
+    }
+
+    /// While the list edge is dragged, one transparent surface over the window
+    /// takes the pointer moves and the release. The resize bar itself occludes
+    /// the mouse and moves under the pointer, so a release over it would never
+    /// reach the window's own listener and the width would not be saved.
+    fn render_list_drag_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("flow-list-drag")
+            .debug_selector(|| "flow-list-drag".into())
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .cursor_col_resize()
+            .occlude()
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if this.list_resizing {
+                    this.drag_list_edge(f32::from(event.position.x), cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_list_resize(cx)),
+            )
+            .into_any_element()
     }
 
     /// The `Ctrl+\` binding's handler: the same act the title bar's toggle
@@ -1921,12 +2016,16 @@ impl Render for FlowApp {
         // floating (the user floats it) drops the control on the next paint
         self.zoom_available =
             warpui_kit_core::shell::zoom_control_in_render(window, &mut self.zoom_retry);
+        // The list width is section-dependent until a drag saves an override:
+        // keep the live width in step before either pane reads it. Auto-fold
+        // changes only whether the list is drawn, never its stored width.
+        self.list_width = self.effective_list_width();
         let detail = match self.section {
             Section::Runs => self.render_runs_detail(window, cx),
             Section::Repos => self.render_repos_detail(window, cx),
             Section::Settings => self.render_settings_detail(window, cx),
         };
-        let list = if self.list_hidden {
+        let list = if self.list_effectively_hidden(window) {
             None
         } else {
             match self.section {
@@ -1985,23 +2084,11 @@ impl Render for FlowApp {
                 if !this.list_resizing {
                     return;
                 }
-                // the list starts after the rail, so the pane's width is the
-                // pointer's window position less the rail
-                let rail = shell::scaled(shell::RAIL_WIDTH);
-                this.list_width = shell::clamp_list_width(f32::from(event.position.x) - rail);
-                cx.notify();
+                this.drag_list_edge(f32::from(event.position.x), cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.list_resizing {
-                        this.list_resizing = false;
-                        this.settings.list_width = Some(this.list_width);
-                        let width = this.list_width;
-                        store::Settings::update(|saved| saved.list_width = Some(width));
-                        cx.notify();
-                    }
-                }),
+                cx.listener(|this, _, _, cx| this.finish_list_resize(cx)),
             )
             .child(self.render_title_bar(cx))
             .when(self.about_license_open, |root| {
@@ -2039,6 +2126,9 @@ impl Render for FlowApp {
                 root.child(self.render_shortcuts(cx))
             })
             .child(self.text_menu.clone())
+            .when(self.list_resizing, |root| {
+                root.child(self.render_list_drag_overlay(cx))
+            })
     }
 }
 
