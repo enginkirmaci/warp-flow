@@ -272,11 +272,16 @@ pub(crate) struct RunScreenState {
     pub answer_for: Option<PathBuf>,
     /// Ticked labels of an open `multi` question.
     pub multi: Vec<String>,
-    /// The approval question whose `No` was clicked: the card is asking what
-    /// should change, and the answer travels as `no: <detail>`.
-    pub details_for: Option<PathBuf>,
+    /// The question an answer is already in flight for. The card stays drawn
+    /// until the next scan closes it, and this makes the Answer button a
+    /// one-shot while that scan is pending.
+    pub answer_pending: Option<PathBuf>,
     /// Why the last answer could not be written.
     pub answer_error: Option<String>,
+    /// The Open brief overlay, while one is open. It is part of the per-run
+    /// screen state so moving to another run or closing the pane takes it
+    /// away, and its presence is the history snapshot's overlay identity.
+    pub brief: Option<crate::ui::run::BriefState>,
     /// Why the last start, resume, pause or abandon could not run, in the
     /// engine's own words.
     pub action_error: Option<String>,
@@ -448,6 +453,12 @@ pub struct FlowApp {
     /// The Run tab's rail separator: focused while Left/Right/Home/End resize
     /// the split.
     pub(crate) rail_focus: FocusHandle,
+    /// The Open brief dialog's focus handle: focused while it is up so Escape
+    /// closes the dialog rather than the run behind it.
+    pub(crate) brief_focus: FocusHandle,
+    /// Monotonic tokens for the brief's background folder/task reads, so a
+    /// read started before a brief was closed can never paint into a later one.
+    pub(crate) brief_reads: crate::ui::task_read::ReadGeneration,
     /// Whether the Run tab's rail separator is being dragged.
     pub(crate) rail_resizing: bool,
     /// The Runs detail itself: where the focus waits while the list is folded,
@@ -544,6 +555,7 @@ impl FlowApp {
         let runs_list_focus = cx.focus_handle();
         let run_focus = cx.focus_handle();
         let rail_focus = cx.focus_handle();
+        let brief_focus = cx.focus_handle();
         let detail_focus = cx.focus_handle();
         let answer_field =
             cx.new(|cx| InputState::new(window, cx).placeholder("Or write the answer yourself"));
@@ -626,6 +638,8 @@ impl FlowApp {
             screens,
             run_focus,
             rail_focus,
+            brief_focus,
+            brief_reads: crate::ui::task_read::ReadGeneration::default(),
             rail_resizing: false,
             detail_focus,
             run_scroll: ScrollHandle::new(),
@@ -958,13 +972,14 @@ impl FlowApp {
             query: self.query.clone(),
             list_hidden: self.list_hidden,
             view_state: self.view_state.clone(),
-            // The New run page is a route in the detail pane; its snapshot
-            // records the overlay identity so navigation cannot confuse it
-            // with the plain view it replaced.
+            // The New run page is a route in the detail pane; the Open brief
+            // dialog is an overlay on the Run tab. Both carry an identity so
+            // navigation cannot confuse either with the plain view beneath it.
             overlay: self
                 .new_run
                 .as_ref()
-                .map(|_| crate::ui::new_run::NEW_RUN_OVERLAY),
+                .map(|_| crate::ui::new_run::NEW_RUN_OVERLAY)
+                .or_else(|| self.run_ui.brief.is_some().then_some("open-brief")),
             board_scroll: self.board_scroll.offset(),
             run_scroll: self.run_scroll.offset(),
             documents_scroll: self.screens.documents_scroll(),
@@ -1087,8 +1102,21 @@ impl FlowApp {
             self.answer_field
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
+        // A brief is part of the view the Back stack restores: leaving a
+        // saved view with no overlay closes it, and a saved view that held
+        // one reopens the brief for the restored run's open question.
+        if saved.overlay == Some("open-brief") {
+            if self.run_ui.brief.is_none() {
+                self.restore_brief(window, cx);
+            }
+        } else {
+            self.run_ui.brief = None;
+        }
         self.refresh_screens(cx);
         self.focus_screen(window, cx);
+        if self.run_ui.brief.is_some() {
+            window.focus(&self.brief_focus, cx);
+        }
         cx.notify();
     }
 
@@ -2086,6 +2114,12 @@ impl FlowApp {
         self.history.len()
     }
 
+    /// Whether the Open brief dialog is up, for the question/brief probe.
+    #[doc(hidden)]
+    pub fn brief_open_for_probe(&self) -> bool {
+        self.run_ui.brief.is_some()
+    }
+
     /// Whether Back is enabled: the history stack is non-empty.
     #[doc(hidden)]
     pub fn back_enabled_for_probe(&self) -> bool {
@@ -2261,6 +2295,14 @@ impl Render for FlowApp {
         if let Some(list) = list {
             stage = stage.child(list);
         }
+        // The Open brief dialog is a blocking surface over the whole window:
+        // it paints above the panes it stops. The New run page is a detail
+        // route (rendered by `render_runs_detail`), not a root overlay.
+        let brief = self
+            .run_ui
+            .brief
+            .is_some()
+            .then(|| self.render_brief(window, cx));
         div()
             .size_full()
             .flex()
@@ -2333,6 +2375,7 @@ impl Render for FlowApp {
             .when(self.shortcuts_open, |root| {
                 root.child(self.render_shortcuts(cx))
             })
+            .children(brief)
             .child(self.text_menu.clone())
             .when(self.list_resizing, |root| {
                 root.child(self.render_list_drag_overlay(cx))

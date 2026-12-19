@@ -1,19 +1,23 @@
 //! The Run tab's workspace: a main column and the sticky Steps rail, split
 //! 60/40 by default and remembered in the session's [`ViewState`]. The main
-//! column carries the state focus (or the persistent waiting question), the
-//! selected step, and the existing tasks, attempts, log and sessions cards
-//! until Tasks 19/20 replace them. The rail itself lives in
-//! [`run_rail`]; its split, selection and group state all come from the
-//! foundation state rather than a copy.
+//! column carries the state focus (or the persistent Waiting on you card and
+//! its Open brief from [`run_question`]), the selected step, and the existing
+//! tasks, attempts, log and sessions cards until Task 20 replaces them. The
+//! rail itself lives in [`run_rail`]; its split, selection and group state all
+//! come from the foundation state rather than a copy.
 
+#[path = "run_question.rs"]
+mod run_question;
 #[path = "run_rail.rs"]
 mod run_rail;
+
+pub(crate) use run_question::BriefState;
 
 use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, KeyDownEvent, SharedString, Window, div, px, relative,
+    AnyElement, Context, FontWeight, KeyDownEvent, SharedString, Window, div, px, relative,
 };
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::artifact::Status;
@@ -21,7 +25,6 @@ use warp_flow_core::graph::StepKind;
 use warpui_kit_core::controls::{self, BtnKind};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y, icon, motion, shell};
-use warpui_kit_markdown::LiveEditorState;
 
 use crate::host::{AnswerOutcome, Phase, RunSnapshot};
 use crate::store::{
@@ -30,7 +33,7 @@ use crate::store::{
 use crate::theme;
 use crate::ui::actions::{self, Flag, Primary};
 use crate::ui::view_state::{RAIL_RATIO_MAX, RAIL_RATIO_MIN};
-use crate::ui::window::{FlowApp, attempt_word, ensure_document, tag};
+use crate::ui::window::{FlowApp, attempt_word, ensure_document};
 
 /// The per-run state the Run tab prepares before it draws: the folder the
 /// host's verbs take, the key the document slot compares, and the open
@@ -90,6 +93,11 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // One answer is in flight per question: until the next scan closes
+        // the card, a second press must not write the file again.
+        if self.run_ui.answer_pending.as_ref() == Some(&question.path) {
+            return;
+        }
         let answer = answer.trim().to_owned();
         if answer.is_empty() {
             self.run_ui.answer_error = Some("Pick an option or write an answer.".to_owned());
@@ -108,65 +116,20 @@ impl FlowApp {
         // click: the answer is what the engine waited for. The pick stays in
         // `run_multi` until the scan closes the card, so the picked option
         // keeps its fill for the frame in between.
+        self.run_ui.answer_pending = Some(question.path.clone());
         match self.host.answer(&issue, &question.path, &answer) {
             Ok(AnswerOutcome::Resumed | AnswerOutcome::Recorded) => {
                 self.run_ui.answer_error = None;
-                self.run_ui.details_for = None;
                 self.answer_field
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 cx.notify();
             }
             Err(error) => {
+                self.run_ui.answer_pending = None;
                 self.run_ui.answer_error = Some(error);
                 cx.notify();
             }
         }
-    }
-
-    /// The answer a card's `Answer` sends: the ticked options for a `multi`
-    /// question, the written text when there is one, else the picked option.
-    fn answer_from_card(
-        &mut self,
-        question: Question,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let typed = self.answer_field.read(cx).value().trim().to_owned();
-        let details = self.run_ui.details_for.as_ref() == Some(&question.path);
-        let picked: Vec<String> = self
-            .run_ui
-            .multi
-            .iter()
-            .filter(|choice| question.options.iter().any(|option| option == *choice))
-            .cloned()
-            .collect();
-        let answer = if details {
-            // The click said `no`; this is the sentence that says what should
-            // change. It stays in the answer after the word so the step the
-            // edge sends the work back to reads it as one value.
-            if typed.is_empty() {
-                self.run_ui.answer_error =
-                    Some("Write what should change before sending it back.".to_owned());
-                cx.notify();
-                return;
-            }
-            format!("no: {typed}")
-        } else if question.kind == "multi" && !picked.is_empty() {
-            picked.join(", ")
-        } else if !typed.is_empty() {
-            typed
-        } else if question.kind == "approve" {
-            self.run_ui.multi.first().cloned().unwrap_or_default()
-        } else {
-            picked.first().cloned().unwrap_or_default()
-        };
-        if answer.trim().is_empty() {
-            self.run_ui.answer_error = Some("Pick an option or write an answer.".to_owned());
-            cx.notify();
-            return;
-        }
-        self.run_ui.abandon_confirm = None;
-        self.submit_answer(question, answer, window, cx);
     }
 
     // ---- driving the run ---------------------------------------------------
@@ -224,15 +187,6 @@ impl FlowApp {
         cx.notify();
     }
 
-    /// Tick or untick one `multi` choice.
-    fn toggle_multi(&mut self, label: String) {
-        if let Some(index) = self.run_ui.multi.iter().position(|choice| choice == &label) {
-            self.run_ui.multi.remove(index);
-        } else {
-            self.run_ui.multi.push(label);
-        }
-    }
-
     // ---- rendering ---------------------------------------------------------
 
     /// The Run tab's body: what the engine is doing, what it waits on, and the
@@ -260,10 +214,44 @@ impl FlowApp {
         let stale_draft = question_path.is_none() && !self.answer_field.read(cx).value().is_empty();
         if switched_run || switched_question || stale_draft {
             self.run_ui.multi.clear();
-            self.run_ui.details_for = None;
+            self.run_ui.answer_pending = None;
             self.run_ui.answer_error = None;
             self.answer_field
                 .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        // The note is optional on an approval and is never the whole answer,
+        // so its field says what a note is instead of inviting one to answer.
+        let placeholder = if prep
+            .question
+            .as_ref()
+            .is_some_and(|question| question.kind == "approve")
+        {
+            "Add a note to your answer (optional)"
+        } else {
+            "Or write the answer yourself"
+        };
+        if self
+            .answer_field
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .as_ref()
+            != placeholder
+        {
+            self.answer_field.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+        }
+        // A brief belongs to the question it was opened for: if the scan moved
+        // to another question (or closed it), the overlay goes with it.
+        let brief_stale = self.run_ui.brief.as_ref().is_some_and(|brief| {
+            switched_run || question_path.as_deref() != Some(brief.question_path.as_path())
+        });
+        if brief_stale {
+            let had_brief = self.run_ui.brief.take().is_some();
+            if had_brief {
+                window.focus(&self.run_focus, cx);
+            }
         }
         self.run_ui.answer_for = question_path;
         self.run_ui.issue = Some(prep.dir);
@@ -285,7 +273,7 @@ impl FlowApp {
             ensure_document(
                 &mut self.run_ui.question,
                 &prep.key,
-                question_markdown(&question.body),
+                run_question::question_markdown(&question.body),
                 window,
                 cx,
             );
@@ -339,7 +327,7 @@ impl FlowApp {
                 column = column.child(self.render_paused_focus(run, host.as_ref(), cx));
             }
             if let Some(question) = question {
-                column = column.child(self.render_question_card(
+                column = column.child(self.render_waiting_card(
                     run,
                     question,
                     question_doc,
@@ -1065,332 +1053,6 @@ impl FlowApp {
             );
         }
         band.into_any_element()
-    }
-
-    /// The question card: the run's one filled primary lives here, so the head
-    /// offers nothing while a question is open.
-    fn render_question_card(
-        &self,
-        run: &Run,
-        question: &Question,
-        body: Option<&Entity<LiveEditorState>>,
-        phase: Option<Phase>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        // A rejection is not sent on the click: the card asks what should
-        // change, and that sentence travels with the `no`. Until one is
-        // written, the card's one verb waits.
-        let details = self.run_ui.details_for.as_ref() == Some(&question.path);
-        let picked = picked_option(question, &self.run_ui.multi);
-        let typed = self.answer_field.read(cx).value().to_string();
-        let ticked = self
-            .run_ui
-            .multi
-            .iter()
-            .any(|choice| question.options.iter().any(|option| option == choice));
-        let answer_enabled = if details {
-            !typed.trim().is_empty()
-        } else {
-            picked.is_some() || ticked || !typed.trim().is_empty()
-        };
-
-        let mut head = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(icon(
-                "icons/icon-shield.svg",
-                px(theme::icon_small()),
-                theme::CHANGES,
-            ))
-            .child(
-                div()
-                    .text_size(px(theme::font_body()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child("The engine is waiting on you"),
-            )
-            .child(tag(question.kind.clone()));
-        // Several open questions arrive when a per-task question asks one per
-        // task: the card answers the first and names how many are behind it.
-        let total = run.open_questions.len();
-        if total > 1 {
-            let position = run
-                .open_questions
-                .iter()
-                .position(|open| open.path == question.path)
-                .map_or(1, |index| index + 1);
-            head = head.child(
-                div()
-                    .debug_selector(|| "flow-question-count".into())
-                    .child(tag(format!("{position} of {total}"))),
-            );
-        }
-        head = head
-            .child(div().flex_1())
-            .child(head_mono(run.key.id.clone()));
-
-        let mut card = div()
-            .id("flow-run-question-card")
-            .debug_selector(|| "flow-run-question".into())
-            .flex()
-            .flex_col()
-            .w_full()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme::CHANGES)
-            .bg(theme::surface())
-            .px(px(14.))
-            .py(px(12.))
-            .child(head)
-            .child(
-                div()
-                    .mt(px(8.))
-                    .text_size(px(theme::font_body()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(relative(1.43))
-                    .text_color(theme::text())
-                    .child(question.title.clone()),
-            );
-
-        if let Some(body) = body {
-            card = card.child(
-                div()
-                    .mt(px(6.))
-                    .text_size(px(theme::font_meta()))
-                    .line_height(relative(1.43))
-                    .text_color(theme::text_muted())
-                    .child(warpui_kit_core::text_menu::attach(
-                        "flow-run-question-menu",
-                        warpui_kit_markdown::render_read_only_document_in_card(body, cx),
-                        warpui_kit_core::text_menu::focus(cx),
-                        Some("Ctrl C".into()),
-                    )),
-            );
-        }
-
-        let mut options = div().mt(px(2.)).flex().flex_col().gap(px(8.)).w_full();
-        let mut has_options = false;
-        match question.kind.as_str() {
-            "approve" => {
-                has_options = true;
-                for (label, id, choice) in [
-                    ("Yes", "flow-answer-yes", "yes"),
-                    ("No", "flow-answer-no", "no"),
-                ] {
-                    let picked_here = self.run_ui.multi.iter().any(|pick| pick == choice);
-                    let question = question.clone();
-                    let answer = choice.to_owned();
-                    let on_click = cx.listener(
-                        move |this, _, window: &mut Window, cx: &mut Context<Self>| {
-                            this.run_ui.abandon_confirm = None;
-                            this.run_ui.multi.clear();
-                            this.run_ui.multi.push(answer.clone());
-                            if answer == "no" {
-                                // A bare `no` is half an answer: the person
-                                // knows what is wrong with the plan. Ask for
-                                // that sentence instead of sending the
-                                // rejection alone.
-                                this.run_ui.details_for = Some(question.path.clone());
-                                this.run_ui.answer_error = None;
-                                this.answer_field
-                                    .update(cx, |state, cx| state.focus(window, cx));
-                                cx.notify();
-                                return;
-                            }
-                            this.run_ui.details_for = None;
-                            this.submit_answer(question.clone(), answer.clone(), window, cx);
-                        },
-                    );
-                    options = options.child(option_row(
-                        id.to_owned(),
-                        label,
-                        picked_here,
-                        false,
-                        on_click,
-                    ));
-                }
-            }
-            "select" if !question.options.is_empty() => {
-                has_options = true;
-                for (index, option) in question.options.iter().enumerate() {
-                    let picked_here = picked == Some(option.as_str());
-                    let question = question.clone();
-                    let choice = option.clone();
-                    let on_click = cx.listener(
-                        move |this, _, window: &mut Window, cx: &mut Context<Self>| {
-                            this.run_ui.abandon_confirm = None;
-                            this.run_ui.multi.clear();
-                            this.run_ui.multi.push(choice.clone());
-                            this.submit_answer(question.clone(), choice.clone(), window, cx);
-                        },
-                    );
-                    options = options.child(option_row(
-                        format!("flow-answer-option-{index}"),
-                        option,
-                        picked_here,
-                        false,
-                        on_click,
-                    ));
-                }
-            }
-            "multi" if !question.options.is_empty() => {
-                has_options = true;
-                for (index, option) in question.options.iter().enumerate() {
-                    let picked_here = self.run_ui.multi.contains(option);
-                    let choice = option.clone();
-                    let on_click = cx.listener(
-                        move |this, _, _window: &mut Window, cx: &mut Context<Self>| {
-                            this.run_ui.abandon_confirm = None;
-                            this.toggle_multi(choice.clone());
-                            cx.notify();
-                        },
-                    );
-                    options = options.child(option_row(
-                        format!("flow-answer-option-{index}"),
-                        option,
-                        picked_here,
-                        true,
-                        on_click,
-                    ));
-                }
-            }
-            _ => {}
-        }
-        if has_options {
-            card = card.child(options);
-        }
-        if question.kind == "approve" {
-            card = card.child(
-                div()
-                    .debug_selector(|| "flow-answer-approve-hint".into())
-                    .mt(px(8.))
-                    .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.43))
-                    .text_color(theme::text_muted())
-                    .child(
-                        "Choose Yes or No; any other answer stops the run for a person to look \
-                         at.",
-                    ),
-            );
-        }
-        if details {
-            card = card.child(
-                div()
-                    .debug_selector(|| "flow-question-details".into())
-                    .mt(px(10.))
-                    .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.43))
-                    .text_color(theme::CHANGES)
-                    .child(
-                        "Tell the engine what should change. Your sentence travels with the \
-                         rejection, and the work comes back with it.",
-                    ),
-            );
-        }
-
-        let question_for_answer = question.clone();
-        let submit_label = if details { "Send back" } else { "Answer" };
-        let answer = probed(
-            "flow-answer-submit",
-            primary_button(
-                "flow-answer-submit-button".to_owned(),
-                submit_label,
-                Some("icons/icon-send.svg"),
-                answer_enabled,
-                cx.listener(
-                    move |this, _, window: &mut Window, cx: &mut Context<Self>| {
-                        if answer_enabled {
-                            this.answer_from_card(question_for_answer.clone(), window, cx);
-                        }
-                    },
-                ),
-            ),
-        );
-
-        let armed = self.run_ui.abandon_confirm.as_ref() == Some(&run.key);
-        let key = run.key.clone();
-        let issue = run.dir.clone();
-        let abandon = ghost_button(
-            "flow-run-card-abandon".to_owned(),
-            if armed {
-                "Click again to abandon"
-            } else {
-                "Abandon"
-            },
-            Some("icons/icon-close.svg"),
-            armed,
-            cx.listener(move |this, _, _, cx| {
-                if this.run_ui.abandon_confirm.as_ref() == Some(&key) {
-                    this.abandon_run(issue.clone(), cx);
-                } else {
-                    this.run_ui.abandon_confirm = Some(key.clone());
-                    cx.notify();
-                }
-            }),
-        );
-
-        card = card.child(
-            div()
-                .mt(px(10.))
-                .flex()
-                .items_end()
-                .gap(px(8.))
-                .child(div().flex_1().min_w_0().child(warpui_kit_core::field::text(
-                    "flow-answer-field",
-                    &self.answer_field,
-                    window,
-                    cx,
-                )))
-                .child(answer)
-                .child(abandon),
-        );
-        if let Some(error) = &self.run_ui.answer_error {
-            card = card.child(
-                div()
-                    .debug_selector(|| "flow-answer-error".into())
-                    .mt(px(8.))
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::DANGER)
-                    .child(error.clone()),
-            );
-        }
-        // The footer tells the truth for the phase: only a host in `Waiting`
-        // resumes the run on the answer. A paused host records the answer and
-        // leaves the run for Resume; any other host records it too.
-        let paused = is_paused(run, phase);
-        let (footer_selector, footer_copy) = if paused {
-            (
-                "flow-answer-footer-paused",
-                "This run is paused. Your answer is recorded; Resume continues the run.",
-            )
-        } else if phase == Some(Phase::Waiting) {
-            (
-                "flow-answer-footer-waiting",
-                "Answering resumes the run at this step's boundary; nothing else moves until then.",
-            )
-        } else if phase.is_some_and(Phase::is_driving) {
-            (
-                "flow-answer-footer-driving",
-                "Your answer is recorded. The engine continues with it at its next boundary.",
-            )
-        } else {
-            (
-                "flow-answer-footer-recorded",
-                "Your answer is recorded. Resume continues the run from its record.",
-            )
-        };
-        card.child(
-            div()
-                .debug_selector(move || footer_selector.into())
-                .mt(px(10.))
-                .text_size(px(theme::font_sub()))
-                .line_height(relative(1.43))
-                .text_color(theme::text_muted())
-                .child(footer_copy),
-        )
-        .into_any_element()
     }
 
     /// The blocked card: the failing step, why it stopped, the last failing
@@ -2391,29 +2053,6 @@ fn first_paragraph(body: &str) -> Option<String> {
     (!paragraph.is_empty()).then_some(paragraph)
 }
 
-/// The question's markdown without its leading `# ` heading: the card already
-/// shows that heading at 14/600, so rendering it again from the document would
-/// duplicate the question's title.
-fn question_markdown(body: &str) -> String {
-    let mut out = String::new();
-    let mut seen_content = false;
-    for line in body.lines() {
-        if !seen_content {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            seen_content = true;
-            if trimmed.starts_with("# ") {
-                continue;
-            }
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
 /// `No step has run. Starting writes <run.md> and …`, with the one machine word
 /// in the mono face.
 fn mono_sentence(lead: &str, mono: &str, tail: &str) -> AnyElement {
@@ -2433,86 +2072,6 @@ fn mono_sentence(lead: &str, mono: &str, tail: &str) -> AnyElement {
         )
         .child(tail.to_owned())
         .into_any_element()
-}
-
-/// One full-width option in the question card. The picked row takes the accent
-/// edge and wash and a leading check; every row keeps the 16 px slot so the
-/// text cannot move when the pick changes.
-fn option_row(
-    selector: String,
-    label: &str,
-    picked: bool,
-    multi: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let row = div()
-        .id(SharedString::from(format!("{selector}-row")))
-        .debug_selector(move || selector.clone())
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .w_full()
-        .min_h(shell::control_height())
-        .px(px(12.))
-        .py(px(6.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(if picked {
-            theme::accent()
-        } else {
-            theme::line_strong()
-        })
-        .bg(if picked {
-            theme::accent_soft()
-        } else {
-            theme::panel()
-        })
-        .text_size(px(theme::font_control()))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::text())
-        .cursor_pointer()
-        .hover(move |style| {
-            if picked {
-                style.bg(theme::accent_soft())
-            } else {
-                style.bg(theme::raised())
-            }
-        })
-        .on_click(on_click)
-        // The empty state is an outline — a circle for one answer, a square for
-        // several — so an option reads as a choice and not as a text field. A
-        // picked one takes the check in the accent.
-        .child(if picked {
-            icon(
-                "icons/icon-check.svg",
-                px(theme::icon_small()),
-                theme::accent_ink(),
-            )
-            .into_any_element()
-        } else {
-            div()
-                .flex_shrink_0()
-                .size(px(theme::icon_small()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .size(px(theme::icon_small() - 4.))
-                        .border_1()
-                        .border_color(theme::line_strong())
-                        .when(multi, |square| square.rounded(px(3.)))
-                        .when(!multi, |ring| ring.rounded_full()),
-                )
-                .into_any_element()
-        })
-        .child(div().flex_1().min_w_0().child(label.to_owned()));
-    let row = if multi {
-        row.a11y_toggle(label.to_owned(), picked)
-    } else {
-        row.a11y_button(label.to_owned())
-    };
-    row.into_any_element()
 }
 
 /// A quiet chip-like button: no fill until armed, and then the danger wash.
@@ -2551,7 +2110,8 @@ fn ghost_button(
         .cursor_pointer()
         .hover(move |style| style.bg(theme::raised()))
         .a11y_button(label.to_owned())
-        .on_click(on_click);
+        .on_click(on_click)
+        .test_support();
     if let Some(path) = icon_path {
         button = button.child(icon(path, px(theme::icon_tiny()), color));
     }
@@ -2584,7 +2144,8 @@ fn primary_button(
         .when(enabled, |button| button.hover(|style| style.opacity(0.9)))
         .when(!enabled, |button| button.opacity(0.45))
         .a11y_button(label.to_owned())
-        .on_click(on_click);
+        .on_click(on_click)
+        .test_support();
     if let Some(path) = icon_path {
         button = button.child(icon(path, px(theme::icon_tiny()), theme::on_accent()));
     }
@@ -3012,21 +2573,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * shifted + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
-}
-
-/// The option this question would answer with, but only when it is an option
-/// the current question actually offers.
-fn picked_option<'a>(question: &'a Question, picked: &'a [String]) -> Option<&'a str> {
-    if question.kind == "multi" {
-        return None;
-    }
-    if question.kind == "approve" {
-        return picked.first().map(String::as_str);
-    }
-    picked
-        .iter()
-        .map(String::as_str)
-        .find(|choice| question.options.iter().any(|option| option == choice))
 }
 
 fn count_word(count: usize, word: &str) -> String {

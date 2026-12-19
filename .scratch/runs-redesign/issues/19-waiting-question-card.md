@@ -1,6 +1,6 @@
 # 19: Persistent waiting question and Open brief
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 18
 **Source:** [`SPEC-run-workspace.md`](../../../spec/SPEC-run-workspace.md)
@@ -35,24 +35,24 @@ detail:
 
 ## Acceptance criteria
 
-- [ ] A waiting run shows one persistent question card above the selected step
+- [x] A waiting run shows one persistent question card above the selected step
       for every selection; the card has only the question, options, note,
       Answer, helper and Abandon; stats/evidence live below.
-- [ ] Approve questions require a side; the answer written is exactly yes/no
+- [x] Approve questions require a side; the answer written is exactly yes/no
       plus optional note; plan/result copy and CTAs match the approved spec;
       host errors are shown and duplicate submits are blocked.
-- [ ] Open brief is read-only, shows real files/evidence, closes via one
+- [x] Open brief is read-only, shows real files/evidence, closes via one
       history step and can switch to Documents on the same real document.
-- [ ] No fixture PR/queue/options or unsupported intent words ship; generic
+- [x] No fixture PR/queue/options or unsupported intent words ship; generic
       fallback question kinds still work.
-- [ ] Question/brief probes and the rewritten `run_probe` pass.
+- [x] Question/brief probes and the rewritten `run_probe` pass.
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow --test run_probe`
-- [ ] `cargo test --locked -p warp-flow --test run_question_probe` (new)
-- [ ] `cargo test --locked -p warp-flow --test documents_probe`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow --test run_probe`
+- [x] `cargo test --locked -p warp-flow --test run_question_probe` (new)
+- [x] `cargo test --locked -p warp-flow --test documents_probe`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
@@ -69,3 +69,32 @@ detail:
 ## Estimated scope
 
 Medium-large — 4–5 files, question semantics + modal + probes.
+
+## Comments
+
+- 2026-12-19: moved the waiting question and Open brief into
+  `src/ui/run_question.rs` and kept exactly one persistence card above the
+  selected-step detail for every rail selection; the old state-card question
+  path and `details_for` rejection mode are gone. Engine approvals now render
+  two radio-choice cards with real consequences, require a chosen side, and
+  write literal `yes`/`no` plus an optional `: note`; the plan/result gates use
+  the approved spec labels and CTAs (Approve the plan / Send it back with notes
+  → Approve and start coding / Send back to analyze; Approve the result / Hold
+  the result → Approve result / Hold the run), other approvals use neutral
+  Approve/Reject labels with graph-derived consequences, host errors render
+  inline, and an in-flight answer locks duplicate submissions until the scan
+  closes the card. Open brief is a centred read-only dialog over the shared
+  `document` and `task_read` readers (real spec/tasks/plan documents for the
+  plan gate; `summary.md` and task-branch changed files with branch/base
+  provenance for the result gate), closes through one history step via ×, Esc,
+  scrim, Close or Back, and its footer opens the same real file in Documents.
+  `window.rs` carries only the overlay identity in `ViewSnapshot`, the brief
+  focus/read-generation and `answer_pending` answer state. Added
+  `tests/run_question_probe.rs` (8 scenarios) and updated the approve
+  expectations in `run_probe`, `screens_probe` and `actions_probe`.
+  Verification: `cargo test --locked -p warp-flow --test run_probe` (14),
+  `--test run_question_probe` (8), `--test documents_probe` (8), full
+  `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core`
+  green, `cargo build --locked`, `cargo fmt --all --check`, and `cargo clippy
+  --locked --all-targets -- -D warnings` pass (only the pre-existing unused
+  `warpui-kit-picker` manifest warning).

@@ -151,6 +151,10 @@ fn named(cx: &mut VisualTestContext, label: &str) -> Named {
     })
 }
 
+fn window_has_label(cx: &mut VisualTestContext, label: &str) -> bool {
+    cx.update(|window, _| window.try_find_by_label(label).is_some())
+}
+
 fn page_tab_names(cx: &mut VisualTestContext) -> Vec<String> {
     cx.update(|window, _| {
         window
@@ -304,7 +308,7 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
-fn a_rejection_asks_for_the_detail_and_sends_it_with_the_no(cx: &mut TestAppContext) {
+fn a_plan_rejection_takes_its_note_and_sends_it_with_the_no(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("question-details");
     cx.update(gpui_kit::init);
@@ -320,20 +324,20 @@ fn a_rejection_asks_for_the_detail_and_sends_it_with_the_no(cx: &mut TestAppCont
         "the open question draws its card"
     );
     assert!(
-        cx.debug_bounds("flow-question-details").is_none(),
-        "the card asks nothing before No is pressed"
+        window_has_label(cx, "Approve the plan") && window_has_label(cx, "Send it back with notes"),
+        "the plan gate offers its two sides"
     );
 
     click(cx, "flow-answer-no");
     assert!(
-        cx.debug_bounds("flow-question-details").is_some(),
-        "No asks what should change instead of sending a bare rejection"
+        window_has_label(cx, "Send back to analyze"),
+        "the rejection CTA names where the run goes"
     );
     let path = repo.join(".scratch/demo-run/questions/01.md");
     let question = std::fs::read_to_string(&path).expect("question file");
     assert!(
         !question.contains("answer:"),
-        "nothing was written while the card waits for the detail: {question}"
+        "a chosen side writes nothing until Answer is pressed: {question}"
     );
 
     click(cx, "flow-answer-field");
@@ -345,7 +349,7 @@ fn a_rejection_asks_for_the_detail_and_sends_it_with_the_no(cx: &mut TestAppCont
     let question = std::fs::read_to_string(&path).expect("question file");
     assert!(
         question.contains("answer: no: the API should stay synchronous"),
-        "the detail travels with the no: {question}"
+        "the note travels with the literal no: {question}"
     );
     assert!(
         question.contains("state: answered"),

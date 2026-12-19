@@ -1,6 +1,8 @@
 //! Headless probes for the run screen: the step bands and task lanes, the task
-//! dependency strip's levels, answering a select question through the file
-//! protocol, and Back returning to the board with the run still selected.
+//! dependency strip's levels, answering the generic question controls through
+//! the file protocol (a select writes its label, a multi joins its ticks, an
+//! unknown kind reads the field, and an approval chooses a side then presses
+//! Answer), and Back returning to the board with the run still selected.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -1069,13 +1071,25 @@ fn an_approve_question_answers_yes_or_no(cx: &mut TestAppContext) {
     click(cx, "flow-card-repo-a-run-approve");
     assert!(
         cx.debug_bounds("flow-answer-yes").is_some(),
-        "an approve question offers Yes"
+        "an approve question offers its approve side"
     );
     assert!(
         cx.debug_bounds("flow-answer-no").is_some(),
-        "an approve question offers No"
+        "an approve question offers its reject side"
     );
     click(cx, "flow-answer-yes");
+    let text = std::fs::read_to_string(
+        repo.join(".scratch")
+            .join("run-approve")
+            .join("questions")
+            .join("01.md"),
+    )
+    .expect("the question file");
+    assert!(
+        text.contains("state: open") && !text.contains("answer:"),
+        "choosing a side alone waits for the Answer press:\n{text}"
+    );
+    click(cx, "flow-answer-submit");
 
     let text = std::fs::read_to_string(
         repo.join(".scratch")

@@ -656,6 +656,7 @@ fn pausing_a_waiting_question_shows_the_pause_and_answers_for_resume(cx: &mut Te
     );
 
     click(cx, "flow-answer-yes");
+    click(cx, "flow-answer-submit");
     let question = fs::read_to_string(issue.join("questions/01.md")).expect("question file");
     assert!(question.contains("answer: yes"), "{question}");
     assert!(question.contains("state: answered"), "{question}");
@@ -739,6 +740,7 @@ fn a_waiting_question_keeps_the_resuming_footer(cx: &mut TestAppContext) {
     );
 
     click(cx, "flow-answer-yes");
+    click(cx, "flow-answer-submit");
     pump_until_phase(cx, &page, &issue, "the answered run to finish", |phase| {
         phase == Phase::Done
     });
