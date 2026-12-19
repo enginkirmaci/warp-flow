@@ -24,7 +24,8 @@ use warp_flow_core::control::{SharedControl, Signal};
 use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::prepare::{Prepared, prepare};
 pub use warp_flow_core::review::{
-    RequestChangesApplied, RequestChangesEligibility, RequestChangesOutcome, ReviewEligibility,
+    RequestChangesApplied, RequestChangesEligibility, RequestChangesOutcome,
+    RestartFromCodeApplied, RestartFromCodeEligibility, RestartFromCodeOutcome, ReviewEligibility,
 };
 use warp_flow_core::run::{
     LogSink, ResumeReason, RunStatus, closed_record_refusal, is_closed_status, timestamp,
@@ -568,7 +569,10 @@ impl Host {
         if let Some(reason) = refusal {
             return Ok(ReviewEligibility {
                 task,
-                request_changes: RequestChangesEligibility::Refused { reason },
+                request_changes: RequestChangesEligibility::Refused {
+                    reason: reason.clone(),
+                },
+                restart_from_code: RestartFromCodeEligibility::Refused { reason },
             });
         }
         warp_flow_core::review::eligibility(&issue, task)
@@ -606,7 +610,34 @@ impl Host {
         )
         .map(|applied| match applied {
             ReviewActionApplied::RequestChanges(applied) => applied,
+            ReviewActionApplied::RestartFromCode(_) => {
+                unreachable!("request_changes dispatches the Request changes verb")
+            }
         })
+    }
+
+    /// Reopen one task's code lane with a fresh attempt window through the
+    /// engine.
+    ///
+    /// The action runs on a host worker under the host's per-repository lock:
+    /// the worker prepares the run, invokes the engine's Restart from code
+    /// action and, when the engine applies it, drives the run from the reopened
+    /// code step. A refused action, a busy worker and a preparation/engine
+    /// failure are returned to the caller; a failure while the continuation
+    /// drives surfaces through [`Host::snapshot`] and the engine log, as every
+    /// host worker does.
+    pub fn restart_from_code(
+        &self,
+        issue: &Path,
+        task: u32,
+    ) -> std::result::Result<RestartFromCodeApplied, ReviewActionError> {
+        self.review_action(issue, ReviewAction::RestartFromCode { task })
+            .map(|applied| match applied {
+                ReviewActionApplied::RestartFromCode(applied) => applied,
+                ReviewActionApplied::RequestChanges(_) => {
+                    unreachable!("restart_from_code dispatches the Restart from code verb")
+                }
+            })
     }
 
     /// Dispatch one typed review verb on a host worker under the repository
@@ -872,6 +903,8 @@ impl Host {
 enum ReviewAction {
     /// Request changes for one task, with the person's non-empty note.
     RequestChanges { task: u32, note: String },
+    /// Restart one task's code lane with a fresh attempt window.
+    RestartFromCode { task: u32 },
 }
 
 impl ReviewAction {
@@ -884,6 +917,16 @@ impl ReviewAction {
                         ReviewActionApplied::RequestChanges(applied),
                     )),
                     RequestChangesOutcome::Refused { reason } => {
+                        Ok(ReviewActionDecision::Refused { reason })
+                    }
+                }
+            }
+            Self::RestartFromCode { task } => {
+                match warp_flow_core::review::restart_from_code(issue, *task)? {
+                    RestartFromCodeOutcome::Applied(applied) => Ok(ReviewActionDecision::Continue(
+                        ReviewActionApplied::RestartFromCode(applied),
+                    )),
+                    RestartFromCodeOutcome::Refused { reason } => {
                         Ok(ReviewActionDecision::Refused { reason })
                     }
                 }
@@ -903,6 +946,7 @@ enum ReviewActionDecision {
 /// The applied payload of a review verb, one variant per action.
 enum ReviewActionApplied {
     RequestChanges(RequestChangesApplied),
+    RestartFromCode(RestartFromCodeApplied),
 }
 
 /// What the review worker reports to the caller before driving (or exiting).

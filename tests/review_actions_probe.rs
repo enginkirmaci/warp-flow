@@ -19,8 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use warp_flow::host::{
-    Driver, DriverContext, Host, Phase, RequestChangesEligibility, ReviewActionError,
-    ReviewEligibility,
+    Driver, DriverContext, Host, Phase, RequestChangesEligibility, RestartFromCodeEligibility,
+    ReviewActionError, ReviewEligibility,
 };
 use warp_flow_core::harness::{FakeHarness, Harness, Scripted, StepOutcome, StepRequest};
 use warp_flow_core::run::{RunStatus, Runner};
@@ -210,6 +210,37 @@ command = "false"
 cwd = "."
 timeout_secs = 30
 depends_on = ["test"]
+"#;
+
+const REVIEW_NO_CODE_WORKFLOW: &str = r#"
+schema = 3
+name = "review-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
+per_task = true
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["test"]
+
+[[step]]
+id = "stop"
+kind = "gate"
+command = "false"
+cwd = "."
+timeout_secs = 30
+depends_on = ["review"]
 "#;
 
 const REVIEW_MERGE_WORKFLOW: &str = r#"
@@ -448,6 +479,52 @@ impl Fixture {
         self.write_run("blocked", &rows);
     }
 
+    /// Like [`Fixture::seed_reviewed_run`], but task 01's code failed its first
+    /// attempt and succeeded on attempt 2, so a fresh attempt window is
+    /// observable as the next code row's attempt number.
+    fn seed_reviewed_run_with_a_code_retry(&self, task_count: u32) {
+        let mut rows = String::new();
+        for number in 1..=task_count {
+            self.review_artifact(number);
+            if number == 1 {
+                rows.push_str(
+                    "| code | 01 | 1 | blocked | 2026-01-01T00:00:10Z |\n\
+                     | code | 01 | 2 | done | 2026-01-01T00:01:00Z |\n\
+                     | test | 01 | 2 | passed | 2026-01-01T00:02:00Z |\n\
+                     | review | 01 | 2 | done | 2026-01-01T00:03:00Z |\n",
+                );
+            } else {
+                rows.push_str(&format!(
+                    "| code | {number:02} | 1 | done | 2026-01-01T00:01:00Z |\n\
+                     | test | {number:02} | 1 | passed | 2026-01-01T00:02:00Z |\n\
+                     | review | {number:02} | 1 | done | 2026-01-01T00:03:00Z |\n"
+                ));
+            }
+        }
+        self.write_run("blocked", &rows);
+    }
+
+    /// Give an existing task file a `**Branch:**` line.
+    fn set_branch(&self, number: u32, branch: &str) {
+        let prefix = format!("{number:02}-");
+        let path = fs::read_dir(self.issue.join("issues"))
+            .expect("issues folder")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".md"))
+            })
+            .expect("task file exists");
+        let text = fs::read_to_string(&path).expect("task file reads");
+        let text = text.replace(
+            "**Category:** feature",
+            &format!("**Category:** feature\n**Branch:** {branch}"),
+        );
+        fs::write(&path, text).expect("task file written");
+    }
+
     fn set_run_status(&self, status: &str) {
         let path = self.issue.join("run.md");
         let mut document = Document::read(&path).expect("run.md");
@@ -674,6 +751,59 @@ fn eligible(host: &Host, issue: &Path, task: u32) -> RequestChangesEligibility {
         .request_changes
 }
 
+fn restart_eligible(host: &Host, issue: &Path, task: u32) -> RestartFromCodeEligibility {
+    host.review_eligibility(issue, task)
+        .expect("eligibility query")
+        .restart_from_code
+}
+
+/// Assert Restart from code refuses with an engine `Refused` sentence, that the
+/// issue folder is byte-for-byte unchanged and that no driver or host slot
+/// leaked.
+fn restart_refused_action(host: &Host, issue: &Path, task: u32, counts: &ProbeCounts) -> String {
+    let before = snapshot(issue);
+    let drivers = counts.drivers();
+    let query = restart_eligible(host, issue, task);
+    let RestartFromCodeEligibility::Refused {
+        reason: query_reason,
+    } = query
+    else {
+        panic!("the eligibility query should refuse the restart, got {query:?}");
+    };
+    let error = host
+        .restart_from_code(issue, task)
+        .expect_err("the restart should be refused");
+    let reason = match error {
+        ReviewActionError::Refused { reason } => reason,
+        other => panic!("expected an engine refusal, got {other:?}"),
+    };
+    assert_eq!(
+        reason, query_reason,
+        "the action and the eligibility query give the same sentence"
+    );
+    assert_eq!(
+        snapshot(issue),
+        before,
+        "a refused restart mutated the issue folder"
+    );
+    assert_eq!(
+        counts.drivers(),
+        drivers,
+        "a refused restart built a driver"
+    );
+    assert_eq!(counts.live(), 0, "a refused restart left a driver running");
+    assert_eq!(
+        host.snapshot().driving().count(),
+        0,
+        "a refused restart left a worker driving"
+    );
+    assert!(
+        host.snapshot().runs.is_empty(),
+        "a refused restart left a host slot behind"
+    );
+    reason
+}
+
 /// Assert the action refuses with an engine `Refused` sentence, that the issue
 /// folder is byte-for-byte unchanged and that no driver or host slot leaked.
 fn refused_action(
@@ -730,6 +860,10 @@ fn eligibility_is_read_only_and_matches_the_engine_answer() {
                 target: "code".to_owned(),
                 round: 1,
                 budget: 2,
+            },
+            restart_from_code: RestartFromCodeEligibility::Eligible {
+                code_step: "code".to_owned(),
+                reopened: vec!["code".to_owned(), "test".to_owned(), "review".to_owned()],
             },
         }
     );
@@ -1160,6 +1294,25 @@ fn a_driving_worker_refuses_request_changes_and_the_eligibility_query_reports_it
         driving_reason, reason,
         "the action and the eligibility query give the same sentence"
     );
+    let restart_query = restart_eligible(&host, &fixture.issue, 1);
+    let RestartFromCodeEligibility::Refused {
+        reason: restart_reason,
+    } = restart_query
+    else {
+        panic!("a driving worker makes the restart unavailable; got {restart_query:?}");
+    };
+    assert_eq!(
+        restart_reason, reason,
+        "the restart eligibility query reports the same in-flight refusal"
+    );
+    let restart_error = host
+        .restart_from_code(&fixture.issue, 1)
+        .expect_err("the driving worker refuses the restart");
+    let restart_driving_reason = match restart_error {
+        ReviewActionError::Driving { reason } => reason,
+        other => panic!("expected a driving refusal, got {other:?}"),
+    };
+    assert_eq!(restart_driving_reason, reason);
     assert_eq!(
         fs::read(fixture.issue.join("run.md")).expect("run.md"),
         run_before,
@@ -1325,4 +1478,382 @@ fn a_turn_failure_after_the_action_surfaces_through_the_snapshot() {
     );
     assert_eq!(snapshot.driving().count(), 0);
     host.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn restart_from_code_applies_through_a_worker_drives_the_run_and_records_a_fresh_window() {
+    let fixture = Fixture::new("restart-success", REVIEW_WORKFLOW);
+    fixture.task(2, "Second task");
+    fixture.seed_reviewed_run_with_a_code_retry(2);
+    let spec_before = fs::read(fixture.issue.join("spec.md")).expect("spec");
+    let workflow_before =
+        fs::read(warp_flow_core::layout::pinned_workflow(&fixture.issue)).expect("workflow");
+    let review_two_before = fs::read(fixture.issue.join("review-02.md")).expect("review 02");
+    let run_before = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    let task_two_before = rows_for_task(&run_before, 2);
+    assert_eq!(
+        rows_for_task(&run_before, 1).len(),
+        4,
+        "task 01 records a failed code attempt, a successful one, test and review"
+    );
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded after restart".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(fixture.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed after restart".to_owned(),
+        },
+    );
+    let observer = harness.clone();
+    let (host, counts) = review_host(harness, None);
+
+    assert_eq!(
+        restart_eligible(&host, &fixture.issue, 1),
+        RestartFromCodeEligibility::Eligible {
+            code_step: "code".to_owned(),
+            reopened: vec!["code".to_owned(), "test".to_owned(), "review".to_owned()],
+        }
+    );
+    let applied = host
+        .restart_from_code(&fixture.issue, 1)
+        .expect("the restart applies");
+    assert_eq!(applied.task, 1);
+    assert_eq!(applied.code_step, "code");
+    assert_eq!(
+        applied.reopened,
+        vec!["code".to_owned(), "test".to_owned(), "review".to_owned()]
+    );
+    assert_eq!(
+        applied.attempt_window, 7,
+        "the window starts after the seven rows already recorded"
+    );
+    assert!(
+        applied.record.contains("code@01") && applied.record.contains("restart from code"),
+        "the applied record names the task and reason: {}",
+        applied.record
+    );
+
+    wait_for_phase(&host, &fixture.issue, Phase::Blocked);
+    assert_eq!(counts.drivers(), 1, "the continuation used one driver");
+    assert_eq!(
+        counts.live(),
+        0,
+        "the worker finished and released its driver"
+    );
+    assert_eq!(host.snapshot().driving().count(), 0);
+    let calls = observer.calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "only task 01's code and review reran: {calls:?}"
+    );
+    assert_eq!(calls[0].step.id, "code");
+    assert_eq!(calls[0].task, Some(1));
+    assert_eq!(
+        calls[0].attempt, 1,
+        "the fresh attempt window starts code again at attempt 1"
+    );
+    assert_eq!(calls[1].step.id, "review");
+    assert_eq!(calls[1].task, Some(1));
+    assert!(
+        !calls.iter().any(|call| call.task == Some(2)),
+        "task 02 must not run again: {calls:?}"
+    );
+
+    let run = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    assert_eq!(
+        run.front.get("task_attempt_windows"),
+        Some("code@01=7"),
+        "the fresh window is durable in run.md"
+    );
+    assert!(
+        run.front
+            .get("restarted")
+            .is_some_and(|value| value.contains("code@01") && value.contains("restart from code")),
+        "the restart reason is durable in run.md: {:?}",
+        run.front.get("restarted")
+    );
+    assert!(
+        run.body.contains("| code | 01 | 1 | blocked |"),
+        "the earlier failed attempt stays in the journal: {}",
+        run.body
+    );
+    assert!(
+        run.body.contains("| code | 01 | 2 | done |"),
+        "the earlier successful attempt stays in the journal: {}",
+        run.body
+    );
+    assert!(
+        run.body.contains("| code | 01 | 1 | done |"),
+        "the restarted code attempt is recorded at attempt 1: {}",
+        run.body
+    );
+    assert_eq!(
+        rows_for_task(&run, 2),
+        task_two_before,
+        "task 02's rows are untouched: {}",
+        run.body
+    );
+    assert_eq!(
+        fs::read(fixture.issue.join("spec.md")).expect("spec"),
+        spec_before
+    );
+    assert_eq!(
+        fs::read(warp_flow_core::layout::pinned_workflow(&fixture.issue)).expect("workflow"),
+        workflow_before
+    );
+    assert_eq!(
+        fs::read(fixture.issue.join("review-02.md")).expect("review 02"),
+        review_two_before
+    );
+    assert_eq!(
+        eligible(&host, &fixture.issue, 2),
+        RequestChangesEligibility::Eligible {
+            review_step: "review".to_owned(),
+            target: "code".to_owned(),
+            round: 1,
+            budget: 2,
+        },
+        "task 02's review budget is untouched by restarting task 01"
+    );
+    host.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn restart_from_code_survives_a_failed_turn_and_resumes_on_a_fresh_host() {
+    let fixture = Fixture::new("restart-resume", REVIEW_WORKFLOW);
+    fixture.task(2, "Second task");
+    fixture.seed_reviewed_run_with_a_code_retry(2);
+    let review_two_before = fs::read(fixture.issue.join("review-02.md")).expect("review 02");
+    let run_before = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    let task_two_before = rows_for_task(&run_before, 2);
+
+    // The first host applies the action and then the continuation's driver
+    // fails before it can write a row. The action itself must already be
+    // durable on disk for the next host.
+    let first = Host::with_factory(|_| Ok(Box::new(FailingDriver) as Box<dyn Driver + Send>));
+    let applied = first
+        .restart_from_code(&fixture.issue, 1)
+        .expect("the action itself applies");
+    assert_eq!(applied.attempt_window, 7);
+    wait_for_phase(&first, &fixture.issue, Phase::Failed);
+    let run = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    assert_eq!(run.front.get("task_attempt_windows"), Some("code@01=7"));
+    assert!(
+        run.front
+            .get("restarted")
+            .is_some_and(|value| value.contains("code@01")),
+        "{:?}",
+        run.front.get("restarted")
+    );
+    assert!(run.body.contains("| code | 01 | 2 | done |"));
+    assert_eq!(
+        run_status(&fixture.issue).as_deref(),
+        Some("running"),
+        "the action leaves the open record for the next driver"
+    );
+    first.shutdown_within(Duration::from_millis(500));
+
+    // A fresh host replays the durable window: task 01's review is un-completed
+    // so Request changes is unavailable, while the restart itself is still
+    // available, and resuming the run reruns only task 01's lane at attempt 1.
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded after the restart".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(fixture.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed after the restart".to_owned(),
+        },
+    );
+    let observer = harness.clone();
+    let (second, counts) = review_host(harness, None);
+    let RequestChangesEligibility::Refused { reason } = eligible(&second, &fixture.issue, 1) else {
+        panic!("the fresh host should see task 01's review un-completed");
+    };
+    assert!(reason.contains("no completed review step"), "{reason}");
+    assert_eq!(
+        restart_eligible(&second, &fixture.issue, 1),
+        RestartFromCodeEligibility::Eligible {
+            code_step: "code".to_owned(),
+            reopened: vec!["code".to_owned(), "test".to_owned(), "review".to_owned()],
+        }
+    );
+    second
+        .resume(&fixture.issue)
+        .expect("resume the restarted run");
+    wait_for_phase(&second, &fixture.issue, Phase::Blocked);
+    assert_eq!(counts.drivers(), 1);
+    assert_eq!(counts.live(), 0);
+    let calls = observer.calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "the fresh host reran only task 01's code and review: {calls:?}"
+    );
+    assert_eq!(calls[0].step.id, "code");
+    assert_eq!(calls[0].task, Some(1));
+    assert_eq!(
+        calls[0].attempt, 1,
+        "the replayed window starts task 01's code at attempt 1"
+    );
+    assert_eq!(calls[1].step.id, "review");
+    assert_eq!(calls[1].task, Some(1));
+    let after = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    assert!(
+        after.body.contains("| code | 01 | 1 | done |"),
+        "{}",
+        after.body
+    );
+    assert_eq!(rows_for_task(&after, 2), task_two_before);
+    assert_eq!(
+        fs::read(fixture.issue.join("review-02.md")).expect("review 02"),
+        review_two_before
+    );
+    second.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn restart_from_code_refuses_an_unstarted_run_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restart-no-run", REVIEW_WORKFLOW);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let before = snapshot(&fixture.issue);
+    let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(reason.contains("no run record"), "{reason}");
+    assert_eq!(
+        snapshot(&fixture.issue),
+        before,
+        "the refused restart wrote the unstarted issue folder"
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_an_unknown_task_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restart-unknown-task", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restart_refused_action(&host, &fixture.issue, 99, &counts);
+    assert!(
+        reason.contains("task 99") && reason.contains("not in"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_a_closed_record_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restart-closed", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.set_run_status("done");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(
+        reason.contains("closed") && reason.contains("done"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_an_open_question_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restart-open-question", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.open_question();
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(
+        reason.contains("question") && reason.contains("open"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_a_workflow_without_a_code_step() {
+    let fixture = Fixture::new("restart-no-code-step", REVIEW_NO_CODE_WORKFLOW);
+    fixture.write_run("blocked", "");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(
+        reason.contains("pinned workflow") && reason.contains("code step"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_a_task_with_no_code_work_started() {
+    let fixture = Fixture::new("restart-never-started", REVIEW_WORKFLOW);
+    fixture.write_run("blocked", "");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(
+        reason.contains("no recorded branch") && reason.contains("restarting from code"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_a_wrong_branch_state_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restart-wrong-branch", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.set_branch(1, "agent/01-missing");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(
+        reason.contains("agent/01-missing")
+            && reason.contains("branch")
+            && reason.contains("does not exist")
+            && reason.contains("restarting from code"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_a_started_merge_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restart-merge-started", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.append_row("| merge | 01 | 1 | empty | 2026-01-01T00:04:00Z |");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(
+        reason.contains("merge") && reason.contains("started"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_a_landed_merge_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restart-merge-landed", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.append_row("| merge | 01 | 1 | merged | 2026-01-01T00:04:00Z |");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(
+        reason.contains("merge") && reason.contains("landed"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_an_in_flight_merge_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("restart-merge-in-flight", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.set_running("merge@01");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
+    assert!(
+        reason.contains("merge") && reason.contains("in flight"),
+        "{reason}"
+    );
 }

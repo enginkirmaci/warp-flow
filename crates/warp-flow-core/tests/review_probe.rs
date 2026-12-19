@@ -18,7 +18,8 @@ use warp_flow_core::graph::Workflow;
 use warp_flow_core::harness::{FakeHarness, Scripted, StepRequest};
 use warp_flow_core::layout;
 use warp_flow_core::review::{
-    RequestChangesEligibility, RequestChangesOutcome, eligibility, request_changes,
+    RequestChangesEligibility, RequestChangesOutcome, RestartFromCodeEligibility,
+    RestartFromCodeOutcome, eligibility, request_changes, restart_from_code,
 };
 use warp_flow_core::run::{MemoryLog, RunStatus, Runner, RunnerConfig, is_closed_status};
 use warp_flow_core::worktree::{Repo, TaskWorktree};
@@ -86,6 +87,15 @@ impl World {
         path
     }
 
+    fn task_with_branch(&self, number: u32, title: &str, branch: &str) -> PathBuf {
+        let path = self
+            .issue
+            .join("issues")
+            .join(format!("{number:02}-task.md"));
+        fs::write(&path, task_text_with_branch(number, title, branch)).expect("task file");
+        path
+    }
+
     fn runner(&self, harness: FakeHarness, max_attempts: u32) -> Runner<FakeHarness> {
         let workflow =
             Workflow::read(layout::pinned_workflow(&self.issue)).expect("workflow parses");
@@ -110,6 +120,21 @@ impl World {
         Document::read(self.issue.join("run.md")).expect("run.md parses")
     }
 
+    /// Write a minimal open run record with `rows` as its log table.
+    fn write_run(&self, status: &str, rows: &str) {
+        let workflow =
+            Workflow::read(layout::pinned_workflow(&self.issue)).expect("workflow parses");
+        let text = format!(
+            "---\nissue: review-probe\nworkflow: {}\nrevision: {}\nstatus: {status}\n\
+             started: 2026-01-01T00:00:00Z\nupdated: 2026-01-05T00:00:00Z\n---\n\n\
+             # Run: {}\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n{rows}\n",
+            workflow.name, workflow.revision, workflow.name
+        );
+        fs::write(self.issue.join("run.md"), text).expect("run.md written");
+    }
+
     /// Run the shared `code -> test -> review` lane and assert the stopping
     /// status the workflow is built for.
     fn run_reviewed(&self, task_count: u32, expected: RunStatus) -> FakeHarness {
@@ -117,6 +142,46 @@ impl World {
         let observer = harness.clone();
         let mut runner = self.runner(harness, 1);
         assert_eq!(runner.run().expect("initial review run"), expected);
+        observer
+    }
+
+    /// Like [`World::run_reviewed`], but task 01's first code attempt fails so
+    /// its recorded code attempt reaches 2 before the review finishes.
+    fn run_reviewed_after_a_code_failure(&self, task_count: u32) -> FakeHarness {
+        let mut harness = FakeHarness::new();
+        harness.script(
+            "code",
+            Scripted::Blocked {
+                reason: "first code attempt failed".to_owned(),
+            },
+        );
+        for _ in 1..=task_count {
+            harness.script(
+                "code",
+                Scripted::Done {
+                    files: Vec::new(),
+                    text: "coded".to_owned(),
+                },
+            );
+        }
+        for number in 1..=task_count {
+            harness.script(
+                "review",
+                Scripted::Done {
+                    files: vec![(
+                        self.issue.join(format!("review-{number:02}.md")),
+                        review_document("ready"),
+                    )],
+                    text: "reviewed".to_owned(),
+                },
+            );
+        }
+        let observer = harness.clone();
+        let mut runner = self.runner(harness, 2);
+        assert_eq!(
+            runner.run().expect("initial review run"),
+            RunStatus::Blocked
+        );
         observer
     }
 }
@@ -184,6 +249,15 @@ impl RepoWorld {
         path
     }
 
+    fn task_with_branch(&self, number: u32, title: &str, branch: &str) -> PathBuf {
+        let path = self
+            .issue
+            .join("issues")
+            .join(format!("{number:02}-task.md"));
+        fs::write(&path, task_text_with_branch(number, title, branch)).expect("task file");
+        path
+    }
+
     fn commit_fixture(&self) {
         self.git(&self.root, &["add", "-A"]);
         self.git(&self.root, &["commit", "--quiet", "-m", "fixture"]);
@@ -226,6 +300,21 @@ impl RepoWorld {
     fn run_md(&self) -> Document {
         Document::read(self.issue.join("run.md")).expect("run.md parses")
     }
+
+    /// Write a minimal open run record with `rows` as its log table.
+    fn write_run(&self, status: &str, rows: &str) {
+        let workflow =
+            Workflow::read(layout::pinned_workflow(&self.issue)).expect("workflow parses");
+        let text = format!(
+            "---\nissue: review-probe\nworkflow: {}\nrevision: {}\nstatus: {status}\n\
+             started: 2026-01-01T00:00:00Z\nupdated: 2026-01-05T00:00:00Z\n---\n\n\
+             # Run: {}\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n{rows}\n",
+            workflow.name, workflow.revision, workflow.name
+        );
+        fs::write(self.issue.join("run.md"), text).expect("run.md written");
+    }
 }
 
 fn task_text(number: u32, title: &str) -> String {
@@ -235,6 +324,18 @@ fn task_text(number: u32, title: &str) -> String {
          **Blocked by:** None\n\
          **Status:** ready-for-agent\n\
          **Category:** feature\n\n\
+         - [ ] Acceptance criterion 1\n"
+    )
+}
+
+fn task_text_with_branch(number: u32, title: &str, branch: &str) -> String {
+    format!(
+        "# {number:02}: {title}\n\n\
+         **What to build:** a change that survives review.\n\
+         **Blocked by:** None\n\
+         **Status:** ready-for-agent\n\
+         **Category:** feature\n\
+         **Branch:** {branch}\n\n\
          - [ ] Acceptance criterion 1\n"
     )
 }
@@ -300,6 +401,29 @@ const QUESTION_TAIL: &str = r#"
 id = "approve-result"
 kind = "question"
 depends_on = ["review"]
+"#;
+
+const NO_CODE_WORKFLOW: &str = r#"
+schema = 3
+name = "review"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 5
+per_task = true
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["test"]
 "#;
 
 const MERGE_TAIL: &str = r#"
@@ -396,6 +520,15 @@ fn applied(outcome: RequestChangesOutcome) -> warp_flow_core::review::RequestCha
     }
 }
 
+fn restart_applied(
+    outcome: RestartFromCodeOutcome,
+) -> warp_flow_core::review::RestartFromCodeApplied {
+    match outcome {
+        RestartFromCodeOutcome::Applied(applied) => applied,
+        other => panic!("expected the restart to apply, got {other:?}"),
+    }
+}
+
 /// The files under `dir`, relative to `dir`, for exact before/after snapshots.
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -470,6 +603,592 @@ fn rows_for_task(document: &Document, task: u32) -> Vec<String> {
         .filter(|line| line.starts_with("| ") && line.contains(&cell))
         .map(str::to_owned)
         .collect()
+}
+
+/// The parsed log-table rows of a `run.md` document, oldest first.
+fn log_rows(document: &Document) -> Vec<String> {
+    document
+        .body
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.starts_with("| ") && !line.starts_with("| Step ") && !line.starts_with("| --- ")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Assert both the read-only query and the action refuse Restart from code with
+/// `needles` in their sentence and leave every file under `issue` untouched.
+fn assert_restart_refused_without_mutation(issue: &Path, task: u32, needles: &[&str]) -> String {
+    let before = snapshot(issue);
+    let query = eligibility(issue, task).expect("eligibility query");
+    let RestartFromCodeEligibility::Refused { reason } = &query.restart_from_code else {
+        panic!(
+            "expected a restart refusal, got {:?}",
+            query.restart_from_code
+        );
+    };
+    for needle in needles {
+        assert!(
+            reason.contains(needle),
+            "eligibility reason `{reason}` is missing `{needle}`"
+        );
+    }
+    let outcome = restart_from_code(issue, task).expect("restart from code");
+    let RestartFromCodeOutcome::Refused {
+        reason: action_reason,
+    } = outcome
+    else {
+        panic!("expected a refusal, got {outcome:?}");
+    };
+    for needle in needles {
+        assert!(
+            action_reason.contains(needle),
+            "action reason `{action_reason}` is missing `{needle}`"
+        );
+    }
+    assert_eq!(
+        snapshot(issue),
+        before,
+        "a refusal mutated the issue folder"
+    );
+    action_reason
+}
+
+#[test]
+fn restart_from_code_reopens_only_the_selected_task_lane_and_starts_a_fresh_window() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "First task");
+    world.task(2, "Second task");
+    world.run_reviewed_after_a_code_failure(2);
+
+    let before_run = world.run_md();
+    let before_rows_task_two = rows_for_task(&before_run, 2);
+    let before_spec = fs::read(world.issue.join("spec.md")).expect("spec");
+    let before_workflow = fs::read(layout::pinned_workflow(&world.issue)).expect("workflow");
+    let before_review_one = fs::read(world.issue.join("review-01.md")).expect("review 01");
+    let before_review_two = fs::read(world.issue.join("review-02.md")).expect("review 02");
+    let rows_before = log_rows(&before_run);
+    assert!(
+        before_run.body.contains("| code | 01 | 1 | blocked |"),
+        "task 01's first code attempt failed:\n{}",
+        before_run.body
+    );
+    assert!(
+        before_run.body.contains("| code | 01 | 2 | done |"),
+        "task 01's code succeeded on attempt 2:\n{}",
+        before_run.body
+    );
+
+    let query = eligibility(&world.issue, 1).expect("eligibility");
+    assert_eq!(
+        query.restart_from_code,
+        RestartFromCodeEligibility::Eligible {
+            code_step: "code".to_owned(),
+            reopened: vec!["code".to_owned(), "test".to_owned(), "review".to_owned()],
+        }
+    );
+    assert!(
+        matches!(
+            query.request_changes,
+            RequestChangesEligibility::Eligible { .. }
+        ),
+        "adding Restart from code leaves Request changes eligible"
+    );
+
+    let applied = restart_applied(restart_from_code(&world.issue, 1).expect("restart"));
+    assert_eq!(applied.task, 1);
+    assert_eq!(applied.code_step, "code");
+    assert_eq!(
+        applied.reopened,
+        vec!["code".to_owned(), "test".to_owned(), "review".to_owned()]
+    );
+    assert_eq!(
+        applied.attempt_window,
+        rows_before.len(),
+        "the window starts at the number of rows already recorded"
+    );
+    assert!(
+        applied.record.contains("code@01") && applied.record.contains("restart from code"),
+        "the durable record names the task and reason: {}",
+        applied.record
+    );
+
+    let after_action = world.run_md();
+    assert_eq!(
+        after_action.front.get("task_attempt_windows"),
+        Some(format!("code@01={}", rows_before.len()).as_str()),
+        "the fresh task attempt window is durable"
+    );
+    assert!(
+        after_action.front.get("restarted").is_some_and(|value| {
+            value.contains("code@01") && value.contains("restart from code")
+        }),
+        "the restart reason is durable: {:?}",
+        after_action.front.get("restarted")
+    );
+    assert!(
+        !is_closed_status(after_action.front.get("status").unwrap_or("running")),
+        "the action leaves the run open"
+    );
+    assert_eq!(
+        log_rows(&after_action),
+        rows_before,
+        "the action writes no log row and keeps every prior row"
+    );
+    assert_eq!(
+        rows_for_task(&after_action, 2),
+        before_rows_task_two,
+        "task 02's rows are untouched: {}",
+        after_action.body
+    );
+    assert_eq!(
+        fs::read(world.issue.join("spec.md")).expect("spec"),
+        before_spec
+    );
+    assert_eq!(
+        fs::read(layout::pinned_workflow(&world.issue)).expect("workflow"),
+        before_workflow,
+        "the pinned graph is not rewritten"
+    );
+    assert_eq!(
+        fs::read(world.issue.join("review-01.md")).expect("review 01"),
+        before_review_one
+    );
+    assert_eq!(
+        fs::read(world.issue.join("review-02.md")).expect("review 02"),
+        before_review_two
+    );
+    let RequestChangesEligibility::Refused { reason } = eligibility(&world.issue, 1)
+        .expect("eligibility after restart")
+        .request_changes
+    else {
+        panic!("task 01's review is un-completed until it reruns");
+    };
+    assert!(reason.contains("no completed review step"), "{reason}");
+    assert_eq!(
+        eligibility(&world.issue, 2)
+            .expect("eligibility for the other task")
+            .request_changes,
+        RequestChangesEligibility::Eligible {
+            review_step: "review".to_owned(),
+            target: "code".to_owned(),
+            round: 1,
+            budget: 2,
+        },
+        "task 02's review completion and budget are untouched"
+    );
+
+    // A rebuilt runner replays the fresh window: only task 01's code and review
+    // run again, and its code attempt starts at 1 rather than 3.
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded after restart".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(world.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed after restart".to_owned(),
+        },
+    );
+    let observer = harness.clone();
+    let mut runner = world.resumed_runner(harness, 2);
+    assert_eq!(runner.run().expect("resumed restart"), RunStatus::Blocked);
+    let calls = observer.calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "only task 01's code and review reran: {calls:?}"
+    );
+    assert_eq!(calls[0].step.id, "code");
+    assert_eq!(calls[0].task, Some(1));
+    assert_eq!(
+        calls[0].attempt, 1,
+        "the fresh attempt window starts code again at attempt 1"
+    );
+    assert_eq!(calls[1].step.id, "review");
+    assert_eq!(calls[1].task, Some(1));
+    assert!(
+        !calls.iter().any(|call| call.task == Some(2)),
+        "task 02 must not run again: {calls:?}"
+    );
+
+    let after_resume = world.run_md();
+    assert_eq!(
+        rows_for_task(&after_resume, 2),
+        before_rows_task_two,
+        "task 02's rows remain untouched after resume: {}",
+        after_resume.body
+    );
+    assert!(
+        after_resume.body.contains("| code | 01 | 1 | blocked |"),
+        "the earlier failed code attempt stays in the journal: {}",
+        after_resume.body
+    );
+    assert!(
+        after_resume.body.contains("| code | 01 | 2 | done |"),
+        "the earlier successful code attempt stays in the journal: {}",
+        after_resume.body
+    );
+    assert!(
+        after_resume.body.contains("| code | 01 | 1 | done |"),
+        "the fresh window records its own attempt 1: {}",
+        after_resume.body
+    );
+    assert_eq!(
+        after_resume.front.get("task_attempt_windows"),
+        Some(format!("code@01={}", rows_before.len()).as_str()),
+        "the window boundary survives the resume"
+    );
+    assert!(
+        after_resume
+            .front
+            .get("restarted")
+            .is_some_and(|value| value.contains("code@01")),
+        "the restart reason survives the resume"
+    );
+    assert_eq!(
+        fs::read(world.issue.join("review-02.md")).expect("review 02"),
+        before_review_two
+    );
+}
+
+#[test]
+fn restart_from_code_keeps_prior_review_findings_visible_to_the_next_code_session() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "Only task");
+    world.run_reviewed(1, RunStatus::Blocked);
+    applied(
+        request_changes(
+            &world.issue,
+            1,
+            "Handle the empty list in rework and return the spawn error.",
+        )
+        .expect("request changes"),
+    );
+
+    assert_eq!(
+        eligibility(&world.issue, 1)
+            .expect("eligibility")
+            .restart_from_code,
+        RestartFromCodeEligibility::Eligible {
+            code_step: "code".to_owned(),
+            reopened: vec!["code".to_owned(), "test".to_owned(), "review".to_owned()],
+        }
+    );
+    restart_applied(restart_from_code(&world.issue, 1).expect("restart"));
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded again".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(world.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed again".to_owned(),
+        },
+    );
+    let observer = harness.clone();
+    let mut runner = world.resumed_runner(harness, 1);
+    assert_eq!(runner.run().expect("resumed run"), RunStatus::Blocked);
+    let calls = observer.calls();
+    let code = calls
+        .iter()
+        .find(|call| call.step.id == "code")
+        .expect("task 01's code reran");
+    assert_eq!(code.task, Some(1));
+    assert!(
+        code.prompt.contains("findings/01.md"),
+        "the next code session is told about the prior review finding: {}",
+        code.prompt
+    );
+    assert!(
+        code.prompt.contains("restarted"),
+        "the next code session is told the task was restarted: {}",
+        code.prompt
+    );
+    let run = world.run_md();
+    assert!(
+        run.body
+            .contains("| review | 01 | 1 | sent-back:code:verdict_changes |"),
+        "the journal keeps the earlier review round: {}",
+        run.body
+    );
+    assert!(world.issue.join("findings/01.md").is_file());
+}
+
+#[test]
+fn restart_from_code_resets_only_the_selected_tasks_edge_window() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "First task");
+    world.task(2, "Second task");
+
+    // Task 02's review sends its work back once and then passes; its
+    // `verdict_changes` edge has spent one of its two rounds. Task 01's review
+    // passes without using a round.
+    let mut harness = FakeHarness::new();
+    for _ in 0..3 {
+        harness.script(
+            "code",
+            Scripted::Done {
+                files: Vec::new(),
+                text: "coded".to_owned(),
+            },
+        );
+    }
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(world.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(world.issue.join("review-02.md"), review_document("changes"))],
+            text: "changes".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(world.issue.join("review-02.md"), review_document("ready"))],
+            text: "reviewed".to_owned(),
+        },
+    );
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("initial run"), RunStatus::Blocked);
+    drop(runner);
+    assert_eq!(
+        eligibility(&world.issue, 2)
+            .expect("task 02 eligibility before restart")
+            .request_changes,
+        RequestChangesEligibility::Eligible {
+            review_step: "review".to_owned(),
+            target: "code".to_owned(),
+            round: 2,
+            budget: 2,
+        }
+    );
+
+    restart_applied(restart_from_code(&world.issue, 1).expect("restart task 01"));
+    assert_eq!(
+        eligibility(&world.issue, 2)
+            .expect("task 02 eligibility after restart")
+            .request_changes,
+        RequestChangesEligibility::Eligible {
+            review_step: "review".to_owned(),
+            target: "code".to_owned(),
+            round: 2,
+            budget: 2,
+        },
+        "restarting task 01 does not reset task 02's spent edge round"
+    );
+
+    let mut after = FakeHarness::new();
+    after.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded after restart".to_owned(),
+        },
+    );
+    after.script(
+        "review",
+        Scripted::Done {
+            files: vec![(world.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed after restart".to_owned(),
+        },
+    );
+    let observer = after.clone();
+    let mut runner = world.resumed_runner(after, 1);
+    assert_eq!(runner.run().expect("resumed run"), RunStatus::Blocked);
+    assert!(
+        !observer.calls().iter().any(|call| call.task == Some(2)),
+        "task 02 did not rerun: {:?}",
+        observer.calls()
+    );
+    assert_eq!(
+        eligibility(&world.issue, 1)
+            .expect("task 01 eligibility after restart rerun")
+            .request_changes,
+        RequestChangesEligibility::Eligible {
+            review_step: "review".to_owned(),
+            target: "code".to_owned(),
+            round: 1,
+            budget: 2,
+        },
+        "task 01's own edge window starts again at round 1"
+    );
+    assert_eq!(
+        eligibility(&world.issue, 2)
+            .expect("task 02 eligibility after resume")
+            .request_changes,
+        RequestChangesEligibility::Eligible {
+            review_step: "review".to_owned(),
+            target: "code".to_owned(),
+            round: 2,
+            budget: 2,
+        },
+        "task 02's edge round is still spent after the resume"
+    );
+}
+
+#[test]
+fn restart_from_code_accepts_a_recorded_branch_before_the_first_code_row() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task_with_branch(1, "Only task", "agent/01-only-task");
+    world.write_run(
+        "blocked",
+        "| stop | - | 1 | blocked | 2026-01-01T00:01:00Z |",
+    );
+    assert_eq!(
+        eligibility(&world.issue, 1)
+            .expect("eligibility")
+            .restart_from_code,
+        RestartFromCodeEligibility::Eligible {
+            code_step: "code".to_owned(),
+            reopened: vec!["code".to_owned(), "test".to_owned(), "review".to_owned()],
+        },
+        "a recorded branch counts as code work started"
+    );
+    let applied = restart_applied(restart_from_code(&world.issue, 1).expect("restart"));
+    assert_eq!(applied.attempt_window, 1);
+    let run = world.run_md();
+    assert_eq!(
+        run.front.get("task_attempt_windows"),
+        Some("code@01=1"),
+        "the recorded branch opens a durable window"
+    );
+    assert!(
+        run.front
+            .get("restarted")
+            .is_some_and(|value| value.contains("code@01")),
+        "{:?}",
+        run.front.get("restarted")
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_a_never_started_run_without_mutation() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "Only task");
+    assert_restart_refused_without_mutation(&world.issue, 1, &["no run record"]);
+}
+
+#[test]
+fn restart_from_code_refuses_an_unknown_task_without_mutation() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "Only task");
+    world.run_reviewed(1, RunStatus::Blocked);
+    assert_restart_refused_without_mutation(&world.issue, 99, &["task 99", "not in"]);
+}
+
+#[test]
+fn restart_from_code_refuses_a_closed_record_without_mutation() {
+    let world = World::new(&workflow(Some(2), ""));
+    world.task(1, "Only task");
+    world.run_reviewed(1, RunStatus::Done);
+    assert_restart_refused_without_mutation(&world.issue, 1, &["closed", "done"]);
+}
+
+#[test]
+fn restart_from_code_refuses_an_open_question_without_mutation() {
+    let world = World::new(&workflow(Some(2), QUESTION_TAIL));
+    world.task(1, "Only task");
+    world.run_reviewed(1, RunStatus::Waiting);
+    assert_restart_refused_without_mutation(&world.issue, 1, &["question", "open"]);
+}
+
+#[test]
+fn restart_from_code_refuses_a_missing_code_step_without_mutation() {
+    let world = World::new(NO_CODE_WORKFLOW);
+    world.task(1, "Only task");
+    world.write_run("blocked", "");
+    assert_restart_refused_without_mutation(&world.issue, 1, &["pinned workflow", "code step"]);
+}
+
+#[test]
+fn restart_from_code_refuses_a_never_started_code_lane_without_mutation() {
+    let world = World::new(&workflow(Some(2), STOP_TAIL));
+    world.task(1, "Only task");
+    world.write_run("blocked", "");
+    assert_restart_refused_without_mutation(
+        &world.issue,
+        1,
+        &["no recorded branch", "restarting from code"],
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_a_wrong_branch_state_without_mutation() {
+    let world = RepoWorld::new(&workflow(Some(2), STOP_TAIL));
+    world.task_with_branch(1, "Only task", "agent/01-missing");
+    world.commit_fixture();
+    world.write_run(
+        "blocked",
+        "| code | 01 | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | test | 01 | 1 | passed | 2026-01-01T00:02:00Z |\n\
+         | review | 01 | 1 | done | 2026-01-01T00:03:00Z |",
+    );
+    assert_restart_refused_without_mutation(
+        &world.issue,
+        1,
+        &["agent/01-missing", "does not exist", "restarting from code"],
+    );
+}
+
+#[test]
+fn restart_from_code_refuses_a_merge_that_started_without_mutation() {
+    let world = RepoWorld::new(&workflow(Some(2), MERGE_TAIL));
+    world.task(1, "Merge started");
+    world.commit_fixture();
+    let harness = script_reviewed_harness(&world.issue, 1);
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert_restart_refused_without_mutation(&world.issue, 1, &["merge", "started"]);
+}
+
+#[test]
+fn restart_from_code_refuses_a_landed_merge_without_mutation() {
+    let world = RepoWorld::new(&workflow(Some(2), MERGE_TAIL));
+    world.task(1, "First task");
+    world.task(2, "Second task");
+    world.commit_fixture();
+    world.branch_task_one();
+    let harness = script_reviewed_harness(&world.issue, 2);
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert_restart_refused_without_mutation(&world.issue, 2, &["merge", "landed"]);
+}
+
+#[test]
+fn restart_from_code_refuses_an_in_flight_merge_without_mutation() {
+    let tail = format!("{STOP_TAIL}\n{MERGE_AFTER_STOP_TAIL}");
+    let world = RepoWorld::new(&workflow(Some(2), &tail));
+    world.task(1, "Merge in flight");
+    world.commit_fixture();
+    let harness = script_reviewed_harness(&world.issue, 1);
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let mut document = Document::read(world.issue.join("run.md")).expect("run.md parses");
+    document.front.set("running", "merge@01");
+    document
+        .write_atomic(world.issue.join("run.md"))
+        .expect("run.md written");
+    assert_restart_refused_without_mutation(&world.issue, 1, &["merge", "in flight"]);
 }
 
 #[test]

@@ -752,6 +752,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if !self.retried.is_empty() {
             front.set("retried", self.retried.join(", "));
         }
+        if !self.restarted.is_empty() {
+            front.set(RESTARTED_KEY, self.restarted.join(", "));
+        }
+        if !self.task_windows.is_empty() {
+            front.set(TASK_WINDOWS_KEY, format_task_windows(&self.task_windows));
+        }
         if self.edge_floor > 0 {
             front.set("attempt_window", self.edge_floor.to_string());
         }

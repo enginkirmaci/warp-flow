@@ -327,6 +327,17 @@ pub struct Runner<H> {
     /// A retry opens a new attempt window, so the log's attempt numbers start
     /// again at 1; this list is the record that says why (AGENTS.md).
     pub(crate) retried: Vec<String>,
+    /// Restarts from code, oldest first, as `step@task @ timestamp (reason)`.
+    ///
+    /// A Restart from code opens a fresh attempt window for one task's lane,
+    /// not the whole run; this list is the durable record that says why the
+    /// window opened and keeps earlier windows' history readable.
+    pub(crate) restarted: Vec<String>,
+    /// Fresh per-task attempt windows opened by Restart from code, by task.
+    ///
+    /// Each window names the code step and the row boundary before which the
+    /// task's lane attempts and edge rounds belong to the previous window.
+    pub(crate) task_windows: BTreeMap<u32, TaskWindow>,
     /// Why this runner continues an existing record; see [`ResumeReason`].
     pub(crate) resume: ResumeReason,
     /// Rows before this index belong to an earlier attempt window: a person's
@@ -577,6 +588,8 @@ impl<H: Harness + Send + 'static> Runner<H> {
             note: None,
             resumed: false,
             retried: Vec::new(),
+            restarted: Vec::new(),
+            task_windows: BTreeMap::new(),
             resume,
             edge_floor: 0,
             _run_lock: run_lock,

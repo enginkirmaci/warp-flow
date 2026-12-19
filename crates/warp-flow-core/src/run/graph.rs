@@ -291,6 +291,87 @@ pub(crate) fn edge_rounds_in(
         .count() as u32
 }
 
+/// The run record field that names each task's fresh attempt window.
+pub(crate) const TASK_WINDOWS_KEY: &str = "task_attempt_windows";
+
+/// The run record field that says why each task's fresh attempt window opened.
+pub(crate) const RESTARTED_KEY: &str = "restarted";
+
+/// The fresh attempt window a Restart from code opened for one task's lane.
+///
+/// The window is the row boundary the action recorded before it wrote
+/// anything: rows before it belong to the previous attempt window and stay in
+/// the journal as history. The steps are the task's reopened lane (the code
+/// step and its downstream per-task steps, resolved from the pinned workflow),
+/// so only that lane's attempts and edge rounds restart and every other lane's
+/// budgets keep counting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskWindow {
+    /// The per-task code step the restart reopened.
+    pub(crate) code_step: String,
+    /// Log rows before this index belong to the earlier attempt window.
+    pub(crate) floor: usize,
+    /// The reopened steps for this task.
+    pub(crate) steps: BTreeSet<String>,
+}
+
+/// Read `run.md`'s `task_attempt_windows` value (`code@01=7, ...`).
+fn parse_task_windows(raw: &str) -> BTreeMap<u32, (String, usize)> {
+    let mut windows = BTreeMap::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((label, floor)) = entry.split_once('=') else {
+            continue;
+        };
+        let Some((code_step, task)) = label.split_once('@') else {
+            continue;
+        };
+        let (Ok(task), Ok(floor)) = (task.trim().parse::<u32>(), floor.trim().parse::<usize>())
+        else {
+            continue;
+        };
+        let code_step = code_step.trim();
+        if code_step.is_empty() {
+            continue;
+        }
+        windows.insert(task, (code_step.to_owned(), floor));
+    }
+    windows
+}
+
+/// Render the tasks' windows for `run.md`'s `task_attempt_windows` field.
+pub(crate) fn format_task_windows(windows: &BTreeMap<u32, TaskWindow>) -> String {
+    windows
+        .iter()
+        .map(|(task, window)| format!("{}@{task:02}={}", window.code_step, window.floor))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The row boundary a rework edge's rounds are counted from for one task.
+///
+/// A Restart from code opens a fresh window for that task's reopened lane, so
+/// only rounds after its boundary count for that lane. A task with no window,
+/// a step outside the lane, and the run-wide retry boundary keep the global
+/// floor unchanged.
+pub(crate) fn task_edge_floor(
+    task_windows: &BTreeMap<u32, TaskWindow>,
+    edge_floor: usize,
+    step: &str,
+    task: Option<u32>,
+) -> usize {
+    let Some(task) = task else {
+        return edge_floor;
+    };
+    task_windows
+        .get(&task)
+        .filter(|window| window.steps.contains(step))
+        .map_or(edge_floor, |window| edge_floor.max(window.floor))
+}
+
 /// What `run.md`'s log table replays to: the sets and rows both the resumed
 /// scheduler and a read-only review query read.
 pub(crate) struct RunReplay {
@@ -304,6 +385,8 @@ pub(crate) struct RunReplay {
     pub(crate) attempts: BTreeMap<(String, Option<u32>), u32>,
     /// Sentences the record carries besides the stopping reason.
     pub(crate) record: Vec<String>,
+    /// Fresh attempt windows Restart from code opened, by task number.
+    pub(crate) task_windows: BTreeMap<u32, TaskWindow>,
 }
 
 /// Replay a `run.md` document's rows into completion, attempt and record state.
@@ -326,7 +409,38 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
         completed: BTreeMap::new(),
         attempts: BTreeMap::new(),
         record: Vec::new(),
+        task_windows: BTreeMap::new(),
     };
+    let raw_windows = document
+        .front
+        .get(TASK_WINDOWS_KEY)
+        .map(parse_task_windows)
+        .unwrap_or_default();
+    let mut task_windows: BTreeMap<u32, TaskWindow> = BTreeMap::new();
+    for (task, (code_step, floor)) in raw_windows {
+        let steps: BTreeSet<String> = workflow
+            .per_task_downstream_of(&code_step)
+            .into_iter()
+            .collect();
+        if steps.is_empty() {
+            continue;
+        }
+        task_windows.insert(
+            task,
+            TaskWindow {
+                code_step,
+                floor,
+                steps,
+            },
+        );
+    }
+    // A window's boundary is a log-row index: when the replay reaches that
+    // row, the lane is un-completed exactly as the action did before writing
+    // the marker; any rows after it rebuild the lane's new completions.
+    let mut boundaries: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for (task, window) in &task_windows {
+        boundaries.entry(window.floor).or_default().push(*task);
+    }
     for line in document.body.split_inclusive('\n') {
         if let Some(note) = line.trim().strip_prefix("**Record:**") {
             let note = note.trim();
@@ -339,6 +453,11 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
             continue;
         };
         let index = replay.rows.len();
+        if let Some(tasks) = boundaries.remove(&index) {
+            for task in tasks {
+                apply_task_window(&mut replay, &task_windows, task);
+            }
+        }
         replay.rows.push(row.line);
         if row.outcome == "skipped" {
             continue;
@@ -359,11 +478,20 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
         // high-water mark, so a resumed run continues its budgets instead of
         // handing every step a fresh one. A `sent-back` row is not a spent
         // attempt — taking an edge leaves the step's budget whole — so it does
-        // not raise the mark.
+        // not raise the mark. A task window opened by Restart from code hides
+        // its reopened lane's rows before the boundary from the attempt count,
+        // without touching another task's budgets.
         if !row.outcome.starts_with("sent-back") && index >= edge_floor {
-            let key = (row.step.clone(), row.task);
-            let spent = replay.attempts.entry(key).or_insert(0);
-            *spent = (*spent).max(row.attempt);
+            let in_earlier_window = row.task.is_some_and(|number| {
+                task_windows
+                    .get(&number)
+                    .is_some_and(|window| index < window.floor && window.steps.contains(&row.step))
+            });
+            if !in_earlier_window {
+                let key = (row.step.clone(), row.task);
+                let spent = replay.attempts.entry(key).or_insert(0);
+                *spent = (*spent).max(row.attempt);
+            }
         }
         if per_task {
             let Some(number) = row.task else {
@@ -391,7 +519,28 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
             }
         }
     }
+    // A boundary at or past the last recorded row starts after everything in
+    // the table; apply its un-completion now because no later row rebuilds the
+    // lane. Clamp the stored boundary to the row count the record now has.
+    for (_, tasks) in boundaries {
+        for task in tasks {
+            apply_task_window(&mut replay, &task_windows, task);
+        }
+    }
+    for window in task_windows.values_mut() {
+        window.floor = window.floor.min(replay.rows.len());
+    }
+    replay.task_windows = task_windows;
     replay
+}
+
+/// Un-complete one task's reopened lane when the replay reaches its window.
+fn apply_task_window(replay: &mut RunReplay, task_windows: &BTreeMap<u32, TaskWindow>, task: u32) {
+    let Some(window) = task_windows.get(&task) else {
+        return;
+    };
+    let span: Vec<String> = window.steps.iter().cloned().collect();
+    uncomplete_span_in(&mut replay.done, &mut replay.completed, &span, Some(task));
 }
 
 impl<H: Harness + Send + 'static> Runner<H> {
@@ -596,6 +745,8 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.rows.clear();
         self.pending_questions.clear();
         self.retried.clear();
+        self.restarted.clear();
+        self.task_windows.clear();
         self.edge_floor = 0;
         self.record.clear();
         self.note = None;
@@ -692,12 +843,21 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.completed = replay.completed;
         self.attempts = replay.attempts;
         self.rows = replay.rows;
+        self.task_windows = replay.task_windows;
         self.pending_questions.clear();
         self.record = replay.record;
         self.inline_door_wait = None;
         self.edge_floor = edge_floor.min(self.rows.len());
         if let Some(list) = document.front.get("retried") {
             self.retried = list
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if let Some(list) = document.front.get(RESTARTED_KEY) {
+            self.restarted = list
                 .split(',')
                 .map(str::trim)
                 .filter(|entry| !entry.is_empty())
@@ -1133,12 +1293,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// The row's outcome is `sent-back:<to>:<trigger>`, so one step's several
     /// edges count their rounds apart (ADR-0023).
     pub(crate) fn edge_rounds(&self, step: &str, edge: &Edge, task: Option<&Task>) -> u32 {
+        let task_number = task.map(|task| task.number);
         edge_rounds_in(
             &self.rows,
-            self.edge_floor,
+            task_edge_floor(&self.task_windows, self.edge_floor, step, task_number),
             step,
             edge,
-            task.map(|task| task.number),
+            task_number,
         )
     }
 

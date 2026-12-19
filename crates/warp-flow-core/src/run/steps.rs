@@ -1446,6 +1446,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 task.title,
                 task.path.display()
             ));
+            if let Some(window) = self.task_windows.get(&task.number) {
+                prompt.push_str(&format!(
+                    "\nThis task was restarted from code step `{}` into a fresh attempt window; \
+                     its earlier attempts, reviews and repairs stay in `run.md` and the issue \
+                     folder. Read them before changing code.\n",
+                    window.code_step
+                ));
+            }
         }
         if step.kind == StepKind::Harness {
             // A session may stop and ask instead of guessing. The protocol is
@@ -1547,6 +1555,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         sender.id
                     ));
                 }
+                let mut named_finding = false;
                 if let Some(edge) = sender
                     .edges
                     .iter()
@@ -1565,7 +1574,23 @@ impl<H: Harness + Send + 'static> Runner<H> {
                              `{name}`. Read it and address what it names before you finish.\n",
                             sender.id
                         ));
+                        named_finding = true;
                     }
+                }
+                if !named_finding
+                    && scope.is_some_and(|number| self.task_windows.contains_key(&number))
+                    && let Some(finding) = self.latest_finding_for(&sender.id, scope)
+                {
+                    let name = finding
+                        .strip_prefix(&self.issue)
+                        .unwrap_or(&finding)
+                        .display();
+                    prompt.push_str(&format!(
+                        "\n`{}` recorded an earlier person's review finding in `{name}`. It \
+                         stays part of this restarted task's history; read it before you \
+                         finish.\n",
+                        sender.id
+                    ));
                 }
                 if let Some(repair) = self.latest_repair_for(&sender.id, scope) {
                     let name = repair

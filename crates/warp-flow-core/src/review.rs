@@ -4,7 +4,7 @@
 //! the pinned workflow and the run record, refuses with a sentence when a
 //! condition is missing, and records an accepted action under the issue folder
 //! so a rebuilt runner replays the same state (ADR-0009, ADR-0023). This module
-//! owns the Request changes verb:
+//! owns the Request changes and Restart from code verbs:
 //!
 //! - eligibility is a read-only query over the pinned workflow, `run.md`, the
 //!   task files and the open question files;
@@ -14,6 +14,10 @@
 //!   one round and un-completing the target's per-task span;
 //! - the model's review artifact is never rewritten, and a refusal writes
 //!   nothing at all — it does not even acquire the run lock.
+//! - an accepted Restart from code reopens only the selected task's code step
+//!   and its downstream per-task steps, records a fresh attempt window for that
+//!   task's lane in `run.md`, and leaves plan/analysis, other tasks and the
+//!   journal in place;
 //!
 //! Taking the edge is the same operation a `verdict: changes` review artifact
 //! performs: the `sent-back:<to>:<trigger>` row in `run.md` is the durable
@@ -21,19 +25,22 @@
 //! round.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::artifact::{Document, FrontMatter, Issue, Task};
+use crate::artifact::{Document, FrontMatter, Issue, Task, valid_task_branch};
 use crate::graph::{Edge, Step, StepKind, Trigger, Workflow};
 use crate::harness::{Harness, SharedHarness, StepOutcome, StepRequest};
 use crate::layout;
-use crate::run::graph::{EdgeOutcome, EdgeSource, RunReplay, edge_rounds_in, replay_run};
+use crate::run::graph::{
+    EdgeOutcome, EdgeSource, RunReplay, TaskWindow, edge_rounds_in, replay_run, task_edge_floor,
+};
 use crate::run::session::{next_number, timestamp};
 use crate::run::state::{LogRow, is_closed_status};
-use crate::run::steps::artifact_name_for;
+use crate::run::steps::{artifact_name_for, running_label};
 use crate::run::{NullLog, Runner, RunnerConfig};
 use crate::worktree::Repo;
 use crate::{Error, Result};
@@ -45,6 +52,8 @@ pub struct ReviewEligibility {
     pub task: u32,
     /// Whether Request changes is available for that task, and if not why.
     pub request_changes: RequestChangesEligibility,
+    /// Whether Restart from code is available for that task, and if not why.
+    pub restart_from_code: RestartFromCodeEligibility,
 }
 
 /// Whether Request changes applies to a task, with the engine's reason.
@@ -99,6 +108,54 @@ pub struct RequestChangesApplied {
     pub finding: PathBuf,
 }
 
+/// Whether Restart from code applies to a task, with the engine's reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestartFromCodeEligibility {
+    /// The action can be applied now.
+    Eligible {
+        /// The per-task code step whose lane the restart reopens.
+        code_step: String,
+        /// The per-task steps the restart reopens for the selected task, in
+        /// declaration order, starting with the code step itself.
+        reopened: Vec<String>,
+    },
+    /// The action cannot be applied; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What the engine did with a Restart from code action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestartFromCodeOutcome {
+    /// The task's lane reopened with a fresh attempt window; the run may
+    /// continue from code.
+    Applied(RestartFromCodeApplied),
+    /// Nothing was written; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What an applied Restart from code action recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartFromCodeApplied {
+    /// The task whose lane was reopened.
+    pub task: u32,
+    /// The per-task code step whose lane was reopened.
+    pub code_step: String,
+    /// The per-task steps reopened for the selected task, in declaration order.
+    pub reopened: Vec<String>,
+    /// The log-row boundary the fresh attempt window starts at: the number of
+    /// rows already in `run.md` before the action.
+    pub attempt_window: usize,
+    /// The durable entry written to `run.md`'s `restarted:` list, naming the
+    /// task and the reason the window opened.
+    pub record: String,
+}
+
 /// A harness that is never run: the review action only replays and updates the
 /// run record, so it constructs a [`Runner`] to reuse the scheduler's edge and
 /// record writers under the same run lock.
@@ -131,6 +188,42 @@ fn is_review_step(step: &Step) -> bool {
                 .any(|edge| edge.when == Trigger::VerdictChanges))
 }
 
+/// Markdown files in `dir` with numbered names newest first, then by name.
+fn markdown_files_newest_first(dir: &Path) -> Option<Vec<PathBuf>> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("md"))
+        .collect();
+    let number = |path: &PathBuf| {
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.parse::<u32>().ok())
+    };
+    paths.sort_by(|left, right| match (number(left), number(right)) {
+        (Some(left_number), Some(right_number)) => {
+            right_number.cmp(&left_number).then_with(|| right.cmp(left))
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => right.cmp(left),
+    });
+    Some(paths)
+}
+
+/// Whether a step is the code step for Restart from code.
+///
+/// Like a review step, the engine does not hardcode one workflow id: any
+/// enabled per-task harness step named `code` or running the `code` skill is
+/// the lane a task restarts from.
+fn is_code_step(step: &Step) -> bool {
+    step.enabled
+        && step.per_task
+        && step.kind == StepKind::Harness
+        && (step.id == "code" || step.skill.as_deref() == Some("code"))
+}
+
 /// The pinned workflow and the run's record as a read-only review query sees
 /// them.
 struct RunView {
@@ -143,13 +236,13 @@ struct RunView {
 }
 
 /// Read the pinned workflow, validating the graph the run pinned.
-fn load_workflow(issue: &Path) -> Result<Workflow> {
+fn load_workflow(issue: &Path, action: &str) -> Result<Workflow> {
     let path = layout::pinned_workflow(issue);
     let workflow = match Workflow::read(&path) {
         Ok(workflow) => workflow,
         Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
             return Err(Error::Run(format!(
-                "`{}` has no pinned workflow; prepare the run before requesting changes.",
+                "`{}` has no pinned workflow; prepare the run before {action}.",
                 path.display()
             )));
         }
@@ -164,7 +257,7 @@ fn load_workflow(issue: &Path) -> Result<Workflow> {
 /// `None` means the issue folder has no `run.md` yet. The replay is the same
 /// reader a resumed runner uses, so eligibility sees the completion sets,
 /// attempt windows and `sent-back` rows exactly as the scheduler does.
-fn load_view(issue: &Path) -> Result<Option<RunView>> {
+fn load_view(issue: &Path, action: &str) -> Result<Option<RunView>> {
     let run_path = issue.join("run.md");
     let text = match fs::read_to_string(&run_path) {
         Ok(text) => text,
@@ -172,7 +265,7 @@ fn load_view(issue: &Path) -> Result<Option<RunView>> {
         Err(error) => return Err(Error::io(&run_path, error)),
     };
     let document = Document::parse(&text).map_err(|error| error.at_path(&run_path))?;
-    let workflow = load_workflow(issue)?;
+    let workflow = load_workflow(issue, action)?;
     let tasks = Issue::open(issue)?;
     let raw_edge_floor = document
         .front
@@ -199,8 +292,12 @@ fn issue_id(issue: &Path) -> String {
 }
 
 fn no_run_record(issue: &Path) -> String {
+    no_run_record_for(issue, "requesting changes")
+}
+
+fn no_run_record_for(issue: &Path, action: &str) -> String {
     format!(
-        "`{}` has no run record yet; start the run before requesting changes.",
+        "`{}` has no run record yet; start the run before {action}.",
         issue_id(issue)
     )
 }
@@ -248,7 +345,7 @@ fn open_question(view: &RunView) -> Result<Option<PathBuf>> {
 /// `running:` field names an in-flight merge; a `merged` row or a resolved task
 /// names a landed one; any other non-skipped row of a merge step names a merge
 /// that started and did not land.
-fn merge_refusal(view: &RunView) -> Option<String> {
+fn merge_refusal(view: &RunView, action: &str) -> Option<String> {
     if let Some(running) = view.document.front.get("running") {
         for entry in running.split(',') {
             let label = entry.trim();
@@ -266,8 +363,7 @@ fn merge_refusal(view: &RunView) -> Option<String> {
             });
             if merge_turn {
                 return Some(format!(
-                    "a merge is in flight (`{label}`); wait for it to finish before requesting \
-                     changes."
+                    "a merge is in flight (`{label}`); wait for it to finish before {action}."
                 ));
             }
         }
@@ -350,7 +446,7 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
             ),
         });
     }
-    if let Some(reason) = merge_refusal(view) {
+    if let Some(reason) = merge_refusal(view, "requesting changes") {
         return Ok(RequestChangesEligibility::Refused { reason });
     }
 
@@ -435,7 +531,12 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
         }
         let rounds = edge_rounds_in(
             &view.replay.rows,
-            view.edge_floor,
+            task_edge_floor(
+                &view.replay.task_windows,
+                view.edge_floor,
+                &step.id,
+                Some(task),
+            ),
             &step.id,
             edge,
             Some(task),
@@ -469,22 +570,112 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
     })
 }
 
+/// The engine's Restart from code decision for one task of a loaded run view.
+///
+/// The conditions are ordered as the spec states them: open record, no open
+/// question, no merge started/landed/in flight, an existing task, an enabled
+/// per-task code step in the pinned graph, and code work already started for
+/// that task (a recorded, valid branch or a code row). Nothing is mutated.
+fn restart_from_code_plan(view: &RunView, task: u32) -> Result<RestartFromCodeEligibility> {
+    if let Some(status) = view.document.front.get("status")
+        && is_closed_status(status.trim())
+    {
+        return Ok(RestartFromCodeEligibility::Refused {
+            reason: closed_record(&view.issue, status.trim()),
+        });
+    }
+    if let Some(path) = open_question(view)? {
+        let name = path.strip_prefix(&view.issue).unwrap_or(&path).display();
+        return Ok(RestartFromCodeEligibility::Refused {
+            reason: format!(
+                "question `{name}` is still open; answer it before restarting from code."
+            ),
+        });
+    }
+    if let Some(reason) = merge_refusal(view, "restarting from code") {
+        return Ok(RestartFromCodeEligibility::Refused { reason });
+    }
+    let Some(task_record) = view.tasks.task(task) else {
+        return Ok(RestartFromCodeEligibility::Refused {
+            reason: format!(
+                "task {task:02} is not in `{}`; choose a task this run has.",
+                view.issue.display()
+            ),
+        });
+    };
+    let Some(code_step) = view.workflow.steps.iter().find(|step| is_code_step(step)) else {
+        return Ok(RestartFromCodeEligibility::Refused {
+            reason: "the pinned workflow has no enabled per-task code step; add a `code` harness \
+                     step to the pinned workflow before restarting from code."
+                .to_owned(),
+        });
+    };
+    if let Some(branch) = task_record.branch.as_deref()
+        && !valid_task_branch(task_record.number, branch)
+    {
+        return Ok(RestartFromCodeEligibility::Refused {
+            reason: format!(
+                "task {task:02} records `{branch}`, which is not a branch this task may own; \
+                 fix the `**Branch:**` line in `{}` before restarting from code.",
+                task_record.path.display()
+            ),
+        });
+    }
+    if let Some(branch) = task_record.branch.as_deref()
+        && let Ok(repo) = Repo::open(&view.issue)
+        && !crate::worktree::branch_exists(&repo, branch)?
+    {
+        return Ok(RestartFromCodeEligibility::Refused {
+            reason: format!(
+                "task {task:02} records branch `{branch}`, but that branch does not exist in \
+                 `{}`; restore the branch or clear the `**Branch:**` line before restarting \
+                 from code.",
+                repo.root.display()
+            ),
+        });
+    }
+    let has_code_row = view
+        .replay
+        .rows
+        .iter()
+        .filter_map(|line| LogRow::parse(line))
+        .any(|row| row.step == code_step.id && row.task == Some(task));
+    if task_record.branch.is_none() && !has_code_row {
+        return Ok(RestartFromCodeEligibility::Refused {
+            reason: format!(
+                "task {task:02} has no recorded branch or code row yet; run code for it before \
+                 restarting from code."
+            ),
+        });
+    }
+    Ok(RestartFromCodeEligibility::Eligible {
+        code_step: code_step.id.clone(),
+        reopened: view.workflow.per_task_downstream_of(&code_step.id),
+    })
+}
+
 /// The read-only eligibility query for one task of one run.
 ///
 /// It reads the pinned workflow, `run.md`, the task files and the open question
 /// files without taking the run lock and without writing anything, so a view
 /// can ask why an action is unavailable without racing the engine.
 pub fn eligibility(issue: &Path, task: u32) -> Result<ReviewEligibility> {
-    let request_changes = match load_view(issue)? {
-        Some(view) => request_changes_plan(&view, task)?,
-        None => RequestChangesEligibility::Refused {
-            reason: no_run_record(issue),
-        },
-    };
-    Ok(ReviewEligibility {
-        task,
-        request_changes,
-    })
+    match load_view(issue, "taking a review action")? {
+        Some(view) => Ok(ReviewEligibility {
+            task,
+            request_changes: request_changes_plan(&view, task)?,
+            restart_from_code: restart_from_code_plan(&view, task)?,
+        }),
+        None => Ok(ReviewEligibility {
+            task,
+            request_changes: RequestChangesEligibility::Refused {
+                reason: no_run_record(issue),
+            },
+            restart_from_code: RestartFromCodeEligibility::Refused {
+                reason: no_run_record_for(issue, "restarting from code"),
+            },
+        }),
+    }
 }
 
 /// Send one task back along its completed review step's `verdict_changes` edge.
@@ -511,7 +702,7 @@ pub fn request_changes(issue: &Path, task: u32, note: &str) -> Result<RequestCha
 
     // Check before acquiring the run lock: a refusal must write no file at all,
     // including the lock file a runner keeps in its folder.
-    let Some(view) = load_view(issue)? else {
+    let Some(view) = load_view(issue, "requesting changes")? else {
         return Ok(RequestChangesOutcome::Refused {
             reason: no_run_record(issue),
         });
@@ -524,19 +715,11 @@ pub fn request_changes(issue: &Path, task: u32, note: &str) -> Result<RequestCha
     // Reuse the scheduler's own record writers and edge helpers under the
     // engine's run lock. The runner never dispatches a session here: the
     // action only needs its loaded state and its `take_edge`.
-    let repo = Repo::open(issue).ok();
-    let mut config =
-        RunnerConfig::with_factory(issue.to_path_buf(), workflow, SharedHarness(NoopHarness));
-    config.workdir = repo
-        .as_ref()
-        .map_or_else(|| issue.to_path_buf(), |repo| repo.root.clone());
-    config.repo = repo;
-    config.log = Box::new(NullLog);
-    let mut runner = Runner::resume_with_factory(config)?;
+    let mut runner = action_runner(issue, workflow)?;
 
     // Re-read under the lock: the state that will be mutated is the state the
     // record holds now, not the state the pre-check saw.
-    let Some(view) = load_view(issue)? else {
+    let Some(view) = load_view(issue, "requesting changes")? else {
         return Ok(RequestChangesOutcome::Refused {
             reason: no_run_record(issue),
         });
@@ -563,6 +746,74 @@ pub fn request_changes(issue: &Path, task: u32, note: &str) -> Result<RequestCha
     Ok(RequestChangesOutcome::Applied(applied))
 }
 
+/// Build the scheduler runner an action reuses for its own record helpers and
+/// the engine's run lock.
+///
+/// The harness is never dispatched: a review action replays the loaded state
+/// and writes its record, and the caller drives the continuation afterwards.
+fn action_runner(issue: &Path, workflow: Workflow) -> Result<Runner<NoopHarness>> {
+    let repo = Repo::open(issue).ok();
+    let mut config =
+        RunnerConfig::with_factory(issue.to_path_buf(), workflow, SharedHarness(NoopHarness));
+    config.workdir = repo
+        .as_ref()
+        .map_or_else(|| issue.to_path_buf(), |repo| repo.root.clone());
+    config.repo = repo;
+    config.log = Box::new(NullLog);
+    Runner::resume_with_factory(config)
+}
+
+/// Reopen one task's code lane with a fresh, durable attempt window.
+///
+/// The action is task-scoped: only the selected task's code step and the
+/// per-task steps downstream of it in the pinned workflow are un-completed, and
+/// only that lane's attempt and edge-round counters start again. Plan/analysis,
+/// every other task, the journal rows, prior findings and the pinned graph stay
+/// untouched. The action checks eligibility before taking the run lock and
+/// re-checks under it, so a refusal writes nothing at all and a concurrent
+/// writer cannot slip between the check and the window marker.
+///
+/// The returned [`RestartFromCodeApplied`] names the reopened steps and the
+/// row boundary of the fresh window. The run's next step is to drive from the
+/// un-completed code step: a rebuilt runner replays the task window from
+/// `run.md` and runs only that task's lane.
+pub fn restart_from_code(issue: &Path, task: u32) -> Result<RestartFromCodeOutcome> {
+    // Check before acquiring the run lock: a refusal must write no file at all,
+    // including the lock file a runner keeps in its folder.
+    let Some(view) = load_view(issue, "restarting from code")? else {
+        return Ok(RestartFromCodeOutcome::Refused {
+            reason: no_run_record_for(issue, "restarting from code"),
+        });
+    };
+    if let RestartFromCodeEligibility::Refused { reason } = restart_from_code_plan(&view, task)? {
+        return Ok(RestartFromCodeOutcome::Refused { reason });
+    }
+    let workflow = view.workflow.clone();
+    let mut runner = action_runner(issue, workflow)?;
+
+    // Re-read under the lock: the state that will be mutated is the state the
+    // record holds now, not the state the pre-check saw.
+    let Some(view) = load_view(issue, "restarting from code")? else {
+        return Ok(RestartFromCodeOutcome::Refused {
+            reason: no_run_record_for(issue, "restarting from code"),
+        });
+    };
+    let code_step = match restart_from_code_plan(&view, task)? {
+        RestartFromCodeEligibility::Eligible { code_step, .. } => code_step,
+        RestartFromCodeEligibility::Refused { reason } => {
+            return Ok(RestartFromCodeOutcome::Refused { reason });
+        }
+    };
+    let task_record = view.tasks.task(task).cloned().ok_or_else(|| {
+        Error::Run(format!(
+            "task {task:02} is not in `{}`",
+            view.issue.display()
+        ))
+    })?;
+    let applied = runner.apply_restart_from_code(&task_record, &code_step)?;
+    Ok(RestartFromCodeOutcome::Applied(applied))
+}
+
 impl<H: Harness + Send + 'static> Runner<H> {
     /// The durable finding a person recorded for `round` of `step`'s return to
     /// one task, or for any task when `task` is `None`.
@@ -578,27 +829,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         round: u32,
     ) -> Option<PathBuf> {
         let dir = self.issue.join("findings");
-        let entries = fs::read_dir(&dir).ok()?;
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("md"))
-            .collect();
-        let finding_number = |path: &PathBuf| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(|stem| stem.parse::<u32>().ok())
-        };
-        paths.sort_by(
-            |left, right| match (finding_number(left), finding_number(right)) {
-                (Some(left_number), Some(right_number)) => {
-                    right_number.cmp(&left_number).then_with(|| right.cmp(left))
-                }
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => right.cmp(left),
-            },
-        );
+        let paths = markdown_files_newest_first(&dir)?;
         let wanted_task = task.map(|number| format!("{number:02}"));
         for path in paths {
             let Ok(document) = Document::read(&path) else {
@@ -617,6 +848,33 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 .get("round")
                 .and_then(|value| value.trim().parse::<u32>().ok());
             if found_round != Some(round) {
+                continue;
+            }
+            return Some(path);
+        }
+        None
+    }
+
+    /// The newest finding a person recorded for `step` and `task`, or for any
+    /// task when `task` is `None`.
+    ///
+    /// A restarted task's edge window starts again, so its round number can
+    /// move back while an earlier finding remains part of the task's history;
+    /// this read-back is what keeps that prior finding visible in the next
+    /// prompt instead of presenting a clean slate.
+    pub(crate) fn latest_finding_for(&self, step: &str, task: Option<u32>) -> Option<PathBuf> {
+        let paths = markdown_files_newest_first(&self.issue.join("findings"))?;
+        let wanted_task = task.map(|number| format!("{number:02}"));
+        for path in paths {
+            let Ok(document) = Document::read(&path) else {
+                continue;
+            };
+            if document.front.get("step") != Some(step) {
+                continue;
+            }
+            if let Some(wanted) = &wanted_task
+                && document.front.get("task") != Some(wanted.as_str())
+            {
                 continue;
             }
             return Some(path);
@@ -733,5 +991,56 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 )))
             }
         }
+    }
+
+    /// Reopen one task's code lane and record its fresh attempt window.
+    ///
+    /// The pinned workflow's dependency resolver names the lane; only that
+    /// task's completed steps are cleared, its reopened lane's attempt counters
+    /// are dropped, and its window boundary is recorded before `run.md` is
+    /// written. The journal and every other task stay exactly as they were.
+    fn apply_restart_from_code(
+        &mut self,
+        task: &Task,
+        code_step: &str,
+    ) -> Result<RestartFromCodeApplied> {
+        if !self.workflow.step(code_step).is_some_and(is_code_step) {
+            return Err(Error::Run(format!(
+                "the pinned workflow no longer has enabled per-task code step `{code_step}`"
+            )));
+        }
+        let reopened = self.workflow.per_task_downstream_of(code_step);
+        if reopened.is_empty() || !reopened.iter().any(|id| id == code_step) {
+            return Err(Error::Run(format!(
+                "the pinned workflow's `{code_step}` step is not a per-task step"
+            )));
+        }
+        let attempt_window = self.rows.len();
+        self.uncomplete_span(&reopened, Some(task.number));
+        let lane: BTreeSet<String> = reopened.iter().cloned().collect();
+        self.attempts
+            .retain(|(step, number), _| !(*number == Some(task.number) && lane.contains(step)));
+        let label = running_label(code_step, Some(task.number));
+        let record = format!(
+            "{label} @ {} (restart from code)",
+            timestamp(SystemTime::now())
+        );
+        self.task_windows.insert(
+            task.number,
+            TaskWindow {
+                code_step: code_step.to_owned(),
+                floor: attempt_window,
+                steps: lane,
+            },
+        );
+        self.restarted.push(record.clone());
+        self.write_run()?;
+        Ok(RestartFromCodeApplied {
+            task: task.number,
+            code_step: code_step.to_owned(),
+            reopened,
+            attempt_window,
+            record,
+        })
     }
 }

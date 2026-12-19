@@ -1193,6 +1193,28 @@ impl Workflow {
         span
     }
 
+    /// Every enabled per-task step that is `id` itself or reads `id`,
+    /// transitively, in declaration order.
+    ///
+    /// This is the lane a task's Restart from code reopens: the code step and
+    /// the per-task steps downstream of it, without the plan, the run-wide
+    /// joins or any other task. The walk goes through [`Workflow::resolve`], so
+    /// a disabled step is transparent exactly as it is for an edge's span.
+    pub fn per_task_downstream_of(&self, id: &str) -> Vec<String> {
+        let reached = self.downstream_of(id);
+        let mut reopened: Vec<String> = self
+            .steps
+            .iter()
+            .filter(|step| step.enabled && step.per_task && reached.contains(&step.id))
+            .map(|step| step.id.clone())
+            .collect();
+        if let Some(position) = reopened.iter().position(|step| step == id) {
+            let code = reopened.remove(position);
+            reopened.insert(0, code);
+        }
+        reopened
+    }
+
     /// Every step `id` waits for, transitively, `id` itself included.
     fn upstream_of(&self, id: &str) -> BTreeSet<String> {
         let mut reached = BTreeSet::new();

@@ -71,6 +71,41 @@ impl Repo {
     }
 }
 
+/// Whether `repo` has a local branch named `branch`, without changing
+/// anything.
+///
+/// The read-only check lets a review action refuse a task whose recorded
+/// branch is gone before anything writes the run record; it lists git's refs
+/// and creates no worktree or branch.
+pub fn branch_exists(repo: &Repo, branch: &str) -> Result<bool> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo.root)
+        .args(["branch", "--list", "--", branch])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| {
+            Error::Run(format!(
+                "could not run git in {}: {error}",
+                repo.root.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = stderr
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .unwrap_or("git failed");
+        return Err(Error::Run(format!(
+            "git could not list the task branch in {}: {reason}",
+            repo.root.display()
+        )));
+    }
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
 /// One task's worktree: its branch, its folder and the task it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskWorktree {
