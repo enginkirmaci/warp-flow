@@ -1,0 +1,723 @@
+//! The store's vocabulary: the states, columns and view types the board
+//! renders, and the records a scan fills them with.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::Serialize;
+use warp_flow_core::artifact::Status;
+use warp_flow_core::graph::{StepKind, Workflow};
+
+use super::folder_name;
+
+/// The state an issue folder is in, read from its `run.md`, else its
+/// `spec.md`.
+///
+/// This is the one vocabulary the window, the door and the board compare
+/// against. The file strings are the protocol's, so the variants keep them
+/// exactly; a status this build does not know is [`RunState::Unknown`], which
+/// takes the Triage lane rather than inventing a state.
+///
+/// It is not [`Column`]: six lanes are the board's reading of a run, and a
+/// paused run and a fresh one may share a lane while needing different words
+/// and different actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunState {
+    NeedsTriage,
+    NeedsInfo,
+    ReadyForAgent,
+    ReadyForHuman,
+    Running,
+    Waiting,
+    Paused,
+    Blocked,
+    Done,
+    Merged,
+    Abandoned,
+    Wontfix,
+    /// A status this build does not know. It is not an error: the file may be
+    /// newer than the window, and Triage is where a person looks at it.
+    Unknown,
+}
+
+impl RunState {
+    /// The state a status string names.
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "needs-triage" => Self::NeedsTriage,
+            "needs-info" => Self::NeedsInfo,
+            "ready-for-agent" => Self::ReadyForAgent,
+            "ready-for-human" => Self::ReadyForHuman,
+            "running" => Self::Running,
+            "waiting" => Self::Waiting,
+            "paused" => Self::Paused,
+            "blocked" => Self::Blocked,
+            "done" => Self::Done,
+            "merged" => Self::Merged,
+            "abandoned" => Self::Abandoned,
+            "wontfix" => Self::Wontfix,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The state a scan reads: `run.md`'s status, else `spec.md`'s, else the
+    /// Triage it starts in. The one place the two file sources are combined.
+    pub fn read(run_md: Option<&str>, spec_md: Option<&str>) -> Self {
+        run_md
+            .or(spec_md)
+            .map(Self::parse)
+            .unwrap_or(Self::NeedsTriage)
+    }
+
+    /// The string the protocol records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NeedsTriage => "needs-triage",
+            Self::NeedsInfo => "needs-info",
+            Self::ReadyForAgent => "ready-for-agent",
+            Self::ReadyForHuman => "ready-for-human",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Paused => "paused",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Merged => "merged",
+            Self::Abandoned => "abandoned",
+            Self::Wontfix => "wontfix",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The word a state pill prints when the lane's word would hide the state.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::ReadyForAgent | Self::ReadyForHuman => "ready",
+            Self::NeedsTriage | Self::NeedsInfo | Self::Unknown => "triage",
+            other => other.as_str(),
+        }
+    }
+
+    /// A run that cannot advance without a person or a new run: nothing is
+    /// offered but the record.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Done | Self::Merged | Self::Abandoned | Self::Wontfix
+        )
+    }
+
+    /// The state the engine stops in because a person asked it to.
+    pub fn is_paused(self) -> bool {
+        self == Self::Paused
+    }
+
+    /// The state the record says while a worker is, or was, working.
+    pub fn is_running(self) -> bool {
+        self == Self::Running
+    }
+
+    /// The state a stopped run is in when no step can advance.
+    pub fn is_blocked(self) -> bool {
+        self == Self::Blocked
+    }
+
+    /// A run that has not started yet: the queue may pick it up.
+    pub fn is_ready(self) -> bool {
+        matches!(
+            self,
+            Self::NeedsTriage | Self::NeedsInfo | Self::ReadyForAgent | Self::ReadyForHuman
+        )
+    }
+
+    /// The lane this state falls into. An open question outranks the record
+    /// while the run can still take the answer; a terminal run that left a
+    /// question behind is not waiting on anyone.
+    pub fn column(self, question_open: bool) -> Column {
+        if question_open && !self.is_terminal() {
+            return Column::Waiting;
+        }
+        match self {
+            Self::NeedsTriage | Self::NeedsInfo | Self::Unknown => Column::Triage,
+            Self::ReadyForAgent | Self::ReadyForHuman => Column::Ready,
+            Self::Running => Column::Running,
+            Self::Waiting | Self::Paused => Column::Waiting,
+            Self::Blocked | Self::Abandoned | Self::Wontfix => Column::Blocked,
+            Self::Done | Self::Merged => Column::Merged,
+        }
+    }
+}
+
+impl std::fmt::Display for RunState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<warp_flow_core::run::RunStatus> for RunState {
+    fn from(status: warp_flow_core::run::RunStatus) -> Self {
+        use warp_flow_core::run::RunStatus;
+        match status {
+            RunStatus::Running => Self::Running,
+            RunStatus::Waiting => Self::Waiting,
+            RunStatus::Paused => Self::Paused,
+            RunStatus::Abandoned => Self::Abandoned,
+            RunStatus::Blocked => Self::Blocked,
+            RunStatus::Done => Self::Done,
+        }
+    }
+}
+
+/// The board's six lanes: the states the issue folders fall into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Column {
+    Triage,
+    Ready,
+    Running,
+    Waiting,
+    Blocked,
+    Merged,
+}
+
+impl Column {
+    /// Every lane, left to right: the order the six-column board laid them
+    /// out, kept for the keys a probe reads.
+    pub const ALL: [Self; 6] = [
+        Self::Triage,
+        Self::Ready,
+        Self::Running,
+        Self::Waiting,
+        Self::Blocked,
+        Self::Merged,
+    ];
+
+    /// The lanes in the order the runs list stacks them: the two that need a
+    /// person first, then the work in flight, what has not started, and the
+    /// landed runs last.
+    pub const BOARD: [Self; 6] = [
+        Self::Waiting,
+        Self::Blocked,
+        Self::Running,
+        Self::Ready,
+        Self::Triage,
+        Self::Merged,
+    ];
+
+    /// A stable key for debug selectors and state.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Triage => "triage",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Blocked => "blocked",
+            Self::Merged => "merged",
+        }
+    }
+
+    /// The column head's label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Triage => "Triage",
+            Self::Ready => "Ready",
+            Self::Running => "Running",
+            Self::Waiting => "Waiting on you",
+            Self::Blocked => "Blocked",
+            // the design's word: a run that landed, not a merged branch
+            Self::Merged => "Landed",
+        }
+    }
+
+    /// The lane band's dot and count take a hue only where a person is needed:
+    /// Waiting on you takes `changes`, Blocked takes `danger`, and the rest stay
+    /// quiet because they are not wrong, they only wait.
+    pub fn is_attention(self) -> bool {
+        matches!(self, Self::Waiting | Self::Blocked)
+    }
+
+    /// The lane's word when the state is named inside a sentence rather than
+    /// as a heading: a stat line's `2 waiting on you`, or a run row's pill.
+    ///
+    /// [`Column::label`] is the heading (`Waiting on you`, capitalised); this
+    /// is the same concept in running text, so it is lower case and looser —
+    /// `triage` reads as a count, `in triage` only as a phrase. A column is one
+    /// concept, so its word lives here and only here: a surface that spells a
+    /// lane itself is a second vocabulary, and the two drift (`waiting` beside
+    /// `waiting on you`).
+    pub fn state_word(self) -> &'static str {
+        match self {
+            Self::Triage => "triage",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Waiting => "waiting on you",
+            Self::Blocked => "blocked",
+            Self::Merged => "landed",
+        }
+    }
+
+    /// The lane a state falls into. Kept as a named helper because the board's
+    /// key order and the state model meet here, and a reader looking for the
+    /// mapping should find one function, not a `match` in every consumer.
+    pub fn from_state(state: RunState, question_open: bool) -> Self {
+        state.column(question_open)
+    }
+}
+
+/// Which runs the run column shows. The design's filter menu: `All runs`,
+/// `Needs you`, `Running`, `Landed`, and a way back to all of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunFilter {
+    #[default]
+    All,
+    Need,
+    Running,
+    Landed,
+}
+
+impl RunFilter {
+    /// Every filter, in the menu's order.
+    pub const ALL: [Self; 4] = [Self::All, Self::Need, Self::Running, Self::Landed];
+
+    /// A stable key for debug selectors and state.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Need => "need",
+            Self::Running => "running",
+            Self::Landed => "landed",
+        }
+    }
+
+    /// The menu row's word.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All runs",
+            Self::Need => "Needs you",
+            Self::Running => "Running",
+            Self::Landed => "Landed",
+        }
+    }
+
+    /// Whether a run in `column` passes this filter. "Needs you" is the two
+    /// lanes that take a hue.
+    pub fn passes(self, column: Column) -> bool {
+        match self {
+            Self::All => true,
+            Self::Need => column.is_attention(),
+            Self::Running => column == Column::Running,
+            Self::Landed => column == Column::Merged,
+        }
+    }
+}
+
+/// One issue folder's identity: its repository and its folder slug.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+pub struct RunKey {
+    pub repo: PathBuf,
+    pub id: String,
+}
+
+impl std::fmt::Display for RunKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} · {}", folder_name(&self.repo), self.id)
+    }
+}
+
+/// One attempt row from `run.md`'s log table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RunRow {
+    pub step: String,
+    pub task: String,
+    pub attempt: String,
+    pub outcome: String,
+    pub at: String,
+}
+
+/// One row of `run.md`'s log table, grouped by the step and task it belongs to,
+/// oldest first. The group keeps the log's own order: a group appears where its
+/// first row appeared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogGroup {
+    pub step: String,
+    pub task: String,
+    pub rows: Vec<RunRow>,
+}
+
+/// One task file, as the run screen's workflow lanes and task strip need it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TaskRow {
+    /// The number in the file name (`01` is 1).
+    pub number: u32,
+    pub title: String,
+    pub status: Status,
+    /// The numbers this task waits on before it may start.
+    pub blocked_by: Vec<u32>,
+}
+
+/// A step row's state, derived from `run.md`'s log and the task files. This is
+/// the run screen's vocabulary; it is deliberately not the board's [`Column`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepState {
+    Done,
+    Running,
+    Failed,
+    Waiting,
+    Idle,
+    /// The step never got a job: a merge's repair step the merge did not need,
+    /// or a step the workflow has switched off. Not `Done` — nothing ran — and
+    /// not `Idle` — nothing is going to.
+    Skipped,
+}
+
+impl StepState {
+    /// A stable key for debug selectors and state.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Running => "running",
+            Self::Failed => "failed",
+            Self::Waiting => "waiting",
+            Self::Idle => "idle",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    /// The row's word.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Running => "running",
+            Self::Failed => "failed",
+            Self::Waiting => "waiting on you",
+            Self::Idle => "idle",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// One lane of a `per_task` step: a task's own run through that step.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LaneView {
+    pub number: u32,
+    pub title: String,
+    pub state: StepState,
+}
+
+/// One workflow step, already ordered and expanded into the rows the run
+/// screen draws. A `per_task` step carries one lane per task.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StepView {
+    pub id: String,
+    /// `None` when the workflow could not be read and the row comes from the
+    /// log instead.
+    pub kind: Option<StepKind>,
+    /// What the step produces, gates or runs: `produces`, `gate`, `skill`.
+    pub detail: String,
+    pub per_task: bool,
+    pub state: StepState,
+    /// The gate's last outcome, or the question's open/answered state.
+    pub note: Option<String>,
+    pub lanes: Vec<LaneView>,
+}
+
+/// An open question in `questions/<NN>.md`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Question {
+    /// The file the answer is written back into.
+    pub path: PathBuf,
+    pub kind: String,
+    pub title: String,
+    /// The full markdown body, rendered read-only on the run screen.
+    pub body: String,
+    pub asked_by: String,
+    pub task: Option<String>,
+    /// The comma-separated `options:` entries, split and trimmed.
+    pub options: Vec<String>,
+}
+
+/// One issue folder, as the board and the detail pane show it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Run {
+    pub key: RunKey,
+    /// The issue folder, canonical so it compares with the host's snapshot
+    /// without a filesystem call in a frame.
+    pub dir: PathBuf,
+    /// Whether `run.md` exists, which tells a run that can only be resumed
+    /// from one that has never started.
+    pub has_run: bool,
+    pub title: String,
+    /// The state the record names, from `run.md`, else `spec.md`. Typed, so
+    /// every consumer compares one vocabulary instead of the file's strings.
+    pub status: RunState,
+    pub column: Column,
+    /// `run.md`'s `step`, else the last log row's step.
+    pub step: String,
+    /// `workflow@revision` when both are recorded.
+    pub workflow: String,
+    /// How many attempts the log table records.
+    pub attempts: usize,
+    /// The attempt budget the run's repairs were written against, from the
+    /// newest repair's `of:` front matter.
+    ///
+    /// `None` when the run has written no repair, so a card never invents a
+    /// budget before anything spent one. This is the run's own `--max-attempts`,
+    /// not the compile-time default: a run started with five attempts and three
+    /// spent must not read "3 of 3".
+    pub attempt_budget: Option<u32>,
+    pub tasks_total: usize,
+    pub tasks_done: usize,
+    /// The tasks with their blockers, in task-number order.
+    pub task_rows: Vec<TaskRow>,
+    /// The task strip's levels: level 0 has no blockers, level N waits on a
+    /// task at level N-1. Empty when there are no task files.
+    pub task_levels: Vec<Vec<u32>>,
+    /// The first open question; its presence puts the run in Waiting on you.
+    pub question: Option<Question>,
+    /// Every open question, in file-name order.
+    pub open_questions: Vec<Question>,
+    /// Every row of `run.md`'s log table, oldest first.
+    pub rows: Vec<RunRow>,
+    /// `run.md`'s `**Run stopped:**` line, the engine's own sentence about why
+    /// a blocked run could not advance. Unlike the live log, it survives the
+    /// app restarting.
+    pub stop_reason: Option<String>,
+    /// `workflow.toml`, whichever copy this run reads: its own, or the
+    /// repository's template when the folder carries none.
+    pub graph: Option<Workflow>,
+    /// The file the graph was read from, so the screen names it.
+    pub workflow_path: Option<PathBuf>,
+    /// Why `workflow.toml` could not be read, for the run screen's one line.
+    pub workflow_note: Option<String>,
+    /// The workflow's steps in topological order, or the log's steps when the
+    /// graph is missing or unreadable.
+    pub steps: Vec<StepView>,
+    /// `spec.md`'s body, rendered read-only in the detail pane.
+    pub spec: String,
+    /// `tasks.md` when the run has one, else a markdown summary built from
+    /// `issues/<NN>-*.md`.
+    pub tasks: String,
+    /// The harness sessions the run's steps recorded, oldest first.
+    pub sessions: Vec<Session>,
+    /// The repair records the engine wrote, oldest first.
+    pub repairs: Vec<Repair>,
+    /// The first artifact problem found while scanning this folder.
+    pub note: Option<String>,
+    /// When the folder last changed: the age the run row and the run strip
+    /// show. `run.md`'s own timestamp when it exists, else the folder's.
+    pub updated: Option<SystemTime>,
+    /// A cheap stamp of the folder and template state this reading came from.
+    /// The artifacts screen compares this instead of every transcript string.
+    #[serde(skip)]
+    pub scan_stamp: u64,
+}
+
+impl Run {
+    /// The age of the run's newest write in the row's short form: `now`, `3m`,
+    /// `2h`, `5d`. `None` when the folder's timestamp cannot be read.
+    pub fn age(&self) -> Option<String> {
+        age_words(self.updated)
+    }
+
+    /// Whether this run is in one of the two states that need a person.
+    pub fn needs_attention(&self) -> bool {
+        self.column.is_attention()
+    }
+}
+
+/// A timestamp as a row shows it: `now`, `3m`, `2h`, `5d`.
+pub fn age_words(at: Option<SystemTime>) -> Option<String> {
+    let elapsed = at?.elapsed().ok()?;
+    let seconds = elapsed.as_secs();
+    Some(match seconds {
+        0..=59 => "now".to_owned(),
+        60..=3_599 => format!("{}m", seconds / 60),
+        3_600..=86_399 => format!("{}h", seconds / 3_600),
+        _ => format!("{}d", seconds / 86_400),
+    })
+}
+
+/// One harness session a step recorded, read from `sessions/<step>[-task-NN].md`.
+///
+/// The door is the only place that knows a session id, so the harness writes one
+/// short markdown file per step and task: the id, what kind of session it was,
+/// which attempt, how it ended, and the transcript the person actually wants to
+/// read. The run screen shows them beside the engine's own log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Session {
+    /// The session id the door named.
+    pub session: String,
+    /// The harness backend (`opencode`, `dsh`, …).
+    pub harness: String,
+    pub step: String,
+    /// The task, when the step is per task.
+    pub task: Option<String>,
+    pub attempt: String,
+    /// `done`, `failed` or `timed-out`.
+    pub status: String,
+    /// When the harness recorded it, as it wrote it.
+    pub updated: String,
+    /// The transcript's text.
+    pub text: String,
+    /// The file it was read from, so a screen can open exactly this session.
+    ///
+    /// Not on the wire: the door's document describes a session by its
+    /// fields, and only this window has the folder it came from.
+    #[serde(skip)]
+    pub path: PathBuf,
+}
+
+/// One repair record in `repairs/<NN>.md`, oldest first on the run.
+///
+/// The engine writes one per failed attempt and its body is the reason the
+/// step stopped. That reason is the only one that outlives the app: the host's
+/// live log is per window, so a run opened after a restart has nothing else to
+/// say why it is blocked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Repair {
+    /// The step that failed.
+    pub step: String,
+    /// The task, when the step is per task.
+    pub task: Option<String>,
+    /// The attempt number.
+    pub attempt: String,
+    /// The attempt budget that attempt was spent from.
+    pub of: String,
+    /// `blocked`, `failed` or `timed-out`.
+    pub outcome: String,
+    /// When it was written, RFC 3339 UTC.
+    pub at: String,
+    /// The body after the heading: the engine's one-line reason.
+    pub summary: String,
+    /// The file it was read from, for the screen that opens it.
+    ///
+    /// Not on the wire, as [`Session::path`].
+    #[serde(skip)]
+    pub path: PathBuf,
+}
+
+/// One configured repository.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RepoView {
+    /// The configured path (absolute when it came through settings).
+    pub path: PathBuf,
+    /// The folder name the rail shows.
+    pub name: String,
+    /// Git's top level, when the path opened as a repository.
+    pub root: Option<PathBuf>,
+    /// Whether the working tree has uncommitted changes.
+    pub dirty: bool,
+    /// Why the repository or its `.scratch/` could not be read.
+    pub note: Option<String>,
+    /// How many gate steps the repository's `.flow/workflow.toml` defines. The
+    /// Repos list counts them the way a person reads the file, without opening
+    /// it.
+    pub gates: usize,
+    pub runs: Vec<Run>,
+}
+
+impl RepoView {
+    /// Runs per state in the design's summary order: the two that need a
+    /// person first, then running, landed, and the quiet lanes last.
+    pub fn state_counts(&self) -> Vec<(Column, usize)> {
+        const ORDER: [Column; 6] = [
+            Column::Waiting,
+            Column::Blocked,
+            Column::Running,
+            Column::Merged,
+            Column::Ready,
+            Column::Triage,
+        ];
+        ORDER
+            .into_iter()
+            .map(|column| {
+                let count = self.runs.iter().filter(|run| run.column == column).count();
+                (column, count)
+            })
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    }
+
+    /// How many runs in this repository need a person.
+    pub fn needs_attention(&self) -> usize {
+        self.runs.iter().filter(|run| run.needs_attention()).count()
+    }
+
+    /// The age of this repository's newest run, for the row's right edge.
+    pub fn newest_age(&self) -> Option<String> {
+        self.runs
+            .iter()
+            .filter_map(|run| run.updated)
+            .max()
+            .and_then(|at| age_words(Some(at)))
+    }
+}
+
+/// One scan of every configured repository. Equality is what keeps an
+/// unchanged poll from repainting the window.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub repos: Vec<RepoView>,
+}
+
+impl Snapshot {
+    /// Every run, in repository order then issue-folder order.
+    pub fn runs(&self) -> impl Iterator<Item = &Run> {
+        self.repos.iter().flat_map(|repo| repo.runs.iter())
+    }
+
+    /// The runs for one repository, or every run when `repo` is `None`.
+    pub fn runs_for(&self, repo: Option<&Path>) -> impl Iterator<Item = &Run> {
+        self.repos
+            .iter()
+            .filter(move |view| repo.is_none_or(|path| view.path == path))
+            .flat_map(|view| view.runs.iter())
+    }
+
+    /// The run with `key`, if the snapshot still holds it.
+    pub fn find(&self, key: &RunKey) -> Option<&Run> {
+        self.runs().find(|run| &run.key == key)
+    }
+
+    /// How many runs the selected scope holds.
+    pub fn run_count(&self, repo: Option<&Path>) -> usize {
+        self.runs_for(repo).count()
+    }
+
+    /// How many runs in the selected scope wait on a person.
+    pub fn waiting_count(&self, repo: Option<&Path>) -> usize {
+        self.runs_for(repo)
+            .filter(|run| run.column == Column::Waiting)
+            .count()
+    }
+
+    /// How many runs in the selected scope are running right now.
+    pub fn running_count(&self, repo: Option<&Path>) -> usize {
+        self.runs_for(repo)
+            .filter(|run| run.column == Column::Running)
+            .count()
+    }
+
+    /// How many runs in the selected scope landed.
+    pub fn landed_count(&self, repo: Option<&Path>) -> usize {
+        self.runs_for(repo)
+            .filter(|run| run.column == Column::Merged)
+            .count()
+    }
+
+    /// How many runs in the selected scope need a person: waiting on you or
+    /// blocked, the two lanes that take a hue.
+    pub fn need_you_count(&self, repo: Option<&Path>) -> usize {
+        self.runs_for(repo)
+            .filter(|run| run.needs_attention())
+            .count()
+    }
+
+    /// The repository view for `path`.
+    pub fn repo(&self, path: &Path) -> Option<&RepoView> {
+        self.repos.iter().find(|repo| repo.path == path)
+    }
+}
