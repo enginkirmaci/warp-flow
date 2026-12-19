@@ -19,13 +19,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use warp_flow::host::{
-    Driver, DriverContext, Host, Phase, RequestChangesEligibility, RestartFromCodeEligibility,
-    RestoreLastGoodEligibility, ReviewActionError, ReviewEligibility,
+    ApproveHeldResultEligibility, Driver, DriverContext, Host, Phase, RequestChangesEligibility,
+    RestartFromCodeEligibility, RestoreLastGoodEligibility, ReviewActionError, ReviewEligibility,
 };
 use warp_flow_core::harness::{FakeHarness, Harness, Scripted, StepOutcome, StepRequest};
 use warp_flow_core::run::{RunStatus, Runner};
 use warp_flow_core::worktree::{Repo, TaskWorktree};
-use warp_flow_core::{Document, Error, Issue};
+use warp_flow_core::{Document, Error, Issue, artifact::Status};
 
 /// A temp directory that removes itself.
 struct ScratchDir {
@@ -338,6 +338,29 @@ kind = "harness"
 skill = "code"
 "#;
 
+const HELD_CLEANUP_WORKFLOW: &str = r#"
+schema = 3
+name = "review-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "summary"
+kind = "harness"
+skill = "summary"
+produces = "summary.md"
+
+[[step]]
+id = "approve-result"
+kind = "question"
+depends_on = ["summary"]
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+depends_on = ["approve-result"]
+"#;
+
 fn task_text(number: u32, title: &str, status: &str) -> String {
     format!(
         "# {number:02}: {title}\n\n\
@@ -537,6 +560,27 @@ impl Fixture {
         let path = self.issue.join("run.md");
         let mut document = Document::read(&path).expect("run.md");
         document.front.set("running", label);
+        document.write_atomic(&path).expect("run.md written");
+    }
+
+    /// Make task 01 a resolved, merged task with a real branch and worktree, so
+    /// a cleanup step has something to remove after a held result is approved.
+    fn seed_held_ready(&self) -> (String, PathBuf) {
+        let (branch, worktree) = create_task_worktree(self, 1);
+        let mut issue = Issue::open(&self.issue).expect("issue opens");
+        issue
+            .set_status(1, Status::Resolved)
+            .expect("task resolved");
+        (branch, worktree)
+    }
+
+    /// Put the durable `held_result` marker into this fixture's `run.md`.
+    fn set_held(&self, held: bool) {
+        let path = self.issue.join("run.md");
+        let mut document = Document::read(&path).expect("run.md parses");
+        document
+            .front
+            .set("held_result", if held { "true" } else { "false" });
         document.write_atomic(&path).expect("run.md written");
     }
 
@@ -764,6 +808,17 @@ fn restore_eligible(host: &Host, issue: &Path, task: u32) -> RestoreLastGoodElig
         .restore_last_good
 }
 
+fn held_eligible(host: &Host, issue: &Path) -> ApproveHeldResultEligibility {
+    host.held_result_eligibility(issue)
+        .expect("held-result eligibility query")
+}
+
+fn held_from_task_query(host: &Host, issue: &Path, task: u32) -> ApproveHeldResultEligibility {
+    host.review_eligibility(issue, task)
+        .expect("eligibility query")
+        .approve_held_result
+}
+
 /// One git command's stdout, failing the probe when it fails.
 fn git_stdout(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -961,6 +1016,89 @@ fn refused_action(
     reason
 }
 
+/// Assert approve-held-result refuses with an engine `Refused` sentence shared
+/// by both eligibility queries, that the issue folder and the repository's
+/// refs/worktrees are byte-for-byte unchanged, and that no driver or host slot
+/// leaked.
+fn held_refused_action(
+    host: &Host,
+    issue: &Path,
+    repo: &Path,
+    counts: &ProbeCounts,
+    needles: &[&str],
+) -> String {
+    let before_issue = snapshot(issue);
+    let before_git = repo_state(repo);
+    let drivers = counts.drivers();
+    let query = held_eligible(host, issue);
+    let ApproveHeldResultEligibility::Refused {
+        reason: query_reason,
+    } = query
+    else {
+        panic!("the eligibility query should refuse the held approval, got {query:?}");
+    };
+    for needle in needles {
+        assert!(
+            query_reason.contains(needle),
+            "eligibility reason `{query_reason}` is missing `{needle}`"
+        );
+    }
+    assert_eq!(
+        held_from_task_query(host, issue, 1),
+        ApproveHeldResultEligibility::Refused {
+            reason: query_reason.clone(),
+        },
+        "the task-scoped query carries the same run-scoped held verdict"
+    );
+    let error = host
+        .approve_held_result(issue)
+        .expect_err("the held approval should be refused");
+    let reason = match error {
+        ReviewActionError::Refused { reason } => reason,
+        other => panic!("expected an engine refusal, got {other:?}"),
+    };
+    assert_eq!(
+        reason, query_reason,
+        "the action and the eligibility query give the same sentence"
+    );
+    for needle in needles {
+        assert!(
+            reason.contains(needle),
+            "action reason `{reason}` is missing `{needle}`"
+        );
+    }
+    assert_eq!(
+        snapshot(issue),
+        before_issue,
+        "a refused held approval mutated the issue folder"
+    );
+    assert_eq!(
+        repo_state(repo),
+        before_git,
+        "a refused held approval mutated branches or worktrees"
+    );
+    assert_eq!(
+        counts.drivers(),
+        drivers,
+        "a refused held approval built a driver"
+    );
+    assert_eq!(
+        counts.live(),
+        0,
+        "a refused held approval left a driver running"
+    );
+    assert_eq!(
+        host.snapshot().driving().count(),
+        0,
+        "a refused held approval left a worker driving"
+    );
+    assert!(
+        host.snapshot().runs.is_empty(),
+        "a refused held approval left a host slot behind"
+    );
+    reason
+}
+
 #[test]
 fn eligibility_is_read_only_and_matches_the_engine_answer() {
     let fixture = Fixture::new("eligibility", REVIEW_WORKFLOW);
@@ -988,6 +1126,11 @@ fn eligibility_is_read_only_and_matches_the_engine_answer() {
             restore_last_good: RestoreLastGoodEligibility::Refused {
                 reason: "task 01 has no recorded branch yet; run code for it before restoring its \
                          last good state."
+                    .to_owned(),
+            },
+            approve_held_result: ApproveHeldResultEligibility::Refused {
+                reason: "`demo` has no held result to approve; only an `approve-result` `no` puts \
+                         the result on hold — resume the run or answer its question instead."
                     .to_owned(),
             },
         }
@@ -1457,6 +1600,32 @@ fn a_driving_worker_refuses_request_changes_and_the_eligibility_query_reports_it
         other => panic!("expected a driving refusal, got {other:?}"),
     };
     assert_eq!(restore_driving_reason, reason);
+    let held_query = held_eligible(&host, &fixture.issue);
+    let ApproveHeldResultEligibility::Refused {
+        reason: held_reason,
+    } = held_query
+    else {
+        panic!("a driving worker makes the held approval unavailable; got {held_query:?}");
+    };
+    assert_eq!(
+        held_reason, reason,
+        "the held-result eligibility query reports the same in-flight refusal"
+    );
+    assert_eq!(
+        held_from_task_query(&host, &fixture.issue, 1),
+        ApproveHeldResultEligibility::Refused {
+            reason: reason.clone(),
+        },
+        "the task-scoped eligibility query reports the same held refusal"
+    );
+    let held_error = host
+        .approve_held_result(&fixture.issue)
+        .expect_err("the driving worker refuses the held approval");
+    let held_driving_reason = match held_error {
+        ReviewActionError::Driving { reason } => reason,
+        other => panic!("expected a driving refusal, got {other:?}"),
+    };
+    assert_eq!(held_driving_reason, reason);
     assert_eq!(
         fs::read(fixture.issue.join("run.md")).expect("run.md"),
         run_before,
@@ -2486,4 +2655,285 @@ fn restore_last_good_refuses_an_in_flight_merge_without_mutation_or_a_worker() {
         reason.contains("merge") && reason.contains("in flight"),
         "{reason}"
     );
+}
+
+#[test]
+fn an_approve_result_no_holds_the_result_through_the_host_and_a_later_approval_runs_cleanup() {
+    let fixture = Fixture::new("held-flow", HELD_CLEANUP_WORKFLOW);
+    let (branch, worktree) = fixture.seed_held_ready();
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "summary",
+        Scripted::Done {
+            files: vec![(
+                fixture.issue.join("summary.md"),
+                "# Summary\n\nOne landed task.\n".to_owned(),
+            )],
+            text: "summarized".to_owned(),
+        },
+    );
+    let (host, counts) = review_host(harness, None);
+    host.start(&fixture.issue).expect("start the run");
+    wait_for_phase(&host, &fixture.issue, Phase::Waiting);
+
+    let question = fixture.issue.join("questions/01.md");
+    let open = Document::read(&question).expect("question parses");
+    assert_eq!(open.front.get("asked_by"), Some("approve-result"));
+    assert_eq!(open.front.get("state"), Some("open"));
+
+    host.answer(&fixture.issue, &question, "no")
+        .expect("answer no");
+    wait_for_phase(&host, &fixture.issue, Phase::Blocked);
+
+    let held = Document::read(fixture.issue.join("run.md")).expect("run.md parses");
+    assert_eq!(held.front.get("status"), Some("blocked"));
+    assert_eq!(
+        held.front.get("held_result"),
+        Some("true"),
+        "the host's answer path writes the durable held marker"
+    );
+    assert!(
+        !held.body.contains("| cleanup |"),
+        "cleanup must not start while the result is held:\n{}",
+        held.body
+    );
+    assert!(
+        !held.body.contains("| approve-result | - | 1 | done |"),
+        "a `no` is never recorded as approval:\n{}",
+        held.body
+    );
+    let consumed = Document::read(&question).expect("question parses");
+    assert_eq!(consumed.front.get("state"), Some("consumed"));
+    assert_eq!(
+        consumed.front.get("answer"),
+        Some("no"),
+        "the `no` is preserved, not rewritten as yes"
+    );
+    assert!(
+        !fixture.issue.join("questions/02.md").exists(),
+        "no new open question is written"
+    );
+    assert!(fixture.issue.join("summary.md").is_file());
+    assert!(
+        !git_stdout(&fixture.repo, &["branch", "--list", &branch])
+            .trim()
+            .is_empty(),
+        "the recorded branch is preserved"
+    );
+    assert!(worktree.is_dir(), "the worktree is preserved");
+    assert_eq!(run_status(&fixture.issue).as_deref(), Some("blocked"));
+    assert_eq!(
+        counts.live(),
+        0,
+        "the answering worker stopped at the block"
+    );
+    assert_eq!(host.phase(&fixture.issue), Some(Phase::Blocked));
+
+    let scanned_snapshot = warp_flow::store::scan(std::slice::from_ref(&fixture.repo));
+    let scanned = scanned_snapshot
+        .runs()
+        .find(|run| run.key.id == "demo")
+        .expect("the held run is scanned");
+    assert!(
+        scanned.held_result,
+        "the store scans the durable `held_result: true` marker"
+    );
+    assert_eq!(scanned.status, warp_flow::store::RunState::Blocked);
+
+    let before_query = snapshot(&fixture.issue);
+    let query = held_eligible(&host, &fixture.issue);
+    assert_eq!(
+        query,
+        ApproveHeldResultEligibility::Eligible {
+            gate: "approve-result".to_owned(),
+        }
+    );
+    assert_eq!(held_from_task_query(&host, &fixture.issue, 1), query);
+    assert_eq!(
+        snapshot(&fixture.issue),
+        before_query,
+        "the eligibility query is read-only"
+    );
+    let before_git = repo_state(&fixture.repo);
+    host.shutdown_within(Duration::from_millis(500));
+
+    // A fresh host sees the same durable held state and can approve it: the
+    // action and its continuation survive a restart.
+    let (second, second_counts) = review_host(FakeHarness::new(), None);
+    assert_eq!(repo_state(&fixture.repo), before_git);
+    assert_eq!(held_eligible(&second, &fixture.issue), query);
+    let applied = second
+        .approve_held_result(&fixture.issue)
+        .expect("approve the held result");
+    assert_eq!(applied.gate, "approve-result");
+    assert!(
+        applied.record.contains("held result approved"),
+        "{}",
+        applied.record
+    );
+    wait_for_phase(&second, &fixture.issue, Phase::Done);
+
+    let done = Document::read(fixture.issue.join("run.md")).expect("run.md parses");
+    assert_eq!(done.front.get("status"), Some("done"));
+    assert_eq!(
+        done.front.get("held_result"),
+        None,
+        "the later approval clears the held marker"
+    );
+    assert!(
+        done.body.contains(&applied.record),
+        "the approval is durable in the record:\n{}",
+        done.body
+    );
+    assert!(
+        done.body.contains("| cleanup | - | 1 | done |"),
+        "cleanup follows the approval:\n{}",
+        done.body
+    );
+    let rows = log_rows(&done);
+    let at = |needle: &str| {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("missing row `{needle}`: {rows:?}"))
+    };
+    let summary_at = at("| summary | - | 1 | done |");
+    let waiting_at = at("| approve-result | - | 1 | waiting |");
+    let held_at = at("| approve-result | - | 1 | held |");
+    let approved_at = at("| approve-result | - | 1 | done |");
+    let cleanup_at = at("| cleanup | - | 1 | done |");
+    assert!(
+        summary_at < waiting_at
+            && waiting_at < held_at
+            && held_at < approved_at
+            && approved_at < cleanup_at,
+        "cleanup follows summary -> approve-result -> cleanup: {rows:?}"
+    );
+    let after = Document::read(&question).expect("question parses");
+    assert_eq!(after.front.get("state"), Some("consumed"));
+    assert_eq!(
+        after.front.get("answer"),
+        Some("no"),
+        "the approval does not rewrite the earlier no as a new question or yes"
+    );
+    assert!(
+        !fixture.issue.join("questions/02.md").exists(),
+        "no new question is opened"
+    );
+    assert!(
+        git_stdout(&fixture.repo, &["branch", "--list", &branch])
+            .trim()
+            .is_empty(),
+        "cleanup deleted the merged task branch"
+    );
+    assert!(
+        !worktree.exists(),
+        "cleanup removed the merged task worktree"
+    );
+    assert!(
+        fixture.issue.join("summary.md").is_file(),
+        "cleanup leaves the summary alone"
+    );
+    let scanned_snapshot = warp_flow::store::scan(std::slice::from_ref(&fixture.repo));
+    let scanned = scanned_snapshot
+        .runs()
+        .find(|run| run.key.id == "demo")
+        .expect("the finished run is scanned");
+    assert!(
+        !scanned.held_result,
+        "the store scan sees the held marker cleared"
+    );
+    assert_eq!(scanned.status, warp_flow::store::RunState::Done);
+    assert_eq!(
+        second_counts.drivers(),
+        1,
+        "the approval built one driver for the cleanup continuation"
+    );
+    assert_eq!(second_counts.live(), 0, "the approval's driver finished");
+    second.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn approve_held_result_refuses_an_ordinary_blocked_run_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("held-ordinary", HELD_CLEANUP_WORKFLOW);
+    fixture.write_run(
+        "blocked",
+        "| summary | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | approve-result | - | 1 | waiting | 2026-01-01T00:01:01Z |\n",
+    );
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = held_refused_action(&host, &fixture.issue, &fixture.repo, &counts, &["held"]);
+    assert!(reason.contains("approve-result"), "{reason}");
+}
+
+#[test]
+fn approve_held_result_refuses_a_closed_record_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("held-closed", HELD_CLEANUP_WORKFLOW);
+    fixture.write_run(
+        "done",
+        "| summary | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | approve-result | - | 1 | done | 2026-01-01T00:01:01Z |\n\
+         | cleanup | - | 1 | done | 2026-01-01T00:01:02Z |\n",
+    );
+    fixture.set_held(true);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = held_refused_action(&host, &fixture.issue, &fixture.repo, &counts, &["closed"]);
+    assert!(reason.contains("done"), "{reason}");
+}
+
+#[test]
+fn approve_held_result_refuses_after_cleanup_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("held-cleaned", HELD_CLEANUP_WORKFLOW);
+    fixture.write_run(
+        "blocked",
+        "| summary | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | approve-result | - | 1 | done | 2026-01-01T00:01:01Z |\n\
+         | cleanup | - | 1 | done | 2026-01-01T00:01:02Z |\n",
+    );
+    fixture.set_held(true);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = held_refused_action(&host, &fixture.issue, &fixture.repo, &counts, &["cleanup"]);
+    assert!(reason.contains("cleanup"), "{reason}");
+}
+
+#[test]
+fn approve_held_result_refuses_an_open_question_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("held-open-question", HELD_CLEANUP_WORKFLOW);
+    fixture.write_run(
+        "blocked",
+        "| summary | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | approve-result | - | 1 | held | 2026-01-01T00:01:01Z |\n",
+    );
+    fixture.set_held(true);
+    fixture.open_question();
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = held_refused_action(
+        &host,
+        &fixture.issue,
+        &fixture.repo,
+        &counts,
+        &["still open"],
+    );
+    assert!(reason.contains("question"), "{reason}");
+}
+
+#[test]
+fn approve_held_result_refuses_an_in_flight_merge_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("held-merge-in-flight", REVIEW_MERGE_WORKFLOW);
+    fixture.write_run(
+        "blocked",
+        "| code | 01 | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | test | 01 | 1 | passed | 2026-01-01T00:02:00Z |\n\
+         | review | 01 | 1 | done | 2026-01-01T00:03:00Z |\n",
+    );
+    fixture.set_held(true);
+    fixture.set_running("merge@01");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = held_refused_action(
+        &host,
+        &fixture.issue,
+        &fixture.repo,
+        &counts,
+        &["merge", "in flight"],
+    );
+    assert!(reason.contains("in flight"), "{reason}");
 }

@@ -19,9 +19,11 @@ use warp_flow_core::graph::Workflow;
 use warp_flow_core::harness::{FakeHarness, Scripted, StepRequest};
 use warp_flow_core::layout;
 use warp_flow_core::review::{
+    ApproveHeldResultApplied, ApproveHeldResultEligibility, ApproveHeldResultOutcome,
     RequestChangesEligibility, RequestChangesOutcome, RestartFromCodeEligibility,
     RestartFromCodeOutcome, RestoreLastGoodApplied, RestoreLastGoodEligibility,
-    RestoreLastGoodOutcome, eligibility, request_changes, restart_from_code, restore_last_good,
+    RestoreLastGoodOutcome, approve_held_result, eligibility, held_result_eligibility,
+    request_changes, restart_from_code, restore_last_good,
 };
 use warp_flow_core::run::{MemoryLog, RunStatus, Runner, RunnerConfig, is_closed_status};
 use warp_flow_core::worktree::{Repo, TaskWorktree};
@@ -447,6 +449,51 @@ kind = "question"
 depends_on = ["review"]
 "#;
 
+const HELD_TAIL: &str = r#"
+[[step]]
+id = "summary"
+kind = "harness"
+skill = "summary"
+produces = "summary.md"
+depends_on = ["review"]
+
+[[step]]
+id = "approve-result"
+kind = "question"
+depends_on = ["summary"]
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+depends_on = ["approve-result"]
+"#;
+
+/// A result gate whose id is not the canonical role, preceded by an unrelated
+/// question and followed by a cleanup that inherits its dependencies from the
+/// file order.
+const RESULT_GATE_TAIL: &str = r#"
+[[step]]
+id = "plan-gate"
+kind = "question"
+depends_on = ["review"]
+
+[[step]]
+id = "summary"
+kind = "harness"
+skill = "summary"
+produces = "summary.md"
+depends_on = ["plan-gate"]
+
+[[step]]
+id = "ship-it"
+kind = "question"
+depends_on = ["summary"]
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+"#;
+
 const NO_CODE_WORKFLOW: &str = r#"
 schema = 3
 name = "review"
@@ -578,6 +625,76 @@ fn restore_applied(outcome: RestoreLastGoodOutcome) -> RestoreLastGoodApplied {
         RestoreLastGoodOutcome::Applied(applied) => applied,
         other => panic!("expected the restore to apply, got {other:?}"),
     }
+}
+
+fn held_applied(outcome: ApproveHeldResultOutcome) -> ApproveHeldResultApplied {
+    match outcome {
+        ApproveHeldResultOutcome::Applied(applied) => applied,
+        other => panic!("expected the held result to be approved, got {other:?}"),
+    }
+}
+
+/// Put the durable `held_result` marker into a `run.md` fixture.
+fn set_run_held(issue: &Path, held: bool) {
+    let path = issue.join("run.md");
+    let mut document = Document::read(&path).expect("run.md parses");
+    document
+        .front
+        .set("held_result", if held { "true" } else { "false" });
+    document.write_atomic(&path).expect("run.md written");
+}
+
+/// Assert both the run-scoped and task-scoped queries and the action refuse an
+/// approve-held-result with `needles` in their sentence, and leave every file
+/// and every branch/worktree untouched.
+fn assert_held_refused_in_repo(world: &RepoWorld, needles: &[&str]) -> String {
+    let before = snapshot(&world.issue);
+    let before_git = world.git_state();
+    let query = held_result_eligibility(&world.issue).expect("held-result eligibility");
+    let ApproveHeldResultEligibility::Refused { reason } = &query else {
+        panic!("expected a held-result refusal, got {query:?}");
+    };
+    for needle in needles {
+        assert!(
+            reason.contains(needle),
+            "eligibility reason `{reason}` is missing `{needle}`"
+        );
+    }
+    assert_eq!(
+        eligibility(&world.issue, 1)
+            .expect("task-scoped eligibility")
+            .approve_held_result,
+        query,
+        "the task-scoped query carries the same run-scoped held verdict"
+    );
+    let outcome = approve_held_result(&world.issue).expect("approve held result");
+    let ApproveHeldResultOutcome::Refused {
+        reason: action_reason,
+    } = outcome
+    else {
+        panic!("expected a refusal, got {outcome:?}");
+    };
+    assert_eq!(
+        action_reason, *reason,
+        "the query and the action give the same refusal sentence"
+    );
+    for needle in needles {
+        assert!(
+            action_reason.contains(needle),
+            "action reason `{action_reason}` is missing `{needle}`"
+        );
+    }
+    assert_eq!(
+        snapshot(&world.issue),
+        before,
+        "a refused held approval mutated the issue folder"
+    );
+    assert_eq!(
+        world.git_state(),
+        before_git,
+        "a refused held approval mutated branches or worktrees"
+    );
+    action_reason
 }
 
 /// The files under `dir`, relative to `dir`, for exact before/after snapshots.
@@ -2495,4 +2612,502 @@ fn an_in_flight_merge_refuses_request_changes() {
         .expect("run.md written");
 
     assert_refused_without_mutation(&world.issue, 1, "Fix it.", &["merge", "in flight"]);
+}
+
+#[test]
+fn an_approve_result_no_holds_the_result_until_a_later_approval_runs_cleanup() {
+    let world = RepoWorld::new(&workflow(Some(2), HELD_TAIL));
+    world.task(1, "First task");
+    world.commit_fixture();
+    let repo = world.repo();
+    let mut issue = Issue::open(&world.issue).expect("issue opens");
+    let worktree =
+        TaskWorktree::create(&repo, issue.task(1).expect("task 01")).expect("task 01 worktree");
+    let branch = worktree.branch.clone();
+    issue.set_branch(1, &branch).expect("branch recorded");
+    issue
+        .set_status(1, Status::Resolved)
+        .expect("task resolved");
+    drop(issue);
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "summary",
+        Scripted::Done {
+            files: vec![(
+                world.issue.join("summary.md"),
+                "# Summary\n\nOne task landed.\n".to_owned(),
+            )],
+            text: "summarized".to_owned(),
+        },
+    );
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("initial run"), RunStatus::Waiting);
+    drop(runner);
+
+    let question = world.issue.join("questions/01.md");
+    let open = Document::read(&question).expect("question parses");
+    assert_eq!(open.front.get("asked_by"), Some("approve-result"));
+    assert_eq!(open.front.get("state"), Some("open"));
+
+    let mut document = Document::read(&question).expect("question parses");
+    document.front.set("answer", "no");
+    document.front.set("state", "answered");
+    document.write_atomic(&question).expect("answer written");
+
+    let mut resumed = world.resumed_runner(FakeHarness::new(), 1);
+    assert_eq!(resumed.run().expect("held run"), RunStatus::Blocked);
+    drop(resumed);
+
+    let held = world.run_md();
+    assert_eq!(held.front.get("status"), Some("blocked"));
+    assert_eq!(
+        held.front.get("held_result"),
+        Some("true"),
+        "the `no` writes the durable held marker"
+    );
+    assert!(
+        held.body.contains("| approve-result | - | 1 | held |"),
+        "the result is recorded held, not approved:\n{}",
+        held.body
+    );
+    assert!(
+        !held.body.contains("| cleanup |"),
+        "cleanup must not start on a held result:\n{}",
+        held.body
+    );
+    assert!(
+        !held.body.contains("| approve-result | - | 1 | done |"),
+        "a `no` is never recorded as approval:\n{}",
+        held.body
+    );
+    let held_rows = log_rows(&held);
+    let answered = Document::read(&question).expect("question parses");
+    assert_eq!(answered.front.get("state"), Some("consumed"));
+    assert_eq!(answered.front.get("answer"), Some("no"));
+    assert!(
+        !world.issue.join("questions/02.md").exists(),
+        "no new question is opened"
+    );
+    assert!(world.issue.join("summary.md").is_file());
+    assert!(
+        !world
+            .git(&world.root, &["branch", "--list", &branch])
+            .trim()
+            .is_empty(),
+        "the recorded branch is preserved"
+    );
+    assert!(worktree.path.is_dir(), "the worktree is preserved");
+    let after_no_git = world.git_state();
+    let after_no_question = fs::read(&question).expect("question bytes");
+
+    // While the result is held, resuming must not run cleanup, ask a new
+    // question or lose the marker.
+    let mut still_held = world.resumed_runner(FakeHarness::new(), 1);
+    assert_eq!(
+        still_held.run().expect("resume while held"),
+        RunStatus::Blocked
+    );
+    drop(still_held);
+    let after_resume = world.run_md();
+    assert_eq!(after_resume.front.get("held_result"), Some("true"));
+    assert_eq!(log_rows(&after_resume), held_rows, "no row was appended");
+    assert_eq!(world.git_state(), after_no_git, "nothing was cleaned up");
+    assert_eq!(
+        fs::read(&question).expect("question bytes"),
+        after_no_question
+    );
+    assert!(!world.issue.join("questions/02.md").exists());
+
+    let query = eligibility(&world.issue, 1).expect("eligibility");
+    assert_eq!(
+        query.approve_held_result,
+        ApproveHeldResultEligibility::Eligible {
+            gate: "approve-result".to_owned(),
+        }
+    );
+    assert_eq!(
+        held_result_eligibility(&world.issue).expect("run-scoped eligibility"),
+        query.approve_held_result
+    );
+
+    let applied = held_applied(approve_held_result(&world.issue).expect("approve held result"));
+    assert_eq!(applied.gate, "approve-result");
+    assert!(
+        applied.record.contains("approve-result")
+            && applied.record.contains("held result approved"),
+        "the approval names the gate and the hold: {}",
+        applied.record
+    );
+    let after_approval = world.run_md();
+    assert_eq!(
+        after_approval.front.get("held_result"),
+        None,
+        "the later approval clears the held marker"
+    );
+    let answered = Document::read(&question).expect("question parses");
+    assert_eq!(answered.front.get("state"), Some("consumed"));
+    assert_eq!(
+        answered.front.get("answer"),
+        Some("no"),
+        "the earlier `no` survives unchanged"
+    );
+    assert!(
+        after_approval.body.contains(&applied.record),
+        "the approval is durable in the record:\n{}",
+        after_approval.body
+    );
+    assert!(
+        after_approval
+            .body
+            .contains("| approve-result | - | 1 | done |"),
+        "the later approval marks the result gate satisfied:\n{}",
+        after_approval.body
+    );
+    assert!(
+        !after_approval.body.contains("| cleanup |"),
+        "the core action records the approval; the continuation runs cleanup:\n{}",
+        after_approval.body
+    );
+    assert!(
+        !world
+            .git(&world.root, &["branch", "--list", &branch])
+            .trim()
+            .is_empty()
+            && worktree.path.is_dir(),
+        "cleanup has not run before the continuation"
+    );
+    assert!(!world.issue.join("questions/02.md").exists());
+    let ApproveHeldResultEligibility::Refused { reason } =
+        held_result_eligibility(&world.issue).expect("eligibility after approval")
+    else {
+        panic!("an approved result is no longer held");
+    };
+    assert!(reason.contains("held"), "{reason}");
+
+    let mut cleanup = world.resumed_runner(FakeHarness::new(), 1);
+    assert_eq!(cleanup.run().expect("cleanup run"), RunStatus::Done);
+    drop(cleanup);
+    let done = world.run_md();
+    assert_eq!(done.front.get("status"), Some("done"));
+    assert_eq!(done.front.get("held_result"), None);
+    assert!(
+        done.body.contains("| cleanup | - | 1 | done |"),
+        "cleanup ran after the later approval:\n{}",
+        done.body
+    );
+    let rows = log_rows(&done);
+    let at = |needle: &str| {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("missing row `{needle}`: {rows:?}"))
+    };
+    let summary_at = at("| summary | - | 1 | done |");
+    let waiting_at = at("| approve-result | - | 1 | waiting |");
+    let held_at = at("| approve-result | - | 1 | held |");
+    let approved_at = at("| approve-result | - | 1 | done |");
+    let cleanup_at = at("| cleanup | - | 1 | done |");
+    assert!(
+        summary_at < waiting_at
+            && waiting_at < held_at
+            && held_at < approved_at
+            && approved_at < cleanup_at,
+        "cleanup follows summary -> approve-result -> cleanup: {rows:?}"
+    );
+    assert!(
+        world
+            .git(&world.root, &["branch", "--list", &branch])
+            .trim()
+            .is_empty(),
+        "cleanup deleted the merged task branch"
+    );
+    assert!(
+        !worktree.path.exists(),
+        "cleanup removed the merged worktree"
+    );
+    assert!(
+        world.issue.join("summary.md").is_file(),
+        "cleanup leaves the issue folder and summary alone"
+    );
+}
+
+#[test]
+fn held_result_approval_refuses_wrong_states_without_mutation() {
+    let world = RepoWorld::new(&workflow(Some(2), HELD_TAIL));
+    world.task(1, "First task");
+    world.commit_fixture();
+
+    // An ordinary blocked run: no durable held marker.
+    world.write_run(
+        "blocked",
+        "| summary | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | approve-result | - | 1 | waiting | 2026-01-01T00:01:01Z |\n",
+    );
+    let reason = assert_held_refused_in_repo(&world, &["held"]);
+    assert!(reason.contains("approve-result"), "{reason}");
+
+    // A closed record refuses even if a stale marker somehow remains.
+    world.write_run(
+        "done",
+        "| summary | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | approve-result | - | 1 | done | 2026-01-01T00:01:01Z |\n\
+         | cleanup | - | 1 | done | 2026-01-01T00:01:02Z |\n",
+    );
+    set_run_held(&world.issue, true);
+    let reason = assert_held_refused_in_repo(&world, &["closed"]);
+    assert!(reason.contains("done"), "{reason}");
+
+    // Cleanup that already started closes the approval door even while the
+    // record is still open.
+    world.write_run(
+        "blocked",
+        "| summary | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | approve-result | - | 1 | done | 2026-01-01T00:01:01Z |\n\
+         | cleanup | - | 1 | done | 2026-01-01T00:01:02Z |\n",
+    );
+    set_run_held(&world.issue, true);
+    let reason = assert_held_refused_in_repo(&world, &["cleanup"]);
+    assert!(reason.contains("cleanup"), "{reason}");
+
+    // An open question may not be bypassed by a held approval.
+    world.write_run(
+        "blocked",
+        "| summary | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | approve-result | - | 1 | held | 2026-01-01T00:01:01Z |\n",
+    );
+    set_run_held(&world.issue, true);
+    let questions = world.issue.join("questions");
+    fs::create_dir_all(&questions).expect("questions folder");
+    fs::write(
+        questions.join("01.md"),
+        "---\nkind: approve\nasked_by: approve-result\nstate: open\n---\n\n# Question 01\n",
+    )
+    .expect("open question");
+    let reason = assert_held_refused_in_repo(&world, &["still open"]);
+    assert!(reason.contains("question"), "{reason}");
+}
+
+#[test]
+fn a_no_on_an_unrelated_question_is_not_a_held_result() {
+    let world = RepoWorld::new(&workflow(Some(2), RESULT_GATE_TAIL));
+    world.task(1, "First task");
+    world.commit_fixture();
+    let mut issue = Issue::open(&world.issue).expect("issue opens");
+    issue
+        .set_status(1, Status::Resolved)
+        .expect("task resolved");
+    drop(issue);
+
+    let mut runner = world.runner(FakeHarness::new(), 1);
+    assert_eq!(runner.run().expect("initial run"), RunStatus::Waiting);
+    drop(runner);
+    let question = world.issue.join("questions/01.md");
+    assert_eq!(
+        Document::read(&question)
+            .expect("question parses")
+            .front
+            .get("asked_by"),
+        Some("plan-gate"),
+        "the unrelated question asked first"
+    );
+    let mut document = Document::read(&question).expect("question parses");
+    document.front.set("answer", "no");
+    document.front.set("state", "answered");
+    document.write_atomic(&question).expect("answer written");
+
+    let mut resumed = world.resumed_runner(FakeHarness::new(), 1);
+    assert_eq!(resumed.run().expect("denied plan"), RunStatus::Blocked);
+    drop(resumed);
+    let run = world.run_md();
+    assert_eq!(
+        run.front.get("held_result"),
+        None,
+        "an unrelated question's `no` must not mark the result held"
+    );
+    assert!(
+        run.body.contains("| plan-gate | - | 1 | blocked |"),
+        "the unrelated rejection keeps the existing missing-edge block:\n{}",
+        run.body
+    );
+    let repair = fs::read_to_string(world.issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("answer_no"), "{repair}");
+    assert_eq!(
+        Document::read(&question)
+            .expect("question parses")
+            .front
+            .get("state"),
+        Some("answered"),
+        "the unrelated rejection is not consumed as a held result"
+    );
+}
+
+#[test]
+fn the_cleanup_dependency_names_a_non_canonical_result_gate() {
+    let world = RepoWorld::new(&workflow(Some(2), RESULT_GATE_TAIL));
+    world.task(1, "First task");
+    world.commit_fixture();
+    let repo = world.repo();
+    let mut issue = Issue::open(&world.issue).expect("issue opens");
+    let worktree =
+        TaskWorktree::create(&repo, issue.task(1).expect("task 01")).expect("task 01 worktree");
+    let branch = worktree.branch.clone();
+    issue.set_branch(1, &branch).expect("branch recorded");
+    issue
+        .set_status(1, Status::Resolved)
+        .expect("task resolved");
+    drop(issue);
+
+    let mut runner = world.runner(FakeHarness::new(), 1);
+    assert_eq!(runner.run().expect("initial run"), RunStatus::Waiting);
+    drop(runner);
+    let plan_question = world.issue.join("questions/01.md");
+    let mut document = Document::read(&plan_question).expect("question parses");
+    assert_eq!(document.front.get("asked_by"), Some("plan-gate"));
+    document.front.set("answer", "yes");
+    document.front.set("state", "answered");
+    document
+        .write_atomic(&plan_question)
+        .expect("answer written");
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "summary",
+        Scripted::Done {
+            files: vec![(
+                world.issue.join("summary.md"),
+                "# Summary\n\nOne task landed.\n".to_owned(),
+            )],
+            text: "summarized".to_owned(),
+        },
+    );
+    let mut resumed = world.resumed_runner(harness, 1);
+    assert_eq!(resumed.run().expect("summary run"), RunStatus::Waiting);
+    drop(resumed);
+    let ship_question = world.issue.join("questions/02.md");
+    let ship = Document::read(&ship_question).expect("result question parses");
+    assert_eq!(
+        ship.front.get("asked_by"),
+        Some("ship-it"),
+        "the question the cleanup waits for is the result gate"
+    );
+    let mut document = Document::read(&ship_question).expect("question parses");
+    document.front.set("answer", "no");
+    document.front.set("state", "answered");
+    document
+        .write_atomic(&ship_question)
+        .expect("answer written");
+
+    let mut held = world.resumed_runner(FakeHarness::new(), 1);
+    assert_eq!(held.run().expect("held run"), RunStatus::Blocked);
+    drop(held);
+    let run = world.run_md();
+    assert_eq!(run.front.get("held_result"), Some("true"));
+    assert_eq!(
+        held_result_eligibility(&world.issue).expect("held eligibility"),
+        ApproveHeldResultEligibility::Eligible {
+            gate: "ship-it".to_owned(),
+        }
+    );
+    let applied = held_applied(approve_held_result(&world.issue).expect("approve held result"));
+    assert_eq!(applied.gate, "ship-it");
+
+    let mut cleanup = world.resumed_runner(FakeHarness::new(), 3);
+    assert_eq!(cleanup.run().expect("cleanup run"), RunStatus::Done);
+    drop(cleanup);
+    let done = world.run_md();
+    assert!(
+        done.body.contains("| cleanup | - | 1 | done |"),
+        "cleanup ran after approving the non-canonical gate:\n{}",
+        done.body
+    );
+    assert!(
+        world
+            .git(&world.root, &["branch", "--list", &branch])
+            .trim()
+            .is_empty(),
+        "the merged branch was cleaned"
+    );
+    assert!(!worktree.path.exists(), "the merged worktree was removed");
+}
+
+#[test]
+fn without_a_cleanup_step_the_canonical_role_is_the_result_gate() {
+    let world = World::new(&workflow(Some(2), QUESTION_TAIL));
+    world.task(1, "First task");
+    world.run_reviewed(1, RunStatus::Waiting);
+    let question = world.issue.join("questions/01.md");
+    let mut document = Document::read(&question).expect("question parses");
+    assert_eq!(document.front.get("asked_by"), Some("approve-result"));
+    document.front.set("answer", "no");
+    document.front.set("state", "answered");
+    document.write_atomic(&question).expect("answer written");
+
+    let mut resumed = world.resumed_runner(FakeHarness::new(), 1);
+    assert_eq!(resumed.run().expect("held run"), RunStatus::Blocked);
+    drop(resumed);
+    let run = world.run_md();
+    assert_eq!(run.front.get("held_result"), Some("true"));
+    assert!(
+        !run.body.contains("| cleanup |"),
+        "a workflow without cleanup has nothing to clean:\n{}",
+        run.body
+    );
+    assert_eq!(
+        held_result_eligibility(&world.issue).expect("held eligibility"),
+        ApproveHeldResultEligibility::Eligible {
+            gate: "approve-result".to_owned(),
+        }
+    );
+    let applied = held_applied(approve_held_result(&world.issue).expect("approve held result"));
+    assert_eq!(applied.gate, "approve-result");
+    let mut done = world.resumed_runner(FakeHarness::new(), 1);
+    assert_eq!(done.run().expect("approved run"), RunStatus::Done);
+    drop(done);
+    let done = world.run_md();
+    assert_eq!(done.front.get("status"), Some("done"));
+    assert_eq!(done.front.get("held_result"), None);
+    assert!(
+        done.body.contains("| approve-result | - | 1 | done |"),
+        "{}",
+        done.body
+    );
+}
+
+#[test]
+fn an_unknown_answer_at_the_result_gate_never_holds_or_approves() {
+    let world = World::new(&workflow(Some(2), QUESTION_TAIL));
+    world.task(1, "First task");
+    world.run_reviewed(1, RunStatus::Waiting);
+    let question = world.issue.join("questions/01.md");
+    let mut document = Document::read(&question).expect("question parses");
+    document.front.set("answer", "maybe");
+    document.front.set("state", "answered");
+    document.write_atomic(&question).expect("answer written");
+
+    let mut resumed = world.resumed_runner(FakeHarness::new(), 1);
+    assert_eq!(resumed.run().expect("unknown answer"), RunStatus::Blocked);
+    drop(resumed);
+    let run = world.run_md();
+    assert_eq!(
+        run.front.get("held_result"),
+        None,
+        "an unknown answer is neither approval nor a held result"
+    );
+    assert!(
+        !run.body.contains("| approve-result | - | 1 | done |")
+            && !run.body.contains("| approve-result | - | 1 | held |"),
+        "{}",
+        run.body
+    );
+    let repair = fs::read_to_string(world.issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("neither yes"), "{repair}");
+
+    let before = snapshot(&world.issue);
+    let ApproveHeldResultOutcome::Refused { reason } =
+        approve_held_result(&world.issue).expect("held approval")
+    else {
+        panic!("an unknown answer must not leave a result approvable");
+    };
+    assert!(reason.contains("held"), "{reason}");
+    assert_eq!(snapshot(&world.issue), before, "the refusal wrote nothing");
 }

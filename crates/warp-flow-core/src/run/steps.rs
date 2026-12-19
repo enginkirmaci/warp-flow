@@ -214,6 +214,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 let Some(step) = self.workflow.step(id).cloned() else {
                     continue;
                 };
+                // A held result keeps cleanup waiting even if a record was
+                // edited to look as though the gate were satisfied: only the
+                // later approval may clear the marker and unblock cleanup.
+                if self.held_result && step.kind == StepKind::Cleanup {
+                    continue;
+                }
                 if step.per_task {
                     let tasks: Vec<Task> = issue
                         .ready_tasks()
@@ -1026,6 +1032,23 @@ impl<H: Harness + Send + 'static> Runner<H> {
     ) -> Result<StepRun> {
         match step.kind {
             StepKind::Question => {
+                // A held result is a durable stop, not a question to ask
+                // again: the answer was consumed when it was recorded and no
+                // new question may be opened until a later approval clears the
+                // marker. Without this guard a resume would write a second
+                // question (and cleanup still could not start).
+                if self.held_result
+                    && self
+                        .workflow
+                        .result_gate()
+                        .is_some_and(|gate| gate.id == step.id)
+                {
+                    self.note = Some(format!(
+                        "result held at `{}`; approve the held result to continue to cleanup",
+                        step.id
+                    ));
+                    return Ok(StepRun::Blocked);
+                }
                 // A resumed run must not ask again what a person already
                 // answered; the answer is in the question file, not in run.md.
                 // Require the engine's own waiting row: a pre-planted answered
@@ -1088,6 +1111,36 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         let line = format!("{label}: answered by {}", path.display());
                         self.log_line(&line);
                         return Ok(StepRun::Done);
+                    }
+                    // A `no` at the result gate (a question with no
+                    // `answer_no` edge, which is how the canonical
+                    // `approve-result` is declared) is not a graph error and
+                    // never permission: the result is held durably, the
+                    // question is consumed, and the run blocks with cleanup
+                    // still waiting for a later approval. Every other question
+                    // keeps the missing-edge block below; an approve-plan `no`
+                    // still names its missing edge.
+                    if word == Some(AnswerWord::No)
+                        && self
+                            .workflow
+                            .result_gate()
+                            .is_some_and(|gate| gate.id == step.id)
+                        && !step.edges.iter().any(|edge| edge.when == Trigger::AnswerNo)
+                    {
+                        self.mark_question_consumed(&path)?;
+                        self.held_result = true;
+                        self.status = RunStatus::Blocked;
+                        self.note = Some(format!(
+                            "result held at `{}`; approve the held result to continue to cleanup",
+                            step.id
+                        ));
+                        self.record_row(step, task, 1, "held")?;
+                        let line = format!(
+                            "{label}: answered `no` by {}; result held for a later approval",
+                            path.display()
+                        );
+                        self.log_line(&line);
+                        return Ok(StepRun::Blocked);
                     }
                     let (summary, detail) = match (word, answer.as_deref()) {
                         (Some(AnswerWord::No), _) => (

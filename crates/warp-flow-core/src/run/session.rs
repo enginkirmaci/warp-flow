@@ -742,6 +742,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // write preserves it, and a repair's `of:` is this same number.
         front.set("max_attempts", self.max_attempts.to_string());
         front.set("status", self.status.as_str());
+        if self.held_result {
+            front.set(HELD_RESULT_KEY, "true");
+        }
         // `running:` names every step in flight, comma separated. It replaced
         // `step:` when a run could have more than one: a single field could
         // only ever name one of them, and a screen reading it would show a

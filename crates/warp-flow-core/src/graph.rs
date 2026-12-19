@@ -1028,6 +1028,54 @@ impl Workflow {
         self.steps.iter().filter(|step| step.enabled)
     }
 
+    /// The workflow's result gate: the question a cleanup step waits for.
+    ///
+    /// The gate is found from the graph, never from a guessed id: a cleanup
+    /// step names the approval it runs after, and [`Workflow::dependencies`]
+    /// is the one resolver for what it waits for (walked through the chain, so
+    /// a disabled wrapper cannot hide the gate). When the cleanup omits
+    /// `depends_on` (every earlier step) an earlier question such as
+    /// `approve-plan` is also in the closure; the canonical `approve-result`
+    /// role wins if it is there, otherwise the question declared last among
+    /// them is the gate. A workflow with no enabled cleanup falls back to the
+    /// canonical `approve-result` question role.
+    pub fn result_gate(&self) -> Option<&Step> {
+        let cleanup = self
+            .steps
+            .iter()
+            .find(|step| step.enabled && step.kind == StepKind::Cleanup);
+        let Some(cleanup) = cleanup else {
+            return self.steps.iter().find(|step| {
+                step.enabled && step.kind == StepKind::Question && step.id == "approve-result"
+            });
+        };
+        let mut candidates: Vec<&Step> = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = self.dependencies(cleanup);
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Some(step) = self.step(&id) else {
+                continue;
+            };
+            if step.enabled && step.kind == StepKind::Question {
+                candidates.push(step);
+            }
+            pending.extend(self.dependencies(step));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        if let Some(canonical) = candidates.iter().find(|step| step.id == "approve-result") {
+            return Some(*canonical);
+        }
+        self.steps
+            .iter()
+            .rev()
+            .find(|step| candidates.iter().any(|candidate| candidate.id == step.id))
+    }
+
     /// The steps `step` waits for, as the file declares them.
     ///
     /// An omitted `depends_on` means every step declared before this one

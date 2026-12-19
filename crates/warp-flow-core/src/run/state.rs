@@ -345,6 +345,13 @@ pub struct Runner<H> {
     /// Each window names the code step and the row boundary before which the
     /// task's lane attempts and edge rounds belong to the previous window.
     pub(crate) task_windows: BTreeMap<u32, TaskWindow>,
+    /// Whether the run's result is on hold after an `approve-result` `no`.
+    ///
+    /// The durable marker is `held_result: true` in `run.md`'s front matter.
+    /// While it is set the run stays Blocked: the question was consumed, no
+    /// new one is opened and cleanup cannot start until a later
+    /// [`crate::review::approve_held_result`] action clears it.
+    pub(crate) held_result: bool,
     /// Why this runner continues an existing record; see [`ResumeReason`].
     pub(crate) resume: ResumeReason,
     /// Rows before this index belong to an earlier attempt window: a person's
@@ -598,6 +605,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             restarted: Vec::new(),
             restored: Vec::new(),
             task_windows: BTreeMap::new(),
+            held_result: false,
             resume,
             edge_floor: 0,
             _run_lock: run_lock,

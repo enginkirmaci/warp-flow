@@ -301,6 +301,11 @@ pub(crate) const RESTARTED_KEY: &str = "restarted";
 /// why their fresh attempt windows opened.
 pub(crate) const RESTORED_KEY: &str = "restored";
 
+/// The run record field that says the result is on hold after an
+/// `approve-result` `no` (Plan D1). The store reads it as the durable held
+/// marker; only the engine writes it.
+pub(crate) const HELD_RESULT_KEY: &str = "held_result";
+
 /// The fresh attempt window a Restart from code opened for one task's lane.
 ///
 /// The window is the row boundary the action recorded before it wrote
@@ -752,6 +757,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.restarted.clear();
         self.restored.clear();
         self.task_windows.clear();
+        self.held_result = false;
         self.edge_floor = 0;
         self.record.clear();
         self.note = None;
@@ -850,6 +856,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.rows = replay.rows;
         self.task_windows = replay.task_windows;
         self.pending_questions.clear();
+        self.held_result = document
+            .front
+            .get(HELD_RESULT_KEY)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
         self.record = replay.record;
         self.inline_door_wait = None;
         self.edge_floor = edge_floor.min(self.rows.len());

@@ -41,7 +41,7 @@ use crate::run::graph::{
 use crate::run::session::{next_number, timestamp};
 use crate::run::state::{LogRow, is_closed_status};
 use crate::run::steps::{artifact_name_for, running_label};
-use crate::run::{NullLog, RunStatus, Runner, RunnerConfig};
+use crate::run::{HELD_RESULT_KEY, NullLog, RunStatus, Runner, RunnerConfig};
 use crate::worktree::{Repo, TaskBranchRestore};
 use crate::{Error, Result};
 
@@ -56,6 +56,10 @@ pub struct ReviewEligibility {
     pub restart_from_code: RestartFromCodeEligibility,
     /// Whether Restore last good is available for that task, and if not why.
     pub restore_last_good: RestoreLastGoodEligibility,
+    /// Whether Approve held result is available for the run, and if not why.
+    ///
+    /// Run-scoped: the same verdict is reported for every task of the run.
+    pub approve_held_result: ApproveHeldResultEligibility,
 }
 
 /// Whether Request changes applies to a task, with the engine's reason.
@@ -212,6 +216,45 @@ pub struct RestoreLastGoodApplied {
     pub record: String,
     /// The task worktree folder that was removed, when one was attached.
     pub removed_worktree: Option<PathBuf>,
+}
+
+/// Whether Approve held result applies to a run, with the engine's reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApproveHeldResultEligibility {
+    /// The run records a durable held result that can be approved now.
+    Eligible {
+        /// The result gate the held question belongs to.
+        gate: String,
+    },
+    /// The action cannot be applied; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What the engine did with an Approve held result action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApproveHeldResultOutcome {
+    /// The held result was approved; the gate is satisfied and cleanup may
+    /// follow when the run continues.
+    Applied(ApproveHeldResultApplied),
+    /// Nothing was written; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What an applied Approve held result action recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApproveHeldResultApplied {
+    /// The result gate whose `no` held the result and which the later
+    /// approval marks satisfied.
+    pub gate: String,
+    /// The durable entry written to `run.md`'s record, naming the gate and the
+    /// later approval.
+    pub record: String,
 }
 
 /// A harness that is never run: the review action only replays and updates the
@@ -404,27 +447,10 @@ fn open_question(view: &RunView) -> Result<Option<PathBuf>> {
 /// names a landed one; any other non-skipped row of a merge step names a merge
 /// that started and did not land.
 fn merge_refusal(view: &RunView, action: &str) -> Option<String> {
-    if let Some(running) = view.document.front.get("running") {
-        for entry in running.split(',') {
-            let label = entry.trim();
-            if label.is_empty() {
-                continue;
-            }
-            let step_id = label.split('@').next().unwrap_or(label);
-            let merge_turn = view.workflow.step(step_id).is_some_and(|step| {
-                step.kind == StepKind::Merge
-                    || view.workflow.steps.iter().any(|merge| {
-                        merge.kind == StepKind::Merge
-                            && (merge.on_conflict.as_deref() == Some(step_id)
-                                || merge.on_gate_failed.as_deref() == Some(step_id))
-                    })
-            });
-            if merge_turn {
-                return Some(format!(
-                    "a merge is in flight (`{label}`); wait for it to finish before {action}."
-                ));
-            }
-        }
+    if let Some(label) = in_flight_merge(view) {
+        return Some(format!(
+            "a merge is in flight (`{label}`); wait for it to finish before {action}."
+        ));
     }
     if let Some(task) = view
         .tasks
@@ -472,6 +498,140 @@ fn merge_refusal(view: &RunView, action: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// The `running:` label of an in-flight merge turn, if one is recorded.
+///
+/// A merge step and the merge's own conflict/fixer turn are all a merge in
+/// flight. A merge that already landed is not in flight: a result gate after
+/// merges still offers result approval.
+fn in_flight_merge(view: &RunView) -> Option<String> {
+    let running = view.document.front.get("running")?;
+    for entry in running.split(',') {
+        let label = entry.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let step_id = label.split('@').next().unwrap_or(label);
+        let merge_turn = view.workflow.step(step_id).is_some_and(|step| {
+            step.kind == StepKind::Merge
+                || view.workflow.steps.iter().any(|merge| {
+                    merge.kind == StepKind::Merge
+                        && (merge.on_conflict.as_deref() == Some(step_id)
+                            || merge.on_gate_failed.as_deref() == Some(step_id))
+                })
+        });
+        if merge_turn {
+            return Some(label.to_owned());
+        }
+    }
+    None
+}
+
+/// The cleanup step and its outcome when cleanup has already started, if it
+/// has. A skipped cleanup never ran; a running one or any recorded row for the
+/// cleanup step has started it.
+fn cleanup_started(view: &RunView) -> Option<(String, String)> {
+    if let Some(running) = view.document.front.get("running") {
+        for entry in running.split(',') {
+            let label = entry.trim();
+            if label.is_empty() {
+                continue;
+            }
+            let step_id = label.split('@').next().unwrap_or(label);
+            if view
+                .workflow
+                .step(step_id)
+                .is_some_and(|step| step.kind == StepKind::Cleanup)
+            {
+                return Some((step_id.to_owned(), "running".to_owned()));
+            }
+        }
+    }
+    for line in &view.replay.rows {
+        let Some(row) = LogRow::parse(line) else {
+            continue;
+        };
+        if row.outcome == "skipped" {
+            continue;
+        }
+        if view
+            .workflow
+            .step(&row.step)
+            .is_some_and(|step| step.kind == StepKind::Cleanup)
+        {
+            return Some((row.step, row.outcome));
+        }
+    }
+    None
+}
+
+/// The engine's Approve held result decision for a loaded run view.
+///
+/// The conditions are ordered as the spec states them: open record, cleanup
+/// not started, no open question, no merge in flight, the durable
+/// `held_result: true` marker, and a result gate in the pinned workflow. The
+/// result is run-scoped, so no task is consulted.
+fn approve_held_result_plan(view: &RunView) -> Result<ApproveHeldResultEligibility> {
+    if let Some(status) = view.document.front.get("status")
+        && is_closed_status(status.trim())
+    {
+        return Ok(ApproveHeldResultEligibility::Refused {
+            reason: closed_record(&view.issue, status.trim()),
+        });
+    }
+    if let Some((step, outcome)) = cleanup_started(view) {
+        return Ok(ApproveHeldResultEligibility::Refused {
+            reason: format!(
+                "cleanup step `{step}` has already started (`{outcome}`); a held result can only \
+                 be approved before cleanup — start a new run for more work."
+            ),
+        });
+    }
+    if let Some(path) = open_question(view)? {
+        let name = path.strip_prefix(&view.issue).unwrap_or(&path).display();
+        return Ok(ApproveHeldResultEligibility::Refused {
+            reason: format!(
+                "question `{name}` is still open; answer it before approving the held result."
+            ),
+        });
+    }
+    if let Some(label) = in_flight_merge(view) {
+        return Ok(ApproveHeldResultEligibility::Refused {
+            reason: format!(
+                "a merge is in flight (`{label}`); wait for it to finish before approving the \
+                 held result."
+            ),
+        });
+    }
+    let held = view
+        .document
+        .front
+        .get(HELD_RESULT_KEY)
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+    if !held {
+        return Ok(ApproveHeldResultEligibility::Refused {
+            reason: format!(
+                "`{}` has no held result to approve; only an `approve-result` `no` puts the \
+                 result on hold — resume the run or answer its question instead.",
+                issue_id(&view.issue)
+            ),
+        });
+    }
+    let Some(gate) = view.workflow.result_gate() else {
+        return Ok(ApproveHeldResultEligibility::Refused {
+            reason: format!(
+                "`{}` records a held result, but its pinned workflow has no result gate; a \
+                 result gate is the question a cleanup waits for, or the canonical \
+                 `approve-result` question — restore the pinned workflow before approving the \
+                 held result.",
+                issue_id(&view.issue)
+            ),
+        });
+    };
+    Ok(ApproveHeldResultEligibility::Eligible {
+        gate: gate.id.clone(),
+    })
 }
 
 /// The engine's Request changes decision for one task of a loaded run view.
@@ -841,6 +1001,7 @@ pub fn eligibility(issue: &Path, task: u32) -> Result<ReviewEligibility> {
             request_changes: request_changes_plan(&view, task)?,
             restart_from_code: restart_from_code_plan(&view, task)?,
             restore_last_good: restore_last_good_plan(&view, task)?,
+            approve_held_result: approve_held_result_plan(&view)?,
         }),
         None => Ok(ReviewEligibility {
             task,
@@ -853,6 +1014,24 @@ pub fn eligibility(issue: &Path, task: u32) -> Result<ReviewEligibility> {
             restore_last_good: RestoreLastGoodEligibility::Refused {
                 reason: no_run_record_for(issue, "restoring the last good state"),
             },
+            approve_held_result: ApproveHeldResultEligibility::Refused {
+                reason: no_run_record_for(issue, "approving the held result"),
+            },
+        }),
+    }
+}
+
+/// The read-only eligibility query for Approve held result, run-scoped.
+///
+/// It reads the pinned workflow and `run.md` without taking the run lock or
+/// writing a file, and returns the same decision the action's pre-check uses.
+/// The task-scoped [`eligibility`] query carries the identical verdict in its
+/// `approve_held_result` field.
+pub fn held_result_eligibility(issue: &Path) -> Result<ApproveHeldResultEligibility> {
+    match load_view(issue, "approving the held result")? {
+        Some(view) => approve_held_result_plan(&view),
+        None => Ok(ApproveHeldResultEligibility::Refused {
+            reason: no_run_record_for(issue, "approving the held result"),
         }),
     }
 }
@@ -1050,6 +1229,50 @@ pub fn restore_last_good(issue: &Path, task: u32) -> Result<RestoreLastGoodOutco
     let restored = crate::worktree::restore_task_branch(&repo, &task_record)?;
     let applied = runner.apply_restore_last_good(&task_record, &code_step, &restored)?;
     Ok(RestoreLastGoodOutcome::Applied(applied))
+}
+
+/// Approve a result an earlier `approve-result` `no` left on hold.
+///
+/// The action is accepted only in the durable held state of a still-open run:
+/// `run.md` carries `held_result: true`, the pinned workflow has a result gate,
+/// cleanup has not started, no question is open and no merge is in flight. It
+/// records the later approval durably without rewriting the earlier `no` or
+/// opening a new question, clears the held marker, marks the result gate
+/// satisfied with a `done` row and leaves the run ready to continue so cleanup
+/// follows the documented summary -> approve-result -> cleanup order.
+///
+/// The check runs before the run lock and again under it, so a refusal writes
+/// nothing at all (not even the lock's file) and a concurrent writer cannot
+/// slip between the check and the approval. The caller must drive the run
+/// after an applied action for cleanup to run.
+pub fn approve_held_result(issue: &Path) -> Result<ApproveHeldResultOutcome> {
+    let no_record = || no_run_record_for(issue, "approving the held result");
+    let Some(view) = load_view(issue, "approving the held result")? else {
+        return Ok(ApproveHeldResultOutcome::Refused {
+            reason: no_record(),
+        });
+    };
+    if let ApproveHeldResultEligibility::Refused { reason } = approve_held_result_plan(&view)? {
+        return Ok(ApproveHeldResultOutcome::Refused { reason });
+    }
+    let workflow = view.workflow.clone();
+    let mut runner = action_runner(issue, workflow)?;
+
+    // Re-read under the lock: the held state that will be approved is the
+    // state the record holds now, not the state the pre-check saw.
+    let Some(view) = load_view(issue, "approving the held result")? else {
+        return Ok(ApproveHeldResultOutcome::Refused {
+            reason: no_record(),
+        });
+    };
+    let gate = match approve_held_result_plan(&view)? {
+        ApproveHeldResultEligibility::Eligible { gate } => gate,
+        ApproveHeldResultEligibility::Refused { reason } => {
+            return Ok(ApproveHeldResultOutcome::Refused { reason });
+        }
+    };
+    let applied = runner.apply_approve_held_result(&gate)?;
+    Ok(ApproveHeldResultOutcome::Applied(applied))
 }
 
 impl<H: Harness + Send + 'static> Runner<H> {
@@ -1345,6 +1568,58 @@ impl<H: Harness + Send + 'static> Runner<H> {
             attempt_window,
             record,
             removed_worktree: restored.removed_worktree.clone(),
+        })
+    }
+
+    /// Record the later approval of a held result and satisfy its gate.
+    ///
+    /// The caller re-checked the durable held state under this runner's lock.
+    /// The earlier `no` question stays consumed and unchanged; this writes one
+    /// durable record line naming the approval and the gate's `done` row, so a
+    /// resumed runner replays the gate as satisfied and runs the cleanup that
+    /// follows it. The held marker is cleared in the same write.
+    fn apply_approve_held_result(&mut self, gate: &str) -> Result<ApproveHeldResultApplied> {
+        let step = self.workflow.step(gate).cloned().ok_or_else(|| {
+            Error::Run(format!(
+                "the pinned workflow no longer has result gate `{gate}`"
+            ))
+        })?;
+        if !step.enabled || step.kind != StepKind::Question {
+            return Err(Error::Run(format!(
+                "`{gate}` is not an enabled question step, so it cannot be the result gate"
+            )));
+        }
+        if !self
+            .workflow
+            .result_gate()
+            .is_some_and(|result_gate| result_gate.id == gate)
+        {
+            return Err(Error::Run(format!(
+                "`{gate}` is not the result gate the cleanup waits for"
+            )));
+        }
+        if !self.held_result {
+            return Err(Error::Run(format!(
+                "`{}` has no held result to approve",
+                self.issue_name()
+            )));
+        }
+        let attempt = self
+            .newest_row(gate, None)
+            .map(|row| row.attempt)
+            .unwrap_or(1)
+            .max(1);
+        let record = format!(
+            "{gate} @ {} (held result approved)",
+            timestamp(SystemTime::now())
+        );
+        self.held_result = false;
+        self.record.push(record.clone());
+        self.note = None;
+        self.record_row(&step, None, attempt, "done")?;
+        Ok(ApproveHeldResultApplied {
+            gate: gate.to_owned(),
+            record,
         })
     }
 }

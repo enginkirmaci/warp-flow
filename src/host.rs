@@ -24,6 +24,7 @@ use warp_flow_core::control::{SharedControl, Signal};
 use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::prepare::{Prepared, prepare};
 pub use warp_flow_core::review::{
+    ApproveHeldResultApplied, ApproveHeldResultEligibility, ApproveHeldResultOutcome,
     RequestChangesApplied, RequestChangesEligibility, RequestChangesOutcome,
     RestartFromCodeApplied, RestartFromCodeEligibility, RestartFromCodeOutcome,
     RestoreLastGoodApplied, RestoreLastGoodEligibility, RestoreLastGoodOutcome, ReviewEligibility,
@@ -576,10 +577,38 @@ impl Host {
                 restart_from_code: RestartFromCodeEligibility::Refused {
                     reason: reason.clone(),
                 },
-                restore_last_good: RestoreLastGoodEligibility::Refused { reason },
+                restore_last_good: RestoreLastGoodEligibility::Refused {
+                    reason: reason.clone(),
+                },
+                approve_held_result: ApproveHeldResultEligibility::Refused { reason },
             });
         }
         warp_flow_core::review::eligibility(&issue, task)
+            .map_err(|error| ReviewActionError::Engine(error.to_string()))
+    }
+
+    /// The engine's read-only, run-scoped answer to whether the held result
+    /// can be approved now.
+    ///
+    /// This is the companion to [`Host::review_eligibility`] for surfaces that
+    /// hold a run rather than a selected task; the task-scoped query carries
+    /// the same verdict in its `approve_held_result` field. Like that query it
+    /// writes nothing and starts no worker; while any worker of this host is
+    /// actively driving the run or its repository it reports the in-flight
+    /// refusal so a view disables the action instead of racing the engine.
+    pub fn held_result_eligibility(
+        &self,
+        issue: &Path,
+    ) -> std::result::Result<ApproveHeldResultEligibility, ReviewActionError> {
+        let issue = canonical_issue(issue);
+        let refusal = {
+            let runs = lock(&self.runs);
+            driving_refusal(&runs, &issue)
+        };
+        if let Some(reason) = refusal {
+            return Ok(ApproveHeldResultEligibility::Refused { reason });
+        }
+        warp_flow_core::review::held_result_eligibility(&issue)
             .map_err(|error| ReviewActionError::Engine(error.to_string()))
     }
 
@@ -614,7 +643,9 @@ impl Host {
         )
         .map(|applied| match applied {
             ReviewActionApplied::RequestChanges(applied) => applied,
-            ReviewActionApplied::RestartFromCode(_) | ReviewActionApplied::RestoreLastGood(_) => {
+            ReviewActionApplied::RestartFromCode(_)
+            | ReviewActionApplied::RestoreLastGood(_)
+            | ReviewActionApplied::ApproveHeldResult(_) => {
                 unreachable!("request_changes dispatches the Request changes verb")
             }
         })
@@ -639,7 +670,8 @@ impl Host {
             .map(|applied| match applied {
                 ReviewActionApplied::RestartFromCode(applied) => applied,
                 ReviewActionApplied::RequestChanges(_)
-                | ReviewActionApplied::RestoreLastGood(_) => {
+                | ReviewActionApplied::RestoreLastGood(_)
+                | ReviewActionApplied::ApproveHeldResult(_) => {
                     unreachable!("restart_from_code dispatches the Restart from code verb")
                 }
             })
@@ -663,8 +695,34 @@ impl Host {
             .map(|applied| match applied {
                 ReviewActionApplied::RestoreLastGood(applied) => applied,
                 ReviewActionApplied::RequestChanges(_)
-                | ReviewActionApplied::RestartFromCode(_) => {
+                | ReviewActionApplied::RestartFromCode(_)
+                | ReviewActionApplied::ApproveHeldResult(_) => {
                     unreachable!("restore_last_good dispatches the Restore last good verb")
+                }
+            })
+    }
+
+    /// Approve a result the earlier `approve-result` `no` left on hold.
+    ///
+    /// The action is run-scoped and runs on a host worker under the host's
+    /// per-repository lock: the worker prepares the run, invokes the engine's
+    /// Approve held result action and, when the engine applies it, drives the
+    /// continuation from the satisfied result gate so cleanup follows the
+    /// documented summary -> approve-result -> cleanup order. A refused action,
+    /// a busy worker and a preparation/engine failure are returned to the
+    /// caller; a failure while the continuation drives surfaces through
+    /// [`Host::snapshot`] and the engine log, as every host worker does.
+    pub fn approve_held_result(
+        &self,
+        issue: &Path,
+    ) -> std::result::Result<ApproveHeldResultApplied, ReviewActionError> {
+        self.review_action(issue, ReviewAction::ApproveHeldResult)
+            .map(|applied| match applied {
+                ReviewActionApplied::ApproveHeldResult(applied) => applied,
+                ReviewActionApplied::RequestChanges(_)
+                | ReviewActionApplied::RestartFromCode(_)
+                | ReviewActionApplied::RestoreLastGood(_) => {
+                    unreachable!("approve_held_result dispatches the Approve held result verb")
                 }
             })
     }
@@ -936,6 +994,8 @@ enum ReviewAction {
     RestartFromCode { task: u32 },
     /// Discard one task's work back to its base and pause at code.
     RestoreLastGood { task: u32 },
+    /// Approve the result an earlier `approve-result` `no` left on hold.
+    ApproveHeldResult,
 }
 
 impl ReviewAction {
@@ -972,6 +1032,21 @@ impl ReviewAction {
                     }
                 }
             }
+            Self::ApproveHeldResult => {
+                match warp_flow_core::review::approve_held_result(issue)? {
+                    // An approval satisfies the result gate; the worker drives
+                    // the continuation so cleanup follows summary ->
+                    // approve-result -> cleanup.
+                    ApproveHeldResultOutcome::Applied(applied) => {
+                        Ok(ReviewActionDecision::Continue(
+                            ReviewActionApplied::ApproveHeldResult(applied),
+                        ))
+                    }
+                    ApproveHeldResultOutcome::Refused { reason } => {
+                        Ok(ReviewActionDecision::Refused { reason })
+                    }
+                }
+            }
         }
     }
 }
@@ -991,6 +1066,7 @@ enum ReviewActionApplied {
     RequestChanges(RequestChangesApplied),
     RestartFromCode(RestartFromCodeApplied),
     RestoreLastGood(RestoreLastGoodApplied),
+    ApproveHeldResult(ApproveHeldResultApplied),
 }
 
 /// What the review worker reports to the caller before driving (or exiting).

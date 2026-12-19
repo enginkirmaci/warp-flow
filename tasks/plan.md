@@ -98,7 +98,7 @@ dependency order.
 - [x] [05 — Host review-action API](../.scratch/runs-redesign/issues/05-host-review-action-api.md)
 - [x] [06 — Restart from code](../.scratch/runs-redesign/issues/06-restart-from-code.md)
 - [x] [07 — Restore last good](../.scratch/runs-redesign/issues/07-restore-last-good.md)
-- [ ] [08 — Held-result state and later approval](../.scratch/runs-redesign/issues/08-held-result-approval.md)
+- [x] [08 — Held-result state and later approval](../.scratch/runs-redesign/issues/08-held-result-approval.md)
 
 ### Checkpoint: Review actions
 - [ ] Core and host review-action probes pass; refusals mutate nothing
