@@ -1,92 +1,98 @@
-# Audit remediation — task list
+# Runs section redesign — task list
 
-Plan approved 2026-12-19; tracker tickets are `ready-for-agent`.
+Plan: [`plan.md`](plan.md) · Spec: [`../SPEC.md`](../SPEC.md) ·
+Tracker: `.scratch/runs-redesign/issues/` (one ticket per task, in dependency
+order). Unclaimed tickets stay `needs-triage` until their task is claimed;
+each completed task is marked `resolved`.
 
-Plan: [`plan.md`](plan.md) · Spec:
-[`.scratch/audit-fixes/spec.md`](../.scratch/audit-fixes/spec.md) · Tracker:
-`.scratch/audit-fixes/issues/` (one ticket per task).
+## Phase 0 — Foundation and contracts
 
-## Phase 1 — Workflow graph and editor correctness
+- [ ] [01 — Seven-lane run model and store contracts](../.scratch/runs-redesign/issues/01-seven-lane-model.md)
+- [ ] [02 — View state and history models](../.scratch/runs-redesign/issues/02-view-state-and-history-model.md)
+- [ ] [03 — Shared task and document readers](../.scratch/runs-redesign/issues/03-shared-task-and-document-readers.md)
 
-- [x] [01 — Default workflow is a real gated pipeline](../.scratch/audit-fixes/issues/01-default-workflow-pipeline.md)
-- [x] [02 — Editor safe on empty/unparsed graph](../.scratch/audit-fixes/issues/02-workflow-editor-empty-graph-safety.md)
-- [x] [03 — Spent loop budget / edge findings never lie](../.scratch/audit-fixes/issues/03-edge-budget-and-findings.md)
-- [x] [04 — Ambiguous edges and shared repair steps refused](../.scratch/audit-fixes/issues/04-ambiguous-edges-and-repair-ownership.md)
-- [x] [05 — Step fields validated and gates confined](../.scratch/audit-fixes/issues/05-step-field-validation-and-confinement.md)
+### Checkpoint: Foundation
+- [ ] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core` pass
+- [ ] Lane mapping, counts, current step/task, task intent/progress, held marker and door `"paused"` tests pass
+- [ ] Shared readers preserve the current data the old screens read
+- [ ] Human review before the review-action UI work
 
-### Checkpoint 1 (after 01–05)
-- [x] `cargo test --locked -p warp-flow-core` passes
-- [x] `cargo test --locked -p warp-flow` passes
-- [x] Default-workflow, zero-step editor and validation probes pass
-- [x] `git diff` reviewed
-- [x] Human review of Checkpoint 1 before Phase 2
+## Phase 1 — Review actions (engine and host)
 
-## Phase 2 — Merge and run-state integrity
+- [ ] [04 — Review-action core and Request changes](../.scratch/runs-redesign/issues/04-review-core-and-request-changes.md)
+- [ ] [05 — Host review-action API](../.scratch/runs-redesign/issues/05-host-review-action-api.md)
+- [ ] [06 — Restart from code](../.scratch/runs-redesign/issues/06-restart-from-code.md)
+- [ ] [07 — Restore last good](../.scratch/runs-redesign/issues/07-restore-last-good.md)
+- [ ] [08 — Held-result state and later approval](../.scratch/runs-redesign/issues/08-held-result-approval.md)
 
-- [x] [06 — Merge resolves only a landed commit](../.scratch/audit-fixes/issues/06-merge-lands-commit-before-resolve.md)
-- [x] [07 — Merge verifies the measured tree](../.scratch/audit-fixes/issues/07-merge-verifies-measured-tree.md)
-- [x] [08 — Merge repair steps continue and receive answers](../.scratch/audit-fixes/issues/08-merge-repair-turn.md)
-- [x] [09 — Terminal runs stay closed](../.scratch/audit-fixes/issues/09-terminal-runs-stay-closed.md)
-- [x] [10 — Attempt budget persists across resume/retry](../.scratch/audit-fixes/issues/10-attempt-budget-persists.md)
+### Checkpoint: Review actions
+- [ ] Core and host review-action probes pass; refusals mutate nothing
+- [ ] Both test packages pass
+- [ ] Merge barrier, branch record, attempt/edge budgets, cleanup order and gates are preserved
+- [ ] Human review of the engine semantics
 
-### Checkpoint 2 (after 06–10)
-- [x] `cargo test --locked -p warp-flow-core` passes
-- [x] `cargo test --locked -p warp-flow` passes
-- [x] Merge/host/CLI probes pass; duplicate-patch, crash, terminal and budget tests pass
-- [x] Human review before Phase 3
+## Phase 2 — Runs shell and board
 
-## Phase 3 — Artifact, question and door contracts
+- [ ] [09 — History, Back and title-bar shell wiring](../.scratch/runs-redesign/issues/09-history-and-back-wiring.md)
+- [ ] [10 — Board model](../.scratch/runs-redesign/issues/10-board-model.md)
+- [ ] [11 — Runs board UI](../.scratch/runs-redesign/issues/11-runs-board-ui.md)
+- [ ] [12 — Runs list layout and auto-fold](../.scratch/runs-redesign/issues/12-runs-list-layout.md)
+- [ ] [13 — Title-bar lane-status group and detail](../.scratch/runs-redesign/issues/13-titlebar-lane-status-group.md)
+- [ ] [14 — Title-bar search (Ctrl K)](../.scratch/runs-redesign/issues/14-titlebar-search.md)
 
-- [x] [11 — Artifacts and verdicts enforced](../.scratch/audit-fixes/issues/11-artifacts-and-verdict-enforced.md)
-- [x] [12 — Session questions read at the prompt path](../.scratch/audit-fixes/issues/12-session-question-protocol.md)
-- [x] [13 — Transport errors are not step `blocked`](../.scratch/audit-fixes/issues/13-transport-errors-not-step-blocked.md)
-- [x] [14 — Door unavailable waits](../.scratch/audit-fixes/issues/14-door-unavailable-waits.md)
-- [x] [15 — Door session lifecycle cleanup](../.scratch/audit-fixes/issues/15-door-session-lifecycle.md)
+### Checkpoint: Runs shell
+- [ ] Board, reveal, history, status and search probes pass
+- [ ] Both packages pass; 1500 px and below-1180 px visual checks done
+- [ ] No fixture run/repo data appears
+- [ ] Human review of the board, status group and search
 
-### Checkpoint 3 (after 11–15)
-- [x] Both suites and door/run/merge probes pass
-- [x] Artifact, malformed-ask, transport, door-wait and session-cleanup tests pass
-- [x] Human review of Checkpoint 3 before Phase 4
+## Phase 3 — New run and Documents
 
-## Phase 4 — App truth, editor completion and tooling
+- [ ] [15 — New-run source model](../.scratch/runs-redesign/issues/15-new-run-source-model.md)
+- [ ] [16 — New run page](../.scratch/runs-redesign/issues/16-new-run-page.md)
+- [ ] [17 — Documents tab](../.scratch/runs-redesign/issues/17-documents-tab.md)
 
-- [x] [16 — Subfolder repository root](../.scratch/audit-fixes/issues/16-subfolder-repository-root.md)
-- [x] [17 — Answered question no longer shows waiting](../.scratch/audit-fixes/issues/17-answered-question-ui-state.md)
-- [x] [18 — Answer draft scoped to one question](../.scratch/audit-fixes/issues/18-answer-draft-scope.md)
-- [x] [19 — Pause-while-waiting is visible](../.scratch/audit-fixes/issues/19-pause-waiting-coherence.md)
-- [x] [20 — Workflow save revises from disk](../.scratch/audit-fixes/issues/20-workflow-save-revision.md)
-- [x] [21 — Diff/Artifacts use the run's workflow](../.scratch/audit-fixes/issues/21-diff-and-artifacts-use-run-workflow.md)
-- [x] [22 — Artifacts read-only under another driver](../.scratch/audit-fixes/issues/22-artifacts-external-driver-readonly.md)
-- [x] [23 — Version check covers path-dependency manifests](../.scratch/audit-fixes/issues/23-version-check-path-dependencies.md)
-- [x] [24 — Bump script safe after commit / portable interpreter](../.scratch/audit-fixes/issues/24-bump-script-post-commit-safety.md)
-- [x] [25 — `on_exhausted` editable in the workflow editor](../.scratch/audit-fixes/issues/25-on-exhausted-editor.md)
+### Checkpoint: New run and Documents
+- [ ] `new_run_probe` and `documents_probe` pass
+- [ ] Source-only, repository-document copy and guarded editing are proven
+- [ ] Both packages pass; no Jira fixture or placeholder source appears
+- [ ] Human review before the Run workspace replaces the Run tab
 
-### Checkpoint 4 (after 16–25)
-- [x] Both suites and `workflow_probe`, `new_run_probe`, `run_probe`, `diff_probe`, `artifacts_probe`, `bump_probe` pass
-- [x] Probes cover: subfolder repo run + default workflow editor + paused answer flow + pinned vs template-backed Task & diff (visual spot-check in final human review)
-- [x] Human review before Phase 5
+## Phase 4 — Run workspace
 
-## Phase 5 — Documentation and close-out
+- [ ] [18 — Run workspace frame, state focus and Steps rail](../.scratch/runs-redesign/issues/18-run-workspace-frame.md)
+- [ ] [19 — Persistent waiting question and Open brief](../.scratch/runs-redesign/issues/19-waiting-question-card.md)
+- [ ] [20 — Selected-step record](../.scratch/runs-redesign/issues/20-selected-step-record.md)
+- [ ] [21 — Workflow graph rail and Template link](../.scratch/runs-redesign/issues/21-workflow-graph-rail.md)
 
-- [x] [26 — Graph and loop ADR record sync](../.scratch/audit-fixes/issues/26-adr-graph-record-sync.md)
-- [x] [27 — Run, merge and question ADR record sync](../.scratch/audit-fixes/issues/27-adr-run-record-sync.md)
-- [x] [28 — Door, bump and security ADR + index sync](../.scratch/audit-fixes/issues/28-adr-door-and-bump-record-sync.md)
-- [x] [29 — README, GLOSSARY and skills sync](../.scratch/audit-fixes/issues/29-user-docs-and-skill-sync.md)
-- [x] [30 — Stale copy and retired probe cleanup](../.scratch/audit-fixes/issues/30-stale-copy-and-retired-probe-cleanup.md)
+### Checkpoint: Run workspace
+- [ ] Run workspace probes pass; `run_probe` rewritten where needed
+- [ ] Both packages pass; split, rail, question and real-data sections verified
+- [ ] Visual check at 1500×960 and below 1180 px
+- [ ] Human review before Changes exposes review actions
 
-### Checkpoint 5 (complete)
-- [x] `cargo fmt --all --check` + core fmt check pass
-- [x] `cargo clippy --locked --all-targets -- -D warnings` + core clippy pass
-- [x] `cargo test --locked -p warp-flow-core` and `cargo test --locked -p warp-flow` pass
-- [x] All tracker tickets `resolved`; no open checkbox in this file or the plan
-- [x] Human review and approval before merge/deploy
+## Phase 5 — Changes and held-result approval
 
-## Decisions resolved at approval (2026-12-19)
+- [ ] [22 — Changes task rail and diff desk](../.scratch/runs-redesign/issues/22-changes-task-rail-and-diff.md)
+- [ ] [23 — Changes review bar, confirmation modal and actions](../.scratch/runs-redesign/issues/23-changes-review-bar-and-modals.md)
+- [ ] [24 — Run held-result approval action](../.scratch/runs-redesign/issues/24-run-held-result-approval.md)
 
-- [x] Q1 unrecognised answer: blocking retained; ADR-0023/UX amended (D8)
-- [x] Q2 ADR-0010: amend to pinned-at-start; live revisions stay future
-- [x] Q3 two bump writers: keep current behaviour, document in ADR-0019 (D9)
-- [x] Q4 merge repair-step question blocks per ADR-0025 (D3)
-- [x] Q5 generic default gate commands; no merge repair names while disabled (D4)
-- [x] Q6 `flow gc` / `pr` mode / select·multi·text questions are future-only
-- [x] Q7 in-place ADR amendments + ADR index update (D6)
+### Checkpoint: Changes
+- [ ] Task rail, review bar, modal and host-action probes pass
+- [ ] Approve result uses the same question path as Run; no ineligible action is live
+- [ ] Both packages pass; cancellation is a no-op and Restore is destructive-styled
+- [ ] Human review of the review desk and held-result flow
+
+## Phase 6 — Integration and documentation
+
+- [ ] [25 — Run tabs and routing integration](../.scratch/runs-redesign/issues/25-tab-and-routing-integration.md)
+- [ ] [26 — Review-actions ADR](../.scratch/runs-redesign/issues/26-review-actions-adr.md)
+- [ ] [27 — README, GLOSSARY and screenshots](../.scratch/runs-redesign/issues/27-readme-glossary-and-screenshots.md)
+
+### Checkpoint: Complete
+- [ ] Both format checks pass
+- [ ] Both clippy commands pass
+- [ ] Both test suites pass
+- [ ] Visual pass at 1500×960 and below 1180 px
+- [ ] README, GLOSSARY, ADR and screenshots describe the shipped UI
+- [ ] Every tracker ticket is resolved; no unchecked box remains here or in `plan.md`

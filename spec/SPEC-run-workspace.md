@@ -1,0 +1,310 @@
+# Spec: Run workspace — V1
+
+Status: proposed  
+Depends on: `runs-foundation`, `review-actions` (held-result approval)  
+Umbrella: [`../SPEC.md`](../SPEC.md) · Map: [`capability-map.md`](capability-map.md)
+
+## Objective
+
+Replace the Run tab's stacked matrix/cards with the design's workspace: Run,
+Changes and Documents tabs; a two-column Run tab with the state focus, one
+persistent waiting-question card, a complete selected-step/task record and a
+sticky Steps rail that can show the real workflow graph. The Run page must show
+the run's real record and pinned workflow, never the prototype's fourteen-step
+fixture prose.
+
+Target user: the operator answering a gate or inspecting what a step did,
+which task it touched and what will happen next.
+
+Success: selecting any step/task shows the real evidence for that step/task;
+the waiting question stays answerable exactly once; the split/rail controls
+work by mouse and keyboard; no fixture data or unsupported question shape is
+presented as real.
+
+## Current behavior
+
+`src/ui/detail.rs` shows four tabs (Run, Task & diff, Artifacts, Workflow) and
+explicit header actions. The Run tab stacks state cards, a workflow matrix,
+tasks, attempts, live log and sessions; the workflow matrix shows steps × tasks.
+There is no selected-step record, Steps/Workflow rail, resizable split or
+waiting card separate from the selected step, and no way to open the run's
+pinned graph beside a step. Question kinds the engine produces are yes/no
+approvals (`kind: approve`) plus free-text harness asks; existing generic
+controls for other kinds may remain as fallback.
+
+## New behavior
+
+### Run head and tabs
+
+- The head has a "Runs" backlink, the real title, lane pill, and a `⋯` run menu
+  with the actions applicable to the record: Pause when running, Resume when
+  paused, Copy run id, Open run folder, and Abandon (armed then confirmed).
+  Start/Resume/Retry/Approve remain available through the state focus card's
+  primary action and follow the existing `Host`/actions eligibility. There is
+  no close ✕ replacing the backlink; Escape and the title-bar Back/Alt← still
+  return through history. The run menu never offers an action the engine
+  refuses.
+- Head metadata shows the repository name (opens Repos), run id, the real
+  branch info when the record has it (from the task/branch record, not a guessed
+  name), and "Updated …" age. Do not invent a branch or target.
+- Tabs are exactly **Run**, **Changes** and **Documents**. Switch tabs through
+  history; no History or top-level Workflow tab exists. The first open and
+  card/titlebar transitions open Run; selecting a document or change from a
+  link opens the relevant tab with the selection.
+
+### Run tab layout
+
+- The main column and the right rail default to 60% / 40%. The rail fraction
+  is clamped to 25–60% and can be changed by dragging the divider or with
+  Left/Right (2 points), Home (60% rail) and End (25% rail) while the separator
+  is focused; it exposes ARIA separator orientation/min/max/now. The ratio and
+  collapsed state are session-global (foundation contract), survive step/tab
+  switches, and reset on app restart. The rail is sticky and fills the detail
+  height; the divider never overlaps content.
+- The rail collapses to a 56 px mini rail showing step icons/progress; a button
+  restores it. The main column is flat: state focus and selected-step record
+  are continuous bands separated by hairlines; group surfaces are used only
+  for record sections (What happened, Artifacts, Changed files, Attempts, Log).
+  The waiting card and step record reach the column edges with inner padding.
+- Cache no run data in the view: it renders the scanned record, host snapshot and
+  background reader results (stale-read protected).
+
+### Waiting question card
+
+- When the run has an open question, exactly one persistent **Waiting on you**
+  card appears above the selected-step detail for every selected step (the step
+  detail below still changes with the rail selection). It contains only the
+  question title/explanation, its options/controls, a note field, the primary
+  Answer action, a helper line and Abandon. Gate stats, evidence and the step
+  record live below, never inside the card.
+- For engine **approve** questions (`yes`/`no`), use two radio-choice cards
+  with real labels/consequences and an outcome-named Answer button. The two
+  shipped human gates get their specific copy:
+  - `approve-plan`: Approve the plan / Send it back with notes; CTA "Approve
+    and start coding" / "Send back to analyze"; the helper says nothing moves
+    until answered. The brief shows the real planning artifacts (spec/tasks or
+    a plan document when present).
+  - `approve-result`: Approve the result / Hold the result; CTA "Approve result"
+    / "Hold the run"; the helper says approving starts cleanup and holding keeps
+    the worktrees. The brief shows `summary.md` and changed files.
+  - Other approval questions use neutral Approve/Reject labels and real
+    consequence text derived from the step/edge; do not fake PR counts or queue
+    options.
+- Choosing a side is required for an approval: a typed note alone is not an
+  approval. The button writes the literal leading word `yes` or `no` (case
+  insensitive engine contract), with an optional note appended as `yes: <note>`
+  or `no: <note>`; never write "hold"/"send back"/"skip" as the answer. The two
+  human gates' options remain the only choices; arbitrary options/intents from
+  the prototype are not added. On success, wait for the next scan/engine state;
+  show the host's error inline on failure. Answering is disabled for duplicate
+  submission. Existing generic controls for non-approve kinds may remain as a
+  fallback but are not extended.
+- **Open brief** opens a read-only centred dialog for the real plan/result
+  evidence with its provenance (real file names), not an answer form. ×, Esc,
+  scrim, Close and Back close it through one history step. Its footer links
+  **Open in Documents** to the relevant document in the Documents tab.
+- Abandon uses the existing armed-then-confirmed action and is not available
+  for closed records. A held result's **Approve result** uses the review-action
+  confirmation and host approval from `review-actions`; it is not a new
+  question and is only offered in the held state.
+
+### State focus
+
+- The focus card is derived from the real lane/record:
+  - Triage/Ready: real request/spec summary and the existing Start run primary.
+  - Running: current step/task (from `Run::current_step_and_task`), what the
+    graph says runs next from real dependencies/state, with motion unless
+    reduced motion is on.
+  - Waiting: no separate generic focus card; the waiting card is the focus.
+  - Blocked: the recorded failing line/repair and the existing Retry action;
+    if the result is held, "The result is on hold" with the real reason and
+    Approve result (review-actions).
+  - Paused: where/why from the record and Resume; do not invent a pause reason.
+  - Landed: real landing facts available in the record/summary; omit a commit
+    SHA or "Open commit" when not recorded; never show fixture values.
+  - Cleanup: the real current step/task and progress.
+- Primary verbs use the existing action plan; a state change comes only from
+  the next scan. No fixture "attempt 3 of 3", hard-coded "next step" or
+  step-id-specific prose is allowed; generic outcomes/next-step computation
+  may use the pinned graph's dependencies.
+
+### Steps rail
+
+- Lists every step of the **run's pinned workflow** (never the latest template)
+  with all step kinds. Progress summary shows `N / M done` where done counts
+  real `done` steps (and the per-step segment strip), not a fabricated progress
+  fill. Rows show the step id, a human outcome, attention state when
+  running/waiting/failed/paused, and a duration only when real timestamps
+  support one (otherwise blank/"—"). Skipped conditional/disabled steps read
+  `skipped`, never `done`; unknown/not-run steps read "not run yet" or a real
+  dependency wait derived through `Workflow::dependencies`.
+- Phase groups (Plan, Build, Verify, Merge, Close) are derived from the pinned
+  graph's kinds/dependencies/merge references, never from hard-coded step IDs.
+  Every step appears exactly once; a graph that fits no phase classification
+  falls back to one Steps group. Group collapse is view state. Selecting a row
+  selects that step in the main panel and pushes history.
+- The rail header offers the chart/list toggle. **Workflow** shows the same
+  graph as the run's read-only workflow (real `ui::graph` layout/routing and
+  node states), with the selected step highlighted; selecting a node selects
+  that step in the middle. The chart header shows `Template`, which opens the
+  repository's workflow editor in Repos (existing screen; not redesigned).
+  In Step mode the selection is a row; in Workflow mode it is a node; switching
+  modes preserves the selected step. The mini rail shows the same Steps.
+
+### Selected-step record
+
+- The header shows step id, real kind, per-task flag, pinned workflow revision
+  and a real duration when available. For a per-task step with more than one
+  task, a task selector lists real tasks (number/title), with the selected
+  task's intent below it; with one task (or non-per-task) no task selector is
+  needed. Task selection scopes every section and pushes history.
+- Sections appear only when real data exists, in the design's order/group
+  surfaces:
+  1. **What happened** — real state/outcome, log/repair summary and current
+     task; no invented narrative for unknown step ids.
+  2. **Primary document** — the step's real declared/existing artifact(s)
+     rendered inline (spec for analyze, task/review artifact for review,
+     summary for summary, plan if it exists); review verdict only from the
+     artifact front matter; no output is shown as done when the artifact is
+     absent. Unframed, readable measure.
+  3. **Gate** — the pinned step's command, its real per-task results/lanes and
+     attempt facts; a failure line from the real repair/log. No fixed command
+     or fake timeout.
+  4. **Changed files** — the selected task's real files via the shared
+     `task_read`; each file expands its unified diff inline (no modal) with
+     old/new line numbers and hunk headers; omit the section for steps/tasks
+     with no files. Only the selected task's files appear.
+  5. **Artifacts** — other real documents/sessions for the step/task, each
+     expanding inline as a reading panel; opening the full reader can switch
+     to Documents for the same file. Sessions are real recorded session files.
+  6. **Attempts** — real attempts/repairs scoped to the selected step/task,
+     with the actual budget and duration only where recorded; failed/skipped
+     attempts follow existing semantics.
+  7. **Log** — the real durable/live log lines scoped to the selected step and
+     task where the record gives that scope; do not show another task's lines
+     or fabricate per-step logs when none exist.
+- Empty sections are omitted; a missing/moving file shows a one-line
+  explanation, not a broken panel. Document/diff expansion grows by content
+  with no internal height cap. The old step drawer and step-preview modals are
+  not used from the Run tab.
+- All values and file paths come from the scan, workflow and background
+  readers. No hard-coded 14-step narrative, PR card, fabricated durations or
+  generated docs.
+
+## Tech Stack
+
+GPUI/`gpui-kit`, `warpui-kit-core` controls/fields/icons/motion, the family
+markdown renderer and `warpui-kit-diff`; `src/ui/graph.rs` is reused for the
+workflow rail. `task_read`/`document` come from `runs-foundation`; held
+approval comes from `review-actions` through `Host`.
+
+## Commands
+
+- Build: `cargo build --locked`
+- App tests: `cargo test --locked -p warp-flow`
+- Run probes: `cargo test --locked -p warp-flow --test run_probe --test screens_probe`
+- Focused new probes: `cargo test --locked -p warp-flow --test run_workspace_probe`
+- Core tests (if engine consumers change): `cargo test --locked -p warp-flow-core`
+- Lint: `cargo clippy --locked --all-targets -- -D warnings`
+- Format: `cargo fmt --all --check`
+
+## Project Structure
+
+```
+src/ui/detail.rs          run head, three-tab strip and route integration
+src/ui/run.rs             Run tab orchestration, state focus, waiting card call
+src/ui/run_question.rs    new: waiting card/options/Answer + Open brief dialog
+src/ui/run_rail.rs        new: Steps rail and read-only Workflow rail
+src/ui/run_record.rs      new: selected-step/task record and inline expansions
+src/ui/review_modal.rs    shared confirm content for held approval (if placed
+                          here by the Plan; Changes uses the same behaviour)
+src/ui/graph.rs           reused workflow layout/routing
+src/ui/window.rs          RunTab/history/view-state integration
+tests/run_probe.rs,
+tests/screens_probe.rs,
+tests/run_workspace_probe.rs   rewritten + new probes
+```
+
+No UI code reads files/git directly; it calls the foundation readers and host
+actions. Changes owns its own tab body (separate spec).
+
+## Code Style
+
+```rust
+// The tab renders the selected record; the record is a pure projection.
+fn record_for(run: &Run, step: &StepView, task: Option<u32>) -> StepRecord {
+    StepRecord {
+        state: step.state,
+        failed: failure_line(run, step),
+        task,
+        intent: task.and_then(|n| run.task_intent(n)),
+        revision: run.graph.as_ref().map(|g| g.revision),
+    }
+}
+```
+
+- Use the existing state/color/icon vocabulary and `theme::scaled`; no
+  fixture-specific labels for unknown steps.
+- A step's data is selected by id from the pinned graph; never use the latest
+  template or parse a diff in the view.
+- Prefer small pure projections + kit controls; new composites (split,
+  option cards, task tabs) are composed from kit primitives and keep
+  accessibility roles/names.
+
+## Testing Strategy
+
+- Run workspace probe: 60/40 default, drag and keyboard clamping, collapse/
+  restore, sticky rail, mode toggle, selection survives mode change; step/task
+  selection scoping; history entries for step/task/file/doc/Open brief.
+- Question/state probe: waiting card appears once for a waiting run; approve
+  requires a choice; writes literal yes/no plus note; plan/result copy; note
+  alone cannot approve; held-result approval uses the review action; blocked/
+  paused/landed/triage/running cards use only real fields; no fixture strings.
+- Record probe: every section scoped to selected step/task; artifacts/diffs
+  expand inline; missing artifact shows a fallback; generic custom workflow
+  steps render without fixture names; Workflow rail selects a graph node.
+- Existing `run_probe`, `actions_probe`, `screens_probe` are rewritten for the
+  new workspace/tabs; both suites, clippy and fmt pass.
+
+## Boundaries
+
+- Always: render the pinned workflow and real record; route answers/actions
+  through `Host`; keep exactly three tabs; use foundation readers; preserve
+  skip/waiting/failed semantics; update history on selection changes.
+- Ask first: changing question vocabulary, adding new step kinds/structured
+  options, reading git directly from the view, moving the graph editor,
+  changing notification/action semantics, adding dependencies.
+- Never: fabricate step narratives/durations/PR evidence/commit SHAs; show a
+  step as done without its artifact; answer with a word the engine does not
+  understand; treat a note as approval; simulate pause/resume/retry in memory;
+  open a second step drawer or duplicate the waiting card.
+
+## Success Criteria
+
+1. Run page shows exactly Run/Changes/Documents; the run head backlink/menu work
+   and never offer refused engine actions.
+2. The Run tab is a working 60/40 resizable/collapsible workspace with a
+   pinned-workflow Steps rail and Workflow rail; selecting a row/node selects
+   the same step and pushes history.
+3. A waiting run's one card shows the real question, supports the approved
+   radio options and writes literal yes/no (+optional note); Open brief is
+   read-only and can open the document in Documents.
+4. Selected-step/task records show real documents, gates, changed files/diffs,
+   artifacts, attempts and scoped logs; missing data is omitted/explained and
+   unknown step ids work without fixture copy.
+5. Held result shows the on-hold state and uses review-actions for later
+   approval; all state changes wait for the engine scan.
+6. Existing/new probes and both suites, clippy and fmt pass.
+
+## Out of Scope (Deferred)
+
+- The prototype's PR/merge-queue question, custom option intents, fixed
+  fourteen-step prose, step-specific fixture docs and "Open commit".
+- Changes and Documents tab bodies (separate specs).
+- Repos workflow editor changes; editing the pinned graph from the Run rail.
+- Persisting rail ratio/collapse/selection across restart; global `?` shortcut.
+
+## Open Questions
+
+None. The three-tab layout, real-data rule, question mapping and held-result
+approval were confirmed by the user and the approved map.
