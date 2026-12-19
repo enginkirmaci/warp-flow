@@ -1547,6 +1547,26 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         sender.id
                     ));
                 }
+                if let Some(edge) = sender
+                    .edges
+                    .iter()
+                    .find(|edge| edge.to == step.id && edge.when == Trigger::VerdictChanges)
+                {
+                    let round = self.edge_rounds(&sender.id, edge, scope_ref);
+                    if round > 0
+                        && let Some(finding) = self.finding_for_round(&sender.id, scope, round)
+                    {
+                        let name = finding
+                            .strip_prefix(&self.issue)
+                            .unwrap_or(&finding)
+                            .display();
+                        prompt.push_str(&format!(
+                            "\n`{}` recorded a person's review finding for this round in \
+                             `{name}`. Read it and address what it names before you finish.\n",
+                            sender.id
+                        ));
+                    }
+                }
                 if let Some(repair) = self.latest_repair_for(&sender.id, scope) {
                     let name = repair
                         .strip_prefix(&self.issue)

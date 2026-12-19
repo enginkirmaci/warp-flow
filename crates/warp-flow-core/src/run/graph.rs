@@ -6,7 +6,7 @@
 //! is the one loop the graph allows (ADR-0016); every round is a `sent-back` row
 //! in `run.md`, so a resumed run continues the budget instead of starting over.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -242,6 +242,156 @@ pub(crate) fn run_cleanup(repo: &Repo, tasks: &[Task]) -> Result<StepOutcome> {
         wrote: Vec::new(),
         text: format!("cleaned up {removed} merged task(s); pruned {pruned} worktree(s)"),
     })
+}
+
+/// Un-complete `span` for `task` in the given completion sets.
+///
+/// This is the one implementation of what taking an edge clears: a resumed
+/// runner replays it from the log rows and the scheduler applies it to its own
+/// sets, so the two cannot disagree about the span that walks back.
+pub(crate) fn uncomplete_span_in(
+    done: &mut BTreeSet<String>,
+    completed: &mut BTreeMap<String, BTreeSet<u32>>,
+    span: &[String],
+    task: Option<u32>,
+) {
+    for id in span {
+        done.remove(id);
+        match task {
+            Some(number) => {
+                if let Some(numbers) = completed.get_mut(id) {
+                    numbers.remove(&number);
+                }
+            }
+            None => {
+                completed.remove(id);
+            }
+        }
+    }
+}
+
+/// How many times `step` has taken `edge` for `task` in `rows`.
+///
+/// `edge_floor` is where a person's retry opened a new attempt window: only the
+/// rounds after it count against the edge's budget. The shared reader serves
+/// both the scheduler and the read-only review-action query, so a person's
+/// Request changes and a model's `changes` verdict spend the same budget.
+pub(crate) fn edge_rounds_in(
+    rows: &[String],
+    edge_floor: usize,
+    step: &str,
+    edge: &Edge,
+    task: Option<u32>,
+) -> u32 {
+    let key = format!("sent-back:{}", edge.key());
+    rows.iter()
+        .skip(edge_floor)
+        .filter_map(|line| LogRow::parse(line))
+        .filter(|row| row.step == step && row.task == task && row.outcome == key)
+        .count() as u32
+}
+
+/// What `run.md`'s log table replays to: the sets and rows both the resumed
+/// scheduler and a read-only review query read.
+pub(crate) struct RunReplay {
+    /// The rows as written, with their line endings, so they can be kept.
+    pub(crate) rows: Vec<String>,
+    /// Non-per-task steps that finished.
+    pub(crate) done: BTreeSet<String>,
+    /// Per-task steps that finished, by step id and task number.
+    pub(crate) completed: BTreeMap<String, BTreeSet<u32>>,
+    /// Attempts spent, by step id and task number.
+    pub(crate) attempts: BTreeMap<(String, Option<u32>), u32>,
+    /// Sentences the record carries besides the stopping reason.
+    pub(crate) record: Vec<String>,
+}
+
+/// Replay a `run.md` document's rows into completion, attempt and record state.
+///
+/// Rows are read in order because the last row for a step and task wins: a
+/// step is complete only when its latest row is one of the successful
+/// outcomes. A `sent-back` row is neither a success nor a failure; what it did
+/// to the run is the target's un-completion, which no other row records, so it
+/// is replayed here from the graph's rework edge: a resumed run walks back up
+/// to the target instead of judging work from before the return.
+///
+/// A `skipped` row is a disabled step that never ran and contributes nothing.
+/// A row for a step the graph no longer has stays in `rows` but contributes
+/// nothing to the sets. `edge_floor` is the retry boundary: rounds before it
+/// belong to the previous attempt window and do not count.
+pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: usize) -> RunReplay {
+    let mut replay = RunReplay {
+        rows: Vec::new(),
+        done: BTreeSet::new(),
+        completed: BTreeMap::new(),
+        attempts: BTreeMap::new(),
+        record: Vec::new(),
+    };
+    for line in document.body.split_inclusive('\n') {
+        if let Some(note) = line.trim().strip_prefix("**Record:**") {
+            let note = note.trim();
+            if !note.is_empty() {
+                replay.record.push(note.to_owned());
+            }
+            continue;
+        }
+        let Some(row) = LogRow::parse(line) else {
+            continue;
+        };
+        let index = replay.rows.len();
+        replay.rows.push(row.line);
+        if row.outcome == "skipped" {
+            continue;
+        }
+        let Some(step) = workflow.step(&row.step) else {
+            continue;
+        };
+        let per_task = step.per_task;
+        // A `sent-back:<to>:<trigger>` row names the edge it took, so a
+        // resumed run replays exactly that edge's span (ADR-0023).
+        let target = row
+            .outcome
+            .strip_prefix("sent-back:")
+            .and_then(|key| key.split(':').next())
+            .map(str::to_owned);
+        let success = matches!(row.outcome.as_str(), "done" | "passed" | "merged");
+        // The newest attempt number per step and task is the window's
+        // high-water mark, so a resumed run continues its budgets instead of
+        // handing every step a fresh one. A `sent-back` row is not a spent
+        // attempt — taking an edge leaves the step's budget whole — so it does
+        // not raise the mark.
+        if !row.outcome.starts_with("sent-back") && index >= edge_floor {
+            let key = (row.step.clone(), row.task);
+            let spent = replay.attempts.entry(key).or_insert(0);
+            *spent = (*spent).max(row.attempt);
+        }
+        if per_task {
+            let Some(number) = row.task else {
+                continue;
+            };
+            let numbers = replay.completed.entry(row.step.clone()).or_default();
+            if success {
+                numbers.insert(number);
+            } else {
+                numbers.remove(&number);
+            }
+            if let Some(target) = &target {
+                let span = workflow.edge_span(&row.step, target);
+                uncomplete_span_in(&mut replay.done, &mut replay.completed, &span, Some(number));
+            }
+        } else if row.task.is_none() {
+            if success {
+                replay.done.insert(row.step.clone());
+            } else {
+                replay.done.remove(&row.step);
+            }
+            if let Some(target) = &target {
+                let span = workflow.edge_span(&row.step, target);
+                uncomplete_span_in(&mut replay.done, &mut replay.completed, &span, None);
+            }
+        }
+    }
+    replay
 }
 
 impl<H: Harness + Send + 'static> Runner<H> {
@@ -531,85 +681,21 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // A retry opens a new attempt and edge window; the row boundary it
         // started at is part of the record so a later Continue resume counts
         // only the rounds since that retry.
-        self.edge_floor = document
+        let edge_floor = document
             .front
             .get("attempt_window")
             .and_then(|value| value.trim().parse::<usize>().ok())
             .unwrap_or(0);
-        self.done.clear();
+        let replay = replay_run(&self.workflow, &document, edge_floor);
+        self.done = replay.done;
         self.premerge_done.clear();
-        self.completed.clear();
-        self.rows.clear();
+        self.completed = replay.completed;
+        self.attempts = replay.attempts;
+        self.rows = replay.rows;
         self.pending_questions.clear();
-        self.record.clear();
+        self.record = replay.record;
         self.inline_door_wait = None;
-        for line in document.body.split_inclusive('\n') {
-            if let Some(note) = line.trim().strip_prefix("**Record:**") {
-                let note = note.trim();
-                if !note.is_empty() {
-                    self.record.push(note.to_owned());
-                }
-                continue;
-            }
-            let Some(row) = LogRow::parse(line) else {
-                continue;
-            };
-            let index = self.rows.len();
-            self.rows.push(row.line);
-            if row.outcome == "skipped" {
-                continue;
-            }
-            let Some(step) = self.workflow.step(&row.step) else {
-                continue;
-            };
-            let per_task = step.per_task;
-            // A `sent-back:<to>:<trigger>` row names the edge it took, so a
-            // resumed run replays exactly that edge's span (ADR-0023).
-            let target = row
-                .outcome
-                .strip_prefix("sent-back:")
-                .and_then(|key| key.split(':').next())
-                .map(str::to_owned);
-            let success = matches!(row.outcome.as_str(), "done" | "passed" | "merged");
-            // The newest attempt number per step and task is the window's
-            // high-water mark, so a resumed run continues its budgets instead
-            // of handing every step a fresh one. A `sent-back` row is not a
-            // spent attempt — taking an edge leaves the step's budget whole —
-            // so it does not raise the mark.
-            if !row.outcome.starts_with("sent-back") && index >= self.edge_floor {
-                let key = (row.step.clone(), row.task);
-                let spent = self.attempts.entry(key).or_insert(0);
-                *spent = (*spent).max(row.attempt);
-            }
-            if per_task {
-                let Some(number) = row.task else {
-                    continue;
-                };
-                {
-                    let numbers = self.completed.entry(row.step.clone()).or_default();
-                    if success {
-                        numbers.insert(number);
-                    } else {
-                        numbers.remove(&number);
-                    }
-                }
-                if let Some(target) = &target {
-                    let span = self.workflow.edge_span(&row.step, target);
-                    self.uncomplete_span(&span, Some(number));
-                }
-            } else if row.task.is_none() {
-                if success {
-                    self.done.insert(row.step.clone());
-                } else {
-                    self.done.remove(&row.step);
-                }
-                if let Some(target) = &target {
-                    let span = self.workflow.edge_span(&row.step, target);
-                    self.uncomplete_span(&span, None);
-                }
-            }
-        }
-        self.edge_floor = self.edge_floor.min(self.rows.len());
+        self.edge_floor = edge_floor.min(self.rows.len());
         if let Some(list) = document.front.get("retried") {
             self.retried = list
                 .split(',')
@@ -1047,16 +1133,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// The row's outcome is `sent-back:<to>:<trigger>`, so one step's several
     /// edges count their rounds apart (ADR-0023).
     pub(crate) fn edge_rounds(&self, step: &str, edge: &Edge, task: Option<&Task>) -> u32 {
-        let number = task.map(|task| task.number);
-        let key = format!("sent-back:{}", edge.key());
-        self.rows
-            .iter()
-            // A person's retry opens a new window: only the rounds taken
-            // since then count against the edge's budget.
-            .skip(self.edge_floor)
-            .filter_map(|line| LogRow::parse(line))
-            .filter(|row| row.step == step && row.task == number && row.outcome == key)
-            .count() as u32
+        edge_rounds_in(
+            &self.rows,
+            self.edge_floor,
+            step,
+            edge,
+            task.map(|task| task.number),
+        )
     }
 
     /// Whether this step has taken any edge back to `target` for this task.
@@ -1171,19 +1254,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// in which case its findings concern every task and every task's work is
     /// cleared.
     pub(crate) fn uncomplete_span(&mut self, span: &[String], task: Option<u32>) {
-        for id in span {
-            self.done.remove(id);
-            match task {
-                Some(number) => {
-                    if let Some(numbers) = self.completed.get_mut(id) {
-                        numbers.remove(&number);
-                    }
-                }
-                None => {
-                    self.completed.remove(id);
-                }
-            }
-        }
+        uncomplete_span_in(&mut self.done, &mut self.completed, span, task);
     }
 }
 

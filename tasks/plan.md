@@ -94,7 +94,7 @@ dependency order.
 - [ ] Human review of the foundation contracts before review-action UI work continues
 
 ### Phase 1 — Review actions (engine and host)
-- [ ] [04 — Review-action core and Request changes](../.scratch/runs-redesign/issues/04-review-core-and-request-changes.md)
+- [x] [04 — Review-action core and Request changes](../.scratch/runs-redesign/issues/04-review-core-and-request-changes.md)
 - [ ] [05 — Host review-action API](../.scratch/runs-redesign/issues/05-host-review-action-api.md)
 - [ ] [06 — Restart from code](../.scratch/runs-redesign/issues/06-restart-from-code.md)
 - [ ] [07 — Restore last good](../.scratch/runs-redesign/issues/07-restore-last-good.md)

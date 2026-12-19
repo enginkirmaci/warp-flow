@@ -1,6 +1,6 @@
 # 04: Review-action core and Request changes
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** None
 **Source:** [`SPEC.md`](../../../SPEC.md), [`SPEC-review-actions.md`](../../../spec/SPEC-review-actions.md)
@@ -33,21 +33,21 @@ changes, without touching the UI or the host protocol:
 
 ## Acceptance criteria
 
-- [ ] A valid Request changes sends only the selected task back along its
+- [x] A valid Request changes sends only the selected task back along its
       review step's `verdict_changes` edge, consumes one edge round, records a
       durable finding file and includes it in the code prompt.
-- [ ] The review artifact is not rewritten; other tasks and the plan are
+- [x] The review artifact is not rewritten; other tasks and the plan are
       untouched; the engine's edge/uncomplete/budget helpers are reused.
-- [ ] Each refusal mutates no files or in-memory completion state and names
+- [x] Each refusal mutates no files or in-memory completion state and names
       the missing condition in a sentence.
-- [ ] The action survives rebuilding the runner from `run.md` (resume).
-- [ ] No UI/host/network changes are made in this task.
+- [x] The action survives rebuilding the runner from `run.md` (resume).
+- [x] No UI/host/network changes are made in this task.
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow-core --test review_probe`
-- [ ] `cargo test --locked -p warp-flow-core`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow-core --test review_probe`
+- [x] `cargo test --locked -p warp-flow-core`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
@@ -64,3 +64,27 @@ None.
 ## Estimated scope
 
 Medium-large — engine module + prompt + probe; no UI.
+
+## Comments
+
+- 2026-12-19: added the engine `review` module with read-only
+  `eligibility(issue, task)` (`ReviewEligibility`/`RequestChangesEligibility`)
+  and the durable `request_changes(issue, task, note)` action
+  (`RequestChangesOutcome`/`RequestChangesApplied`). It checks open run, task,
+  no open question, no merge started/landed/in flight, a completed per-task
+  review step, its real review artifact and a remaining `verdict_changes` edge
+  round; the trimmed-empty note is refused first. The accepted action writes the
+  note as a numbered engine-owned finding under `findings/` and takes the edge
+  through `Runner::take_edge`, reusing `Workflow::edge_span`,
+  `uncomplete_span_in`, `edge_rounds_in` and `replay_run`; the shared replay
+  was extracted from `load_run` so the read-only query and resumed scheduler
+  see the same completion, attempt and `sent-back` state. The code prompt names
+  a person's finding for the round it belongs to; the model's review artifact
+  and other tasks are untouched. `tests/review_probe.rs` covers happy path,
+  resume persistence, round-by-round budget spending, model/person shared
+  budget, every listed refusal and merge started/landed/in-flight, asserting
+  refusals leave the issue folder byte-for-byte unchanged. Verified:
+  `cargo test --locked -p warp-flow-core --test review_probe` (13 passed),
+  `cargo test --locked -p warp-flow-core` (all passed),
+  `cargo test --locked -p warp-flow` (all passed), `cargo build --locked`,
+  core clippy `-D warnings`, and both rustfmt invocations.

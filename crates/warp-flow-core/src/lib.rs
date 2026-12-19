@@ -27,6 +27,7 @@ pub mod layout;
 mod lock;
 pub mod merge;
 pub mod prepare;
+pub mod review;
 pub mod run;
 mod session;
 pub mod skill;
