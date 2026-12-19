@@ -131,7 +131,7 @@ dependency order.
 - [ ] Human review before the Run workspace replaces the Run tab
 
 ### Phase 4 — Run workspace
-- [ ] [18 — Run workspace frame, state focus and Steps rail](../.scratch/runs-redesign/issues/18-run-workspace-frame.md)
+- [x] [18 — Run workspace frame, state focus and Steps rail](../.scratch/runs-redesign/issues/18-run-workspace-frame.md)
 - [ ] [19 — Persistent waiting question and Open brief](../.scratch/runs-redesign/issues/19-waiting-question-card.md)
 - [ ] [20 — Selected-step record](../.scratch/runs-redesign/issues/20-selected-step-record.md)
 - [ ] [21 — Workflow graph rail and Template link](../.scratch/runs-redesign/issues/21-workflow-graph-rail.md)

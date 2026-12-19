@@ -1,13 +1,13 @@
-//! The Run tab's body: the one card the run's state calls for (a question, a
-//! block, a pause, or a run that has not started), the workflow as one
-//! tasks-across steps-down matrix, the task list, the attempt history, the live
-//! engine log and the harness sessions. The head, the tabs and the 44 strip
-//! belong to the detail pane ([`crate::ui::detail`]); this file draws what sits
-//! under them.
-//!
-//! The card order is the design's: state, workflow, tasks, attempts, log. One
-//! column at `shell::READING_WIDTH`, every card `surface` on a 1 px hairline,
-//! and every spinner paired with the word it stands for.
+//! The Run tab's workspace: a main column and the sticky Steps rail, split
+//! 60/40 by default and remembered in the session's [`ViewState`]. The main
+//! column carries the state focus (or the persistent waiting question), the
+//! selected step, and the existing tasks, attempts, log and sessions cards
+//! until Tasks 19/20 replace them. The rail itself lives in
+//! [`run_rail`]; its split, selection and group state all come from the
+//! foundation state rather than a copy.
+
+#[path = "run_rail.rs"]
+mod run_rail;
 
 use std::path::{Path, PathBuf};
 
@@ -15,9 +15,9 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, Entity, FontWeight, KeyDownEvent, SharedString, Window, div, px, relative,
 };
+use gpui_kit::TestSupportExt as _;
 use warp_flow_core::artifact::Status;
 use warp_flow_core::graph::StepKind;
-use warp_flow_core::run::DEFAULT_MAX_ATTEMPTS;
 use warpui_kit_core::controls::{self, BtnKind};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y, icon, motion, shell};
@@ -25,10 +25,11 @@ use warpui_kit_markdown::LiveEditorState;
 
 use crate::host::{AnswerOutcome, Phase, RunSnapshot};
 use crate::store::{
-    self, LaneView, LogGroup, Question, Run, RunRow, StepState, StepView, TaskRow, outcome_state,
+    self, LogGroup, Question, Run, RunRow, RunState, StepState, StepView, TaskRow, outcome_state,
 };
 use crate::theme;
 use crate::ui::actions::{self, Flag, Primary};
+use crate::ui::view_state::{RAIL_RATIO_MAX, RAIL_RATIO_MIN};
 use crate::ui::window::{FlowApp, attempt_word, ensure_document, tag};
 
 /// The per-run state the Run tab prepares before it draws: the folder the
@@ -266,6 +267,19 @@ impl FlowApp {
         }
         self.run_ui.answer_for = question_path;
         self.run_ui.issue = Some(prep.dir);
+        // The first time a run opens, its rail groups start expanded so the
+        // Steps are readable at once; after that the expanded set is the
+        // session's view state and a folded group stays folded.
+        if self.view_state.run(&prep.key).is_none() {
+            let groups = self
+                .snapshot
+                .find(&prep.key)
+                .map(run_rail::group_names)
+                .unwrap_or_default();
+            for group in groups {
+                self.view_state.set_group_expanded(&prep.key, group, true);
+            }
+        }
         if let Some(question) = &prep.question {
             // Only the body is the editor's source; the path is not content.
             ensure_document(
@@ -280,8 +294,9 @@ impl FlowApp {
         }
     }
 
-    /// The Run tab's body, borrowed from the snapshot: the scan's reading of
-    /// the run, with nothing copied.
+    /// The Run tab's workspace body, borrowed from the snapshot: the main
+    /// column (state focus or waiting question, selected step, and the existing
+    /// record cards) beside the sticky Steps rail.
     pub(crate) fn render_run_body(
         &self,
         run: &Run,
@@ -296,38 +311,52 @@ impl FlowApp {
             .question
             .as_ref()
             .map(crate::ui::window::DocSlot::editor);
+        let current = run.current_step_and_task().0;
+        let selected = self.view_state.resolve_step(
+            &run.key,
+            run.steps.iter().map(|step| step.id.clone()),
+            Some(current.as_str()),
+        );
+        let selected_step = selected
+            .as_deref()
+            .and_then(|id| run.steps.iter().find(|step| step.id == id));
 
         let mut column = div()
             .flex()
             .flex_col()
             .gap(px(theme::scaled(theme::RUN_GAP)))
-            .w_full()
-            .max_w(px(theme::scaled(shell::READING_WIDTH)))
-            .mx_auto();
+            .w_full();
 
         for error in run_error_lines(self.run_ui.action_error.as_deref(), host.as_ref()) {
             column = column.child(action_error_line(&error));
         }
 
-        let issue_on_top =
-            question.is_none() && !run.has_run && !is_blocked(run, phase) && !is_paused(run, phase);
-
-        if let Some(card) =
-            self.render_state_card(run, host.as_ref(), question, question_doc, window, cx)
-        {
-            column = column.child(card);
+        let paused = is_paused(run, phase);
+        if question.is_some() && !run.status.is_terminal() {
+            // The waiting question is the focus; a pause asked while the run
+            // waited stays visible above it.
+            if paused {
+                column = column.child(self.render_paused_focus(run, host.as_ref(), cx));
+            }
+            if let Some(question) = question {
+                column = column.child(self.render_question_card(
+                    run,
+                    question,
+                    question_doc,
+                    phase,
+                    window,
+                    cx,
+                ));
+            }
+        } else if let Some(focus) = self.render_state_focus(run, host.as_ref(), cx) {
+            column = column.child(focus);
         }
 
-        if !run.steps.is_empty() {
-            column =
-                column.child(self.render_workflow_card(run, phase, self.reading_width(window)));
-        } else {
-            if let Some(note) = &run.workflow_note {
-                column = column.child(workflow_note_row(note));
-            }
-            if !issue_on_top {
-                column = column.child(self.render_issue_card(run, phase));
-            }
+        if let Some(step) = selected_step {
+            column = column.child(self.render_selected_step_band(run, step));
+        }
+        if let Some(note) = &run.workflow_note {
+            column = column.child(workflow_note_row(note));
         }
 
         column = column
@@ -338,13 +367,15 @@ impl FlowApp {
         }
         column = column.child(self.render_sessions_card(run, cx));
 
-        let body = div()
+        let scroll = div()
             .id("flow-run-scroll")
             .debug_selector(|| "flow-run-scroll".into())
             .flex()
             .flex_col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
+            .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.run_scroll)
             .track_focus(&self.run_focus)
@@ -356,26 +387,108 @@ impl FlowApp {
             .pb(px(theme::scaled(shell::DETAIL_PADDING)))
             .child(column);
 
-        div()
+        let detail_width = self.detail_width(window);
+        let collapsed = self.view_state.rail_collapsed();
+        let rail_width = if collapsed {
+            theme::scaled(run_rail::MINI_RAIL_WIDTH)
+        } else {
+            detail_width * self.view_state.rail_ratio()
+        };
+
+        let mut body = div()
             .id("flow-run")
             .debug_selector(|| "flow-run".into())
             .flex()
-            .flex_col()
+            .flex_row()
             .flex_1()
             .min_w_0()
+            .min_h_0()
+            .w_full()
             .h_full()
             .bg(theme::panel())
-            .child(body)
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                    if !this.rail_resizing {
+                        return;
+                    }
+                    let window_width = f32::from(window.bounds().size.width);
+                    let rail = theme::scaled(shell::RAIL_WIDTH);
+                    let list = if this.list_hidden {
+                        0.
+                    } else {
+                        shell::clamp_list_width(this.list_width)
+                    };
+                    let detail = (window_width - rail - list).max(1.);
+                    let ratio = (window_width - f32::from(event.position.x)) / detail;
+                    this.view_state.set_rail_ratio(ratio);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.rail_resizing {
+                        this.rail_resizing = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(scroll);
+
+        if !collapsed {
+            let ratio = self.view_state.rail_ratio();
+            let separator = div()
+                .id("flow-rail-separator")
+                .debug_selector(|| "flow-rail-separator".into())
+                .role(gpui::Role::Splitter)
+                .aria_label("Resize the Steps rail")
+                .aria_orientation(gpui::Orientation::Vertical)
+                .aria_numeric_value(f64::from(ratio * 100.0))
+                .aria_min_numeric_value(f64::from(RAIL_RATIO_MIN * 100.0))
+                .aria_max_numeric_value(f64::from(RAIL_RATIO_MAX * 100.0))
+                .aria_value(format!("{}%", (ratio * 100.0).round() as i32))
+                .test_support()
+                .track_focus(&self.rail_focus)
+                .cursor_col_resize()
+                .flex()
+                .flex_row()
+                .justify_center()
+                .flex_shrink_0()
+                .w(px(theme::scaled(6.)))
+                .h_full()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.rail_resizing = true;
+                        window.focus(&this.rail_focus, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    let mut ratio = this.view_state.rail_ratio();
+                    match event.keystroke.key.as_str() {
+                        "left" => ratio += 0.02,
+                        "right" => ratio -= 0.02,
+                        "home" => ratio = RAIL_RATIO_MAX,
+                        "end" => ratio = RAIL_RATIO_MIN,
+                        _ => return,
+                    }
+                    this.view_state.set_rail_ratio(ratio);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(div().w(px(1.)).h_full().bg(theme::hairline()));
+            body = body.child(separator);
+        }
+
+        body.child(self.render_run_rail(run, selected.as_deref(), rail_width, cx))
             .into_any_element()
     }
 
-    /// How wide the run body actually is, in the live window: the reading
-    /// measure when there is room, less when the list and padding take it.
-    ///
-    /// The matrix used the constant 760 even in a 1100 px window, where the
-    /// body is 544: its columns were sized for a measure it did not have, so
-    /// the last task columns were clipped instead of fitting.
-    fn reading_width(&self, window: &Window) -> f32 {
+    /// The Run tab's actual width: the window less the section rail and the
+    /// list pane, as the shell lays it out.
+    fn detail_width(&self, window: &Window) -> f32 {
         let window = f32::from(window.bounds().size.width);
         let rail = theme::scaled(shell::RAIL_WIDTH);
         let list = if self.list_hidden {
@@ -383,62 +496,575 @@ impl FlowApp {
         } else {
             shell::clamp_list_width(self.list_width)
         };
-        let padding = 2. * theme::scaled(shell::DETAIL_PADDING);
-        (window - rail - list - padding).clamp(320., theme::scaled(shell::READING_WIDTH))
+        (window - rail - list).max(1.)
     }
 
-    // ---- the state's one card ---------------------------------------------
-
-    /// The card the run's state calls for, in the design's order: a waiting run
-    /// gets its question, a blocked run its block, a paused run its note, and a
-    /// run that has never started its issue.
-    fn render_state_card(
+    /// The state focus: what the run's real lane and record say is happening,
+    /// with the existing action plan's primary. The waiting question is the
+    /// focus for a question and is rendered separately.
+    fn render_state_focus(
         &self,
         run: &Run,
         host: Option<&RunSnapshot>,
-        question: Option<&Question>,
-        question_doc: Option<&Entity<LiveEditorState>>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let phase = host.map(|host_run| host_run.phase);
-        let paused = is_paused(run, phase);
-        if let Some(question) = question {
-            // A terminal run that still has an open question cannot act on the
-            // answer: its worker is gone. Drawing an answerable card would ask
-            // a person to decide something nothing is waiting for.
-            if !run.status.is_terminal() {
-                let card =
-                    self.render_question_card(run, question, question_doc, phase, window, cx);
-                // A pause asked while the run waited on the question must stay
-                // visible: the question card stays (answering records the
-                // answer), and the paused state sits above it instead of
-                // hiding behind it.
-                if paused {
-                    return Some(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(theme::scaled(theme::RUN_GAP)))
-                            .w_full()
-                            .child(paused_note(host))
-                            .child(card)
-                            .into_any_element(),
-                    );
-                }
-                return Some(card);
-            }
+        let phase = host.map(|host| host.phase);
+        if run.status.is_terminal() {
+            return Some(if matches!(run.status, RunState::Done | RunState::Merged) {
+                self.render_landed_focus(run)
+            } else {
+                self.render_closed_focus(run)
+            });
         }
         if is_blocked(run, phase) {
             return Some(self.render_blocked_card(run, host, cx));
         }
-        if paused {
-            return Some(paused_note(host));
+        if is_paused(run, phase) {
+            return Some(self.render_paused_focus(run, host, cx));
         }
-        if !run.has_run {
-            return Some(self.render_issue_card(run, phase));
+        let plan = actions::plan(run, phase);
+        if run.status.is_running() {
+            return Some(self.render_active_focus(run, host, plan, false, cx));
         }
-        None
+        if run.status == RunState::Waiting {
+            return Some(self.render_active_focus(run, host, plan, true, cx));
+        }
+        if matches!(
+            run.status,
+            RunState::NeedsTriage
+                | RunState::NeedsInfo
+                | RunState::Unknown
+                | RunState::ReadyForAgent
+                | RunState::ReadyForHuman
+        ) || !run.has_run
+        {
+            return Some(self.render_ready_focus(run, plan, cx));
+        }
+        Some(self.render_active_focus(run, host, plan, false, cx))
+    }
+
+    /// Triage/Ready: the real spec summary and the existing Start action.
+    fn render_ready_focus(
+        &self,
+        run: &Run,
+        plan: actions::Plan,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let triage = matches!(
+            run.status,
+            RunState::NeedsTriage | RunState::NeedsInfo | RunState::Unknown
+        );
+        let selector = if triage {
+            "flow-run-focus-triage"
+        } else {
+            "flow-run-focus-ready"
+        };
+        let title = match run.status {
+            RunState::NeedsTriage => "Needs triage",
+            RunState::NeedsInfo => "Needs info",
+            RunState::ReadyForAgent => "Ready for the agent",
+            RunState::ReadyForHuman => "Ready for a person",
+            RunState::Unknown => "Triage",
+            other => other.label(),
+        };
+        let mut band = focus_band(selector).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon(
+                    if triage {
+                        "icons/icon-help.svg"
+                    } else {
+                        "icons/icon-box.svg"
+                    },
+                    px(theme::icon_small()),
+                    if triage {
+                        theme::text_muted()
+                    } else {
+                        theme::accent_ink()
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(theme::font_body()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(title),
+                )
+                .child(quiet_pill("icons/icon-box.svg", run.status.as_str()))
+                .child(div().flex_1())
+                .child(head_mono(run.workflow.clone())),
+        );
+        if let Some(paragraph) = first_paragraph(&run.spec) {
+            band = band.child(
+                div()
+                    .id("flow-run-focus-summary")
+                    .debug_selector(|| "flow-run-focus-summary".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(paragraph.clone())
+                    .test_support()
+                    .text_size(px(theme::font_body()))
+                    .line_height(relative(1.43))
+                    .text_color(theme::text_dim())
+                    .child(paragraph),
+            );
+        }
+        if run.has_run {
+            let (step, task) = run.current_step_and_task();
+            if step != "—" && !step.is_empty() {
+                let label = format!("Current step: {step}{}", task_suffix(task));
+                band = band.child(
+                    div()
+                        .id("flow-run-focus-current")
+                        .debug_selector(|| "flow-run-focus-current".into())
+                        .role(gpui::Role::Status)
+                        .aria_label(label.clone())
+                        .test_support()
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_muted())
+                        .child(label),
+                );
+            }
+        }
+        self.with_focus_action(band, run, plan, cx)
+            .into_any_element()
+    }
+
+    /// Running/Waiting/Cleanup: the real current step and task and what the
+    /// pinned graph says runs next.
+    fn render_active_focus(
+        &self,
+        run: &Run,
+        host: Option<&RunSnapshot>,
+        plan: actions::Plan,
+        waiting: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (current_step, task) = run.current_step_and_task();
+        let cleanup = run
+            .steps
+            .iter()
+            .any(|step| step.id == current_step && step.kind == Some(StepKind::Cleanup));
+        let selector = if cleanup {
+            "flow-run-focus-cleanup"
+        } else if waiting {
+            "flow-run-focus-waiting"
+        } else {
+            "flow-run-focus-running"
+        };
+        let phase = host.map(|host| host.phase);
+        let moving = phase.is_some_and(phase_moves);
+        let title = if cleanup {
+            "Cleaning up"
+        } else if waiting {
+            "Waiting on you"
+        } else {
+            phase.map(phase_word).unwrap_or("Running")
+        };
+        let color = if waiting {
+            theme::CHANGES
+        } else {
+            theme::BEHIND
+        };
+        let mut band = focus_band(selector).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(if moving || (!waiting && !cleanup) {
+                    motion::spinner(
+                        "flow-run-focus-spinner",
+                        "icons/icon-spinner.svg",
+                        px(theme::icon_small()),
+                        color,
+                    )
+                } else {
+                    icon(
+                        if waiting {
+                            "icons/icon-shield.svg"
+                        } else {
+                            "icons/icon-arc.svg"
+                        },
+                        px(theme::icon_small()),
+                        color,
+                    )
+                    .into_any_element()
+                })
+                .child(
+                    div()
+                        .text_size(px(theme::font_body()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(title),
+                )
+                .child(div().flex_1())
+                .child(head_mono(run.workflow.clone())),
+        );
+        if current_step != "—" && !current_step.is_empty() {
+            let label = format!("Current step: {current_step}{}", task_suffix(task));
+            band = band.child(
+                div()
+                    .id("flow-run-focus-current")
+                    .debug_selector(|| "flow-run-focus-current".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(label.clone())
+                    .test_support()
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text_dim())
+                    .child(label),
+            );
+        }
+        if cleanup {
+            let (done, total) = run_rail::progress(run);
+            let label = format!("{done}/{total} steps done");
+            band = band.child(
+                div()
+                    .id("flow-run-focus-progress")
+                    .debug_selector(|| "flow-run-focus-progress".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(label.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(label),
+            );
+        } else if current_step != "—"
+            && !current_step.is_empty()
+            && let Some(next) = run_rail::next_step(run)
+        {
+            let label = format!("Next step: {}", next.id);
+            band = band.child(
+                div()
+                    .id("flow-run-focus-next")
+                    .debug_selector(|| "flow-run-focus-next".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(label.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(format!(
+                        "Next step {} {}",
+                        next.id,
+                        run_rail::step_kind_word(next)
+                    )),
+            );
+        }
+        self.with_focus_action(band, run, plan, cx)
+            .into_any_element()
+    }
+
+    /// Paused: where the record stopped and Resume; no pause reason is
+    /// invented when the record carries none.
+    fn render_paused_focus(
+        &self,
+        run: &Run,
+        host: Option<&RunSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let plan = actions::plan(run, host.map(|host| host.phase));
+        let clock = host
+            .and_then(|host_run| host_run.finished.as_deref())
+            .and_then(clock_word);
+        let title = match clock {
+            Some(clock) => format!("Paused {clock}"),
+            None => "Paused".to_owned(),
+        };
+        let mut band = focus_band("flow-run-paused").child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon(
+                    "icons/icon-pause.svg",
+                    px(theme::icon_small()),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .text_size(px(theme::font_body()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(title),
+                )
+                .child(div().flex_1())
+                .child(head_mono(run.workflow.clone())),
+        );
+        let (step, task) = run.current_step_and_task();
+        if step != "—" && !step.is_empty() {
+            let label = format!("Paused at: {step}{}", task_suffix(task));
+            band = band.child(
+                div()
+                    .id("flow-run-paused-where")
+                    .debug_selector(|| "flow-run-paused-where".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(label.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(label),
+            );
+        }
+        if let Some(reason) = run
+            .stop_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            band = band.child(
+                div()
+                    .id("flow-run-paused-reason")
+                    .debug_selector(|| "flow-run-paused-reason".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(reason.to_owned())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(reason.to_owned()),
+            );
+        }
+        self.with_focus_action(band, run, plan, cx)
+            .into_any_element()
+    }
+
+    /// Landed: only facts the record actually carries.
+    fn render_landed_focus(&self, run: &Run) -> AnyElement {
+        let mut band = focus_band("flow-run-focus-landed").child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon(
+                    "icons/icon-check.svg",
+                    px(theme::icon_small()),
+                    theme::OK,
+                ))
+                .child(
+                    div()
+                        .text_size(px(theme::font_body()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child("Landed"),
+                )
+                .child(
+                    div()
+                        .id("flow-run-focus-state")
+                        .debug_selector(|| "flow-run-focus-state".into())
+                        .role(gpui::Role::Status)
+                        .aria_label(format!("Run state: {}", run.status.as_str()))
+                        .test_support()
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_muted())
+                        .child(run.status.as_str().to_owned()),
+                )
+                .child(div().flex_1())
+                .child(head_mono(run.workflow.clone())),
+        );
+        if !run.workflow.trim().is_empty() && run.workflow.trim() != "—" {
+            band = band.child(focus_fact(format!("Workflow: {}", run.workflow)));
+        }
+        if run.tasks_total > 0 {
+            band = band.child(focus_fact(format!(
+                "Recorded tasks: {}/{}",
+                run.tasks_done, run.tasks_total
+            )));
+        }
+        band = band.child(focus_fact(format!("Recorded attempts: {}", run.attempts)));
+        if let Some(age) = run.age() {
+            band = band.child(focus_fact(if age == "now" {
+                "Updated now".to_owned()
+            } else {
+                format!("Updated {age} ago")
+            }));
+        }
+        band.into_any_element()
+    }
+
+    /// A closed run that did not land: the real status and its recorded facts.
+    fn render_closed_focus(&self, run: &Run) -> AnyElement {
+        let mut band = focus_band("flow-run-focus-closed").child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon(
+                    "icons/icon-minus.svg",
+                    px(theme::icon_small()),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .text_size(px(theme::font_body()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child("Closed"),
+                )
+                .child(
+                    div()
+                        .id("flow-run-focus-state")
+                        .debug_selector(|| "flow-run-focus-state".into())
+                        .role(gpui::Role::Status)
+                        .aria_label(format!("Run state: {}", run.status.as_str()))
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_muted())
+                        .child(run.status.as_str().to_owned()),
+                ),
+        );
+        if !run.workflow.trim().is_empty() && run.workflow.trim() != "—" {
+            band = band.child(focus_fact(format!("Workflow: {}", run.workflow)));
+        }
+        if let Some(reason) = run
+            .stop_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            band = band.child(focus_fact(reason.to_owned()));
+        }
+        band.into_any_element()
+    }
+
+    /// Append the action plan's one primary to a focus band, through the same
+    /// Host verbs as the head.
+    fn focus_action_element(
+        &self,
+        run: &Run,
+        plan: actions::Plan,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let primary = plan.primary?;
+        let selector = match primary {
+            Primary::Start => "flow-run-focus-start",
+            Primary::Resume => "flow-run-focus-resume",
+            Primary::Retry { .. } => "flow-run-focus-retry",
+        };
+        let issue = run.dir.clone();
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(action_button(
+                    selector,
+                    primary.word(),
+                    primary.filled(),
+                    Some(primary.icon()),
+                    true,
+                    plan.primary_reason,
+                    cx.listener(move |this, _, _, cx| match primary {
+                        Primary::Start => this.start_run(issue.clone(), cx),
+                        Primary::Resume => this.resume_run(issue.clone(), cx),
+                        Primary::Retry { .. } => this.retry_run(issue.clone(), cx),
+                    }),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    fn with_focus_action(
+        &self,
+        mut band: gpui::Div,
+        run: &Run,
+        plan: actions::Plan,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        if let Some(action) = self.focus_action_element(run, plan, cx) {
+            band = band.child(action);
+        }
+        band
+    }
+
+    /// The selected step in the main column, a temporary band until Task 20
+    /// gives the step its complete record.
+    fn render_selected_step_band(&self, run: &Run, step: &StepView) -> AnyElement {
+        let outcome = run_rail::step_outcome(run, step);
+        let duration = run_rail::step_duration(run, step).unwrap_or_else(|| "—".to_owned());
+        let revision = run
+            .graph
+            .as_ref()
+            .map_or_else(|| "—".to_owned(), |graph| graph.revision.to_string());
+        let id_selector = format!("flow-selected-step-{}", step.id);
+        let state_selector = format!("flow-selected-step-state-{}", step.id);
+        let mut band = div()
+            .id("flow-selected-step")
+            .debug_selector(|| "flow-selected-step".into())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w_full()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .pb(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(
+                        run_rail::step_kind_icon(step),
+                        px(theme::icon_small()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(id_selector.clone()))
+                            .debug_selector(move || id_selector.clone())
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_heading()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(step.id.clone()),
+                    )
+                    .child(head_word(run_rail::step_kind_word(step)))
+                    .child(head_word(if step.per_task {
+                        "per task"
+                    } else {
+                        "once per run"
+                    }))
+                    .child(div().flex_1())
+                    .child(state_pill(state_selector, step.state)),
+            )
+            .child(
+                div()
+                    .id("flow-selected-step-facts")
+                    .debug_selector(|| "flow-selected-step-facts".into())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(
+                        div()
+                            .id("flow-selected-step-outcome")
+                            .debug_selector(|| "flow-selected-step-outcome".into())
+                            .role(gpui::Role::Status)
+                            .aria_label(format!("Selected step {}: {}", step.id, outcome))
+                            .test_support()
+                            .child(outcome),
+                    )
+                    .child(div().text_color(theme::line_strong()).child("·"))
+                    .child(format!("pinned revision {revision}"))
+                    .child(div().text_color(theme::line_strong()).child("·"))
+                    .child(format!("duration {duration}")),
+            );
+        if !step.detail.trim().is_empty() {
+            band = band.child(
+                div()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(step.detail.clone()),
+            );
+        }
+        if let Some(note) = &step.note {
+            band = band.child(
+                div()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(note.clone()),
+            );
+        }
+        band.into_any_element()
     }
 
     /// The question card: the run's one filled primary lives here, so the head
@@ -804,20 +1430,6 @@ impl FlowApp {
                 why
             }
         };
-        // What the retry will spend and what is already recorded for this
-        // step. `spent` must count the same rows the store does — a `sent-back:`
-        // row records the edge a step took, a `waiting` row says a question was
-        // asked, and a `skipped` row is a disabled step that never ran; none of
-        // those is an attempt, and counting them made a three-round rework read
-        // as six attempts. `budget` is the run's own budget from `run.md`
-        // (with a repair `of:` fallback for old records), not the compile-time
-        // default, so a run with a wider window does not read "3 of 3" before
-        // the budget is touched.
-        let spent = failed
-            .map(|step| store::step_attempts(run, &step.id))
-            .unwrap_or(0);
-        let budget = run.attempt_budget.unwrap_or(DEFAULT_MAX_ATTEMPTS);
-
         let mut card = div()
             .id("flow-run-blocked-card")
             .debug_selector(|| "flow-run-blocked".into())
@@ -882,8 +1494,14 @@ impl FlowApp {
             host_failure_line(host).or_else(|| failure_line(run, failed))
         };
         if let Some(line) = line {
+            let label = line.clone();
             card = card.child(
                 div()
+                    .id("flow-run-blocked-line")
+                    .debug_selector(|| "flow-run-blocked-line".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(label)
+                    .test_support()
                     .mt(px(10.))
                     .rounded(px(6.))
                     .bg(theme::well())
@@ -924,15 +1542,14 @@ impl FlowApp {
 
         // The footer names the same verb the head shows: a harness block must
         // not read "Retry gate", and a run with no failing step continues.
-        let retry_word = actions::plan(run, host.map(|host| host.phase))
-            .primary
-            .map_or("Resume", Primary::word);
+        let plan = actions::plan(run, host.map(|host| host.phase));
+        let retry_word = plan.primary.map_or("Resume", Primary::word);
+        if let Some(action) = self.focus_action_element(run, plan, cx) {
+            card = card.child(action);
+        }
         let footer = match failed {
             Some(_) => mono_sentence(
-                &format!(
-                    "{retry_word} starts the step again with a fresh {budget}-attempt budget \
-                     ({spent} recorded); Abandon writes "
-                ),
+                &format!("{retry_word} starts the step again from its record; Abandon writes "),
                 "status: abandoned",
                 " without running it.",
             ),
@@ -944,110 +1561,6 @@ impl FlowApp {
         };
         card.child(div().mt(px(10.)).child(footer))
             .into_any_element()
-    }
-
-    /// "The issue" card, where the design puts it: instead of the workflow card
-    /// for a run with no steps, and above it for a run that has not started.
-    fn render_issue_card(&self, run: &Run, phase: Option<Phase>) -> AnyElement {
-        let mut trailing = Vec::new();
-        if let Some(busy) = phase.and_then(|phase| busy_word("flow-run-issue-spinner", phase)) {
-            trailing.push(busy);
-        }
-        trailing.push(quiet_pill("icons/icon-box.svg", run.status.as_str()));
-
-        let card = card()
-            .id("flow-run-issue-card")
-            .debug_selector(|| "flow-run-issue".into())
-            .child(card_head_path(
-                "The issue",
-                head_mono(format!(".scratch/{}/spec.md", run.key.id)),
-                trailing,
-            ));
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .px(px(16.))
-            .pt(px(8.))
-            .pb(px(12.));
-        if let Some(paragraph) = first_paragraph(&run.spec) {
-            body = body.child(
-                div()
-                    .text_size(px(theme::font_body()))
-                    .line_height(relative(1.43))
-                    .text_color(theme::text_dim())
-                    .child(paragraph),
-            );
-        }
-        if run.has_run {
-            body = body.child(
-                div()
-                    .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.43))
-                    .text_color(theme::text_muted())
-                    .child("The run's record names no steps yet."),
-            );
-        } else {
-            body = body.child(mono_sentence(
-                "No step has run. Starting writes ",
-                "run.md",
-                " and the first band here.",
-            ));
-        }
-        card.child(body).into_any_element()
-    }
-
-    // ---- the workflow card -------------------------------------------------
-
-    /// The workflow as one matrix: the run's tasks across as columns, its steps
-    /// down as rows, and one compact state cell where a `per_task` step meets a
-    /// task. A step that runs once carries its single pill instead of cells.
-    fn render_workflow_card(&self, run: &Run, phase: Option<Phase>, available: f32) -> AnyElement {
-        let columns = matrix_columns(run);
-        let column_width = matrix_column_width(columns.len(), available);
-        let mut head = Vec::new();
-        if let Some(busy) = phase.and_then(|phase| busy_word("flow-run-workflow-spinner", phase)) {
-            head.push(busy);
-        }
-        let mut meta = div().flex().items_center().gap(px(6.));
-        if !run.workflow.trim().is_empty() && run.workflow.trim() != "—" {
-            meta = meta.child(head_mono(run.workflow.clone())).child(dot());
-        }
-        meta = meta.child(head_word(count_word(run.steps.len(), "step")));
-        if !columns.is_empty() {
-            meta = meta
-                .child(dot())
-                .child(head_word(count_word(columns.len(), "task")));
-        }
-        head.push(meta.into_any_element());
-
-        let mut card = card()
-            .id("flow-run-workflow-card")
-            .debug_selector(|| "flow-run-workflow".into())
-            .child(card_head("Workflow", head))
-            // The matrix keeps a readable minimum per task column; when the
-            // reading column cannot hold them all, it scrolls sideways rather
-            // than clipping the last tasks off the card (a run with twenty
-            // tasks used to lose seven of them).
-            .child(
-                div()
-                    .id("flow-run-matrix-scroll")
-                    .debug_selector(|| "flow-run-matrix-scroll".into())
-                    .w_full()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.matrix_scroll)
-                    .child(
-                        div()
-                            .min_w(px(matrix_width(columns.len(), column_width)))
-                            .w_full()
-                            .child(step_matrix(run, &columns, column_width)),
-                    ),
-            );
-        if let Some(note) = &run.workflow_note {
-            card = card.child(workflow_note_row(note));
-        }
-        card.into_any_element()
     }
 
     // ---- the tasks card ----------------------------------------------------
@@ -1231,13 +1744,6 @@ impl FlowApp {
     ) -> AnyElement {
         let selector = format!("flow-run-log-row-{group_index}-{row_index}");
         let chip_selector = format!("flow-run-attempt-chip-{group_index}-{row_index}");
-        let attempt = row.attempt.parse::<u32>().unwrap_or(0);
-        // The run's own recorded budget when it has one, else the one its own
-        // attempt number implies — never a smaller window than the attempt that
-        // was actually spent.
-        let budget = attempt
-            .max(run.attempt_budget.unwrap_or(DEFAULT_MAX_ATTEMPTS))
-            .max(1);
         // A failed attempt's detail is its repair, not the record's one line;
         // "View log" opens the file that actually explains the stop.
         let repair = attempt_repair(run, group, row);
@@ -1275,10 +1781,13 @@ impl FlowApp {
                 theme::BEHIND,
             ));
         }
-        meta = meta.child(format!(
-            "attempt {} of {budget} · {}",
-            row.attempt, row.outcome
-        ));
+        // The budget is only named when the record records one: an absent
+        // budget never invents a "3 of 3" window.
+        let attempt_word = match run.attempt_budget {
+            Some(budget) => format!("attempt {} of {budget}", row.attempt),
+            None => format!("attempt {}", row.attempt),
+        };
+        meta = meta.child(format!("{attempt_word} · {}", row.outcome));
 
         let view_log = div()
             .id(SharedString::from(format!(
@@ -1709,436 +2218,39 @@ impl FlowApp {
     }
 }
 
-// ---- the workflow matrix --------------------------------------------------
-//
-// The workflow reads as one matrix: the run's tasks across as columns, the
-// workflow's steps down as rows. A `per_task` step is the row that crosses
-// every task, so it holds one small state square per task instead of a lane
-// per task — the template's seven per-task steps over five tasks become seven
-// rows of five cells instead of thirty-five near-identical rows.
+// ---- small rendering helpers ----------------------------------------------
 
-/// One task column of the matrix: the number a lane matches on and the title
-/// the header carries (truncated on screen).
-struct MatrixColumn {
-    number: u32,
-    title: String,
-}
-
-/// The matrix's compact density: one 24 px square per (step, task) crossing,
-/// in a 26 px row, where the old band was 44 px plus a 36 px lane per task.
-const MATRIX_CELL: f32 = 24.;
-const MATRIX_ROW_HEIGHT: f32 = 26.;
-const MATRIX_HEADER_HEIGHT: f32 = 26.;
-
-/// A task column: wide enough for the header's number and a readable title. A
-/// run with one or two tasks gets the whole measure; past that the columns
-/// shrink to share it, down to [`MATRIX_COLUMN_MIN`].
-const MATRIX_COLUMN_MAX: f32 = 120.;
-const MATRIX_COLUMN_MIN: f32 = 30.;
-/// Below this width the header drops the title and keeps the task number only.
-const MATRIX_TITLE_MIN: f32 = 56.;
-/// The gap between two matrix columns, in the header and in every row.
-const MATRIX_GAP: f32 = 8.;
-
-/// What the reading column keeps for the step's name, kind and detail line
-/// before the task columns take their share. The detail is a gate's command or
-/// a step's skill, so a label narrower than this reads `skill c…`.
-const MATRIX_LABEL_MIN: f32 = 320.;
-
-/// The card row's own horizontal padding, shared by the header and every row.
-const MATRIX_SIDE: f32 = 16.;
-
-/// The matrix's columns: the run's tasks in task-number order, plus any lane
-/// that names a task the task files do not carry, so no state is dropped.
-fn matrix_columns(run: &Run) -> Vec<MatrixColumn> {
-    let mut columns: Vec<MatrixColumn> = Vec::new();
-    let mut push = |number: u32, title: &str| {
-        if !columns.iter().any(|column| column.number == number) {
-            columns.push(MatrixColumn {
-                number,
-                title: title.to_owned(),
-            });
-        }
-    };
-    for task in &run.task_rows {
-        push(task.number, &task.title);
-    }
-    for step in run.steps.iter().filter(|step| step.per_task) {
-        for lane in &step.lanes {
-            push(lane.number, &lane.title);
-        }
-    }
-    columns.sort_by_key(|column| column.number);
-    columns
-}
-
-/// The width of one task column: the reading column is the measure, so more
-/// tasks shrink the columns down to [`MATRIX_COLUMN_MIN`]. Below that the
-/// matrix keeps the minimum and scrolls sideways instead of clipping the last
-/// columns — a run with twenty-four tasks used to lose eleven of them.
-fn matrix_column_width(tasks: usize, available: f32) -> f32 {
-    let min = theme::scaled(MATRIX_COLUMN_MIN);
-    let max = theme::scaled(MATRIX_COLUMN_MAX);
-    if tasks == 0 {
-        return max;
-    }
-    let gap = theme::scaled(MATRIX_GAP);
-    // The label and the side insets come out of the measure; each column then
-    // carries one gap of its own, which is why it is subtracted after the
-    // division. Leaving it out made every full row overhang.
-    let room =
-        available.max(0.) - theme::scaled(2. * MATRIX_SIDE) - theme::scaled(MATRIX_LABEL_MIN);
-    (room / tasks as f32 - gap).clamp(min, max)
-}
-
-/// The width the matrix needs for `tasks` columns: its side padding, the step
-/// label's readable minimum and one column plus gap per task. When this is
-/// wider than the card, that is the horizontal scroller's content width, not a
-/// clipping edge.
-fn matrix_width(tasks: usize, column_width: f32) -> f32 {
-    if tasks == 0 {
-        return 0.;
-    }
-    theme::scaled(2. * MATRIX_SIDE + MATRIX_LABEL_MIN)
-        + tasks as f32 * (column_width + theme::scaled(MATRIX_GAP))
-}
-
-/// The lane a step holds for one task, when the task files gave the step one.
-fn matrix_lane(step: &StepView, number: u32) -> Option<&LaneView> {
-    step.lanes.iter().find(|lane| lane.number == number)
-}
-
-/// The matrix's header: the axis word, then one column per task carrying the
-/// number the run gave it and its title, truncated once.
-fn matrix_head(columns: &[MatrixColumn], column_width: f32) -> AnyElement {
-    let mut head = div()
-        .debug_selector(|| "flow-run-matrix-head".into())
-        .flex()
-        .items_center()
-        .gap(px(theme::scaled(MATRIX_GAP)))
-        .min_h(px(theme::scaled(MATRIX_HEADER_HEIGHT)))
-        .px(px(theme::scaled(MATRIX_SIDE)))
-        .border_b_1()
-        .border_color(theme::border_light())
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(theme::scaled(MATRIX_LABEL_MIN)))
-                .min_w_0()
-                .text_size(px(theme::font_label()))
-                .text_color(theme::text_muted())
-                .child("Step"),
-        );
-    let titled = column_width >= theme::scaled(MATRIX_TITLE_MIN);
-    for column in columns {
-        let selector = format!("flow-run-matrix-task-{:02}", column.number);
-        let mut cell = div()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector.clone())
-            .flex_shrink_0()
-            .w(px(column_width))
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(5.))
-            .tooltip(tooltip_text(column.title.clone()))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_muted())
-                    .child(format!("{:02}", column.number)),
-            );
-        if titled {
-            cell = cell.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(theme::font_row_meta()))
-                    .text_color(theme::text_dim())
-                    .child(column.title.clone()),
-            );
-        }
-        head = head.child(cell);
-    }
-    head.into_any_element()
-}
-
-/// One step row's left side: the kind glyph, the step's name, its kind word,
-/// the marker that says whether it runs once or per task, and the detail line
-/// that says what the step does.
-fn matrix_step_label(step: &StepView, detail: &str, tasks: usize) -> AnyElement {
-    let phrase = match step.kind {
-        Some(StepKind::Merge) => "the merge queue",
-        Some(StepKind::Cleanup) => "the run's cleanup",
-        _ => kind_word(step.kind),
-    };
-    // A per-task row is marked with the count it crosses, so the row says what
-    // the columns are for without a word the narrow reading column cannot fit.
-    let marker = match (step.per_task, tasks) {
-        (true, 0) => "per task".to_owned(),
-        (true, tasks) => format!("×{tasks}"),
-        (false, _) => "once".to_owned(),
-    };
-    // The detail truncates at a narrow measure; the hover text keeps the whole
-    // sentence reachable, the way the editor's path line does.
-    let full = if detail.is_empty() {
-        format!("{} {} · {}", step.id, phrase, marker)
-    } else {
-        format!("{} {} · {} · {}", step.id, phrase, marker, detail)
-    };
-    let mut label = div()
-        .id(SharedString::from(format!(
-            "flow-run-step-label-{}",
-            step.id
-        )))
-        .tooltip(tooltip_text(full))
-        // A fixed label column keeps a one-task matrix beside the steps it
-        // names instead of parking that task at the card's right edge; when
-        // there are more tasks than fit, the label is what the row keeps.
-        .flex_shrink_0()
-        .w(px(theme::scaled(MATRIX_LABEL_MIN)))
-        .min_w_0()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .w(px(18.))
-                .flex_shrink_0()
-                .flex()
-                .justify_center()
-                .child(icon(
-                    kind_icon(step.kind),
-                    px(theme::icon_small()),
-                    theme::text_muted(),
-                )),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(theme::font_name()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(step.id.clone()),
-        )
-        .child(
-            div()
-                // The kind word is a category, not an example: when the row is
-                // tight the detail below is what gives way, so a row never
-                // reads `review har…` or `fmt … ×5`.
-                .flex_shrink_0()
-                .text_size(px(theme::font_label()))
-                .text_color(theme::text_muted())
-                .child(phrase),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .font_family(theme::code_font())
-                .text_size(px(theme::font_mono_meta()))
-                .text_color(theme::text_muted())
-                .child(marker),
-        );
-    if !detail.is_empty()
-        && step.kind != Some(StepKind::Merge)
-        && step.kind != Some(StepKind::Cleanup)
-    {
-        label = label
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_muted())
-                    .child("·"),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_dim())
-                    .child(detail.to_owned()),
-            );
-    }
-    label.into_any_element()
-}
-
-/// One crossing of a `per_task` step and a task: a small square carrying the
-/// state's colour and icon, with the state word as its accessibility label. An
-/// idle crossing is a quiet well, not a hole; a task the step has no lane for
-/// is the same quiet square with a dash.
-fn matrix_cell(step: &StepView, column: &MatrixColumn, column_width: f32) -> AnyElement {
-    let selector = format!("flow-run-lane-{}-{:02}", step.id, column.number);
-    let state_selector = format!("flow-run-state-{}-{:02}", step.id, column.number);
-    let state = matrix_lane(step, column.number).map(|lane| lane.state);
-    let color = state.map_or_else(theme::text_muted, state_color_public);
-    let quiet = matches!(
-        state,
-        None | Some(StepState::Idle) | Some(StepState::Skipped)
-    );
-    let mut square = div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .role(gpui::Role::Status)
-        .aria_label(format!(
-            "{} task {:02}: {}",
-            step.id,
-            column.number,
-            state.map_or("no lane", StepState::label)
-        ))
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(theme::scaled(MATRIX_CELL)))
-        .rounded(px(6.));
-    // Every square carries its outline, so a tinted cell and a quiet one read
-    // as the same grid; the hue and the glyph are what say which state it is.
-    square = square.border_1().border_color(theme::hairline());
-    if quiet {
-        square = square.bg(theme::well());
-    } else {
-        square = square.bg(theme::tint(color));
-    }
-    let inner = match state {
-        Some(StepState::Running) => div()
-            .id(SharedString::from(format!("{state_selector}-icon")))
-            .debug_selector({
-                let selector = state_selector.clone();
-                move || selector.clone()
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(motion::spinner(
-                format!("{state_selector}-spinner"),
-                state_icon(StepState::Running),
-                px(theme::icon_tiny()),
-                color,
-            ))
-            .into_any_element(),
-        Some(state) => div()
-            .id(SharedString::from(format!("{state_selector}-icon")))
-            .debug_selector({
-                let selector = state_selector.clone();
-                move || selector.clone()
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(state_icon(state), px(theme::icon_tiny()), color))
-            .into_any_element(),
-        None => div()
-            .id(SharedString::from(format!("{state_selector}-none")))
-            .debug_selector(move || state_selector.clone())
-            .text_size(px(theme::font_mono_meta()))
-            .text_color(theme::text_muted())
-            .child("–")
-            .into_any_element(),
-    };
+/// A state focus band: the main column's flat strip, separated by a hairline.
+fn focus_band(selector: &'static str) -> gpui::Div {
     div()
-        .flex_shrink_0()
-        .w(px(column_width))
+        .debug_selector(move || selector.into())
         .flex()
-        .items_center()
-        .justify_center()
-        .child(square.child(inner))
+        .flex_col()
+        .gap(px(8.))
+        .w_full()
+        .border_b_1()
+        .border_color(theme::hairline())
+        .pb(px(12.))
+}
+
+/// One real landing/closure fact, readable to a screen reader and a probe.
+fn focus_fact(fact: String) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("flow-focus-fact-{fact}")))
+        .role(gpui::Role::Status)
+        .aria_label(fact.clone())
+        .test_support()
+        .text_size(px(theme::font_sub()))
+        .text_color(theme::text_muted())
+        .child(fact)
         .into_any_element()
 }
 
-/// One step's matrix row: its label, then either the pill a step that runs once
-/// carries or one cell for every task a `per_task` step runs for.
-fn matrix_step_row(
-    step: &StepView,
-    columns: &[MatrixColumn],
-    column_width: f32,
-    separated: bool,
-) -> AnyElement {
-    let selector = format!("flow-run-step-{}", step.id);
-    let state_selector = format!("flow-run-state-{}", step.id);
-    // The design reads `gate · test` and `harness · skill analyze ·
-    // produces spec.md`: a gate keeps its own command; a harness step keeps its
-    // skill and output names.
-    let detail = match step.kind {
-        Some(StepKind::Gate) => step
-            .detail
-            .strip_prefix("gate: ")
-            .unwrap_or(&step.detail)
-            .to_owned(),
-        _ => step.detail.replace(": ", " "),
-    };
-    let mut row = div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .flex()
-        .items_center()
-        .gap(px(theme::scaled(MATRIX_GAP)))
-        .min_h(px(theme::scaled(MATRIX_ROW_HEIGHT)))
-        .px(px(theme::scaled(MATRIX_SIDE)))
-        .when(separated, |row| {
-            row.border_t_1().border_color(theme::border_light())
-        })
-        .child(matrix_step_label(step, &detail, columns.len()));
-    if step.per_task {
-        for column in columns {
-            row = row.child(matrix_cell(step, column, column_width));
-        }
-    } else if step.state == StepState::Idle {
-        // A step that runs once has no cells: its word sits at the row's end,
-        // over the task columns the per-task rows carry.
-        row = row.child(div().flex_1()).child(
-            div()
-                .id(SharedString::from(format!("{state_selector}-idle")))
-                .debug_selector({
-                    let selector = state_selector.clone();
-                    move || selector.clone()
-                })
-                .flex_shrink_0()
-                .text_size(px(theme::font_label()))
-                .text_color(theme::text_muted())
-                .child("not run yet"),
-        );
-    } else {
-        row = row
-            .child(div().flex_1())
-            .child(state_pill(state_selector, step.state));
-    }
-    row.into_any_element()
+/// The ` task NN` suffix a current/paused line uses when the record names a
+/// task; no task writes nothing.
+fn task_suffix(task: Option<u32>) -> String {
+    task.map_or_else(String::new, |task| format!(" task {task:02}"))
 }
-
-/// The workflow's matrix: the task header over one row per step. With no task
-/// files there are no columns to draw; the one note under the rows says why the
-/// per-task rows carry no cells.
-fn step_matrix(run: &Run, columns: &[MatrixColumn], column_width: f32) -> AnyElement {
-    let mut matrix = div()
-        .debug_selector(|| "flow-run-steps".into())
-        .flex()
-        .flex_col()
-        .w_full();
-    if !columns.is_empty() {
-        matrix = matrix.child(matrix_head(columns, column_width));
-    }
-    for (index, step) in run.steps.iter().enumerate() {
-        matrix = matrix.child(matrix_step_row(step, columns, column_width, index > 0));
-    }
-    if columns.is_empty() && run.steps.iter().any(|step| step.per_task) {
-        matrix = matrix.child(
-            div()
-                .debug_selector(|| "flow-run-matrix-note".into())
-                .px(px(theme::scaled(MATRIX_SIDE)))
-                .py(px(8.))
-                .text_size(px(theme::font_sub()))
-                .text_color(theme::text_muted())
-                .child("No task files yet."),
-        );
-    }
-    matrix.into_any_element()
-}
-
-// ---- small rendering helpers ----------------------------------------------
 
 /// How many lines of a session's transcript the run tab shows: the tail is what
 /// a person reads, and the card must not become the page.
@@ -2231,15 +2343,6 @@ fn head_mono(text: impl Into<String>) -> AnyElement {
         .into_any_element()
 }
 
-/// The `·` between two words in a card head.
-fn dot() -> AnyElement {
-    div()
-        .text_size(px(theme::font_meta()))
-        .text_color(theme::text_muted())
-        .child("·")
-        .into_any_element()
-}
-
 /// A quiet status pill: a glyph and a word on `raised`.
 fn quiet_pill(icon_path: &str, word: &str) -> AnyElement {
     div()
@@ -2257,32 +2360,6 @@ fn quiet_pill(icon_path: &str, word: &str) -> AnyElement {
         .child(icon(icon_path, px(theme::icon_tiny()), theme::text_muted()))
         .child(word.to_owned())
         .into_any_element()
-}
-
-/// A running step's spinner and the word beside it: motion never stands alone.
-fn busy_word(id: &'static str, phase: Phase) -> Option<AnyElement> {
-    if !phase_moves(phase) {
-        return None;
-    }
-    let color = theme::BEHIND;
-    Some(
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .text_size(px(theme::font_meta()))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(color)
-            .child(motion::spinner(
-                id,
-                "icons/icon-spinner.svg",
-                px(theme::icon_tiny()),
-                color,
-            ))
-            .child(phase_word(phase).to_owned())
-            .into_any_element(),
-    )
 }
 
 /// One paragraph from a spec body: headings, rules and table rows are skipped.
@@ -2743,47 +2820,6 @@ fn is_paused(run: &Run, phase: Option<Phase>) -> bool {
     let terminal =
         run.status.is_terminal() || matches!(phase, Some(Phase::Done) | Some(Phase::Abandoned));
     !terminal && (phase == Some(Phase::Paused) || (phase.is_none() && run.status.is_paused()))
-}
-
-/// The paused note: the well strip, not a card, because the run has nothing to
-/// decide here.
-fn paused_note(host: Option<&RunSnapshot>) -> AnyElement {
-    let clock = host
-        .and_then(|host_run| host_run.finished.as_deref())
-        .and_then(clock_word);
-    let head = match clock {
-        Some(clock) => format!("Paused {clock}"),
-        None => "Paused".to_owned(),
-    };
-    div()
-        .id("flow-run-paused-note")
-        .debug_selector(|| "flow-run-paused".into())
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.))
-        .w_full()
-        .rounded(px(6.))
-        .bg(theme::well())
-        .px(px(12.))
-        .py(px(8.))
-        .text_size(px(theme::font_meta()))
-        .line_height(relative(1.43))
-        .text_color(theme::text_dim())
-        .child(icon(
-            "icons/icon-pause.svg",
-            px(theme::icon_small()),
-            theme::text_muted(),
-        ))
-        .child(
-            div()
-                .flex_shrink_0()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(head),
-        )
-        .child("· This run is paused. Resume starts the step it stopped on again.")
-        .into_any_element()
 }
 
 /// The last failing line the engine left: the repair record first, then a
@@ -3299,167 +3335,6 @@ mod tests {
             run_error_lines(Some("  "), Some(&snapshot)).len(),
             1,
             "blank action errors are not lines"
-        );
-    }
-
-    fn task(number: u32, title: &str) -> TaskRow {
-        TaskRow {
-            number,
-            title: title.to_owned(),
-            intent: None,
-            status: Status::ReadyForAgent,
-            blocked_by: Vec::new(),
-        }
-    }
-
-    fn lane(number: u32, title: &str, state: StepState) -> LaneView {
-        LaneView {
-            number,
-            title: title.to_owned(),
-            state,
-        }
-    }
-
-    fn step(id: &str, per_task: bool, lanes: Vec<LaneView>) -> StepView {
-        StepView {
-            id: id.to_owned(),
-            kind: Some(StepKind::Harness),
-            detail: String::new(),
-            per_task,
-            state: StepState::Idle,
-            note: None,
-            lanes,
-        }
-    }
-
-    #[test]
-    fn the_matrix_puts_every_task_across_once_and_keeps_a_stray_lane_column() {
-        let mut run = run();
-        run.task_rows = vec![task(1, "One"), task(2, "Two")];
-        run.steps = vec![
-            step(
-                "code",
-                true,
-                vec![
-                    lane(1, "One", StepState::Done),
-                    lane(2, "Two", StepState::Running),
-                    lane(7, "A task the files lost", StepState::Failed),
-                ],
-            ),
-            step("test", true, vec![lane(1, "One", StepState::Done)]),
-        ];
-
-        let columns = matrix_columns(&run);
-        let numbers: Vec<u32> = columns.iter().map(|column| column.number).collect();
-        assert_eq!(
-            numbers,
-            vec![1, 2, 7],
-            "each task is one column, in task order"
-        );
-        assert_eq!(
-            columns[2].title, "A task the files lost",
-            "a lane naming a task the task files lost keeps its own title"
-        );
-    }
-
-    #[test]
-    fn a_run_with_no_task_files_has_no_columns() {
-        let mut run = run();
-        run.steps = vec![step("code", true, Vec::new())];
-        assert!(
-            matrix_columns(&run).is_empty(),
-            "no tasks means no header and no cells"
-        );
-    }
-
-    #[test]
-    fn a_task_without_a_lane_reads_as_no_lane() {
-        let mut run = run();
-        run.task_rows = vec![task(1, "One"), task(2, "Two")];
-        let code = step("code", true, vec![lane(1, "One", StepState::Done)]);
-        assert_eq!(
-            matrix_lane(&code, 2),
-            None,
-            "a task the step never ran has no lane"
-        );
-        assert_eq!(
-            matrix_lane(&code, 1).map(|lane| lane.state),
-            Some(StepState::Done),
-            "the lane a step does hold keeps its state"
-        );
-    }
-
-    #[test]
-    fn more_tasks_shrink_the_columns_to_fit_the_reading_column() {
-        let max = theme::scaled(MATRIX_COLUMN_MAX);
-        let min = theme::scaled(MATRIX_COLUMN_MIN);
-        let reading = theme::scaled(shell::READING_WIDTH);
-        let single = matrix_column_width(1, reading);
-        let five = matrix_column_width(5, reading);
-        let twelve = matrix_column_width(12, reading);
-        let many = matrix_column_width(40, reading);
-        assert_eq!(single, max, "one task takes the widest column");
-        assert!(
-            five < max && five > min,
-            "five tasks share the measure instead of sitting at one width"
-        );
-        assert!(five > twelve, "columns shrink as tasks are added");
-        assert_eq!(twelve, min, "twelve tasks sit at the floor");
-        assert_eq!(many, min, "a column never narrows past one cell");
-        assert_eq!(many, min, "a column never narrows below one cell");
-        let gap = theme::scaled(MATRIX_GAP);
-        let total = |tasks: usize| {
-            theme::scaled(2. * MATRIX_SIDE)
-                + theme::scaled(MATRIX_LABEL_MIN)
-                + tasks as f32 * (matrix_column_width(tasks, reading) + gap)
-        };
-        for tasks in 1..=10 {
-            assert!(
-                total(tasks) <= reading + 0.01,
-                "{tasks} tasks overflow the reading column: {}",
-                total(tasks)
-            );
-        }
-        assert!(
-            total(11) > reading,
-            "past ten tasks the matrix keeps its label minimum and scrolls"
-        );
-    }
-
-    #[test]
-    fn a_matrix_too_wide_for_the_reading_column_asks_for_a_scroller() {
-        let reading = theme::scaled(shell::READING_WIDTH);
-        let tasks = 24;
-        let width = matrix_column_width(tasks, reading);
-        assert_eq!(
-            width,
-            theme::scaled(MATRIX_COLUMN_MIN),
-            "twenty-four tasks sit at the floor"
-        );
-        assert!(
-            matrix_width(tasks, width) > reading,
-            "the card must scroll, not clip, once the columns pass the measure"
-        );
-        assert!(
-            matrix_width(3, matrix_column_width(3, reading)) <= reading,
-            "three tasks still fit the reading column without a scroll"
-        );
-    }
-
-    /// The matrix sizes its columns from the live body, not the constant 760:
-    /// in a 1100 px window the body is 544, and five tasks must still fit.
-    #[test]
-    fn a_narrow_body_fits_its_task_columns() {
-        let narrow = 544.;
-        let tasks = 5;
-        let width = matrix_column_width(tasks, narrow);
-        let gap = theme::scaled(MATRIX_GAP);
-        let total = theme::scaled(2. * MATRIX_SIDE)
-            + theme::scaled(MATRIX_LABEL_MIN)
-            + tasks as f32 * (width + gap);
-        assert!(
-            total <= narrow + 0.01,
-            "five tasks in a 544 px body need {total}"
         );
     }
 }

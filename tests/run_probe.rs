@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use gpui::{Modifiers, Point, TestAppContext, VisualTestContext, WindowHandle, px, size};
+use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
 use warp_flow::store::{self, Column};
 use warp_flow::theme;
@@ -300,7 +301,7 @@ fn the_run_screen_shows_the_harness_sessions_newest_last(cx: &mut TestAppContext
 }
 
 #[gpui_kit::gpui::test]
-fn the_run_screen_draws_a_step_row_and_a_lane_cell_per_task(cx: &mut TestAppContext) {
+fn the_run_screen_lists_the_pinned_workflow_in_the_steps_rail(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("bands");
     cx.update(gpui_kit::init);
@@ -361,25 +362,36 @@ fn the_run_screen_draws_a_step_row_and_a_lane_cell_per_task(cx: &mut TestAppCont
         "a readable workflow.toml needs no fallback note"
     );
 
-    // One band per workflow step, in topological order.
+    // Every pinned step is a row of the Steps rail, in its derived group.
     for step in ["analyze", "code", "test"] {
-        let name = format!("flow-run-step-{step}");
+        let name = format!("flow-rail-step-{step}");
         assert!(
             cx.debug_bounds(selector(&name)).is_some(),
-            "step {step} has a band"
+            "step {step} has a rail row"
         );
     }
-    // One lane per task under the per_task step, and none under a single step.
-    for number in 1..=3 {
-        let name = format!("flow-run-lane-code-{number:02}");
+    for group in ["plan", "build", "verify"] {
+        let name = format!("flow-rail-group-{group}");
         assert!(
             cx.debug_bounds(selector(&name)).is_some(),
-            "task {number:02} has a code lane"
+            "the {group} group comes from the pinned graph"
+        );
+    }
+    // The old matrix is gone from the Run tab: no header, row or lane cells.
+    for old in [
+        "flow-run-matrix-head",
+        "flow-run-step-analyze",
+        "flow-run-lane-code-01",
+        "flow-run-lane-analyze-01",
+    ] {
+        assert!(
+            cx.debug_bounds(old).is_none(),
+            "the old matrix selector {old} is gone"
         );
     }
     assert!(
-        cx.debug_bounds("flow-run-lane-analyze-01").is_none(),
-        "a single step has no task lanes"
+        cx.debug_bounds("flow-selected-step-code").is_some(),
+        "the running step is selected in the main column"
     );
     page.read_with(cx, |page, _| {
         assert_eq!(
@@ -391,12 +403,10 @@ fn the_run_screen_draws_a_step_row_and_a_lane_cell_per_task(cx: &mut TestAppCont
 
     cleanup(home);
 }
-
-/// The workflow card is one matrix: a header of task columns carried once and
-/// one compact row per step, where each `per_task` step used to hang a 36 px
-/// lane under its 44 px band for every task.
+/// The workflow is the Steps rail now: the pinned graph's steps in derived
+/// Plan/Build/Verify groups, never a tasks-across/steps-down matrix.
 #[gpui_kit::gpui::test]
-fn the_workflow_is_one_matrix_with_tasks_across_and_steps_down(cx: &mut TestAppContext) {
+fn the_rail_derives_the_phases_and_keeps_the_old_matrix_out(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("matrix");
     cx.update(gpui_kit::init);
@@ -445,87 +455,44 @@ fn the_workflow_is_one_matrix_with_tasks_across_and_steps_down(cx: &mut TestAppC
     settle(cx);
     click(cx, "flow-card-repo-a-run-matrix");
 
-    // The task header: one column per task, carrying the number once.
-    let head = bounds(cx, "flow-run-matrix-head");
-    for number in 1..=3 {
-        let name = format!("flow-run-matrix-task-{number:02}");
+    for step in ["analyze", "code", "review", "test"] {
+        let name = format!("flow-rail-step-{step}");
         assert!(
             cx.debug_bounds(selector(&name)).is_some(),
-            "task {number:02} has a header column"
+            "step {step} is listed in the rail"
         );
     }
-
-    // One compact row per step, stacked in workflow order under the header.
-    let analyze = bounds(cx, "flow-run-step-analyze");
-    let code = bounds(cx, "flow-run-step-code");
-    let review = bounds(cx, "flow-run-step-review");
-    let test = bounds(cx, "flow-run-step-test");
-    assert!(
-        head.origin.y + head.size.height <= analyze.origin.y + px(1.),
-        "the header sits over the first step row"
-    );
-    for (name, row) in [
-        ("analyze", analyze),
-        ("code", code),
-        ("review", review),
-        ("test", test),
+    for group in ["plan", "build", "verify"] {
+        let name = format!("flow-rail-group-{group}");
+        assert!(
+            cx.debug_bounds(selector(&name)).is_some(),
+            "the {group} group is derived"
+        );
+    }
+    for old in [
+        "flow-run-matrix-head",
+        "flow-run-matrix-task-01",
+        "flow-run-lane-code-01",
+        "flow-run-lane-review-01",
+        "flow-run-state-code-01",
+        "flow-run-step-test",
     ] {
         assert!(
-            row.size.height <= px(theme::scaled(30.)),
-            "step {name}'s row is one compact line, not a band plus lanes: {:?}",
-            row.size.height
+            cx.debug_bounds(old).is_none(),
+            "the old matrix selector {old} is gone"
         );
     }
     assert!(
-        analyze.origin.y + analyze.size.height <= code.origin.y + px(1.)
-            && code.origin.y + code.size.height <= review.origin.y + px(1.)
-            && review.origin.y + review.size.height <= test.origin.y + px(1.),
-        "the rows stack in workflow order"
-    );
-
-    // A per-task step carries one cell per task, aligned under its column; a
-    // step that runs once keeps its single state pill instead.
-    let code_01 = bounds(cx, "flow-run-lane-code-01");
-    let review_01 = bounds(cx, "flow-run-lane-review-01");
-    assert!(
-        (code_01.origin.x - review_01.origin.x).abs() <= px(1.),
-        "task 01 is one column across the steps"
-    );
-    assert!(
-        review_01.origin.y > code_01.origin.y,
-        "the later step's cell sits below the earlier one"
-    );
-    assert!(
-        code_01.size.width <= px(theme::scaled(28.)),
-        "a lane cell is a small square: {:?}",
-        code_01.size
-    );
-    assert!(
-        cx.debug_bounds("flow-run-state-code-01").is_some(),
-        "the cell carries its state element"
-    );
-    assert!(
-        cx.debug_bounds("flow-run-state-code").is_none(),
-        "a per-task step has cells, not an aggregate pill"
-    );
-    assert!(
-        cx.debug_bounds("flow-run-state-test").is_some(),
-        "a step that runs once keeps its state pill"
-    );
-    let card = bounds(cx, "flow-run-workflow");
-    let last = bounds(cx, "flow-run-lane-code-03");
-    assert!(
-        last.origin.x + last.size.width <= card.origin.x + card.size.width + px(1.),
-        "the last task's cell stays inside the workflow card"
+        cx.debug_bounds("flow-selected-step-review").is_some(),
+        "the running step is what the main column selects"
     );
 
     cleanup(home);
 }
-
 /// A `per_task` step in a run whose plan has not written its task files yet:
-/// the row stays, the matrix has no columns, and one note says why.
+/// the pinned steps still list in the rail, and the old matrix note is gone.
 #[gpui_kit::gpui::test]
-fn a_per_task_step_with_no_task_files_has_no_matrix_columns(cx: &mut TestAppContext) {
+fn a_per_task_step_with_no_task_files_still_lists_its_rail_step(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("no-tasks");
     cx.update(gpui_kit::init);
@@ -559,31 +526,34 @@ fn a_per_task_step_with_no_task_files_has_no_matrix_columns(cx: &mut TestAppCont
     click(cx, "flow-card-repo-a-run-no-tasks");
 
     assert!(
-        cx.debug_bounds("flow-run-step-plan").is_some()
-            && cx.debug_bounds("flow-run-step-code").is_some(),
-        "both step rows still draw"
+        cx.debug_bounds("flow-rail-step-plan").is_some()
+            && cx.debug_bounds("flow-rail-step-code").is_some(),
+        "both pinned steps still list in the rail"
     );
     assert!(
-        cx.debug_bounds("flow-run-matrix-head").is_none(),
-        "no tasks means no task columns"
+        cx.debug_bounds("flow-run-matrix-head").is_none()
+            && cx.debug_bounds("flow-run-matrix-note").is_none()
+            && cx.debug_bounds("flow-run-lane-code-01").is_none(),
+        "no matrix column, note or cell is drawn without task files"
     );
     assert!(
-        cx.debug_bounds("flow-run-matrix-note").is_some(),
-        "one note says why the per-task row carries no cells"
+        cx.debug_bounds("flow-tasks").is_some(),
+        "the task card is still reachable inside the left column"
     );
     assert!(
-        cx.debug_bounds("flow-run-lane-code-01").is_none(),
-        "no cell is invented for a task that does not exist"
+        cx.update(
+            |window, _| window.find_by_label("code: waits for plan").role()
+                == Some(gpui::Role::Status)
+        ),
+        "a per-task step with no tasks waits on its real dependency"
     );
 
     cleanup(home);
 }
-
-/// A run with more tasks than a titled column fits: the columns shrink to their
-/// floor and the cells stay inside the reading column, in task order, with no
-/// horizontal scroll to trap the wheel.
+/// A run with more tasks than a titled column fits: the rail stays beside the
+/// main column, inside the detail, and every pinned step remains reachable.
 #[gpui_kit::gpui::test]
-fn a_many_task_run_shrinks_the_columns_instead_of_overflowing(cx: &mut TestAppContext) {
+fn a_many_task_run_keeps_its_rail_beside_the_tasks(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("many-tasks");
     cx.update(gpui_kit::init);
@@ -614,38 +584,40 @@ fn a_many_task_run_shrinks_the_columns_instead_of_overflowing(cx: &mut TestAppCo
     settle(cx);
     click(cx, "flow-card-repo-a-run-many");
 
-    let card = bounds(cx, "flow-run-workflow");
-    let mut previous: Option<gpui::Bounds<gpui::Pixels>> = None;
-    for number in 1..=10 {
-        let name = format!("flow-run-lane-code-{number:02}");
-        let cell = bounds(cx, selector(&name));
-        assert!(
-            cell.origin.x >= card.origin.x
-                && cell.origin.x + cell.size.width <= card.origin.x + card.size.width + px(1.),
-            "task {number:02}'s cell stays inside the workflow card"
-        );
-        if let Some(previous) = previous {
-            assert!(
-                previous.origin.x + previous.size.width <= cell.origin.x + px(1.),
-                "task {number:02}'s cell comes after task {:02}'s",
-                number - 1
-            );
-        }
-        previous = Some(cell);
-    }
+    let run = bounds(cx, "flow-run");
+    let main = bounds(cx, "flow-run-scroll");
+    let rail = bounds(cx, "flow-run-rail");
     assert!(
-        cx.debug_bounds("flow-run-matrix-task-10").is_some(),
-        "the tenth task still has its header column"
+        f32::from(rail.origin.x) >= f32::from(main.origin.x + main.size.width) - 1.0,
+        "the rail never overlaps the main column"
+    );
+    assert!(
+        f32::from(rail.origin.x + rail.size.width)
+            <= f32::from(run.origin.x + run.size.width) + 1.0,
+        "the rail stays inside the Run tab"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-step-analyze").is_some()
+            && cx.debug_bounds("flow-rail-step-code").is_some(),
+        "every pinned step stays listed with ten tasks"
+    );
+    assert!(
+        cx.debug_bounds("flow-tasks").is_some(),
+        "the task card still carries the ten tasks"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-lane-code-01").is_none()
+            && cx.debug_bounds("flow-run-matrix-task-10").is_none(),
+        "ten tasks no longer draw matrix columns"
     );
 
     cleanup(home);
 }
-
 /// The shipped template: twelve steps, seven of them per task, over five tasks.
-/// The matrix is one row per step — twelve rows and a header, about eight of the
-/// old 44 px band rows tall — where the bands and their 35 lane rows were forty.
+/// The rail lists every pinned step once, in its derived phase, instead of the
+/// old twelve-row matrix with its thirty-five lane cells.
 #[gpui_kit::gpui::test]
-fn twelve_steps_over_five_tasks_fit_in_about_eight_band_rows(cx: &mut TestAppContext) {
+fn the_shipped_template_lists_every_pinned_step_once_in_its_phases(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("twelve");
     cx.update(gpui_kit::init);
@@ -698,8 +670,6 @@ fn twelve_steps_over_five_tasks_fit_in_about_eight_band_rows(cx: &mut TestAppCon
     settle(cx);
     click(cx, "flow-card-repo-a-run-twelve");
 
-    // One row per step, in workflow order, with no lane row in between.
-    let mut previous: Option<gpui::Bounds<gpui::Pixels>> = None;
     for step in [
         "analyze",
         "approve-plan",
@@ -714,55 +684,37 @@ fn twelve_steps_over_five_tasks_fit_in_about_eight_band_rows(cx: &mut TestAppCon
         "summary",
         "cleanup",
     ] {
-        let name = format!("flow-run-step-{step}");
-        let row = bounds(cx, selector(&name));
+        let name = format!("flow-rail-step-{step}");
         assert!(
-            row.size.height <= px(theme::scaled(30.)),
-            "step {step} is one compact row: {:?}",
-            row.size.height
-        );
-        if let Some(previous) = previous {
-            let gap = row.origin.y - (previous.origin.y + previous.size.height);
-            assert!(
-                gap.abs() <= px(1.),
-                "no lane rows sit between {step} and the step above it: {gap:?}"
-            );
-        }
-        previous = Some(row);
-    }
-
-    // Every task has its column once and a merge cell under it.
-    for number in 1..=5 {
-        let column = format!("flow-run-matrix-task-{number:02}");
-        assert!(
-            cx.debug_bounds(selector(&column)).is_some(),
-            "task {number:02} has its header column"
-        );
-        let cell = format!("flow-run-lane-merge-{number:02}");
-        assert!(
-            cx.debug_bounds(selector(&cell)).is_some(),
-            "task {number:02} has a merge cell"
+            cx.debug_bounds(selector(&name)).is_some(),
+            "pinned step {step} has one rail row"
         );
     }
-
-    // The matrix is a header plus twelve rows: about eight 44 px band rows.
-    let head = bounds(cx, "flow-run-matrix-head");
-    let last = previous.expect("twelve step rows were measured");
-    let matrix_height = last.origin.y + last.size.height - head.origin.y;
+    for group in ["plan", "build", "verify", "merge", "close"] {
+        let name = format!("flow-rail-group-{group}");
+        assert!(
+            cx.debug_bounds(selector(&name)).is_some(),
+            "the template derives the {group} group"
+        );
+    }
+    for old in [
+        "flow-run-matrix-head",
+        "flow-run-matrix-task-01",
+        "flow-run-lane-merge-01",
+        "flow-run-step-merge",
+    ] {
+        assert!(
+            cx.debug_bounds(old).is_none(),
+            "the old matrix selector {old} is gone"
+        );
+    }
     assert!(
-        matrix_height <= px(theme::scaled(44. * 8.)),
-        "twelve steps fit in about eight band rows, not forty: {matrix_height:?}"
-    );
-    let card = bounds(cx, "flow-run-workflow");
-    let last_cell = bounds(cx, "flow-run-lane-merge-05");
-    assert!(
-        last_cell.origin.x + last_cell.size.width <= card.origin.x + card.size.width + px(1.),
-        "the fifth task's cell stays inside the workflow card"
+        cx.update(|window, _| window.try_find_by_label("1/12 done").is_some()),
+        "the rail counts the real done steps"
     );
 
     cleanup(home);
 }
-
 #[gpui_kit::gpui::test]
 fn the_task_strip_orders_tasks_by_blocker_level(cx: &mut TestAppContext) {
     let _guard = hold_home();

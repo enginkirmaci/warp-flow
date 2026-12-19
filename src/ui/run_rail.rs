@@ -1,0 +1,1126 @@
+//! The Run tab's Steps rail: the run's pinned workflow as grouped step rows.
+//!
+//! Groups derive from the pinned graph's kinds, dependencies and merge
+//! references, never from step ids: a graph that does not fit at least two
+//! phases falls back to one `Steps` group. Every step appears once, in the
+//! workflow's own order. Rows show the real outcome, attention and a duration
+//! only when two real timestamps support one; nothing here is persisted.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, FontWeight, Role, SharedString, div, px};
+use gpui_kit::TestSupportExt as _;
+use warp_flow_core::graph::{Step, StepKind, Workflow};
+use warpui_kit_core::{A11y as _, icon};
+
+use crate::store::{Run, RunState, StepState, StepView, outcome_state};
+use crate::theme;
+use crate::ui::window::FlowApp;
+
+use super::{duration_words, kind_icon, kind_word, stamp_seconds, state_color, state_icon};
+
+/// The width the collapsed rail keeps: enough for one glyph and its progress.
+pub(crate) const MINI_RAIL_WIDTH: f32 = 56.;
+
+/// A workflow phase, in the rail's top-to-bottom order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Plan,
+    Build,
+    Verify,
+    Merge,
+    Close,
+}
+
+impl Phase {
+    const ALL: [Self; 5] = [
+        Self::Plan,
+        Self::Build,
+        Self::Verify,
+        Self::Merge,
+        Self::Close,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Plan => "Plan",
+            Self::Build => "Build",
+            Self::Verify => "Verify",
+            Self::Merge => "Merge",
+            Self::Close => "Close",
+        }
+    }
+}
+
+/// One derived group: its display name and the step ids it holds, in workflow
+/// order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RailGroup {
+    pub(crate) name: String,
+    pub(crate) step_ids: Vec<String>,
+}
+
+/// The group names the window seeds as expanded when a run is first opened.
+pub(crate) fn group_names(run: &Run) -> Vec<String> {
+    groups(run).into_iter().map(|group| group.name).collect()
+}
+
+/// The run's rail groups: the pinned graph's phases, or one `Steps` fallback
+/// for a graph that does not fit a phase classification (and for a run without
+/// a readable pinned graph, whose rows come from the log).
+pub(crate) fn groups(run: &Run) -> Vec<RailGroup> {
+    if run.steps.is_empty() {
+        return Vec::new();
+    }
+    let Some(workflow) = run.graph.as_ref() else {
+        return vec![fallback_group(run)];
+    };
+    let Some(phases) = derive_phases(workflow) else {
+        return vec![fallback_group(run)];
+    };
+    if run.steps.iter().any(|step| !phases.contains_key(&step.id)) {
+        return vec![fallback_group(run)];
+    }
+    let mut groups: Vec<RailGroup> = Vec::new();
+    for phase in Phase::ALL {
+        let step_ids: Vec<String> = run
+            .steps
+            .iter()
+            .filter(|step| phases.get(&step.id) == Some(&phase))
+            .map(|step| step.id.clone())
+            .collect();
+        if !step_ids.is_empty() {
+            groups.push(RailGroup {
+                name: phase.name().to_owned(),
+                step_ids,
+            });
+        }
+    }
+    if groups.len() < 2 {
+        return vec![fallback_group(run)];
+    }
+    groups
+}
+
+fn fallback_group(run: &Run) -> RailGroup {
+    RailGroup {
+        name: "Steps".to_owned(),
+        step_ids: run.steps.iter().map(|step| step.id.clone()).collect(),
+    }
+}
+
+/// Classify every workflow step into a phase from the graph itself.
+///
+/// `None` means the graph does not fit the phase model well enough to label
+/// its steps: the rail then shows one `Steps` group rather than inventing
+/// phases for a custom workflow. Classification uses kinds, resolved
+/// dependencies, merge references (`on_conflict`, `on_gate_failed`) and
+/// back-edges; it never looks at a step's id or skill.
+fn derive_phases(workflow: &Workflow) -> Option<BTreeMap<String, Phase>> {
+    let by_id: BTreeMap<&str, &Step> = workflow
+        .steps
+        .iter()
+        .map(|step| (step.id.as_str(), step))
+        .collect();
+    let ancestors: BTreeMap<&str, BTreeSet<String>> = workflow
+        .steps
+        .iter()
+        .map(|step| (step.id.as_str(), ancestors_of(workflow, step)))
+        .collect();
+
+    // The merge phase is the merge step and the repair steps it names, because
+    // those run inside the merge's own turn.
+    let mut merge: BTreeSet<String> = BTreeSet::new();
+    for step in &workflow.steps {
+        if step.kind == StepKind::Merge {
+            merge.insert(step.id.clone());
+            for repair in [&step.on_conflict, &step.on_gate_failed]
+                .into_iter()
+                .flatten()
+            {
+                if by_id.contains_key(repair.as_str()) {
+                    merge.insert(repair.clone());
+                }
+            }
+        }
+    }
+
+    // Close is cleanup and everything downstream of a merge (the summary, the
+    // result gate, the cleanup), except the merge's own named repairs.
+    let mut close: BTreeSet<String> = workflow
+        .steps
+        .iter()
+        .filter(|step| step.kind == StepKind::Cleanup)
+        .map(|step| step.id.clone())
+        .collect();
+    loop {
+        let before = close.len();
+        for step in &workflow.steps {
+            if merge.contains(&step.id) || close.contains(&step.id) {
+                continue;
+            }
+            let Some(dependencies) = ancestors.get(step.id.as_str()) else {
+                continue;
+            };
+            if dependencies
+                .iter()
+                .any(|dependency| merge.contains(dependency) || close.contains(dependency))
+            {
+                close.insert(step.id.clone());
+            }
+        }
+        if close.len() == before {
+            break;
+        }
+    }
+
+    // A gate verifies. A harness step with a back-edge, or one downstream of a
+    // verifier, is the review/verification side of Build rather than Build.
+    let mut verify: BTreeSet<String> = BTreeSet::new();
+    for step in &workflow.steps {
+        if merge.contains(&step.id) || close.contains(&step.id) {
+            continue;
+        }
+        if step.kind == StepKind::Gate || (step.kind == StepKind::Harness && !step.edges.is_empty())
+        {
+            verify.insert(step.id.clone());
+        }
+    }
+    loop {
+        let before = verify.len();
+        for step in &workflow.steps {
+            if merge.contains(&step.id)
+                || close.contains(&step.id)
+                || verify.contains(&step.id)
+                || step.kind != StepKind::Harness
+            {
+                continue;
+            }
+            let Some(dependencies) = ancestors.get(step.id.as_str()) else {
+                continue;
+            };
+            if dependencies
+                .iter()
+                .any(|dependency| verify.contains(dependency))
+            {
+                verify.insert(step.id.clone());
+            }
+        }
+        if verify.len() == before {
+            break;
+        }
+    }
+
+    // Build is per-task harness work that is not a verification or part of the
+    // merge/close turns.
+    let build: BTreeSet<String> = workflow
+        .steps
+        .iter()
+        .filter(|step| {
+            step.kind == StepKind::Harness
+                && step.per_task
+                && !merge.contains(&step.id)
+                && !close.contains(&step.id)
+                && !verify.contains(&step.id)
+        })
+        .map(|step| step.id.clone())
+        .collect();
+
+    // What is left is the planning side: harness and question steps that do
+    // not wait on build/verify work. A step after Build/Verify that is not a
+    // gate or merge repair verifies the result.
+    let mut phases: BTreeMap<String, Phase> = BTreeMap::new();
+    for step in &workflow.steps {
+        let phase = if merge.contains(&step.id) {
+            Phase::Merge
+        } else if close.contains(&step.id) {
+            Phase::Close
+        } else if verify.contains(&step.id) {
+            Phase::Verify
+        } else if build.contains(&step.id) {
+            Phase::Build
+        } else if step.kind == StepKind::Harness || step.kind == StepKind::Question {
+            let dependencies = ancestors.get(step.id.as_str());
+            let after_work = dependencies.is_some_and(|dependencies| {
+                dependencies.iter().any(|dependency| {
+                    build.contains(dependency)
+                        || verify.contains(dependency)
+                        || merge.contains(dependency)
+                        || close.contains(dependency)
+                })
+            });
+            if after_work {
+                Phase::Verify
+            } else {
+                Phase::Plan
+            }
+        } else {
+            return None;
+        };
+        phases.insert(step.id.clone(), phase);
+    }
+
+    let used: BTreeSet<Phase> = phases.values().copied().collect();
+    (used.len() >= 2).then_some(phases)
+}
+
+/// Every enabled dependency of `step`, transitively, through the graph's own
+/// resolver so an omitted `depends_on` and a disabled step read correctly.
+fn ancestors_of(workflow: &Workflow, step: &Step) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut stack = workflow.resolve(step);
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(dependency) = workflow.step(&id) {
+            stack.extend(workflow.resolve(dependency));
+        }
+    }
+    seen
+}
+
+/// The real progress: `done` counts only `done` steps; skipped never counts.
+pub(crate) fn progress(run: &Run) -> (usize, usize) {
+    let done = run
+        .steps
+        .iter()
+        .filter(|step| step.state == StepState::Done)
+        .count();
+    (done, run.steps.len())
+}
+
+fn current_step_id(run: &Run) -> Option<String> {
+    let (step, _) = run.current_step_and_task();
+    (step != "—" && !step.is_empty()).then_some(step)
+}
+
+/// The attention word a row carries, if any: running/waiting/failed steps,
+/// and the step a paused run stopped on.
+pub(crate) fn step_attention(run: &Run, step: &StepView) -> Option<&'static str> {
+    if run.status == RunState::Paused && current_step_id(run).as_deref() == Some(step.id.as_str()) {
+        return Some("paused");
+    }
+    match step.state {
+        StepState::Running => Some("running"),
+        StepState::Waiting => Some("waiting"),
+        StepState::Failed => Some("failed"),
+        StepState::Done | StepState::Idle | StepState::Skipped => None,
+    }
+}
+
+fn latest_outcome<'a>(run: &'a Run, step: &StepView) -> Option<&'a str> {
+    run.rows
+        .iter()
+        .rev()
+        .find(|row| row.step == step.id)
+        .map(|row| row.outcome.as_str())
+}
+
+fn dependency_wait(run: &Run, step: &StepView) -> Option<String> {
+    let workflow = run.graph.as_ref()?;
+    let graph_step = workflow.step(&step.id)?;
+    let waiting: Vec<String> = workflow
+        .resolve(graph_step)
+        .into_iter()
+        .filter(|dependency| {
+            run.steps.iter().any(|candidate| {
+                &candidate.id == dependency
+                    && !matches!(candidate.state, StepState::Done | StepState::Skipped)
+            })
+        })
+        .collect();
+    (!waiting.is_empty()).then(|| waiting.join(", "))
+}
+
+/// The human outcome of one step, from the real state and log row.
+pub(crate) fn step_outcome(run: &Run, step: &StepView) -> String {
+    match step.state {
+        StepState::Skipped => "skipped".to_owned(),
+        StepState::Idle => dependency_wait(run, step)
+            .map(|waiting| format!("waits for {waiting}"))
+            .unwrap_or_else(|| "not run yet".to_owned()),
+        StepState::Waiting => "waiting on you".to_owned(),
+        StepState::Running => latest_outcome(run, step)
+            .filter(|outcome| outcome_state(outcome) == StepState::Running)
+            .map(str::to_owned)
+            .unwrap_or_else(|| "running".to_owned()),
+        StepState::Failed => latest_outcome(run, step)
+            .filter(|outcome| outcome_state(outcome) == StepState::Failed)
+            .map(str::to_owned)
+            .unwrap_or_else(|| "failed".to_owned()),
+        StepState::Done => latest_outcome(run, step)
+            .filter(|outcome| outcome_state(outcome) == StepState::Done)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if step.kind == Some(StepKind::Question) {
+                    "answered".to_owned()
+                } else {
+                    "done".to_owned()
+                }
+            }),
+    }
+}
+
+/// A step's duration from its own real timestamps: the span between its
+/// earliest and latest recorded row, session or repair. One timestamp, or a
+/// zero span, is no duration.
+pub(crate) fn step_duration(run: &Run, step: &StepView) -> Option<String> {
+    let mut stamps: Vec<i64> = Vec::new();
+    for row in run.rows.iter().filter(|row| row.step == step.id) {
+        if let Some(stamp) = stamp_seconds(&row.at) {
+            stamps.push(stamp);
+        }
+    }
+    for session in run
+        .sessions
+        .iter()
+        .filter(|session| session.step == step.id)
+    {
+        if let Some(stamp) = stamp_seconds(&session.updated) {
+            stamps.push(stamp);
+        }
+    }
+    for repair in run.repairs.iter().filter(|repair| repair.step == step.id) {
+        if let Some(stamp) = stamp_seconds(&repair.at) {
+            stamps.push(stamp);
+        }
+    }
+    let earliest = *stamps.iter().min()?;
+    let latest = *stamps.iter().max()?;
+    (latest > earliest).then(|| duration_words(latest - earliest))
+}
+
+/// What the pinned graph says runs next: the first not-run step whose
+/// dependencies are done/skipped, or the running step it waits on.
+pub(crate) fn next_step(run: &Run) -> Option<&StepView> {
+    let workflow = run.graph.as_ref()?;
+    let current = current_step_id(run);
+    let current_running = current.as_ref().is_some_and(|current| {
+        run.steps
+            .iter()
+            .any(|step| step.id == *current && step.state == StepState::Running)
+    });
+    let complete: BTreeSet<&str> = run
+        .steps
+        .iter()
+        .filter(|step| matches!(step.state, StepState::Done | StepState::Skipped))
+        .map(|step| step.id.as_str())
+        .collect();
+    run.steps.iter().find(|step| {
+        if current.as_deref() == Some(step.id.as_str()) || step.state != StepState::Idle {
+            return false;
+        }
+        let Some(graph_step) = workflow.step(&step.id) else {
+            return false;
+        };
+        workflow.resolve(graph_step).iter().all(|dependency| {
+            complete.contains(dependency.as_str())
+                || (current_running && current.as_deref() == Some(dependency.as_str()))
+        })
+    })
+}
+
+impl FlowApp {
+    /// The rail beside the Run tab's main column: the grouped Steps, or the
+    /// 56 px mini rail when the session collapsed it.
+    pub(crate) fn render_run_rail(
+        &self,
+        run: &Run,
+        selected: Option<&str>,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.view_state.rail_collapsed() {
+            return self.render_mini_rail(run, selected, cx);
+        }
+        let (done, total) = progress(run);
+        let groups = groups(run);
+        let mut root = div()
+            .id("flow-run-rail")
+            .debug_selector(|| "flow-run-rail".into())
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(width))
+            .h_full()
+            .min_h_0()
+            .bg(theme::panel())
+            .border_l_1()
+            .border_color(theme::hairline());
+
+        let mut content = div()
+            .id("flow-run-workflow")
+            .debug_selector(|| "flow-run-workflow".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full();
+
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_label()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child("Steps"),
+            )
+            .child(
+                div()
+                    .id("flow-rail-progress")
+                    .debug_selector(|| "flow-rail-progress".into())
+                    .role(Role::Status)
+                    .aria_label(format!("{done}/{total} done"))
+                    .test_support()
+                    .flex_shrink_0()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child(format!("{done}/{total} done")),
+            )
+            .child(div().flex_1());
+        if run.status == RunState::Paused {
+            header = header.child(
+                div()
+                    .id("flow-rail-paused")
+                    .debug_selector(|| "flow-rail-paused".into())
+                    .role(Role::Status)
+                    .aria_label("paused")
+                    .test_support()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_dim())
+                    .child("paused"),
+            );
+        }
+        header = header.child(
+            div()
+                .id("flow-rail-collapse")
+                .debug_selector(|| "flow-rail-collapse".into())
+                .cursor_pointer()
+                .a11y_button("Collapse the Steps rail")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(theme::scaled(24.)))
+                .rounded(px(6.))
+                .hover(|style| style.bg(theme::raised()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.view_state.set_rail_collapsed(true);
+                    cx.notify();
+                }))
+                .child(icon(
+                    "icons/icon-chevron-up.svg",
+                    px(theme::icon_small()),
+                    theme::text_muted(),
+                )),
+        );
+        content = content.child(header);
+
+        // One segment per pinned step: a real state strip, not a fill.
+        let mut segments = div()
+            .debug_selector(|| "flow-rail-segments".into())
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .w_full()
+            .px(px(12.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(theme::hairline());
+        for step in &run.steps {
+            let selector = format!("flow-rail-segment-{}", step.id);
+            let outcome = step_outcome(run, step);
+            segments = segments.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .role(Role::Status)
+                    .aria_label(format!("{} segment: {}", step.id, outcome))
+                    .test_support()
+                    .flex_1()
+                    .min_w(px(2.))
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(state_color(step.state)),
+            );
+        }
+        content = content.child(segments);
+
+        let mut list = div()
+            .id("flow-rail-list")
+            .debug_selector(|| "flow-rail-list".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py(px(4.));
+        if groups.is_empty() {
+            list = list.child(
+                div()
+                    .id("flow-rail-empty")
+                    .debug_selector(|| "flow-rail-empty".into())
+                    .px(px(12.))
+                    .py(px(10.))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child("No steps recorded yet."),
+            );
+        }
+        for group in groups {
+            let group_name = group.name.clone();
+            let group_key = group_name.to_ascii_lowercase();
+            let selector = format!("flow-rail-group-{group_key}");
+            let expanded = self.view_state.group_expanded(&run.key, &group_name);
+            let group_done = group
+                .step_ids
+                .iter()
+                .filter(|id| {
+                    run.steps
+                        .iter()
+                        .any(|step| &step.id == *id && step.state == StepState::Done)
+                })
+                .count();
+            let toggle_name = group_name.clone();
+            let key = run.key.clone();
+            let header = div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .cursor_pointer()
+                .a11y_toggle(format!("{group_name} group"), expanded)
+                .test_support()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .w_full()
+                .px(px(12.))
+                .py(px(6.))
+                .hover(|style| style.bg(theme::raised()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_state.toggle_group(&key, toggle_name.clone());
+                    cx.notify();
+                }))
+                .child(icon(
+                    if expanded {
+                        "icons/icon-chevron-up.svg"
+                    } else {
+                        "icons/icon-arrow-right.svg"
+                    },
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .text_size(px(theme::font_meta()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_dim())
+                        .child(group_name.clone()),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text_muted())
+                        .child(format!("{group_done}/{}", group.step_ids.len())),
+                );
+            list = list.child(header);
+            if expanded {
+                for id in &group.step_ids {
+                    if let Some(step) = run.steps.iter().find(|step| &step.id == id) {
+                        list = list.child(self.render_rail_row(run, step, selected, cx));
+                    }
+                }
+            }
+        }
+        content = content.child(list);
+        root = root.child(content);
+        root.into_any_element()
+    }
+
+    fn render_rail_row(
+        &self,
+        run: &Run,
+        step: &StepView,
+        selected: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let outcome = step_outcome(run, step);
+        let duration = step_duration(run, step).unwrap_or_else(|| "—".to_owned());
+        let attention = step_attention(run, step);
+        let is_selected = selected == Some(step.id.as_str());
+        let color = state_color(step.state);
+
+        let row_selector = format!("flow-rail-step-{}", step.id);
+        let outcome_selector = format!("flow-rail-outcome-{}", step.id);
+        let duration_selector = format!("flow-rail-duration-{}", step.id);
+        let attention_selector = format!("flow-rail-attention-{}", step.id);
+        let id_for_click = step.id.clone();
+
+        let mut detail = div().flex().items_center().gap(px(6.)).min_w_0().child(
+            div()
+                .id(SharedString::from(outcome_selector.clone()))
+                .debug_selector({
+                    let selector = outcome_selector.clone();
+                    move || selector.clone()
+                })
+                .role(Role::Status)
+                .aria_label(format!("{}: {}", step.id, outcome))
+                .test_support()
+                .truncate()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_dim())
+                .child(outcome.clone()),
+        );
+        if let Some(word) = attention {
+            let attention_color = match word {
+                "running" => theme::BEHIND,
+                "waiting" => theme::CHANGES,
+                "failed" => theme::DANGER,
+                _ => theme::text_dim(),
+            };
+            detail = detail.child(
+                div()
+                    .id(SharedString::from(attention_selector.clone()))
+                    .debug_selector(move || attention_selector.clone())
+                    .role(Role::Status)
+                    .aria_label(format!("{} attention: {}", step.id, word))
+                    .test_support()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(attention_color)
+                    .child(word),
+            );
+        }
+
+        div()
+            .id(SharedString::from(row_selector.clone()))
+            .debug_selector(move || row_selector.clone())
+            .a11y_option(format!("Step {}", step.id), is_selected)
+            .test_support()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .px(px(12.))
+            .py(px(8.))
+            .when(is_selected, |row| {
+                row.bg(theme::accent_soft())
+                    .border_l_2()
+                    .border_color(theme::accent())
+            })
+            .hover(|style| style.bg(theme::raised()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_run_step(id_for_click.clone(), cx);
+            }))
+            .child(icon(state_icon(step.state), px(theme::icon_small()), color))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_mono_meta()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(step.id.clone()),
+                    )
+                    .child(detail),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(duration_selector.clone()))
+                    .debug_selector(move || duration_selector.clone())
+                    .role(Role::Status)
+                    .aria_label(format!("{} duration: {}", step.id, duration))
+                    .test_support()
+                    .flex_shrink_0()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child(duration),
+            )
+            .into_any_element()
+    }
+
+    fn render_mini_rail(
+        &self,
+        run: &Run,
+        selected: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (done, total) = progress(run);
+        let root = div()
+            .id("flow-rail-mini")
+            .debug_selector(|| "flow-rail-mini".into())
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .flex_shrink_0()
+            .w(px(theme::scaled(MINI_RAIL_WIDTH)))
+            .h_full()
+            .min_h_0()
+            .bg(theme::panel())
+            .border_l_1()
+            .border_color(theme::hairline())
+            .py(px(8.))
+            .child(
+                div()
+                    .id("flow-rail-expand")
+                    .debug_selector(|| "flow-rail-expand".into())
+                    .cursor_pointer()
+                    .a11y_button("Restore the Steps rail")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(theme::scaled(28.)))
+                    .rounded(px(6.))
+                    .hover(|style| style.bg(theme::raised()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.view_state.set_rail_collapsed(false);
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        "icons/icon-arrow-right.svg",
+                        px(theme::icon_small()),
+                        theme::text_muted(),
+                    )),
+            )
+            .child(
+                div()
+                    .id("flow-rail-mini-progress")
+                    .debug_selector(|| "flow-rail-mini-progress".into())
+                    .role(Role::Status)
+                    .aria_label(format!("{done}/{total} done"))
+                    .test_support()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(format!("{done}/{total}")),
+            );
+        let mut list = div()
+            .id("flow-rail-mini-list")
+            .debug_selector(|| "flow-rail-mini-list".into())
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.))
+            .w_full()
+            .min_h_0()
+            .overflow_y_scroll();
+        for step in &run.steps {
+            let selector = format!("flow-rail-mini-step-{}", step.id);
+            let is_selected = selected == Some(step.id.as_str());
+            let color = state_color(step.state);
+            let id_for_click = step.id.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .role(Role::Status)
+                    .aria_label(format!("Step {}", step.id))
+                    .test_support()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(theme::scaled(26.)))
+                    .rounded(px(6.))
+                    .when(is_selected, |item| {
+                        item.bg(theme::accent_soft())
+                            .border_1()
+                            .border_color(theme::accent())
+                    })
+                    .hover(|style| style.bg(theme::raised()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_run_step(id_for_click.clone(), cx);
+                    }))
+                    .child(icon(state_icon(step.state), px(theme::icon_tiny()), color)),
+            );
+        }
+        root.child(list).into_any_element()
+    }
+}
+
+/// The row's kind word, for a label that names what a step is.
+pub(crate) fn step_kind_word(step: &StepView) -> &'static str {
+    kind_word(step.kind)
+}
+
+/// The kind glyph, for the selected-step band.
+pub(crate) fn step_kind_icon(step: &StepView) -> &'static str {
+    kind_icon(step.kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Column, RunKey, RunRow, RunState, StepView};
+    use std::path::PathBuf;
+    use warp_flow_core::graph::Workflow;
+
+    fn workflow(text: &str) -> Workflow {
+        Workflow::parse(text).expect("the graph parses")
+    }
+
+    fn step_view(id: &str, state: StepState, kind: StepKind, per_task: bool) -> StepView {
+        StepView {
+            id: id.to_owned(),
+            kind: Some(kind),
+            detail: String::new(),
+            per_task,
+            state,
+            note: None,
+            lanes: Vec::new(),
+        }
+    }
+
+    fn run_with(workflow: Option<Workflow>, steps: Vec<StepView>) -> Run {
+        Run {
+            key: RunKey {
+                repo: PathBuf::from("/tmp/repo"),
+                id: "demo".to_owned(),
+            },
+            dir: PathBuf::from("/tmp/repo/.scratch/demo"),
+            has_run: true,
+            title: "Demo".to_owned(),
+            status: RunState::Running,
+            column: Column::Running,
+            held_result: false,
+            step: "code@01".to_owned(),
+            workflow: "implement@7".to_owned(),
+            attempts: 0,
+            attempt_budget: None,
+            tasks_total: 0,
+            tasks_done: 0,
+            task_rows: Vec::new(),
+            task_levels: Vec::new(),
+            question: None,
+            open_questions: Vec::new(),
+            rows: Vec::new(),
+            stop_reason: None,
+            graph: workflow,
+            workflow_path: None,
+            workflow_note: None,
+            steps,
+            spec: String::new(),
+            tasks: String::new(),
+            sessions: Vec::new(),
+            repairs: Vec::new(),
+            note: None,
+            updated: None,
+            scan_stamp: 0,
+        }
+    }
+
+    fn row(step: &str, task: &str, outcome: &str, at: &str) -> RunRow {
+        RunRow {
+            step: step.to_owned(),
+            task: task.to_owned(),
+            attempt: "1".to_owned(),
+            outcome: outcome.to_owned(),
+            at: at.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_shipped_template_derives_the_five_phases_from_the_graph() {
+        let template = workflow(include_str!("../../.flow/workflow.toml"));
+        let phases = derive_phases(&template).expect("the template fits the phases");
+        for id in ["analyze", "approve-plan"] {
+            assert_eq!(phases.get(id), Some(&Phase::Plan), "{id} plans");
+        }
+        assert_eq!(phases.get("code"), Some(&Phase::Build));
+        for id in ["fmt", "clippy", "test", "review", "bump"] {
+            assert_eq!(phases.get(id), Some(&Phase::Verify), "{id} verifies");
+        }
+        for id in ["merge", "resolve-conflict", "fix-gates"] {
+            assert_eq!(phases.get(id), Some(&Phase::Merge), "{id} merges");
+        }
+        for id in ["summary", "approve-result", "cleanup"] {
+            assert_eq!(phases.get(id), Some(&Phase::Close), "{id} closes");
+        }
+        assert_eq!(phases.len(), template.steps.len());
+    }
+
+    #[test]
+    fn a_custom_harness_chain_falls_back_to_one_steps_group() {
+        let custom = workflow(
+            "schema = 3\nname = \"custom\"\nrevision = 1\n\n\
+             [[step]]\nid = \"alpha\"\nkind = \"harness\"\nskill = \"code\"\n\n\
+             [[step]]\nid = \"beta\"\nkind = \"harness\"\nskill = \"code\"\ndepends_on = [\"alpha\"]\n",
+        );
+        assert!(
+            derive_phases(&custom).is_none(),
+            "a harness-only chain fits no phase model"
+        );
+        let run = run_with(
+            Some(custom),
+            vec![
+                step_view("alpha", StepState::Done, StepKind::Harness, false),
+                step_view("beta", StepState::Running, StepKind::Harness, false),
+            ],
+        );
+        assert_eq!(
+            groups(&run),
+            vec![RailGroup {
+                name: "Steps".to_owned(),
+                step_ids: vec!["alpha".to_owned(), "beta".to_owned()],
+            }]
+        );
+        assert_eq!(group_names(&run), vec!["Steps".to_owned()]);
+    }
+
+    #[test]
+    fn every_step_appears_once_in_the_derived_groups() {
+        let template = workflow(include_str!("../../.flow/workflow.toml"));
+        let steps: Vec<StepView> = template
+            .steps
+            .iter()
+            .map(|step| step_view(&step.id, StepState::Idle, step.kind, step.per_task))
+            .collect();
+        let run = run_with(Some(template), steps);
+        let derived = groups(&run);
+        let names: Vec<&str> = derived.iter().map(|group| group.name.as_str()).collect();
+        assert_eq!(names, ["Plan", "Build", "Verify", "Merge", "Close"]);
+        let mut seen: Vec<&str> = derived
+            .iter()
+            .flat_map(|group| group.step_ids.iter().map(String::as_str))
+            .collect();
+        let total = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), total, "no step is listed twice");
+        assert_eq!(total, run.steps.len(), "every step is listed once");
+    }
+
+    #[test]
+    fn a_step_duration_needs_two_real_timestamps() {
+        let graph = workflow(
+            "schema = 3\nname = \"implement\"\nrevision = 7\n\n\
+             [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n",
+        );
+        let step = step_view("code", StepState::Running, StepKind::Harness, true);
+        let mut run = run_with(Some(graph), vec![step]);
+        run.rows = vec![row("code", "01", "running", "2026-11-21T12:00:00Z")];
+        let step = &run.steps[0];
+        assert_eq!(step_duration(&run, step), None, "one stamp is no duration");
+
+        run.rows
+            .push(row("code", "01", "running", "2026-11-21T12:05:00Z"));
+        assert_eq!(
+            step_duration(&run, step).as_deref(),
+            Some("5m 00s"),
+            "the real span between the two log rows"
+        );
+    }
+
+    #[test]
+    fn the_next_step_uses_the_pinned_dependencies() {
+        let graph = workflow(
+            "schema = 3\nname = \"implement\"\nrevision = 7\n\n\
+             [[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\n\
+             [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n\n\
+             [[step]]\nid = \"test\"\nkind = \"gate\"\ncommand = \"cargo test\"\nper_task = true\n\
+             depends_on = [\"code\"]\n",
+        );
+        let run = run_with(
+            Some(graph),
+            vec![
+                step_view("analyze", StepState::Done, StepKind::Harness, false),
+                step_view("code", StepState::Running, StepKind::Harness, true),
+                step_view("test", StepState::Idle, StepKind::Gate, true),
+            ],
+        );
+        assert_eq!(
+            next_step(&run).map(|step| step.id.as_str()),
+            Some("test"),
+            "the running step satisfies the test gate's dependency"
+        );
+
+        let mut no_graph = run;
+        no_graph.graph = None;
+        assert!(
+            next_step(&no_graph).is_none(),
+            "without the pinned graph there is no graph-derived next"
+        );
+    }
+
+    #[test]
+    fn attention_names_the_running_waiting_failed_and_paused_steps() {
+        let mut run = run_with(
+            Some(workflow(
+                "schema = 3\nname = \"implement\"\nrevision = 7\n\n\
+                 [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n",
+            )),
+            vec![step_view(
+                "code",
+                StepState::Running,
+                StepKind::Harness,
+                true,
+            )],
+        );
+        assert_eq!(step_attention(&run, &run.steps[0]), Some("running"));
+        run.status = RunState::Paused;
+        assert_eq!(
+            step_attention(&run, &run.steps[0]),
+            Some("paused"),
+            "a paused run's current step reads paused, not running"
+        );
+        run.status = RunState::Running;
+        run.steps[0].state = StepState::Waiting;
+        assert_eq!(step_attention(&run, &run.steps[0]), Some("waiting"));
+        run.steps[0].state = StepState::Failed;
+        assert_eq!(step_attention(&run, &run.steps[0]), Some("failed"));
+        run.steps[0].state = StepState::Skipped;
+        assert_eq!(step_attention(&run, &run.steps[0]), None);
+    }
+
+    #[test]
+    fn outcomes_read_skipped_not_run_waits_and_real_log_words() {
+        let graph = workflow(
+            "schema = 3\nname = \"implement\"\nrevision = 7\n\n\
+             [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n\n\
+             [[step]]\nid = \"test\"\nkind = \"gate\"\ncommand = \"cargo test\"\nper_task = true\n\
+             depends_on = [\"code\"]\n\n\
+             [[step]]\nid = \"off\"\nkind = \"gate\"\nenabled = false\ncommand = \"true\"\n\
+             depends_on = [\"test\"]\n",
+        );
+        let mut run = run_with(
+            Some(graph),
+            vec![
+                step_view("code", StepState::Running, StepKind::Harness, true),
+                step_view("test", StepState::Idle, StepKind::Gate, true),
+                step_view("off", StepState::Skipped, StepKind::Gate, false),
+            ],
+        );
+        run.rows = vec![row("code", "01", "running", "2026-11-21T12:00:00Z")];
+        assert_eq!(step_outcome(&run, &run.steps[0]), "running");
+        assert_eq!(step_outcome(&run, &run.steps[1]), "waits for code");
+        assert_eq!(step_outcome(&run, &run.steps[2]), "skipped");
+        run.steps[1].state = StepState::Idle;
+        run.steps[0].state = StepState::Done;
+        assert_eq!(step_outcome(&run, &run.steps[1]), "not run yet");
+    }
+}

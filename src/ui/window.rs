@@ -420,6 +420,11 @@ pub struct FlowApp {
     pub(crate) screens: Screens,
     /// The run screen's scrolling content.
     pub(crate) run_focus: FocusHandle,
+    /// The Run tab's rail separator: focused while Left/Right/Home/End resize
+    /// the split.
+    pub(crate) rail_focus: FocusHandle,
+    /// Whether the Run tab's rail separator is being dragged.
+    pub(crate) rail_resizing: bool,
     /// The Runs detail itself: where the focus waits while the list is folded,
     /// so a key pressed from the list still reaches the window.
     pub(crate) detail_focus: FocusHandle,
@@ -432,9 +437,6 @@ pub struct FlowApp {
     pub(crate) answer_field: Entity<InputState>,
     /// The engine log panel's scrolling content.
     pub(crate) run_log_scroll: ScrollHandle,
-    /// The workflow matrix's sideways position when a run has more task
-    /// columns than the reading column can hold.
-    pub(crate) matrix_scroll: ScrollHandle,
     /// Whether the list pane's Add-repository popover is open, and the path
     /// field it holds. The list pane is the one place a repository is added or
     /// forgotten now that the Gates tab is gone (ADR-0015).
@@ -515,6 +517,7 @@ impl FlowApp {
         }
         let board_focus = cx.focus_handle();
         let run_focus = cx.focus_handle();
+        let rail_focus = cx.focus_handle();
         let detail_focus = cx.focus_handle();
         let answer_field =
             cx.new(|cx| InputState::new(window, cx).placeholder("Or write the answer yourself"));
@@ -579,12 +582,13 @@ impl FlowApp {
             titlebar_should_move: false,
             screens,
             run_focus,
+            rail_focus,
+            rail_resizing: false,
             detail_focus,
             run_scroll: ScrollHandle::new(),
             run_ui: RunScreenState::default(),
             answer_field,
             run_log_scroll: ScrollHandle::new(),
-            matrix_scroll: ScrollHandle::new(),
             add_repo_open: false,
             add_repo_field: None,
             add_repo_note: None,
@@ -928,6 +932,22 @@ impl FlowApp {
         self.history.push(self.capture_view());
         // Any navigation leaves the transient Run statuses popover closed.
         self.status.open = false;
+    }
+
+    /// Select one step of the open run, pushing the view being left so Back
+    /// returns to the previous selection. Selecting the already-stored step is
+    /// not navigation and adds no entry.
+    pub(crate) fn select_run_step(&mut self, step: impl Into<String>, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        let step = step.into();
+        if self.view_state.selected_step(&key) == Some(step.as_str()) {
+            return;
+        }
+        self.push_history();
+        self.view_state.select_step(&key, step);
+        cx.notify();
     }
 
     /// Return to the newest pushed view, consuming exactly one entry, or do
