@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -22,6 +23,9 @@ use warp_flow_core::artifact::Document;
 use warp_flow_core::control::{SharedControl, Signal};
 use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::prepare::{Prepared, prepare};
+pub use warp_flow_core::review::{
+    RequestChangesApplied, RequestChangesEligibility, RequestChangesOutcome, ReviewEligibility,
+};
 use warp_flow_core::run::{
     LogSink, ResumeReason, RunStatus, closed_record_refusal, is_closed_status, timestamp,
 };
@@ -146,6 +150,37 @@ pub enum AnswerOutcome {
     /// so the run continues when whoever drives it resumes.
     Recorded,
 }
+
+/// Why a typed review action did not apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewActionError {
+    /// The engine refused the action; the sentence says why and what to do
+    /// next, and the engine wrote nothing.
+    Refused {
+        /// One actionable sentence from the engine.
+        reason: String,
+    },
+    /// A worker is already actively driving the run or its repository; the UI
+    /// can offer the action again after that worker stops.
+    Driving {
+        /// One actionable sentence naming the in-flight run and its phase.
+        reason: String,
+    },
+    /// The host could not prepare the run or the engine failed while applying
+    /// the action; the message is the engine's own.
+    Engine(String),
+}
+
+impl fmt::Display for ReviewActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused { reason } | Self::Driving { reason } => f.write_str(reason),
+            Self::Engine(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ReviewActionError {}
 
 /// Everything a [`Driver`] may use. The real driver builds a `Runner`; a probe
 /// builds whatever proves the host without a model.
@@ -513,6 +548,129 @@ impl Host {
         }
     }
 
+    /// The engine's read-only answer to which review actions apply to `task`.
+    ///
+    /// The query reads the pinned workflow, `run.md`, the task files and the
+    /// open question files; it writes nothing and starts no worker. While any
+    /// worker of this host is actively driving the run or its repository the
+    /// query refuses, so a view disables the action instead of racing the
+    /// engine.
+    pub fn review_eligibility(
+        &self,
+        issue: &Path,
+        task: u32,
+    ) -> std::result::Result<ReviewEligibility, ReviewActionError> {
+        let issue = canonical_issue(issue);
+        let refusal = {
+            let runs = lock(&self.runs);
+            driving_refusal(&runs, &issue)
+        };
+        if let Some(reason) = refusal {
+            return Ok(ReviewEligibility {
+                task,
+                request_changes: RequestChangesEligibility::Refused { reason },
+            });
+        }
+        warp_flow_core::review::eligibility(&issue, task)
+            .map_err(|error| ReviewActionError::Engine(error.to_string()))
+    }
+
+    /// Send one task back along its completed review step's `verdict_changes`
+    /// edge through the engine.
+    ///
+    /// The action runs on a host worker under the host's per-repository lock:
+    /// the worker prepares the run, invokes the engine's Request changes
+    /// action and, when the engine applies it, drives the run along the edge's
+    /// target. A refused action, a busy worker and a preparation/engine
+    /// failure are returned to the caller; a failure while the continuation
+    /// drives surfaces through [`Host::snapshot`] and the engine log, as every
+    /// host worker does.
+    pub fn request_changes(
+        &self,
+        issue: &Path,
+        task: u32,
+        note: &str,
+    ) -> std::result::Result<RequestChangesApplied, ReviewActionError> {
+        let note = note.trim();
+        if note.is_empty() {
+            return Err(ReviewActionError::Refused {
+                reason: "Write what should change before sending it back.".to_owned(),
+            });
+        }
+        self.review_action(
+            issue,
+            ReviewAction::RequestChanges {
+                task,
+                note: note.to_owned(),
+            },
+        )
+        .map(|applied| match applied {
+            ReviewActionApplied::RequestChanges(applied) => applied,
+        })
+    }
+
+    /// Dispatch one typed review verb on a host worker under the repository
+    /// lock.
+    ///
+    /// The runs lock is held from the busy check to the slot install, so no
+    /// other host verb can start a second worker while the action is applied.
+    /// The worker reports the engine's decision before it drives, which lets
+    /// validation/refusal results be returned while the continuation stays
+    /// asynchronous.
+    fn review_action(
+        &self,
+        issue: &Path,
+        action: ReviewAction,
+    ) -> std::result::Result<ReviewActionApplied, ReviewActionError> {
+        let issue = canonical_issue(issue);
+        let id = issue_id(&issue);
+        let mut runs = lock(&self.runs);
+        if let Some(reason) = driving_refusal(&runs, &issue) {
+            return Err(ReviewActionError::Driving { reason });
+        }
+        let repo_root = enclosing_repo(&issue);
+        let shared = match runs.get(&issue) {
+            Some(slot) => Arc::clone(&slot.shared),
+            None => Arc::new(RunState::new(&issue, &repo_root, &id)),
+        };
+        let (sender, receiver) = mpsc::channel();
+        let factory = Arc::clone(&self.factory);
+        let worker = Arc::clone(&shared);
+        let name = format!("warp-flow-review-{}", worker.id());
+        let worker_issue = issue.clone();
+        let handle = thread::Builder::new()
+            .name(name)
+            .spawn(move || review_worker(worker_issue, action, worker, factory, sender))
+            .map_err(|error| {
+                ReviewActionError::Engine(format!(
+                    "could not start a review worker for `{id}`: {error}"
+                ))
+            })?;
+
+        let report = receiver.recv();
+        match report {
+            Ok(ReviewWorkerReport::Applied(applied)) => {
+                install_worker(&mut runs, issue, Arc::clone(&shared), Some(handle));
+                Ok(applied)
+            }
+            Ok(ReviewWorkerReport::Refused { reason }) => {
+                let _ = handle.join();
+                Err(ReviewActionError::Refused { reason })
+            }
+            Ok(ReviewWorkerReport::Failed(message)) => {
+                let _ = handle.join();
+                install_worker(&mut runs, issue, shared, None);
+                Err(ReviewActionError::Engine(message))
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(ReviewActionError::Engine(format!(
+                    "the review worker for `{id}` stopped before reporting its action"
+                )))
+            }
+        }
+    }
+
     /// The in-memory snapshot the window renders and the door publishes. It
     /// never touches the filesystem.
     pub fn snapshot(&self) -> HostSnapshot {
@@ -706,6 +864,171 @@ impl Host {
             }),
         );
         Ok(())
+    }
+}
+
+/// One review verb the host dispatches on a worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReviewAction {
+    /// Request changes for one task, with the person's non-empty note.
+    RequestChanges { task: u32, note: String },
+}
+
+impl ReviewAction {
+    /// Invoke the engine's review action for this verb.
+    fn apply(&self, issue: &Path) -> warp_flow_core::Result<ReviewActionDecision> {
+        match self {
+            Self::RequestChanges { task, note } => {
+                match warp_flow_core::review::request_changes(issue, *task, note)? {
+                    RequestChangesOutcome::Applied(applied) => Ok(ReviewActionDecision::Continue(
+                        ReviewActionApplied::RequestChanges(applied),
+                    )),
+                    RequestChangesOutcome::Refused { reason } => {
+                        Ok(ReviewActionDecision::Refused { reason })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The engine's decision for one dispatched review verb.
+enum ReviewActionDecision {
+    /// The action applied and the run should be driven on.
+    Continue(ReviewActionApplied),
+    /// The engine refused and wrote nothing.
+    Refused { reason: String },
+}
+
+/// The applied payload of a review verb, one variant per action.
+enum ReviewActionApplied {
+    RequestChanges(RequestChangesApplied),
+}
+
+/// What the review worker reports to the caller before driving (or exiting).
+enum ReviewWorkerReport {
+    /// The action applied; the worker is about to drive (or is already
+    /// driving) the continuation.
+    Applied(ReviewActionApplied),
+    /// The engine refused the action and touched nothing.
+    Refused { reason: String },
+    /// Preparation or the engine action failed; the worker recorded the
+    /// failure in its run state.
+    Failed(String),
+}
+
+/// The host worker behind a review action: prepare the run, apply the verb
+/// through the engine, report the decision, then drive the continuation when
+/// the action says work should continue.
+fn review_worker(
+    issue: PathBuf,
+    action: ReviewAction,
+    worker: Arc<RunState>,
+    factory: Arc<DriverFactory>,
+    report: mpsc::Sender<ReviewWorkerReport>,
+) {
+    let prepared = match prepare(&issue) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let message = error.to_string();
+            fail_run(&worker, message.clone());
+            let _ = report.send(ReviewWorkerReport::Failed(message));
+            return;
+        }
+    };
+    let decision = match action.apply(&prepared.issue) {
+        Ok(decision) => decision,
+        Err(error) => {
+            let message = error.to_string();
+            fail_run(&worker, message.clone());
+            let _ = report.send(ReviewWorkerReport::Failed(message));
+            return;
+        }
+    };
+    let applied = match decision {
+        ReviewActionDecision::Refused { reason } => {
+            let _ = report.send(ReviewWorkerReport::Refused { reason });
+            return;
+        }
+        ReviewActionDecision::Continue(applied) => applied,
+    };
+    // The engine action already required the pinned workflow (it refuses
+    // before writing when the copy is missing), so only the drive's own
+    // preparation remains here.
+    worker.set_repo(&prepared.repo.root);
+    worker.set_title(&prepared.title);
+    worker.restart();
+    let _ = report.send(ReviewWorkerReport::Applied(applied));
+    let context = DriverContext {
+        issue: prepared.issue.clone(),
+        prepared: Arc::new(prepared),
+        mode: DriveMode::Resume(ResumeReason::Continue),
+        control: worker.control.clone(),
+        log: worker.log.clone(),
+    };
+    let outcome = match factory(context) {
+        Ok(mut driver) => {
+            worker.set_phase(Phase::Running);
+            driver.run()
+        }
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(status @ RunStatus::Running) => {
+            worker.set_status(Some(status));
+            worker.set_error(Some(
+                "the engine returned while the run was still running".to_owned(),
+            ));
+            worker.set_phase(Phase::Failed);
+        }
+        Ok(status) => {
+            worker.set_status(Some(status));
+            worker.set_phase(Phase::from_status(status));
+        }
+        Err(error) => {
+            worker.set_error(Some(error.to_string()));
+            worker.set_phase(Phase::Failed);
+        }
+    }
+    worker.finish();
+}
+
+/// The sentence refusing a review action while another worker drives the
+/// repository, with the in-flight run and its phase named.
+fn driving_refusal(runs: &BTreeMap<PathBuf, Arc<RunSlot>>, issue: &Path) -> Option<String> {
+    let repo_root = enclosing_repo(issue);
+    let active = runs.values().find(|slot| {
+        slot.shared.phase().is_driving()
+            && (slot.shared.repo() == repo_root || slot.shared.issue.starts_with(&repo_root))
+    })?;
+    Some(format!(
+        "`{}` is already driving `{}` ({}); one run per repository at a time — wait for it to \
+         stop before taking a review action.",
+        repo_root.display(),
+        active.shared.id(),
+        active.shared.phase()
+    ))
+}
+
+/// Put the action worker's join handle in the host map, creating the slot when
+/// this issue had no run before.
+fn install_worker(
+    runs: &mut BTreeMap<PathBuf, Arc<RunSlot>>,
+    issue: PathBuf,
+    shared: Arc<RunState>,
+    join: Option<JoinHandle<()>>,
+) {
+    match runs.get(&issue) {
+        Some(slot) => *lock(&slot.join) = join,
+        None => {
+            runs.insert(
+                issue,
+                Arc::new(RunSlot {
+                    shared,
+                    join: Mutex::new(join),
+                }),
+            );
+        }
     }
 }
 

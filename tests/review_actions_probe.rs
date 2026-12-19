@@ -1,0 +1,1328 @@
+//! Headless probes for the host's review-action API: typed eligibility and
+//! Request changes through a host worker, with a scratch repository and a fake
+//! driver/harness, so no probe needs warp-agent, a network or a model.
+//!
+//! What is proved: eligibility is read-only and matches the engine; an accepted
+//! Request changes is applied by the engine under its lock, drives the run only
+//! when the action says work should continue, and survives a fresh `Host`; every
+//! refusal writes nothing and leaks no driver; a worker already driving the run
+//! or its repository is refused with a sentence and the action can be offered
+//! again once it stops.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use warp_flow::host::{
+    Driver, DriverContext, Host, Phase, RequestChangesEligibility, ReviewActionError,
+    ReviewEligibility,
+};
+use warp_flow_core::harness::{FakeHarness, Harness, Scripted, StepOutcome, StepRequest};
+use warp_flow_core::run::{RunStatus, Runner};
+use warp_flow_core::{Document, Error};
+
+/// A temp directory that removes itself.
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "warp-flow-review-actions-probe-{name}-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("probe directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+const REVIEW_WORKFLOW: &str = r#"
+schema = 3
+name = "review-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
+per_task = true
+depends_on = ["code"]
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["test"]
+
+[[step.edges]]
+to = "code"
+when = "verdict_changes"
+max = 2
+
+[[step]]
+id = "stop"
+kind = "gate"
+command = "false"
+cwd = "."
+timeout_secs = 30
+depends_on = ["review"]
+"#;
+
+const REVIEW_ONE_ROUND_WORKFLOW: &str = r#"
+schema = 3
+name = "review-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
+per_task = true
+depends_on = ["code"]
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["test"]
+
+[[step.edges]]
+to = "code"
+when = "verdict_changes"
+max = 1
+
+[[step]]
+id = "stop"
+kind = "gate"
+command = "false"
+cwd = "."
+timeout_secs = 30
+depends_on = ["review"]
+"#;
+
+const REVIEW_NO_EDGE_WORKFLOW: &str = r#"
+schema = 3
+name = "review-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
+per_task = true
+depends_on = ["code"]
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["test"]
+
+[[step]]
+id = "stop"
+kind = "gate"
+command = "false"
+cwd = "."
+timeout_secs = 30
+depends_on = ["review"]
+"#;
+
+const REVIEW_NO_REVIEW_WORKFLOW: &str = r#"
+schema = 3
+name = "review-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
+per_task = true
+depends_on = ["code"]
+
+[[step]]
+id = "stop"
+kind = "gate"
+command = "false"
+cwd = "."
+timeout_secs = 30
+depends_on = ["test"]
+"#;
+
+const REVIEW_MERGE_WORKFLOW: &str = r#"
+schema = 3
+name = "review-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
+per_task = true
+depends_on = ["code"]
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["test"]
+
+[[step.edges]]
+to = "code"
+when = "verdict_changes"
+max = 2
+
+[[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+mode = "local"
+depends_on = ["review"]
+"#;
+
+const REVIEW_HOLD_WORKFLOW: &str = r#"
+schema = 3
+name = "review-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
+per_task = true
+depends_on = ["code"]
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["test"]
+
+[[step.edges]]
+to = "code"
+when = "verdict_changes"
+max = 2
+
+[[step]]
+id = "hold"
+kind = "harness"
+skill = "code"
+depends_on = ["review"]
+"#;
+
+const HOLD_WORKFLOW: &str = r#"
+schema = 3
+name = "review-probe"
+revision = 1
+
+[[step]]
+id = "hold"
+kind = "harness"
+skill = "code"
+"#;
+
+fn task_text(number: u32, title: &str, status: &str) -> String {
+    format!(
+        "# {number:02}: {title}\n\n\
+         **What to build:** a thing.\n\
+         **Blocked by:** None\n\
+         **Status:** {status}\n\
+         **Category:** feature\n\n\
+         - [ ] done\n"
+    )
+}
+
+fn review_document(verdict: &str) -> String {
+    format!("---\nverdict: {verdict}\n---\n\n# Review\n\nOne finding.\n")
+}
+
+/// Run one git command and fail the probe when it fails.
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// One committed repository with a review issue folder and one task.
+struct Fixture {
+    _scratch: ScratchDir,
+    repo: PathBuf,
+    issue: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str, workflow: &str) -> Self {
+        let scratch = ScratchDir::new(name);
+        let repo = scratch.path().join("repo");
+        fs::create_dir(&repo).expect("repository directory");
+        run_git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+        run_git(&repo, &["config", "user.email", "review@example.com"]);
+        run_git(&repo, &["config", "user.name", "Review Host Probe"]);
+        run_git(&repo, &["config", "commit.gpgsign", "false"]);
+        fs::create_dir_all(warp_flow_core::layout::dir(&repo)).expect("the .flow folder");
+        fs::write(repo.join("readme.md"), "probe\n").expect("readme");
+
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(issue.join("issues")).expect("issue folder");
+        fs::write(warp_flow_core::layout::pinned_workflow(&issue), workflow)
+            .expect("workflow.toml");
+        fs::write(
+            issue.join("spec.md"),
+            "---\nstatus: ready-for-agent\n---\n\n# Review probe\n\nBody.\n",
+        )
+        .expect("spec.md");
+        fs::write(
+            issue.join("issues/01-first.md"),
+            task_text(1, "First task", "ready-for-agent"),
+        )
+        .expect("task file");
+
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "--quiet", "-m", "issue"]);
+
+        let issue = issue.canonicalize().expect("canonical issue");
+        Self {
+            _scratch: scratch,
+            repo,
+            issue,
+        }
+    }
+
+    /// Add a second issue folder to the same repository and commit it.
+    fn add_issue(&self, id: &str, workflow: &str) -> PathBuf {
+        let issue = self.repo.join(".scratch").join(id);
+        fs::create_dir_all(issue.join("issues")).expect("issue folder");
+        fs::write(warp_flow_core::layout::pinned_workflow(&issue), workflow)
+            .expect("workflow.toml");
+        fs::write(
+            issue.join("spec.md"),
+            "---\nstatus: ready-for-agent\n---\n\n# Second review probe\n\nBody.\n",
+        )
+        .expect("spec.md");
+        fs::write(
+            issue.join("issues/01-second.md"),
+            task_text(1, "Second task", "ready-for-agent"),
+        )
+        .expect("task file");
+        run_git(&self.repo, &["add", "-A"]);
+        run_git(&self.repo, &["commit", "--quiet", "-m", "second issue"]);
+        issue.canonicalize().expect("canonical issue")
+    }
+
+    fn task(&self, number: u32, title: &str) -> PathBuf {
+        let path = self
+            .issue
+            .join("issues")
+            .join(format!("{number:02}-task.md"));
+        fs::write(&path, task_text(number, title, "ready-for-agent")).expect("task file");
+        path
+    }
+
+    fn review_artifact(&self, task: u32) {
+        fs::write(
+            self.issue.join(format!("review-{task:02}.md")),
+            review_document("ready"),
+        )
+        .expect("review artifact");
+    }
+
+    fn write_run(&self, status: &str, rows: &str) {
+        let text = format!(
+            "---\nissue: demo\nworkflow: review-probe\nrevision: 1\nstatus: {status}\n\
+             started: 2026-01-01T00:00:00Z\nupdated: 2026-01-05T00:00:00Z\n---\n\n\
+             # Run: review-probe\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n{rows}\n\
+             **Run stopped:** step `stop` failed after 1 attempt(s)\n"
+        );
+        fs::write(self.issue.join("run.md"), text).expect("run.md");
+    }
+
+    /// The engine's reviewed, blocked record for `task_count` tasks: every
+    /// task's code, test and review rows are done and its review artifact is
+    /// on disk, so Request changes is eligible for task 01.
+    fn seed_reviewed_run(&self, task_count: u32) {
+        let mut rows = String::new();
+        for number in 1..=task_count {
+            self.review_artifact(number);
+            rows.push_str(&format!(
+                "| code | {number:02} | 1 | done | 2026-01-01T00:01:00Z |\n\
+                 | test | {number:02} | 1 | passed | 2026-01-01T00:02:00Z |\n\
+                 | review | {number:02} | 1 | done | 2026-01-01T00:03:00Z |\n"
+            ));
+        }
+        self.write_run("blocked", &rows);
+    }
+
+    fn set_run_status(&self, status: &str) {
+        let path = self.issue.join("run.md");
+        let mut document = Document::read(&path).expect("run.md");
+        document.front.set("status", status);
+        document.write_atomic(&path).expect("run.md written");
+    }
+
+    fn set_running(&self, label: &str) {
+        let path = self.issue.join("run.md");
+        let mut document = Document::read(&path).expect("run.md");
+        document.front.set("running", label);
+        document.write_atomic(&path).expect("run.md written");
+    }
+
+    fn append_row(&self, row: &str) {
+        let path = self.issue.join("run.md");
+        let text = fs::read_to_string(&path).expect("run.md");
+        let marker = "**Run stopped:**";
+        assert!(text.contains(marker), "the fixture record has a stop line");
+        fs::write(&path, text.replace(marker, &format!("{row}\n{marker}"))).expect("run.md");
+    }
+
+    fn open_question(&self) {
+        let questions = self.issue.join("questions");
+        fs::create_dir_all(&questions).expect("questions folder");
+        fs::write(
+            questions.join("01.md"),
+            "---\nkind: approve\nasked_by: review\nstate: open\n---\n\n\
+             # Question 01: go?\n",
+        )
+        .expect("question file");
+    }
+}
+
+/// The gate a probe harness blocks on, so the probe can hold a worker in a
+/// step while it asks the host for a review action.
+#[derive(Default)]
+struct ProbeGate {
+    started: AtomicBool,
+    release: AtomicBool,
+}
+
+/// The fake harness: `hold` blocks until the probe releases it; every other
+/// step comes from the scripted [`FakeHarness`].
+#[derive(Clone)]
+struct ReviewHarness {
+    fake: FakeHarness,
+    hold: Option<Arc<ProbeGate>>,
+}
+
+impl Harness for ReviewHarness {
+    fn run(&mut self, request: &StepRequest) -> warp_flow_core::Result<StepOutcome> {
+        if request.step.id == "hold"
+            && let Some(gate) = &self.hold
+        {
+            gate.started.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !gate.release.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    return Err(Error::Harness(
+                        "the probe hold was never released".to_owned(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.fake.run(request)
+    }
+}
+
+/// How many drivers the host built and how many are still alive.
+#[derive(Default)]
+struct ProbeCounts {
+    drivers: AtomicUsize,
+    live: AtomicUsize,
+}
+
+impl ProbeCounts {
+    fn drivers(&self) -> usize {
+        self.drivers.load(Ordering::SeqCst)
+    }
+
+    fn live(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
+    }
+}
+
+/// The fake driver: a real `Runner` over [`ReviewHarness`], so the probe
+/// exercises the engine loop without warp-agent.
+struct ReviewDriver {
+    context: DriverContext,
+    harness: ReviewHarness,
+    counts: Arc<ProbeCounts>,
+}
+
+impl Driver for ReviewDriver {
+    fn run(&mut self) -> warp_flow_core::Result<RunStatus> {
+        let config = self.context.prepared.config(
+            self.harness.clone(),
+            Box::new(self.context.log.clone()),
+            Box::new(self.context.control.clone()),
+            self.context.mode.resume_reason(),
+        );
+        let mut runner = if self.context.mode.is_resume() {
+            Runner::resume_with_factory(config)?
+        } else {
+            Runner::with_factory(config)?
+        };
+        runner.run()
+    }
+}
+
+impl Drop for ReviewDriver {
+    fn drop(&mut self) {
+        self.counts.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A driver that fails after the action has been applied, for proving that a
+/// later turn failure reaches the host snapshot instead of the action return.
+struct FailingDriver;
+
+impl Driver for FailingDriver {
+    fn run(&mut self) -> warp_flow_core::Result<RunStatus> {
+        Err(Error::Harness(
+            "the door dropped the turn: probe".to_owned(),
+        ))
+    }
+}
+
+/// A host whose drivers use `harness`, plus counters proving no driver is
+/// built for a refusal and no driver outlives its worker.
+fn review_host(harness: FakeHarness, gate: Option<Arc<ProbeGate>>) -> (Host, Arc<ProbeCounts>) {
+    let counts = Arc::new(ProbeCounts::default());
+    let host_counts = Arc::clone(&counts);
+    let host = Host::with_factory(move |context| {
+        host_counts.drivers.fetch_add(1, Ordering::SeqCst);
+        host_counts.live.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(ReviewDriver {
+            context,
+            harness: ReviewHarness {
+                fake: harness.clone(),
+                hold: gate.clone(),
+            },
+            counts: Arc::clone(&host_counts),
+        }) as Box<dyn Driver + Send>)
+    });
+    (host, counts)
+}
+
+/// Wait until the run reaches `phase`, failing the probe after ten seconds.
+fn wait_for_phase(host: &Host, issue: &Path, phase: Phase) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = host.phase(issue);
+        if now == Some(phase) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the run did not reach {phase}, it is {now:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Wait until the probe harness is blocked in its `hold` step.
+fn wait_for_harness(gate: &ProbeGate) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !gate.started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the harness step never started");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `run.md`'s status.
+fn run_status(issue: &Path) -> Option<String> {
+    Document::read(issue.join("run.md"))
+        .ok()?
+        .front
+        .get("status")
+        .map(str::to_owned)
+}
+
+/// The files under `dir`, relative to `dir`, for exact before/after snapshots.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("snapshot directory")
+            .filter_map(Result::ok)
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if path.is_file() {
+                let relative = path
+                    .strip_prefix(base)
+                    .expect("snapshot path is under its base")
+                    .to_path_buf();
+                out.insert(relative, fs::read(&path).expect("snapshot file"));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn rows_for_task(document: &Document, task: u32) -> Vec<String> {
+    let cell = format!("| {task:02} |");
+    document
+        .body
+        .lines()
+        .filter(|line| line.starts_with("| ") && line.contains(&cell))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn eligible(host: &Host, issue: &Path, task: u32) -> RequestChangesEligibility {
+    host.review_eligibility(issue, task)
+        .expect("eligibility query")
+        .request_changes
+}
+
+/// Assert the action refuses with an engine `Refused` sentence, that the issue
+/// folder is byte-for-byte unchanged and that no driver or host slot leaked.
+fn refused_action(
+    host: &Host,
+    issue: &Path,
+    task: u32,
+    note: &str,
+    counts: &ProbeCounts,
+) -> String {
+    let before = snapshot(issue);
+    let drivers = counts.drivers();
+    let error = host
+        .request_changes(issue, task, note)
+        .expect_err("the action should be refused");
+    let reason = match error {
+        ReviewActionError::Refused { reason } => reason,
+        other => panic!("expected an engine refusal, got {other:?}"),
+    };
+    assert_eq!(
+        snapshot(issue),
+        before,
+        "a refused action mutated the issue folder"
+    );
+    assert_eq!(counts.drivers(), drivers, "a refused action built a driver");
+    assert_eq!(counts.live(), 0, "a refused action left a driver running");
+    assert_eq!(
+        host.snapshot().driving().count(),
+        0,
+        "a refused action left a worker driving"
+    );
+    assert!(
+        host.snapshot().runs.is_empty(),
+        "a refused action left a host slot behind"
+    );
+    reason
+}
+
+#[test]
+fn eligibility_is_read_only_and_matches_the_engine_answer() {
+    let fixture = Fixture::new("eligibility", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let before = snapshot(&fixture.issue);
+
+    let eligibility = host
+        .review_eligibility(&fixture.issue, 1)
+        .expect("eligibility query");
+    assert_eq!(
+        eligibility,
+        ReviewEligibility {
+            task: 1,
+            request_changes: RequestChangesEligibility::Eligible {
+                review_step: "review".to_owned(),
+                target: "code".to_owned(),
+                round: 1,
+                budget: 2,
+            },
+        }
+    );
+    assert_eq!(
+        snapshot(&fixture.issue),
+        before,
+        "the eligibility query wrote the issue folder"
+    );
+    assert_eq!(counts.drivers(), 0, "eligibility built a driver");
+    assert!(host.snapshot().runs.is_empty());
+
+    let unknown = eligible(&host, &fixture.issue, 7);
+    let RequestChangesEligibility::Refused { reason } = unknown else {
+        panic!("task 07 is not in the run; expected a refusal, got {unknown:?}");
+    };
+    assert!(
+        reason.contains("task 07") && reason.contains("not in"),
+        "{reason}"
+    );
+    assert_eq!(
+        snapshot(&fixture.issue),
+        before,
+        "the refused eligibility query wrote the issue folder"
+    );
+}
+
+#[test]
+fn request_changes_applies_through_a_worker_drives_the_run_and_survives_a_new_host() {
+    let fixture = Fixture::new("success", REVIEW_WORKFLOW);
+    fixture.task(2, "Second task");
+    fixture.seed_reviewed_run(2);
+    let review_before = fs::read(fixture.issue.join("review-01.md")).expect("review artifact");
+    let run_before = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    let task_two_before = rows_for_task(&run_before, 2);
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded again".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(fixture.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed again".to_owned(),
+        },
+    );
+    let observer = harness.clone();
+    let (host, counts) = review_host(harness, None);
+
+    let applied = host
+        .request_changes(&fixture.issue, 1, "  Handle the empty list.  ")
+        .expect("the action applies");
+    assert_eq!(applied.task, 1);
+    assert_eq!(applied.review_step, "review");
+    assert_eq!(applied.target, "code");
+    assert_eq!(applied.round, 1);
+    assert_eq!(applied.budget, 2);
+    assert_eq!(applied.finding, PathBuf::from("findings/01.md"));
+
+    let finding = Document::read(fixture.issue.join("findings/01.md")).expect("finding parses");
+    assert_eq!(finding.front.get("source"), Some("request-changes"));
+    assert!(
+        finding.body.contains("\n\nHandle the empty list.\n"),
+        "the host passes the trimmed note: {}",
+        finding.body
+    );
+    assert_eq!(
+        fs::read(fixture.issue.join("review-01.md")).expect("review artifact"),
+        review_before,
+        "the action must not rewrite the review artifact"
+    );
+    let run = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    assert!(
+        run.body
+            .contains("| review | 01 | 1 | sent-back:code:verdict_changes |"),
+        "{}",
+        run.body
+    );
+    assert_eq!(
+        rows_for_task(&run, 2),
+        task_two_before,
+        "the other task's rows changed: {}",
+        run.body
+    );
+
+    // The worker drives the continuation the action's edge points at: only
+    // task 01's code and review rerun, and the code prompt names the finding.
+    wait_for_phase(&host, &fixture.issue, Phase::Blocked);
+    assert_eq!(counts.drivers(), 1, "the continuation used one driver");
+    assert_eq!(
+        counts.live(),
+        0,
+        "the worker finished and released its driver"
+    );
+    assert_eq!(
+        host.snapshot().driving().count(),
+        0,
+        "no worker is left driving after the run stops"
+    );
+    assert_eq!(run_status(&fixture.issue).as_deref(), Some("blocked"));
+    let calls = observer.calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "only the selected task's code and review reran: {calls:?}"
+    );
+    assert_eq!(calls[0].step.id, "code");
+    assert_eq!(calls[0].task, Some(1));
+    assert!(
+        calls[0].prompt.contains("findings/01.md"),
+        "the next code attempt names the finding: {}",
+        calls[0].prompt
+    );
+    assert_eq!(calls[1].step.id, "review");
+    assert_eq!(calls[1].task, Some(1));
+    let run = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    assert_eq!(
+        rows_for_task(&run, 2),
+        task_two_before,
+        "task 02 ran or changed after the continuation: {}",
+        run.body
+    );
+    host.shutdown_within(Duration::from_millis(500));
+
+    // A fresh host (the app restarted) sees the consumed round in `run.md`
+    // and can apply the next round through its own worker.
+    let mut second_harness = FakeHarness::new();
+    second_harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded again".to_owned(),
+        },
+    );
+    second_harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(fixture.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed again".to_owned(),
+        },
+    );
+    let second_observer = second_harness.clone();
+    let (second_host, second_counts) = review_host(second_harness, None);
+    assert_eq!(
+        eligible(&second_host, &fixture.issue, 1),
+        RequestChangesEligibility::Eligible {
+            review_step: "review".to_owned(),
+            target: "code".to_owned(),
+            round: 2,
+            budget: 2,
+        },
+        "the consumed round survives a new host"
+    );
+    let applied = second_host
+        .request_changes(&fixture.issue, 1, "Second round: cover the error path.")
+        .expect("the second round applies");
+    assert_eq!(applied.round, 2);
+    assert_eq!(applied.finding, PathBuf::from("findings/02.md"));
+    wait_for_phase(&second_host, &fixture.issue, Phase::Blocked);
+    assert_eq!(second_counts.drivers(), 1);
+    assert_eq!(second_counts.live(), 0);
+    let calls = second_observer.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls[0].prompt.contains("findings/02.md"),
+        "the second code attempt names its finding: {}",
+        calls[0].prompt
+    );
+    let spent = eligible(&second_host, &fixture.issue, 1);
+    let RequestChangesEligibility::Refused { reason } = spent else {
+        panic!("the edge's budget is spent; expected a refusal, got {spent:?}");
+    };
+    assert!(
+        reason.contains("spent its budget of 2") && reason.contains("task 01"),
+        "{reason}"
+    );
+    second_host.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn an_empty_note_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("empty-note", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    assert_eq!(
+        eligible(&host, &fixture.issue, 1),
+        RequestChangesEligibility::Eligible {
+            review_step: "review".to_owned(),
+            target: "code".to_owned(),
+            round: 1,
+            budget: 2,
+        },
+        "the note is the action's condition, not the read-only query's"
+    );
+    let reason = refused_action(&host, &fixture.issue, 1, " \n\t ", &counts);
+    assert_eq!(reason, "Write what should change before sending it back.");
+    assert!(!fixture.issue.join("findings").exists());
+}
+
+#[test]
+fn an_unstarted_run_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("no-run", REVIEW_WORKFLOW);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let before = snapshot(&fixture.issue);
+    let query = eligible(&host, &fixture.issue, 1);
+    let RequestChangesEligibility::Refused { reason } = query else {
+        panic!("an unstarted run has no review to act on; got {query:?}");
+    };
+    assert!(reason.contains("no run record"), "{reason}");
+    assert_eq!(
+        snapshot(&fixture.issue),
+        before,
+        "the eligibility query wrote an unstarted issue folder"
+    );
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(reason.contains("no run record"), "{reason}");
+}
+
+#[test]
+fn an_unknown_task_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("unknown-task", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 99, "Fix it.", &counts);
+    assert!(
+        reason.contains("task 99") && reason.contains("not in"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_closed_record_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("closed", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.set_run_status("done");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let query = eligible(&host, &fixture.issue, 1);
+    let RequestChangesEligibility::Refused { reason } = query else {
+        panic!("a closed record refuses review actions; got {query:?}");
+    };
+    assert!(
+        reason.contains("closed") && reason.contains("done"),
+        "{reason}"
+    );
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(
+        reason.contains("closed") && reason.contains("done"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn an_open_question_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("open-question", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.open_question();
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(
+        reason.contains("question") && reason.contains("open"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_missing_review_artifact_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("missing-artifact", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fs::remove_file(fixture.issue.join("review-01.md")).expect("remove the review artifact");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(
+        reason.contains("review-01.md") && reason.contains("missing"),
+        "{reason}"
+    );
+    assert!(!fixture.issue.join("review-01.md").exists());
+}
+
+#[test]
+fn a_missing_verdict_changes_edge_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("missing-edge", REVIEW_NO_EDGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(
+        reason.contains("verdict_changes") && reason.contains("edge"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_workflow_without_a_review_step_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("no-review-step", REVIEW_NO_REVIEW_WORKFLOW);
+    fixture.write_run(
+        "blocked",
+        "| code | 01 | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | test | 01 | 1 | passed | 2026-01-01T00:02:00Z |\n",
+    );
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(reason.contains("no per-task review step"), "{reason}");
+}
+
+#[test]
+fn a_task_without_a_completed_review_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("review-not-completed", REVIEW_WORKFLOW);
+    fixture.write_run(
+        "blocked",
+        "| code | 01 | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | test | 01 | 1 | passed | 2026-01-01T00:02:00Z |\n",
+    );
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(
+        reason.contains("no completed review step") && reason.contains("review"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn an_exhausted_edge_budget_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("spent-budget", REVIEW_ONE_ROUND_WORKFLOW);
+    fixture.review_artifact(1);
+    fixture.write_run(
+        "blocked",
+        "| code | 01 | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | test | 01 | 1 | passed | 2026-01-01T00:02:00Z |\n\
+         | review | 01 | 1 | done | 2026-01-01T00:03:00Z |\n\
+         | review | 01 | 1 | sent-back:code:verdict_changes | 2026-01-01T00:04:00Z |\n\
+         | code | 01 | 2 | done | 2026-01-01T00:05:00Z |\n\
+         | test | 01 | 2 | passed | 2026-01-01T00:06:00Z |\n\
+         | review | 01 | 2 | done | 2026-01-01T00:07:00Z |\n",
+    );
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(
+        reason.contains("spent its budget of 1") && reason.contains("verdict_changes"),
+        "{reason}"
+    );
+    assert!(!fixture.issue.join("findings").exists());
+}
+
+#[test]
+fn a_started_merge_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("merge-started", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.append_row("| merge | 01 | 1 | empty | 2026-01-01T00:04:00Z |");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(
+        reason.contains("merge") && reason.contains("started"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_landed_merge_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("merge-landed", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.append_row("| merge | 01 | 1 | merged | 2026-01-01T00:04:00Z |");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(
+        reason.contains("merge") && reason.contains("landed"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_merge_in_flight_is_refused_without_mutation_or_a_worker() {
+    let fixture = Fixture::new("merge-in-flight", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.set_running("merge@01");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
+    assert!(
+        reason.contains("merge") && reason.contains("in flight"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_driving_worker_refuses_request_changes_and_the_eligibility_query_reports_it() {
+    let fixture = Fixture::new("active-worker", REVIEW_HOLD_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "hold",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "held".to_owned(),
+        },
+    );
+    let gate = Arc::new(ProbeGate::default());
+    let (host, counts) = review_host(harness, Some(Arc::clone(&gate)));
+
+    host.resume(&fixture.issue)
+        .expect("resume the reviewed run");
+    wait_for_harness(&gate);
+    assert_eq!(host.phase(&fixture.issue), Some(Phase::Running));
+    let run_before = fs::read(fixture.issue.join("run.md")).expect("run.md");
+    let review_before = fs::read(fixture.issue.join("review-01.md")).expect("review artifact");
+
+    let query = eligible(&host, &fixture.issue, 1);
+    let RequestChangesEligibility::Refused { reason } = query else {
+        panic!("a driving worker makes the action unavailable; got {query:?}");
+    };
+    assert!(
+        reason.contains("already driving")
+            && reason.contains("demo")
+            && reason.contains("(running)")
+            && reason.contains("review action"),
+        "{reason}"
+    );
+
+    let error = host
+        .request_changes(&fixture.issue, 1, "Fix it.")
+        .expect_err("the driving worker refuses the action");
+    let driving_reason = match error {
+        ReviewActionError::Driving { reason } => reason,
+        other => panic!("expected a driving refusal, got {other:?}"),
+    };
+    assert_eq!(
+        driving_reason, reason,
+        "the action and the eligibility query give the same sentence"
+    );
+    assert_eq!(
+        fs::read(fixture.issue.join("run.md")).expect("run.md"),
+        run_before,
+        "the refused action wrote run.md while the engine was driving"
+    );
+    assert_eq!(
+        fs::read(fixture.issue.join("review-01.md")).expect("review artifact"),
+        review_before
+    );
+    assert!(!fixture.issue.join("findings").exists());
+    assert_eq!(counts.drivers(), 1, "no second driver was built");
+    assert_eq!(counts.live(), 1, "the driving worker is still the only one");
+    let snapshot = host.snapshot();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert_eq!(snapshot.driving().count(), 1);
+
+    // The driving worker was not raced: it still finishes when released, and
+    // the refused action left no second worker or finding behind.
+    gate.release.store(true, Ordering::SeqCst);
+    wait_for_phase(&host, &fixture.issue, Phase::Done);
+    assert_eq!(run_status(&fixture.issue).as_deref(), Some("done"));
+    assert_eq!(counts.drivers(), 1);
+    assert_eq!(counts.live(), 0);
+    assert_eq!(host.snapshot().driving().count(), 0);
+    assert!(!fixture.issue.join("findings").exists());
+    host.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn a_driving_worker_in_the_same_repository_refuses_another_issues_action_until_it_stops() {
+    let fixture = Fixture::new("repo-worker", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let second = fixture.add_issue("second", HOLD_WORKFLOW);
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "hold",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "held".to_owned(),
+        },
+    );
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded after the stop".to_owned(),
+        },
+    );
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(fixture.issue.join("review-01.md"), review_document("ready"))],
+            text: "reviewed after the stop".to_owned(),
+        },
+    );
+    let observer = harness.clone();
+    let gate = Arc::new(ProbeGate::default());
+    let (host, counts) = review_host(harness, Some(Arc::clone(&gate)));
+
+    host.start(&second).expect("start the second issue's run");
+    wait_for_harness(&gate);
+    let first_before = snapshot(&fixture.issue);
+    let query = eligible(&host, &fixture.issue, 1);
+    let RequestChangesEligibility::Refused { reason } = query else {
+        panic!("the repository's worker makes the action unavailable; got {query:?}");
+    };
+    assert!(
+        reason.contains("already driving")
+            && reason.contains("second")
+            && reason.contains("(running)"),
+        "{reason}"
+    );
+    let error = host
+        .request_changes(&fixture.issue, 1, "Send it back.")
+        .expect_err("another issue's worker refuses the action");
+    let driving_reason = match error {
+        ReviewActionError::Driving { reason } => reason,
+        other => panic!("expected a driving refusal, got {other:?}"),
+    };
+    assert_eq!(driving_reason, reason);
+    assert_eq!(
+        snapshot(&fixture.issue),
+        first_before,
+        "the refused action wrote the first issue folder while another run drove the repo"
+    );
+    assert_eq!(counts.drivers(), 1, "no second driver was built");
+    assert_eq!(host.snapshot().driving().count(), 1);
+
+    gate.release.store(true, Ordering::SeqCst);
+    wait_for_phase(&host, &second, Phase::Done);
+    assert_eq!(run_status(&second).as_deref(), Some("done"));
+    assert_eq!(counts.drivers(), 1);
+    assert_eq!(counts.live(), 0);
+
+    // The UI can offer the action again once the repository's worker stops.
+    assert_eq!(
+        eligible(&host, &fixture.issue, 1),
+        RequestChangesEligibility::Eligible {
+            review_step: "review".to_owned(),
+            target: "code".to_owned(),
+            round: 1,
+            budget: 2,
+        }
+    );
+    let second_before = snapshot(&second);
+    let applied = host
+        .request_changes(&fixture.issue, 1, "Send it back.")
+        .expect("the action applies once the repo is free");
+    assert_eq!(applied.task, 1);
+    assert_eq!(applied.finding, PathBuf::from("findings/01.md"));
+    wait_for_phase(&host, &fixture.issue, Phase::Blocked);
+    assert_eq!(
+        counts.drivers(),
+        2,
+        "the action built its continuation driver"
+    );
+    assert_eq!(counts.live(), 0);
+    assert_eq!(
+        snapshot(&second),
+        second_before,
+        "the action for task 01 wrote the other issue folder"
+    );
+    let calls = observer.calls();
+    let code = calls
+        .iter()
+        .find(|call| call.step.id == "code")
+        .expect("the selected task's code reran");
+    assert_eq!(code.task, Some(1));
+    assert!(
+        code.prompt.contains("findings/01.md"),
+        "the next code attempt names the finding: {}",
+        code.prompt
+    );
+    host.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn a_turn_failure_after_the_action_surfaces_through_the_snapshot() {
+    let fixture = Fixture::new("turn-failure", REVIEW_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    let host = Host::with_factory(|_| Ok(Box::new(FailingDriver) as Box<dyn Driver + Send>));
+
+    let applied = host
+        .request_changes(&fixture.issue, 1, "Fix it.")
+        .expect("the action itself applies");
+    assert_eq!(applied.finding, PathBuf::from("findings/01.md"));
+    assert!(fixture.issue.join("findings/01.md").is_file());
+
+    wait_for_phase(&host, &fixture.issue, Phase::Failed);
+    let snapshot = host.snapshot();
+    let run = snapshot
+        .run(&fixture.issue)
+        .expect("the run stays in the snapshot");
+    assert_eq!(run.phase, Phase::Failed);
+    let error = run
+        .error
+        .as_deref()
+        .expect("a failed run carries its error");
+    assert!(
+        error.contains("the door dropped the turn: probe"),
+        "{error}"
+    );
+    assert_eq!(snapshot.driving().count(), 0);
+    host.shutdown_within(Duration::from_millis(500));
+}
