@@ -3,6 +3,7 @@
 
 pub mod about;
 pub mod actions;
+pub mod board;
 pub mod board_model;
 pub mod chrome;
 pub mod detail;

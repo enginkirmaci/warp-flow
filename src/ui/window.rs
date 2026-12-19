@@ -1,8 +1,8 @@
 //! The window: the family's one shell for this app — a 76 rail of sections, the
 //! list pane, and the detail. Which list the pane holds is the section's: Runs
-//! shows the runs and picks whose they are from a scope menu, Repos shows the
-//! repositories, Settings its groups. The list owns its keyboard cursor; there
-//! is no window-level arrow handler.
+//! shows the repository scope list beside its board (or the open run), Repos
+//! shows the repositories, Settings its groups. Each list owns its keyboard
+//! cursor; there is no window-level arrow handler.
 //!
 //! Each surface lives in its own module and renders through `impl FlowApp`:
 //! [`crate::ui::chrome`] (title bar and rail), [`crate::ui::repos`] (the
@@ -34,7 +34,7 @@ use crate::app::{Launch, Quit, QuitOnDrop};
 use crate::door::SharedBoard;
 use crate::host::{self, Host, HostSnapshot};
 use crate::notify::{self, NoticeKind};
-use crate::store::{self, Column, RunFilter, RunKey, RunState, Snapshot};
+use crate::store::{self, RunFilter, RunKey, RunState, Snapshot};
 use crate::theme;
 use crate::ui::history::History;
 use crate::ui::screens::settings::SettingsGroup;
@@ -63,8 +63,8 @@ pub(crate) const PAGE: usize = 5;
 /// at its top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
-    /// The runs list and the open run: the window a person watches. The list's
-    /// scope menu picks whose runs it shows.
+    /// The Runs scope list, its board and the open run: the window a person
+    /// watches.
     Runs,
     /// The repositories and the selected one's workflow template: the window a
     /// person edits.
@@ -345,14 +345,16 @@ pub struct FlowApp {
     /// Whether the title bar's Run statuses popover is open. It is memory-only
     /// and never part of the history snapshot or disk state.
     pub(crate) status: crate::ui::status_group::StatusState,
-    /// Whether the run column's filter menu is open.
+    /// Whether the board's filter menu is open.
     pub(crate) filter_open: bool,
-    /// Whether the run list's scope menu is open.
-    pub(crate) scope_open: bool,
-    /// The run list's ⋯ menu: one open, and one armed destructive row. The
-    /// window owns it, so a frame can clear it and no thread-local outlives a
-    /// window.
-    pub(crate) run_menu: crate::ui::runs::RunMenuState,
+    /// Where the last frame painted the board's filter trigger, so the
+    /// deferred menu anchors under it.
+    pub(crate) filter_anchor: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+    /// The Runs list pane's focus handle: the repository scope list owns its
+    /// own keyboard cursor, separate from the board's cursor.
+    pub(crate) runs_list_focus: FocusHandle,
+    /// The Runs list's scope cursor: `None` is the All Repos row.
+    pub(crate) scope_cursor: Option<PathBuf>,
     /// The key map that moves the keyboard between the list and the detail:
     /// left/right and Tab/Shift+Tab belong to the window's two panes, while
     /// up/down stay with the focused list.
@@ -516,6 +518,7 @@ impl FlowApp {
             store::Settings::update(|saved| saved.repos = repos);
         }
         let board_focus = cx.focus_handle();
+        let runs_list_focus = cx.focus_handle();
         let run_focus = cx.focus_handle();
         let rail_focus = cx.focus_handle();
         let detail_focus = cx.focus_handle();
@@ -554,8 +557,9 @@ impl FlowApp {
             query: String::new(),
             status: crate::ui::status_group::StatusState::default(),
             filter_open: false,
-            scope_open: false,
-            run_menu: crate::ui::runs::RunMenuState::default(),
+            filter_anchor: Rc::new(RefCell::new(None)),
+            runs_list_focus,
+            scope_cursor: None,
             pane_nav,
             text_menu,
             shortcuts_open: false,
@@ -842,6 +846,7 @@ impl FlowApp {
         // A created run opens like any other: push the view the create left.
         self.push_history();
         self.selected_repo = Some(key.repo.clone());
+        self.scope_cursor = Some(key.repo.clone());
         self.cursor = Some(key.clone());
         self.selected_run = Some(key);
         self.section = Section::Runs;
@@ -974,6 +979,7 @@ impl FlowApp {
                 .flatten()
         });
         self.selected_repo = saved.selected_repo;
+        self.scope_cursor = self.selected_repo.clone();
         self.filter = saved.filter;
         self.query = saved.query;
         self.list_hidden = saved.list_hidden;
@@ -986,11 +992,24 @@ impl FlowApp {
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.refresh_screens(cx);
-        match self.screen {
-            Some(Screen::Run) => window.focus(&self.run_focus, cx),
-            _ => window.focus(&self.board_focus, cx),
-        }
+        self.focus_screen(window, cx);
         cx.notify();
+    }
+
+    /// Put the keyboard where the detail can receive it: the run body on the
+    /// Run tab, the board when no run is open, and the detail wrapper itself
+    /// for the run's other screens (which track no focus handle of their own
+    /// until the Run workspace's tabs do).
+    fn focus_screen(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section == Section::Runs {
+            match self.screen {
+                Some(Screen::Run) => window.focus(&self.run_focus, cx),
+                None => window.focus(&self.board_focus, cx),
+                _ => window.focus(&self.detail_focus, cx),
+            }
+        } else {
+            window.focus(&self.board_focus, cx);
+        }
     }
 
     /// Show `screen` for the selected run, or `None` for the board. The screen
@@ -1005,10 +1024,7 @@ impl FlowApp {
         self.screen = screen;
         self.sync_selected_tab();
         self.refresh_screens(cx);
-        match screen {
-            Some(Screen::Run) => window.focus(&self.run_focus, cx),
-            _ => window.focus(&self.board_focus, cx),
-        }
+        self.focus_screen(window, cx);
         cx.notify();
     }
 
@@ -1101,11 +1117,11 @@ impl FlowApp {
     pub(crate) fn toggle_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.list_hidden = !self.list_hidden;
         if self.list_hidden {
-            if self.board_focus.is_focused(window) {
-                window.focus(&self.detail_focus, cx);
+            if self.runs_list_focus.is_focused(window) {
+                self.focus_screen(window, cx);
             }
         } else if self.detail_focus.is_focused(window) {
-            window.focus(&self.board_focus, cx);
+            window.focus(&self.runs_list_focus, cx);
         }
         cx.notify();
     }
@@ -1149,6 +1165,7 @@ impl FlowApp {
             return;
         }
         self.query = query;
+        self.reconcile_selection();
         cx.notify();
     }
 
@@ -1231,6 +1248,13 @@ impl FlowApp {
         {
             self.selected_repo = None;
         }
+        if self
+            .scope_cursor
+            .as_ref()
+            .is_some_and(|path| self.snapshot.repo(path).is_none())
+        {
+            self.scope_cursor = self.selected_repo.clone();
+        }
         // An armed row whose repository left the scan has nothing left to
         // confirm: clear it rather than arm a confirm for something the list no
         // longer holds.
@@ -1272,23 +1296,21 @@ impl FlowApp {
         }
     }
 
-    /// The keys of every run the list shows, in its order: lane by lane, then
-    /// row, and only the lanes the filter lets through — the cursor never
-    /// stands on a row the filter hides.
+    /// The keys of every card the board shows, in its row-major order: the
+    /// snapshot's repository rows, then the workflow-ordered lanes inside each
+    /// row. The cursor never stands on a card the scope, filter or query hides.
     pub(crate) fn visible_keys(&self) -> Vec<RunKey> {
-        Column::BOARD
-            .iter()
-            .filter(|column| self.filter.passes(**column))
-            .flat_map(|column| self.column_keys(*column))
-            .collect()
-    }
-
-    pub(crate) fn column_keys(&self, column: Column) -> Vec<RunKey> {
-        self.snapshot
-            .runs_for(self.selected_repo.as_deref())
-            .filter(|run| run.column == column)
-            .map(|run| run.key.clone())
-            .collect()
+        crate::ui::board_model::board(
+            &self.snapshot,
+            self.selected_repo.as_deref(),
+            self.filter,
+            &self.query,
+        )
+        .rows
+        .into_iter()
+        .flat_map(|row| row.cells.into_iter().flatten())
+        .map(|card| card.run.key.clone())
+        .collect()
     }
 
     pub(crate) fn select_repo(
@@ -1323,6 +1345,7 @@ impl FlowApp {
             self.push_history();
         }
         self.selected_repo = repo;
+        self.scope_cursor = self.selected_repo.clone();
         let visible = self.visible_keys();
         self.cursor = visible.first().cloned();
         // In the Repos section the head and the screen under it read two values:
@@ -1511,7 +1534,7 @@ impl FlowApp {
         self.run_ui.reset();
         self.answer_field
             .update(cx, |state, cx| state.set_value("", window, cx));
-        window.focus(&self.board_focus, cx);
+        window.focus(&self.run_focus, cx);
         cx.notify();
     }
 
@@ -1622,6 +1645,12 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn board_focus_handle(&self) -> FocusHandle {
         self.board_focus.clone()
+    }
+
+    /// The Runs scope list's focus handle, for the list keyboard probe.
+    #[doc(hidden)]
+    pub fn runs_list_focus_handle(&self) -> FocusHandle {
+        self.runs_list_focus.clone()
     }
 
     /// The snapshot the current frame renders.
@@ -2135,15 +2164,16 @@ impl FlowApp {
         let pane = if open {
             self.render_run_pane(window, cx)
         } else {
-            self.render_no_run()
+            self.render_board(window, cx)
         };
-        // The detail is the right-hand pane: its stop is the focused run body
-        // while one is open, else the pane itself. The board registers first,
-        // in its own render, so the order is left to right.
-        if open {
-            self.pane_nav.register(&self.run_focus);
-        } else {
-            self.pane_nav.register(&self.detail_focus);
+        // The detail is the right-hand pane: its stop is the run body on the
+        // Run tab, the detail wrapper on the run's other tabs, and the board
+        // when no run is open. The Runs list registers first, in its own
+        // render, so the order is left to right.
+        match self.screen {
+            Some(Screen::Run) => self.pane_nav.register(&self.run_focus),
+            Some(_) => self.pane_nav.register(&self.detail_focus),
+            None => self.pane_nav.register(&self.board_focus),
         }
         shell::detail_pane()
             .track_focus(&self.detail_focus)

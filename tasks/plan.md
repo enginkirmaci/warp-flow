@@ -109,7 +109,7 @@ dependency order.
 ### Phase 2 — Runs shell and board
 - [x] [09 — History, Back and title-bar shell wiring](../.scratch/runs-redesign/issues/09-history-and-back-wiring.md)
 - [x] [10 — Board model](../.scratch/runs-redesign/issues/10-board-model.md)
-- [ ] [11 — Runs board UI](../.scratch/runs-redesign/issues/11-runs-board-ui.md)
+- [x] [11 — Runs board UI](../.scratch/runs-redesign/issues/11-runs-board-ui.md)
 - [ ] [12 — Runs list layout and auto-fold](../.scratch/runs-redesign/issues/12-runs-list-layout.md)
 - [x] [13 — Title-bar lane-status group and detail](../.scratch/runs-redesign/issues/13-titlebar-lane-status-group.md)
 - [ ] [14 — Title-bar search (Ctrl K)](../.scratch/runs-redesign/issues/14-titlebar-search.md)

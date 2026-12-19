@@ -211,7 +211,9 @@ fn open_app(
     host: Arc<Host>,
 ) -> (WindowHandle<FlowApp>, gpui::Entity<FlowApp>) {
     let mut page = None;
-    let handle = cx.open_window(size(px(1500.), px(1600.)), |window, cx| {
+    // Wide enough that all seven lanes are on screen: a paused run sits in
+    // the Paused lane, which is beyond the horizontal fold at 1500 px.
+    let handle = cx.open_window(size(px(2400.), px(1600.)), |window, cx| {
         let app = FlowApp::with_host(Launch { repos }, host, window, cx);
         page = Some(cx.entity());
         app

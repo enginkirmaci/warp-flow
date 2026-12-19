@@ -1,0 +1,1198 @@
+//! The Runs board: seven workflow-ordered lanes read across repository rows.
+//!
+//! The board fills the Runs section's detail pane and renders only the rows and
+//! cards [`crate::ui::board_model`] computes from the real scan, the selected
+//! repository scope, the filter and the window's query. Each row is one
+//! repository with at least one visible card in snapshot order. The repository
+//! column stays pinned to the board's left edge while the lane header row and
+//! the cells scroll horizontally together; the rows hug their tallest cell and
+//! the stage stays top-aligned.
+//!
+//! Lanes are 226 px at their minimum with 210 px cards and a 160 px repository
+//! column. Only the two states that need a person take an inset attention edge:
+//! Waiting on you takes `changes`, Blocked takes `danger`. Running cards carry
+//! the kit's motion progress line, which stands still under reduced motion.
+//! There are no vertical cell rules, header bands or card outlines.
+//!
+//! The board owns its keyboard cursor: Left/Right walk the cards of one row,
+//! Up/Down walk one lane across rows, skipping empty cells; Home/End go to the
+//! board's first and last card and Enter opens the card under the cursor. Tab
+//! and Shift+Tab hand the focus between the Runs list and the board. Opening a
+//! card opens its run; the repository name opens Repos; the star toggles the
+//! persisted favorite.
+
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    Anchor, AnyElement, ClipboardItem, Context, FontWeight, KeyDownEvent, MouseButton, Pixels,
+    SharedString, Window, anchored, deferred, div, point, px, relative,
+};
+use gpui_kit::TestSupportExt as _;
+use warpui_kit_core::A11y as _;
+use warpui_kit_core::list_nav::{self, ListKey};
+use warpui_kit_core::pane_nav;
+use warpui_kit_core::tooltip::tooltip_text;
+use warpui_kit_core::{controls, icon, motion};
+
+use crate::store::{Column, RunFilter, RunKey};
+use crate::theme;
+use crate::ui::board_model::{Board, BoardCard, BoardRow, board};
+use crate::ui::plural;
+use crate::ui::runs::state_hue;
+use crate::ui::screens::Screen;
+use crate::ui::window::{FlowApp, PAGE, Section, repo_label};
+
+/// The narrowest a lane may be.
+pub(crate) const LANE_MIN_WIDTH: f32 = 226.;
+/// A card's width at the minimum lane (226 - 2 × 8 padding).
+pub(crate) const CARD_MIN_WIDTH: f32 = 210.;
+/// The sticky repository column, and the corner over the lane header.
+pub(crate) const REPO_COLUMN_WIDTH: f32 = 160.;
+/// The horizontal inset of a cell; a card fills the lane less this on each side.
+const CELL_PAD: f32 = 8.;
+/// The seven lanes plus the repository column at their minimum.
+const MIN_BOARD_WIDTH: f32 = REPO_COLUMN_WIDTH + 7. * LANE_MIN_WIDTH;
+/// The filter menu's width and its row height.
+const FILTER_MENU_WIDTH: f32 = 200.;
+const MENU_ROW_HEIGHT: f32 = 32.;
+
+/// The id of a driving card's status span: one element across the driving and
+/// quiet branches, so a probe or an accessibility lookup keeps its identity.
+fn status_id(key: &RunKey) -> String {
+    format!("flow-run-status-{}-{}", repo_label(&key.repo), key.id)
+}
+
+/// The spinner's animation id inside that span. It names the run, not the
+/// card's position: a constant would make every driving card in one frame share
+/// one animated node.
+fn spinner_id(key: &RunKey) -> String {
+    format!("flow-run-row-spinner-{}-{}", repo_label(&key.repo), key.id)
+}
+
+fn running_line_id(key: &RunKey) -> String {
+    format!(
+        "flow-card-running-line-{}-{}",
+        repo_label(&key.repo),
+        key.id
+    )
+}
+
+impl FlowApp {
+    /// The board in the Runs detail pane, rendered from the pure board model.
+    pub(crate) fn render_board(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let scope_title = self
+            .selected_repo
+            .as_deref()
+            .map(|path| {
+                self.snapshot
+                    .repo(path)
+                    .map(|repo| repo.name.clone())
+                    .unwrap_or_else(|| repo_label(path))
+            })
+            .unwrap_or_else(|| "All Repos".to_owned());
+        let model = board(
+            &self.snapshot,
+            self.selected_repo.as_deref(),
+            self.filter,
+            &self.query,
+        );
+        let focused = self.board_focus.is_focused(window);
+        let cursor = self.cursor.clone().filter(|key| {
+            model
+                .rows
+                .iter()
+                .flat_map(|row| row.cells.iter().flatten())
+                .any(|card| &card.run.key == key)
+        });
+
+        // The cells record where they painted their cards this frame for the
+        // reveal; a card that left the view leaves no stale rectangle behind.
+        self.card_bounds.borrow_mut().clear();
+
+        // The sticky repository column is translated against the horizontal
+        // scroll offset, so it stays at the board's left edge while the lane
+        // header and cells move under it.
+        let sticky_left = -self.board_scroll.offset().x;
+        let mut lane_counts = [0usize; 7];
+        for row in &model.rows {
+            for (index, cell) in row.cells.iter().enumerate() {
+                lane_counts[index] += cell.len();
+            }
+        }
+
+        let mut root = div()
+            .id("flow-board")
+            .debug_selector(|| "flow-board".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme::panel())
+            .track_focus(&self.board_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_board_key(event, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.board_focus, cx);
+                }),
+            )
+            .child(self.render_board_header(&scope_title, &model, cx));
+
+        if let Some(reason) = model.empty {
+            root = root.child(
+                div()
+                    .id("flow-board-empty")
+                    .debug_selector(|| "flow-board-empty".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(reason.message())
+                    .test_support()
+                    .px(px(theme::scaled(24.)))
+                    .pb(px(theme::scaled(16.)))
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text_muted())
+                    .child(reason.message()),
+            );
+        }
+
+        // One scroller moves the lane header row and every repository row on
+        // both axes; the sticky column is corrected in each row and in the
+        // header corner, so the header row scrolls with the cells.
+        let mut content = div().flex().flex_col().w_full().min_w(px(MIN_BOARD_WIDTH));
+
+        let mut header_row = div()
+            .debug_selector(|| "flow-board-lanes".into())
+            .flex()
+            .w_full()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(div().w(px(REPO_COLUMN_WIDTH)).flex_shrink_0());
+        for (index, column) in Column::ALL.into_iter().enumerate() {
+            header_row = header_row.child(render_lane_header(column, lane_counts[index]));
+        }
+        header_row = header_row.child(corner_cell(sticky_left));
+        content = content.child(header_row);
+
+        for row in &model.rows {
+            content = content.child(self.render_board_row(row, &cursor, focused, sticky_left, cx));
+        }
+
+        let scroller = div()
+            .id("flow-board-scroll")
+            .debug_selector(|| "flow-board-scroll".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_x_scroll()
+            .overflow_y_scroll()
+            .track_scroll(&self.board_scroll)
+            // A wheel or trackpad scroll does not repaint by itself, and the
+            // sticky column is drawn at the scroll offset; notify so it stays
+            // pinned on the frame the offset moved.
+            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+            .child(content);
+        root = root.child(scroller);
+        // The filter menu is painted over the whole board as a deferred
+        // popover anchored under its trigger; inside the header the scroller
+        // would paint and hit-test over it.
+        if self.filter_open
+            && let Some(anchor) = *self.filter_anchor.borrow()
+        {
+            root = root.child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopRight)
+                        .position(point(anchor.right(), anchor.bottom()))
+                        .child(self.render_filter_menu(cx)),
+                )
+                .with_priority(1),
+            );
+        }
+        root.into_any_element()
+    }
+
+    /// The board header: scope title, visible summary and count, and the filter
+    /// menu.
+    fn render_board_header(
+        &self,
+        scope_title: &str,
+        model: &Board<'_>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let summary = model
+            .summary
+            .iter()
+            .map(|(column, count)| format!("{count} {}", column.state_word()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let count = plural(model.visible, "run");
+        let count_label = format!("{count} visible");
+        let mut head = div()
+            .debug_selector(|| "flow-board-head".into())
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(theme::scaled(24.)))
+            .pt(px(theme::scaled(18.)))
+            .pb(px(theme::scaled(12.)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .id("flow-board-title")
+                            .debug_selector(|| "flow-board-title".into())
+                            .role(gpui::Role::Heading)
+                            .aria_label(scope_title.to_owned())
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_list_title()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(scope_title.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .id("flow-board-count")
+                            .debug_selector(|| "flow-board-count".into())
+                            .role(gpui::Role::Status)
+                            .aria_label(count_label)
+                            .test_support()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_muted())
+                            .child(count),
+                    )
+                    .child(self.filter_button(cx)),
+            );
+        if !summary.is_empty() {
+            head = head.child(
+                div()
+                    .id("flow-board-summary")
+                    .debug_selector(|| "flow-board-summary".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(summary.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(summary),
+            );
+        }
+        if self.scanning {
+            head = head.child(
+                div()
+                    .id("flow-board-reading")
+                    .debug_selector(|| "flow-board-reading".into())
+                    .role(gpui::Role::Status)
+                    .aria_label("Reading repositories…")
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child("Reading repositories…"),
+            );
+        }
+        head.into_any_element()
+    }
+
+    /// The filter menu: All runs, Needs you, Running and Landed, plus Clear
+    /// filters while a filter is active.
+    fn filter_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        // The popover's mouse-down-out closes the menu before the trigger's
+        // click lands, so the click uses the state the trigger was drawn with.
+        let was_open = self.filter_open;
+        let recorded = Rc::clone(&self.filter_anchor);
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .on_children_prepainted(move |bounds, _, _| {
+                let mut recorded = recorded.borrow_mut();
+                *recorded = bounds.first().copied();
+            })
+            .child(
+                menu_trigger(
+                    "flow-runs-filter",
+                    format!("Filter the runs: {}", self.filter.label()),
+                    self.filter.label().to_owned(),
+                    self.filter.icon(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.filter_open = !was_open;
+                    cx.notify();
+                })),
+            )
+            .into_any_element()
+    }
+
+    /// The filter menu's card: All runs, Needs you, Running and Landed, plus
+    /// Clear filters while a filter is active.
+    fn render_filter_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut menu = controls::popover_card()
+            .id("flow-filter-menu")
+            .debug_selector(|| "flow-filter-menu".into())
+            .role(gpui::Role::Menu)
+            .aria_label("Filter the runs")
+            .min_w(px(theme::scaled(FILTER_MENU_WIDTH)))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.filter_open = false;
+                cx.notify();
+            }));
+        for filter in RunFilter::ALL {
+            menu = menu.child(menu_option(
+                &format!("flow-filter-{}", filter.key()),
+                filter.label(),
+                filter.icon(),
+                self.filter == filter,
+                cx.listener(move |this, _, _, cx| {
+                    this.filter_open = false;
+                    this.set_filter(filter, cx);
+                }),
+            ));
+        }
+        if self.filter != RunFilter::All {
+            menu = menu.child(menu_option(
+                "flow-filter-clear",
+                "Clear filters",
+                "icons/icon-close.svg",
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.filter_open = false;
+                    this.set_filter(RunFilter::All, cx);
+                }),
+            ));
+        }
+        menu.into_any_element()
+    }
+
+    /// One repository row: a 160 px sticky repository cell and seven lane
+    /// cells; the row hugs its tallest cell.
+    fn render_board_row(
+        &self,
+        row: &BoardRow<'_>,
+        cursor: &Option<RunKey>,
+        focused: bool,
+        sticky_left: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row_selector = format!("flow-board-row-{}", row.repo.name);
+        let mut element = div()
+            .debug_selector(move || row_selector.clone())
+            .relative()
+            .flex()
+            .w_full()
+            .border_b_1()
+            .border_color(theme::hairline())
+            // The layout spacer the sticky repository cell paints over.
+            .child(div().w(px(REPO_COLUMN_WIDTH)).flex_shrink_0());
+        for column in Column::ALL {
+            let cards = row.cell(column);
+            let cell_selector = format!("flow-board-cell-{}-{}", row.repo.name, column.key());
+            let keys: Vec<RunKey> = cards.iter().map(|card| card.run.key.clone()).collect();
+            let recorded = Rc::clone(&self.card_bounds);
+            let mut cell = div()
+                .debug_selector(move || cell_selector.clone())
+                .flex_1()
+                .min_w(px(LANE_MIN_WIDTH))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(CELL_PAD))
+                .py(px(8.));
+            for card in cards {
+                cell = cell.child(self.render_board_card(row, column, card, cursor, focused, cx));
+            }
+            // The one place that knows where a card landed: the scroller sees
+            // only its direct children, and cards sit inside their cells.
+            cell = cell.on_children_prepainted(move |bounds, _, _| {
+                let mut recorded = recorded.borrow_mut();
+                for (key, bounds) in keys.iter().cloned().zip(bounds) {
+                    recorded.push((key, bounds));
+                }
+            });
+            element = element.child(cell);
+        }
+        element = element.child(self.render_repo_cell(row, sticky_left, cx));
+        element.into_any_element()
+    }
+
+    /// The sticky repository cell of one row: star, repository-name button
+    /// (opens Repos), matching run count with the total when narrowed, and the
+    /// repository's latest age.
+    fn render_repo_cell(
+        &self,
+        row: &BoardRow<'_>,
+        sticky_left: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let repo = row.repo;
+        let selector = format!("flow-board-repo-cell-{}", repo.name);
+        let star_selector = format!("flow-board-star-{}", repo.name);
+        let name_selector = format!("flow-board-repo-{}", repo.name);
+        let count_selector = format!("flow-board-repo-count-{}", repo.name);
+        let age_selector = format!("flow-board-repo-age-{}", repo.name);
+        let starred = self.settings.is_favorite(&repo.path);
+        let star_label = if starred {
+            format!("Remove {} from favorites", repo.name)
+        } else {
+            format!("Add {} to favorites", repo.name)
+        };
+        let star_path = repo.path.clone();
+        let name_path = repo.path.clone();
+        let count = match row.total {
+            Some(total) => format!("{} of {} runs", row.matching, total),
+            None => plural(row.matching, "run"),
+        };
+
+        let mut cell = div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .absolute()
+            .top_0()
+            .bottom(px(1.))
+            .left(sticky_left)
+            .w(px(REPO_COLUMN_WIDTH))
+            .bg(theme::panel())
+            .px(px(12.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id(SharedString::from(star_selector.clone()))
+                            .debug_selector(move || star_selector.clone())
+                            .a11y_button(star_label.clone())
+                            .test_support()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::raised()))
+                            .tooltip(tooltip_text(star_label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_favorite(star_path.clone(), cx);
+                            }))
+                            .child(icon(
+                                if starred {
+                                    "icons/icon-star-filled.svg"
+                                } else {
+                                    "icons/icon-star.svg"
+                                },
+                                px(theme::icon_small()),
+                                if starred {
+                                    theme::accent_ink()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(name_selector.clone()))
+                            .debug_selector(move || name_selector.clone())
+                            .a11y_button(format!("Open {} in Repos", repo.name))
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_name()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(theme::accent_ink()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_repo_from_board(name_path.clone(), window, cx);
+                            }))
+                            .child(repo.name.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .text_size(px(theme::font_row_meta()))
+                    .text_color(theme::text_muted())
+                    .child(
+                        div()
+                            .debug_selector(move || count_selector.clone())
+                            .flex_shrink_0()
+                            .child(count),
+                    )
+                    .when_some(row.latest_age.clone(), |line, age| {
+                        line.child(
+                            div()
+                                .debug_selector(move || age_selector.clone())
+                                .flex_shrink_0()
+                                .child(age),
+                        )
+                    }),
+            );
+        if let Some(note) = &repo.note {
+            cell = cell.tooltip(tooltip_text(note.clone()));
+        }
+        cell.into_any_element()
+    }
+
+    /// One card: title at 13.5/18 clamped to five lines, the lane cue and meta
+    /// line, the driving status when this window's engine is driving it, the
+    /// attention inset edge for Waiting/Blocked and the running progress line
+    /// for Running.
+    fn render_board_card(
+        &self,
+        row: &BoardRow<'_>,
+        column: Column,
+        card: &BoardCard<'_>,
+        cursor: &Option<RunKey>,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let run = card.run;
+        let key = run.key.clone();
+        let selector = format!("flow-card-{}-{}", repo_label(&key.repo), key.id);
+        let label = format!(
+            "Open {}, {}, {}, {}",
+            run.title,
+            row.repo.name,
+            column.label(),
+            card.meta.text
+        );
+        let is_cursor = focused && cursor.as_ref() == Some(&key);
+        let driving = self.driving(&key);
+        let click_key = key.clone();
+        let mut element = div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .a11y_button(label)
+            .test_support()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w_full()
+            .min_w(px(CARD_MIN_WIDTH))
+            .p(px(10.))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(if is_cursor {
+                theme::accent_soft()
+            } else {
+                theme::surface()
+            })
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::raised()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_run(click_key.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(13.5))
+                    .line_height(relative(18.0 / 13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .line_clamp(5)
+                    .child(run.title.clone()),
+            );
+
+        let mut meta = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_w(px(0.))
+            .text_size(px(theme::font_row_meta()))
+            .text_color(theme::text_muted())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(state_hue(column)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(card.meta.text.clone()),
+            );
+        if driving {
+            meta = meta.child(
+                div()
+                    .id(SharedString::from(status_id(&key)))
+                    .debug_selector({
+                        let selector = format!("flow-driving-{}", run.key.id);
+                        move || selector.clone()
+                    })
+                    .role(gpui::Role::Status)
+                    .aria_label("Running")
+                    .test_support()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::BEHIND)
+                    .child(motion::spinner(
+                        SharedString::from(spinner_id(&key)),
+                        "icons/icon-spinner.svg",
+                        px(theme::icon_tiny()),
+                        theme::BEHIND,
+                    ))
+                    .child("Running"),
+            );
+        }
+        element = element.child(meta);
+
+        if matches!(column, Column::Waiting | Column::Blocked) {
+            let hue = state_hue(column);
+            let edge_selector = format!("flow-card-edge-{}-{}", repo_label(&key.repo), run.key.id);
+            element = element.child(
+                div()
+                    .debug_selector(move || edge_selector.clone())
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(2.))
+                    .bg(hue),
+            );
+        }
+        if column == Column::Running {
+            let line_selector =
+                format!("flow-card-running-{}-{}", repo_label(&key.repo), run.key.id);
+            element = element.child(
+                div()
+                    .debug_selector(move || line_selector.clone())
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.))
+                    .child(motion::progress_line(
+                        SharedString::from(running_line_id(&key)),
+                        theme::BEHIND,
+                    )),
+            );
+        }
+        if let Some(note) = &run.note {
+            element = element.tooltip(tooltip_text(note.clone()));
+        }
+        element.into_any_element()
+    }
+
+    // ---- keyboard and navigation ------------------------------------------
+
+    /// The board's keys. Left/Right/Up/Down walk the cards, skipping empty
+    /// cells; Home/End go to the ends; Enter opens the cursor's run. Tab and
+    /// Shift+Tab hand the focus to the Runs list beside the board.
+    fn handle_board_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "tab" {
+            if let Some(direction) = pane_nav::direction(event)
+                && self
+                    .pane_nav
+                    .move_from(&self.board_focus, direction, window, cx)
+            {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if let Some(key) = list_nav::list_key(event)
+            && self.move_cursor(key, window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        // The board's one unmodified letter: copy the cursor's run id, the
+        // keycap the old list's run menu showed on `Copy run id`.
+        if event.keystroke.key == "c"
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && let Some(key) = self.cursor.clone()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(key.id));
+            cx.stop_propagation();
+        }
+    }
+
+    /// Move the board's cursor over the real visible cards, skipping empty
+    /// cells. Enter opens the cursor's run. Returns whether the board answered
+    /// the key.
+    pub(crate) fn move_cursor(
+        &mut self,
+        key: ListKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let model = board(
+            &self.snapshot,
+            self.selected_repo.as_deref(),
+            self.filter,
+            &self.query,
+        );
+        let first = model
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter().flatten())
+            .map(|card| card.run.key.clone())
+            .next();
+        let Some(first) = first else {
+            return false;
+        };
+        let current = self
+            .cursor
+            .clone()
+            .filter(|cursor| {
+                model
+                    .rows
+                    .iter()
+                    .flat_map(|row| row.cells.iter().flatten())
+                    .any(|card| &card.run.key == cursor)
+            })
+            .unwrap_or(first);
+        if key == ListKey::Enter {
+            self.open_run(current, window, cx);
+            return true;
+        }
+        if key == ListKey::Menu {
+            return false;
+        }
+        let Some(start) = board_position(&model, &current) else {
+            return false;
+        };
+        let position = match key {
+            ListKey::Up => step_vertical(&model, start, false),
+            ListKey::Down => step_vertical(&model, start, true),
+            ListKey::Left => step_horizontal(&model, start, false),
+            ListKey::Right => step_horizontal(&model, start, true),
+            ListKey::Home => board_first(&model).unwrap_or(start),
+            ListKey::End => board_last(&model).unwrap_or(start),
+            ListKey::PageUp => {
+                let mut position = start;
+                for _ in 0..PAGE {
+                    position = step_vertical(&model, position, false);
+                }
+                position
+            }
+            ListKey::PageDown => {
+                let mut position = start;
+                for _ in 0..PAGE {
+                    position = step_vertical(&model, position, true);
+                }
+                position
+            }
+            ListKey::Enter | ListKey::Menu => unreachable!("handled above"),
+        };
+        let next = model.rows[position.0].cells[position.1][position.2]
+            .run
+            .key
+            .clone();
+        if next != current {
+            self.cursor = Some(next);
+            self.reveal_cursor();
+            cx.notify();
+        }
+        true
+    }
+
+    /// Scroll the board so the cursor's card is wholly in view, clear of the
+    /// sticky repository column. The bounds come from the last frame's prepaint
+    /// and the board's single scroll handle carries both axes.
+    pub(crate) fn reveal_cursor(&mut self) {
+        let Some(key) = self.cursor.clone() else {
+            return;
+        };
+        let bounds = self
+            .card_bounds
+            .borrow()
+            .iter()
+            .find(|(card, _)| card == &key)
+            .map(|(_, bounds)| *bounds);
+        let Some(bounds) = bounds else {
+            return;
+        };
+        let viewport = self.board_scroll.bounds();
+        if viewport.size.width <= px(0.) && viewport.size.height <= px(0.) {
+            // the board has not been laid out yet
+            return;
+        }
+        // A gpui scroll offset is never positive: content moves up and left, so
+        // an offset lives in `[-max, 0]` and scrolling *down* decreases it.
+        let offset = self.board_scroll.offset();
+        let max = self.board_scroll.max_offset();
+        let mut next = offset;
+        let left_edge = viewport.left() + px(REPO_COLUMN_WIDTH);
+        if bounds.left() < left_edge {
+            next.x += left_edge - bounds.left();
+        } else if bounds.right() > viewport.right() {
+            next.x -= bounds.right() - viewport.right();
+        }
+        if bounds.top() < viewport.top() {
+            next.y += viewport.top() - bounds.top();
+        } else if bounds.bottom() > viewport.bottom() {
+            next.y -= bounds.bottom() - viewport.bottom();
+        }
+        next.x = next.x.clamp(-max.x, px(0.));
+        next.y = next.y.clamp(-max.y, px(0.));
+        if next != offset {
+            self.board_scroll.set_offset(gpui::point(next.x, next.y));
+        }
+    }
+
+    /// Open one repository from its board row's name in the Repos section.
+    /// The board view is pushed first, so Back returns to the exact scope.
+    pub(crate) fn open_repo_from_board(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.section == Section::Repos {
+            self.selected_repo = Some(path);
+            self.open_screen(Some(Screen::Workflow), window, cx);
+            return;
+        }
+        self.push_history();
+        self.adopt_repo(Some(path), cx);
+        self.section = Section::Repos;
+        self.open_screen(Some(Screen::Workflow), window, cx);
+    }
+}
+
+/// Where one card sits on the visible board: repository row, lane column and
+/// card index inside that cell.
+type BoardPosition = (usize, usize, usize);
+
+fn board_position(model: &Board<'_>, key: &RunKey) -> Option<BoardPosition> {
+    for (row_index, row) in model.rows.iter().enumerate() {
+        for (column_index, cell) in row.cells.iter().enumerate() {
+            if let Some(card_index) = cell.iter().position(|card| &card.run.key == key) {
+                return Some((row_index, column_index, card_index));
+            }
+        }
+    }
+    None
+}
+
+fn board_first(model: &Board<'_>) -> Option<BoardPosition> {
+    for (row_index, row) in model.rows.iter().enumerate() {
+        for (column_index, cell) in row.cells.iter().enumerate() {
+            if !cell.is_empty() {
+                return Some((row_index, column_index, 0));
+            }
+        }
+    }
+    None
+}
+
+fn board_last(model: &Board<'_>) -> Option<BoardPosition> {
+    for (row_index, row) in model.rows.iter().enumerate().rev() {
+        for (column_index, cell) in row.cells.iter().enumerate().rev() {
+            if !cell.is_empty() {
+                return Some((row_index, column_index, cell.len() - 1));
+            }
+        }
+    }
+    None
+}
+
+/// Move one step up or down: inside the card stack of a cell first, then to
+/// the next repository row that has a card in the same lane, skipping empty
+/// cells.
+fn step_vertical(model: &Board<'_>, position: BoardPosition, down: bool) -> BoardPosition {
+    let (row_index, column_index, card_index) = position;
+    let cell = &model.rows[row_index].cells[column_index];
+    if down {
+        if card_index + 1 < cell.len() {
+            return (row_index, column_index, card_index + 1);
+        }
+        for (next_row, row) in model.rows.iter().enumerate().skip(row_index + 1) {
+            let next = &row.cells[column_index];
+            if !next.is_empty() {
+                return (next_row, column_index, 0);
+            }
+        }
+    } else {
+        if card_index > 0 {
+            return (row_index, column_index, card_index - 1);
+        }
+        for (next_row, row) in model.rows.iter().enumerate().take(row_index).rev() {
+            let next = &row.cells[column_index];
+            if !next.is_empty() {
+                return (next_row, column_index, next.len() - 1);
+            }
+        }
+    }
+    position
+}
+
+/// Move one step left or right across the lanes of one repository row,
+/// skipping empty cells and landing on the first card of the next cell.
+fn step_horizontal(model: &Board<'_>, position: BoardPosition, right: bool) -> BoardPosition {
+    let (row_index, column_index, _) = position;
+    let row = &model.rows[row_index];
+    if right {
+        for (next_column, cell) in row.cells.iter().enumerate().skip(column_index + 1) {
+            if !cell.is_empty() {
+                return (row_index, next_column, 0);
+            }
+        }
+    } else {
+        for (next_column, cell) in row.cells.iter().enumerate().take(column_index).rev() {
+            if !cell.is_empty() {
+                return (row_index, next_column, 0);
+            }
+        }
+    }
+    position
+}
+
+/// One lane header: a state dot, the lane label and the visible count.
+fn render_lane_header(column: Column, count: usize) -> AnyElement {
+    let selector = format!("flow-column-{}", column.key());
+    let count_selector = format!("flow-column-{}-count", column.key());
+    let id = format!("flow-lane-{}", column.key());
+    let hue = state_hue(column);
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector.clone())
+        .role(gpui::Role::ColumnHeader)
+        .aria_label(format!("{}: {count} visible", column.label()))
+        .test_support()
+        .flex_1()
+        .min_w(px(LANE_MIN_WIDTH))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .h(px(theme::scaled(theme::LANE_HEIGHT)))
+        .px(px(CELL_PAD))
+        .child(div().size(px(7.)).rounded_full().bg(hue))
+        .child(
+            div()
+                .text_size(px(theme::font_label()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if column.is_attention() {
+                    hue
+                } else {
+                    theme::text_dim()
+                })
+                .child(column.label()),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .debug_selector(move || count_selector.clone())
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child(count.to_string()),
+        )
+        .into_any_element()
+}
+
+/// The sticky corner over the repository column in the lane header row.
+fn corner_cell(sticky_left: Pixels) -> AnyElement {
+    div()
+        .debug_selector(|| "flow-board-corner".into())
+        .absolute()
+        .top_0()
+        .bottom(px(1.))
+        .left(sticky_left)
+        .w(px(REPO_COLUMN_WIDTH))
+        .bg(theme::panel())
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child("Repository"),
+        )
+        .into_any_element()
+}
+
+// ---- the filter menu --------------------------------------------------------
+
+/// A menu trigger over the board header: an outlined control at the shell's
+/// control height, with its glyph, word and chevron. A press stops at the
+/// trigger instead of reaching the board.
+fn menu_trigger(
+    id: &'static str,
+    name: String,
+    label: String,
+    glyph: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(gpui::Role::Button)
+        .aria_label(name)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .max_w(px(theme::scaled(220.)))
+        .h(px(theme::scaled(warpui_kit_core::shell::CONTROL_HEIGHT)))
+        .pl(px(10.))
+        .pr(px(8.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme::line_strong())
+        .bg(theme::panel())
+        .text_size(px(theme::font_control()))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text())
+        .hover(|style| style.bg(theme::raised()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(glyph, px(theme::icon_small()), theme::text_muted()))
+        .child(div().min_w_0().truncate().mx(px(6.)).child(label))
+        .child(icon(
+            "icons/icon-chevron-down.svg",
+            px(theme::icon_small()),
+            theme::text_muted(),
+        ))
+}
+
+/// One selectable row of a header menu: the label, its icon and a check at the
+/// right edge while it is the one picked.
+fn menu_option(
+    selector: &str,
+    label: &str,
+    glyph: &'static str,
+    selected: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let selector = selector.to_owned();
+    let debug = selector.clone();
+    let label = label.to_owned();
+    div()
+        .id(SharedString::from(selector))
+        .debug_selector(move || debug.clone())
+        .role(gpui::Role::MenuItem)
+        .aria_label(label.clone())
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .h(px(theme::scaled(MENU_ROW_HEIGHT)))
+        .px(px(10.))
+        .rounded(px(6.))
+        .text_size(px(theme::font_control()))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if selected {
+            theme::text()
+        } else {
+            theme::text_dim()
+        })
+        .when(selected, |row| row.bg(theme::accent_soft()))
+        .hover(|style| style.bg(theme::line_strong()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(16.))
+                .child(icon(glyph, px(theme::icon_small()), theme::text_muted())),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(theme::icon_small()))
+                .when(selected, |slot| {
+                    slot.child(icon(
+                        "icons/icon-check.svg",
+                        px(theme::icon_small()),
+                        theme::accent_ink(),
+                    ))
+                }),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(repo: &str, id: &str) -> RunKey {
+        RunKey {
+            repo: PathBuf::from(repo),
+            id: id.to_owned(),
+        }
+    }
+
+    /// Two driving cards in one frame used to animate under one id, so only the
+    /// first was a node of its own and no probe could address the second. The
+    /// id names the run.
+    #[test]
+    fn two_running_cards_do_not_share_a_spinner_id() {
+        let first = spinner_id(&key("/tmp/repo-a", "demo"));
+        let second = spinner_id(&key("/tmp/repo-a", "other"));
+        let elsewhere = spinner_id(&key("/tmp/repo-b", "demo"));
+        assert_ne!(first, second);
+        assert_ne!(first, elsewhere);
+        assert_ne!(second, elsewhere);
+        assert_eq!(first, spinner_id(&key("/tmp/repo-a", "demo")));
+        assert!(first.starts_with("flow-run-row-spinner-"), "{first}");
+    }
+
+    /// The status span is one element across both branches, so its id must not
+    /// carry the branch either.
+    #[test]
+    fn the_status_span_is_named_for_the_run_and_not_its_branch() {
+        assert_eq!(
+            status_id(&key("/tmp/repo-a", "demo")),
+            "flow-run-status-repo-a-demo"
+        );
+        assert_ne!(
+            status_id(&key("/tmp/repo-a", "demo")),
+            status_id(&key("/tmp/repo-a", "other"))
+        );
+    }
+
+    /// The running line's animation id is per card as well.
+    #[test]
+    fn running_lines_are_named_for_their_run() {
+        let first = running_line_id(&key("/tmp/repo-a", "demo"));
+        let second = running_line_id(&key("/tmp/repo-a", "other"));
+        assert_ne!(first, second);
+        assert!(first.starts_with("flow-card-running-line-"), "{first}");
+    }
+}

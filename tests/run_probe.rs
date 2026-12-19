@@ -354,8 +354,8 @@ fn the_run_screen_lists_the_pinned_workflow_in_the_steps_rail(cx: &mut TestAppCo
         "Open run opens the run screen"
     );
     assert!(
-        cx.debug_bounds("flow-board").is_some(),
-        "the run column stays beside the run, the board read downwards"
+        cx.debug_bounds("flow-runs-all").is_some(),
+        "the Runs scope list stays beside the open run"
     );
     assert!(
         cx.debug_bounds("flow-run-workflow-note").is_none(),
@@ -1208,6 +1208,8 @@ fn an_answer_draft_belongs_to_one_run_question(cx: &mut TestAppContext) {
     assert_eq!(draft, "draft for run a", "the field holds what was typed");
 
     // Run B has its own open question. The field must not carry run A's text.
+    // The board fills the detail pane, so run A is closed before opening run B.
+    click(cx, "flow-run-back");
     click(cx, "flow-card-repo-a-run-b");
     assert!(
         cx.debug_bounds("flow-answer-field").is_some(),

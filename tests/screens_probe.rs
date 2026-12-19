@@ -196,8 +196,8 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
     click(cx, "flow-card-repo-a-demo-run");
     assert!(cx.debug_bounds("flow-detail").is_some());
     assert!(
-        cx.debug_bounds("flow-board").is_some(),
-        "the runs list stays beside the run"
+        cx.debug_bounds("flow-runs-all").is_some(),
+        "the Runs scope list stays beside the run"
     );
     for tab in ["run", "diff", "artifacts", "workflow"] {
         assert!(
@@ -214,7 +214,10 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
         cx.debug_bounds("flow-screen-workflow").is_some(),
         "the run's workflow tab renders in the pane"
     );
-    assert!(cx.debug_bounds("flow-board").is_some());
+    assert!(
+        cx.debug_bounds("flow-runs-all").is_some(),
+        "the Runs list stays beside the tab"
+    );
     click(cx, "flow-nav-run");
     settle(cx);
     assert!(
@@ -281,9 +284,12 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
     );
     assert!(cx.debug_bounds("flow-about").is_none());
 
-    // and Runs brings the column back with the run still open
+    // and Runs brings the scope list back with the run still open
     click(cx, "flow-rail-runs");
-    assert!(cx.debug_bounds("flow-board").is_some());
+    assert!(
+        cx.debug_bounds("flow-runs-all").is_some(),
+        "the Runs list comes back"
+    );
     assert!(
         cx.debug_bounds("flow-detail").is_some(),
         "the run stays open across a trip through the rail"
@@ -423,12 +429,12 @@ fn ctrl_backslash_folds_the_list_away_and_back(cx: &mut TestAppContext) {
         "Ctrl+\\ folds the list pane away"
     );
     assert!(
-        cx.debug_bounds("flow-board").is_none(),
-        "the runs are that list: folding it takes them with it"
+        cx.debug_bounds("flow-board").is_some(),
+        "the board is the detail pane and stays while the list folds"
     );
     assert!(
-        cx.debug_bounds("flow-no-run").is_some(),
-        "the detail takes the width the list leaves"
+        cx.debug_bounds("flow-no-run").is_none(),
+        "the board fills the detail the list leaves"
     );
 
     cx.simulate_keystrokes("ctrl-\\");

@@ -458,8 +458,7 @@ fn counts_stay_global_across_sections_scope_filter_query_and_follow_scans(cx: &m
     assert_group_label(cx, ALL_RUNS);
 
     // Narrow the visible scope to one repository; the counts stay global.
-    click(cx, "flow-runs-scope");
-    click(cx, "flow-scope-repo-repo-a");
+    click(cx, "flow-runs-repo-repo-a");
     assert_group_label(cx, ALL_RUNS);
 
     // A filter and a query narrow the board; the counts stay global.

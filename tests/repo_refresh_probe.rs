@@ -173,6 +173,11 @@ fn a_repository_added_in_the_screen_reaches_the_board_at_once(cx: &mut TestAppCo
     click(cx, "flow-repo-repo-b");
 
     click(cx, "flow-rail-runs");
+    // The board fills the detail pane, so the run opened before the trip
+    // through Repos is closed before reading the board it covers.
+    if cx.debug_bounds("flow-run-back").is_some() {
+        click(cx, "flow-run-back");
+    }
     assert!(
         cx.debug_bounds("flow-card-repo-b-beta-run").is_some(),
         "the added repository's run is on the board"

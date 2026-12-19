@@ -1,14 +1,19 @@
-//! Headless probes for the shell: the runs list and its lanes, the open-question
-//! override, the scope menu, the detail pane and the list's own keyboard cursor.
+//! Headless probes for the Runs section: the real repository scope list, the
+//! seven-lane repository-row board, scope/filter/query narrowing, contextual
+//! empty states, the board cursor and the actions a card, repository row and
+//! star carry. Every run and repository is seeded on disk; no fixture run is
+//! rendered.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use gpui::{Modifiers, Point, TestAppContext, VisualTestContext, WindowHandle, px, size};
+use gpui::{Modifiers, Point, Role, TestAppContext, VisualTestContext, WindowHandle, px, size};
+use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
 use warp_flow::store::Column;
 use warp_flow::theme;
-use warp_flow::ui::window::FlowApp;
+use warp_flow::ui::screens::Screen;
+use warp_flow::ui::window::{FlowApp, Section};
 
 /// `HOME` is process-global and `gpui_kit::init` resolves the shared settings
 /// from it, so the scenarios take turns on one lock.
@@ -39,9 +44,34 @@ fn cleanup(home: PathBuf) {
     let _ = std::fs::remove_dir_all(home);
 }
 
+fn git(repo: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .expect("git runs");
+    assert!(
+        status.success(),
+        "git {args:?} failed in {}",
+        repo.display()
+    );
+}
+
+/// A real git repository with an empty `.scratch/`, so the scan sees a clean
+/// repository with no note and no runs.
 fn seed_repo(home: &Path, name: &str) -> PathBuf {
     let repo = home.join(name);
     std::fs::create_dir_all(repo.join(".scratch")).expect("repository folder");
+    git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+    repo
+}
+
+/// A configured folder that is not a git repository: the list shows its note
+/// rather than dropping the row.
+fn seed_not_a_repo(home: &Path, name: &str) -> PathBuf {
+    let repo = home.join(name);
+    std::fs::create_dir_all(&repo).expect("plain folder");
     repo
 }
 
@@ -82,38 +112,6 @@ fn seed_run(repo: &Path, id: &str, status: &str, rows: &[(&str, &str, u32, &str)
     .expect("run.md");
 }
 
-fn seed_task(repo: &Path, id: &str, number: u32, title: &str, status: &str, blocked_by: &str) {
-    let dir = issue_dir(repo, id);
-    let issues = dir.join("issues");
-    std::fs::create_dir_all(&issues).expect("issues folder");
-    std::fs::write(
-        issues.join(format!("{number:02}-task.md")),
-        format!(
-            "# {number:02}: {title}\n\n\
-             **What to build:** one paragraph.\n\
-             **Blocked by:** {blocked_by}\n\
-             **Status:** {status}\n\
-             **Category:** feature\n\n\
-             - [ ] Acceptance criterion\n"
-        ),
-    )
-    .expect("task file");
-}
-
-fn seed_question(repo: &Path, id: &str, number: u32, state: &str, title: &str) {
-    let dir = issue_dir(repo, id);
-    let questions = dir.join("questions");
-    std::fs::create_dir_all(&questions).expect("questions folder");
-    std::fs::write(
-        questions.join(format!("{number:02}.md")),
-        format!(
-            "---\nkind: approve\noptions: yes, no\nasked_by: analyze\nstate: {state}\n---\n\n\
-             # Question {number:02}: {title}\n\nAn answer is written back into this file.\n"
-        ),
-    )
-    .expect("question file");
-}
-
 fn open_app(
     cx: &mut TestAppContext,
     repos: Vec<PathBuf>,
@@ -127,9 +125,24 @@ fn open_app(
     (handle, page.expect("the window entity exists"))
 }
 
+fn open_app_wide(
+    cx: &mut TestAppContext,
+    repos: Vec<PathBuf>,
+    width: f32,
+    height: f32,
+) -> (WindowHandle<FlowApp>, gpui::Entity<FlowApp>) {
+    let mut page = None;
+    let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
+        let app = FlowApp::new(Launch { repos }, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    (handle, page.expect("the window entity exists"))
+}
+
 /// Let the background scan land, then paint the frame it changed.
 fn settle(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
+    for _ in 0..4 {
         cx.run_until_parked();
         cx.update(|window, cx| drop(window.draw(cx)));
     }
@@ -151,6 +164,14 @@ fn click(cx: &mut VisualTestContext, name: &str) {
     settle(cx);
 }
 
+fn cursor_id(cx: &mut VisualTestContext, page: &gpui::Entity<FlowApp>) -> String {
+    page.read_with(cx, |page, _| {
+        page.cursor_for_probe()
+            .map(|key| key.id.clone())
+            .expect("the cursor is on a run")
+    })
+}
+
 fn assert_card_in_column(cx: &mut VisualTestContext, card: &str, column: Column) {
     let card_bounds = cx
         .debug_bounds(selector(card))
@@ -158,25 +179,544 @@ fn assert_card_in_column(cx: &mut VisualTestContext, card: &str, column: Column)
     let column_selector = format!("flow-column-{}", column.key());
     let column_bounds = cx
         .debug_bounds(selector(&column_selector))
-        .unwrap_or_else(|| panic!("column {} is not on the board", column.key()));
+        .unwrap_or_else(|| panic!("lane {} is not on the board", column.key()));
     assert!(
         card_bounds.origin.x >= column_bounds.origin.x
             && card_bounds.origin.x + card_bounds.size.width
                 <= column_bounds.origin.x + column_bounds.size.width,
-        "{card} is not inside the {} column",
+        "{card} is not inside the {} lane",
         column.key()
     );
     assert!(
         card_bounds.origin.y >= column_bounds.origin.y,
-        "{card} starts above the {} column",
+        "{card} starts above the {} lane",
         column.key()
     );
 }
 
 #[gpui_kit::gpui::test]
-fn cards_land_in_their_expected_columns(cx: &mut TestAppContext) {
+fn the_board_draws_seven_ordered_lanes_and_repository_rows_with_cards(cx: &mut TestAppContext) {
     let _guard = hold_home();
-    let home = scratch_home("columns");
+    let home = scratch_home("lanes");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    let repo_c = seed_repo(&home, "repo-c");
+    // Real runs in four lanes; one carries a current step and task.
+    seed_spec(
+        &repo_a,
+        "moving",
+        "ready-for-agent",
+        "A moving run",
+        "Body.",
+    );
+    seed_run(
+        &repo_a,
+        "moving",
+        "running",
+        &[("code", "02", 1, "running")],
+    );
+    seed_spec(&repo_a, "ready", "ready-for-agent", "A ready run", "Body.");
+    seed_spec(
+        &repo_a,
+        "paused",
+        "ready-for-agent",
+        "A paused run",
+        "Body.",
+    );
+    seed_run(&repo_a, "paused", "paused", &[("review", "-", 1, "paused")]);
+    seed_spec(&repo_b, "landed", "done", "A landed run", "Body.");
+    seed_run(&repo_b, "landed", "merged", &[("merge", "-", 1, "merged")]);
+
+    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone(), repo_c.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    page.read_with(cx, |page, _| {
+        let snapshot = page.snapshot_for_probe();
+        assert_eq!(snapshot.repos.len(), 3, "three configured repositories");
+        assert_eq!(snapshot.runs().count(), 4, "four real runs");
+    });
+
+    // Seven lanes, workflow order, every lane header carrying its visible
+    // count even when the count is zero.
+    let lanes = [
+        (Column::Triage, "Triage: 0 visible"),
+        (Column::Ready, "Ready: 1 visible"),
+        (Column::Running, "Running: 1 visible"),
+        (Column::Waiting, "Waiting on you: 0 visible"),
+        (Column::Blocked, "Blocked: 0 visible"),
+        (Column::Paused, "Paused: 1 visible"),
+        (Column::Merged, "Landed: 1 visible"),
+    ];
+    let mut last_x = None;
+    for (column, label) in lanes {
+        let lane_selector = format!("flow-column-{}", column.key());
+        let bounds = cx
+            .debug_bounds(selector(lane_selector.as_str()))
+            .unwrap_or_else(|| panic!("lane {} is missing", column.key()));
+        if let Some(previous) = last_x {
+            assert!(
+                bounds.origin.x > previous,
+                "lane {} is out of workflow order",
+                column.key()
+            );
+        }
+        last_x = Some(bounds.origin.x);
+        let named = cx.update(|window, _| {
+            let header = window.find_by_label(label);
+            header.role()
+        });
+        assert_eq!(
+            named,
+            Some(Role::ColumnHeader),
+            "lane {} names its visible count",
+            column.key()
+        );
+    }
+
+    assert_card_in_column(cx, "flow-card-repo-a-moving", Column::Running);
+    assert_card_in_column(cx, "flow-card-repo-a-ready", Column::Ready);
+    assert_card_in_column(cx, "flow-card-repo-a-paused", Column::Paused);
+    assert_card_in_column(cx, "flow-card-repo-b-landed", Column::Merged);
+
+    // The card's accessible name carries its real title, lane and meta line.
+    cx.update(|window, _| {
+        let card = window.find_by_label("Open A moving run, repo-a, Running, code · task 02");
+        assert_eq!(card.role(), Some(Role::Button));
+    });
+
+    // Rows exist only where a repository has visible cards: repo-c is a real
+    // no-runs repository in the list, never a fabricated board row.
+    assert!(cx.debug_bounds("flow-board-row-repo-a").is_some());
+    assert!(cx.debug_bounds("flow-board-row-repo-b").is_some());
+    assert!(
+        cx.debug_bounds("flow-board-row-repo-c").is_none(),
+        "a repository with no runs has no board row"
+    );
+    assert!(
+        cx.debug_bounds("flow-runs-repo-repo-c").is_some(),
+        "the no-runs repository still appears in the Runs list"
+    );
+    assert!(
+        cx.debug_bounds("flow-runs-repo-empty-repo-c").is_some(),
+        "the no-runs repository reads as having no work yet"
+    );
+    let rows = [
+        cx.debug_bounds("flow-board-row-repo-a")
+            .expect("repo-a row"),
+        cx.debug_bounds("flow-board-row-repo-b")
+            .expect("repo-b row"),
+    ];
+    assert!(
+        rows[0].origin.y < rows[1].origin.y,
+        "board rows keep the snapshot's repository order"
+    );
+
+    // Header text comes from the real scan and the board model.
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find_by_label("All Repos").role(),
+            Some(Role::Heading)
+        );
+        assert_eq!(
+            window.find_by_label("4 runs across 3 repositories").role(),
+            Some(Role::Status)
+        );
+        assert_eq!(
+            window.find_by_label("4 runs visible").role(),
+            Some(Role::Status)
+        );
+        assert_eq!(
+            window
+                .find_by_label("1 running · 1 paused · 1 ready · 1 landed")
+                .role(),
+            Some(Role::Status)
+        );
+    });
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn selecting_a_repository_narrows_the_board_and_names_it(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("scope");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_spec(&repo_a, "run-a", "ready-for-agent", "Run A", "Body.");
+    seed_run(&repo_a, "run-a", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo_b, "run-b", "ready-for-agent", "Run B", "Body.");
+    seed_run(&repo_b, "run-b", "running", &[("code", "-", 1, "running")]);
+
+    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert!(cx.debug_bounds("flow-card-repo-a-run-a").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-run-b").is_some());
+    assert!(cx.debug_bounds("flow-board-row-repo-a").is_some());
+    assert!(cx.debug_bounds("flow-board-row-repo-b").is_some());
+    // Both repositories are real rows in the Runs list beside the board.
+    assert!(cx.debug_bounds("flow-runs-all").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-a").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-b").is_some());
+
+    // Clicking a repository narrows the board to its row and titles it.
+    click(cx, "flow-runs-repo-repo-a");
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.selected_repo_for_probe(),
+            Some(repo_a.as_path()),
+            "the Runs list row is the scope"
+        );
+    });
+    assert!(cx.debug_bounds("flow-card-repo-a-run-a").is_some());
+    assert!(
+        cx.debug_bounds("flow-card-repo-b-run-b").is_none(),
+        "the other repository's cards leave the board"
+    );
+    assert!(
+        cx.debug_bounds("flow-board-row-repo-b").is_none(),
+        "the other repository's row leaves the board"
+    );
+    assert!(
+        cx.debug_bounds("flow-runs-repo-repo-b").is_some(),
+        "the Runs list keeps every repository under a scope"
+    );
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find_by_label("repo-a").role(),
+            Some(Role::Heading),
+            "the board header names the narrowed repository"
+        );
+    });
+    assert!(cx.debug_bounds("flow-board-row-repo-a").is_some());
+
+    // All Repos clears the scope and brings the other row back.
+    click(cx, "flow-runs-all");
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.selected_repo_for_probe(), None);
+    });
+    assert!(cx.debug_bounds("flow-card-repo-a-run-a").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-run-b").is_some());
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find_by_label("All Repos").role(),
+            Some(Role::Heading)
+        );
+    });
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_runs_list_shows_real_repositories_favorites_ages_states_and_notes(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("list");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    let repo_c = seed_not_a_repo(&home, "repo-c");
+    seed_spec(
+        &repo_a,
+        "waiting",
+        "ready-for-agent",
+        "Waiting run",
+        "Body.",
+    );
+    seed_run(
+        &repo_a,
+        "waiting",
+        "waiting",
+        &[("review", "-", 1, "waiting")],
+    );
+    seed_spec(&repo_a, "moving", "ready-for-agent", "Moving run", "Body.");
+    seed_run(&repo_a, "moving", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo_a, "landed", "done", "Landed run", "Body.");
+    seed_run(&repo_a, "landed", "merged", &[("merge", "-", 1, "merged")]);
+
+    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone(), repo_c.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // The real header line counts the whole scan, unfiltered.
+    cx.update(|window, _| {
+        let summary = window.find_by_label("3 runs across 3 repositories");
+        assert_eq!(summary.role(), Some(Role::Status));
+    });
+
+    // Repository rows carry their star, name, latest age, real state counts
+    // and the configured order; a repo with no runs still appears.
+    cx.update(|window, _| {
+        assert_eq!(
+            window
+                .find_by_label(
+                    "repo-a, 3 runs, 1 waiting on you, 1 running, 1 landed, not a favorite"
+                )
+                .role(),
+            Some(Role::Button)
+        );
+        assert_eq!(
+            window
+                .find_by_label("repo-b, 0 runs, No runs yet, not a favorite")
+                .role(),
+            Some(Role::Button)
+        );
+    });
+    assert!(cx.debug_bounds("flow-runs-repo-age-repo-a").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-empty-repo-b").is_some());
+    // A folder that does not open as a repository keeps its row and shows the
+    // scan note instead of disappearing.
+    assert!(cx.debug_bounds("flow-runs-repo-repo-c").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-note-repo-c").is_some());
+
+    // All Repos is the default scope row with the unfiltered total and states.
+    cx.update(|window, _| {
+        assert_eq!(
+            window
+                .find_by_label("All Repos, 3 runs, 1 waiting on you, 1 running, 1 landed")
+                .role(),
+            Some(Role::Button)
+        );
+        let stars = window.find_all_by_label("Add repo-a to favorites");
+        assert_eq!(stars.len(), 2, "the list and the board each carry the star");
+        assert!(stars.iter().all(|star| star.role() == Some(Role::Button)));
+    });
+
+    // Starring the repository moves it into the Favorites band and persists the
+    // choice; the board's scope is untouched.
+    assert!(
+        cx.debug_bounds("flow-runs-band-favorites").is_none(),
+        "nothing is starred at launch"
+    );
+    click(cx, "flow-runs-star-repo-a");
+    page.read_with(cx, |page, _| {
+        assert!(
+            page.settings_for_probe().is_favorite(&repo_a),
+            "the star writes the real favorites setting"
+        );
+        assert_eq!(
+            page.selected_repo_for_probe(),
+            None,
+            "starring does not narrow the board"
+        );
+    });
+    assert!(cx.debug_bounds("flow-runs-band-favorites").is_some());
+    let favorites = cx.debug_bounds("flow-runs-band-favorites").expect("band");
+    let rest = cx
+        .debug_bounds("flow-runs-band-repositories")
+        .expect("band");
+    let row = cx.debug_bounds("flow-runs-repo-repo-a").expect("row");
+    assert!(favorites.origin.y < row.origin.y && row.origin.y < rest.origin.y);
+
+    // The board row's star toggles the same setting and keeps its scope.
+    click(cx, "flow-board-star-repo-a");
+    page.read_with(cx, |page, _| {
+        assert!(
+            !page.settings_for_probe().is_favorite(&repo_a),
+            "the board star unstars the repository"
+        );
+    });
+    assert!(
+        cx.debug_bounds("flow-runs-band-favorites").is_none(),
+        "the Favorites band leaves with its last repository"
+    );
+    assert!(cx.debug_bounds("flow-card-repo-a-moving").is_some());
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_scope_list_cursor_selects_a_repository_from_the_keyboard(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("scope-keyboard");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_spec(&repo_a, "run-a", "ready-for-agent", "Run A", "Body.");
+    seed_run(&repo_a, "run-a", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo_b, "run-b", "ready-for-agent", "Run B", "Body.");
+    seed_run(&repo_b, "run-b", "running", &[("code", "-", 1, "running")]);
+
+    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    let list_focus = page.read_with(cx, |page, _| page.runs_list_focus_handle());
+    cx.update(|window, cx| window.focus(&list_focus, cx));
+    settle(cx);
+
+    // Down walks the scope rows without selecting them; Enter supplies the
+    // repository scope and brings the board's cursor with it.
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.selected_repo_for_probe(),
+            None,
+            "moving the list cursor does not change the scope"
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.selected_repo_for_probe(), Some(repo_a.as_path()));
+    });
+
+    // The list keeps its keyboard path for the next choice.
+    let list_focus = page.read_with(cx, |page, _| page.runs_list_focus_handle());
+    cx.update(|window, cx| window.focus(&list_focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.selected_repo_for_probe(), Some(repo_b.as_path()));
+    });
+
+    // Home returns to All Repos and Enter clears the scope.
+    let list_focus = page.read_with(cx, |page, _| page.runs_list_focus_handle());
+    cx.update(|window, cx| window.focus(&list_focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("home");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.selected_repo_for_probe(), None);
+    });
+    assert!(cx.debug_bounds("flow-card-repo-a-run-a").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-run-b").is_some());
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn filter_scope_and_query_show_the_contextual_empty_states_and_clear_filters(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("empty");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    let repo_c = seed_repo(&home, "repo-c");
+    seed_spec(&repo_a, "ask", "ready-for-agent", "An asking run", "Body.");
+    seed_run(&repo_a, "ask", "waiting", &[("review", "-", 1, "waiting")]);
+    seed_spec(&repo_a, "move", "ready-for-agent", "A moving run", "Body.");
+    seed_run(&repo_a, "move", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo_b, "done", "done", "A landed run", "Body.");
+    seed_run(&repo_b, "done", "merged", &[("merge", "-", 1, "merged")]);
+
+    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone(), repo_c.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let history =
+        |cx: &mut VisualTestContext| page.read_with(cx, |page, _| page.history_len_for_probe());
+    assert_eq!(history(cx), 0);
+
+    // The filter menu is on the board header; choosing Landed narrows the
+    // board, summary and count without touching the Runs list's totals.
+    click(cx, "flow-runs-filter");
+    assert!(cx.debug_bounds("flow-filter-menu").is_some());
+    assert!(cx.debug_bounds("flow-filter-clear").is_none());
+    click(cx, "flow-filter-landed");
+    assert!(cx.debug_bounds("flow-card-repo-b-done").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-a-move").is_none());
+    assert!(cx.debug_bounds("flow-card-repo-a-ask").is_none());
+    assert!(
+        cx.debug_bounds("flow-runs-repo-repo-a").is_some(),
+        "the Runs list keeps every repository under a filter"
+    );
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find_by_label("1 run visible").role(),
+            Some(Role::Status)
+        );
+        assert_eq!(window.find_by_label("1 landed").role(), Some(Role::Status));
+    });
+    // Clear filters is present while a filter is active.
+    click(cx, "flow-runs-filter");
+    assert!(cx.debug_bounds("flow-filter-clear").is_some());
+    click(cx, "flow-filter-clear");
+    assert!(cx.debug_bounds("flow-card-repo-a-move").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-a-ask").is_some());
+    assert_eq!(history(cx), 0, "filter changes never push history");
+
+    // A query with no match removes every card and row and prints the exact
+    // search sentence. The query is memory-only view state.
+    let _ = handle.update(cx, |page, _, cx| {
+        page.set_query_for_probe("zzz", cx);
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("flow-board-empty").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-a-move").is_none());
+    assert!(cx.debug_bounds("flow-board-row-repo-a").is_none());
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find_by_label("No run matches this search.").role(),
+            Some(Role::Status)
+        );
+    });
+    let _ = handle.update(cx, |page, _, cx| {
+        page.set_query_for_probe("", cx);
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("flow-board-empty").is_none());
+    assert_eq!(history(cx), 0, "typing in search never pushes history");
+
+    // A filter with no run in the selected scope prints the filter sentence.
+    click(cx, "flow-runs-repo-repo-a");
+    click(cx, "flow-runs-filter");
+    click(cx, "flow-filter-landed");
+    assert!(cx.debug_bounds("flow-board-empty").is_some());
+    assert!(cx.debug_bounds("flow-board-row-repo-a").is_none());
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find_by_label("No runs match this filter.").role(),
+            Some(Role::Status)
+        );
+    });
+    click(cx, "flow-runs-filter");
+    click(cx, "flow-filter-clear");
+    assert!(cx.debug_bounds("flow-card-repo-a-move").is_some());
+
+    // A selected scope with no runs at all prints the no-runs sentence above
+    // seven empty lane headers and no fabricated row.
+    click(cx, "flow-runs-repo-repo-c");
+    assert!(cx.debug_bounds("flow-board-empty").is_some());
+    assert!(cx.debug_bounds("flow-board-row-repo-c").is_none());
+    assert!(cx.debug_bounds("flow-column-triage").is_some());
+    assert!(cx.debug_bounds("flow-column-merged").is_some());
+    cx.update(|window, _| {
+        assert_eq!(
+            window
+                .find_by_label("No runs yet. A new run starts in Triage.")
+                .role(),
+            Some(Role::Status)
+        );
+    });
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn clicking_a_card_opens_the_run_and_keeps_the_runs_list_and_history(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("open-run");
     cx.update(gpui_kit::init);
     cx.update(theme::apply_kit_theme);
 
@@ -184,78 +724,506 @@ fn cards_land_in_their_expected_columns(cx: &mut TestAppContext) {
     let repo_b = seed_repo(&home, "repo-b");
     seed_spec(
         &repo_a,
-        "running-run",
+        "detail-run",
         "ready-for-agent",
-        "A running run",
+        "A detail run",
         "Body.",
     );
     seed_run(
         &repo_a,
-        "running-run",
+        "detail-run",
         "running",
         &[("code", "-", 1, "running")],
     );
-    // No run.md: the spec's own status is the only lane information.
     seed_spec(
-        &repo_a,
-        "ready-run",
+        &repo_b,
+        "other-run",
         "ready-for-agent",
-        "A ready run",
+        "Another run",
         "Body.",
     );
-    seed_spec(&repo_b, "merged-run", "done", "A merged run", "Body.");
     seed_run(
         &repo_b,
-        "merged-run",
-        "merged",
-        &[("merge", "-", 1, "merged")],
+        "other-run",
+        "running",
+        &[("code", "-", 1, "running")],
+    );
+
+    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    assert!(cx.debug_bounds("flow-board").is_some());
+    assert_eq!(
+        page.read_with(cx, |page, _| page.history_len_for_probe()),
+        0
+    );
+
+    click(cx, "flow-card-repo-a-detail-run");
+    assert!(
+        cx.debug_bounds("flow-detail").is_some(),
+        "the run pane opens"
+    );
+    assert!(cx.debug_bounds("flow-run").is_some(), "on the Run tab");
+    assert!(
+        cx.debug_bounds("flow-runs-all").is_some()
+            && cx.debug_bounds("flow-runs-repo-repo-b").is_some(),
+        "the Runs scope list stays beside the open run"
+    );
+    assert!(
+        cx.debug_bounds("flow-board").is_none(),
+        "the board makes way for the open run's detail"
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.selected_run_for_probe().map(|key| key.id.as_str()),
+            Some("detail-run")
+        );
+        assert_eq!(page.history_len_for_probe(), 1, "opening a run pushes once");
+    });
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_board_cursor_walks_cells_and_skips_empty_ones(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("cursor");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_spec(&repo_a, "a-code", "ready-for-agent", "A code run", "Body.");
+    seed_run(&repo_a, "a-code", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo_a, "a-land", "done", "A landed run", "Body.");
+    seed_run(&repo_a, "a-land", "merged", &[("merge", "-", 1, "merged")]);
+    seed_spec(&repo_b, "b-code", "ready-for-agent", "B code run", "Body.");
+    seed_run(&repo_b, "b-code", "running", &[("code", "-", 1, "running")]);
+    seed_spec(
+        &repo_b,
+        "b-wait",
+        "ready-for-agent",
+        "B waiting run",
+        "Body.",
+    );
+    seed_run(
+        &repo_b,
+        "b-wait",
+        "waiting",
+        &[("review", "-", 1, "waiting")],
     );
 
     let (handle, page) = open_app(cx, vec![repo_a, repo_b]);
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
     settle(cx);
 
-    // `--repo` is remembered in the versioned settings document.
-    let settings: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(home.join(".warp/flow/settings.json"))
-            .expect("the launch writes settings.json"),
-    )
-    .expect("settings.json is JSON");
-    assert_eq!(settings["schema_version"], 1);
-    assert_eq!(
-        settings["repos"].as_array().map(Vec::len),
-        Some(2),
-        "both --repo arguments are remembered"
-    );
+    let focus = page.read_with(cx, |page, _| page.board_focus_handle());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
 
+    // Row-major board order, workflow-ordered lanes: a-code is first.
+    assert_eq!(cursor_id(cx, &page), "a-code");
+
+    // Down stays in the Running lane and skips the empty lane cells.
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    assert_eq!(cursor_id(cx, &page), "b-code");
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    assert_eq!(
+        cursor_id(cx, &page),
+        "b-code",
+        "the lane ends at its last card"
+    );
+    cx.simulate_keystrokes("up");
+    settle(cx);
+    assert_eq!(cursor_id(cx, &page), "a-code");
+
+    // Right skips the empty lanes between Running and Landed in repo-a's row.
+    cx.simulate_keystrokes("right");
+    settle(cx);
+    assert_eq!(cursor_id(cx, &page), "a-land");
+    cx.simulate_keystrokes("left");
+    settle(cx);
+    assert_eq!(cursor_id(cx, &page), "a-code");
+    cx.simulate_keystrokes("end");
+    settle(cx);
+    assert_eq!(
+        cursor_id(cx, &page),
+        "b-wait",
+        "End lands on the board's last card in row-major order"
+    );
+    cx.simulate_keystrokes("home");
+    settle(cx);
+    assert_eq!(cursor_id(cx, &page), "a-code");
+
+    // A filter that hides the cursor's card moves the cursor to a visible one
+    // and never stops on a hidden cell.
+    click(cx, "flow-runs-filter");
+    click(cx, "flow-filter-need");
+    assert!(cx.debug_bounds("flow-card-repo-a-a-code").is_none());
+    assert!(cx.debug_bounds("flow-card-repo-b-b-wait").is_some());
+    assert_eq!(cursor_id(cx, &page), "b-wait");
+
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    for key in ["down", "up", "left", "right", "down"] {
+        cx.simulate_keystrokes(key);
+        settle(cx);
+        assert_eq!(
+            cursor_id(cx, &page),
+            "b-wait",
+            "{key} stays on a shown card"
+        );
+    }
+
+    // Enter opens the run under the cursor and pushes the board view.
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-run").is_some());
     page.read_with(cx, |page, _| {
-        let snapshot = page.snapshot_for_probe();
-        assert_eq!(snapshot.repos.len(), 2, "both repositories are scanned");
-        assert_eq!(snapshot.runs().count(), 3, "three issue folders");
+        assert_eq!(
+            page.selected_run_for_probe().map(|key| key.id.as_str()),
+            Some("b-wait")
+        );
+        assert_eq!(page.history_len_for_probe(), 1);
     });
 
-    assert_card_in_column(cx, "flow-card-repo-a-running-run", Column::Running);
-    assert_card_in_column(cx, "flow-card-repo-a-ready-run", Column::Ready);
-    assert_card_in_column(cx, "flow-card-repo-b-merged-run", Column::Merged);
+    cleanup(home);
+}
 
-    // the run column leaves an empty lane out — the repository is already
-    // chosen, so a band with nothing under it would only say so twice
-    for column in [Column::Running, Column::Ready, Column::Merged] {
-        let count = format!("flow-column-{}-count", column.key());
-        assert!(
-            cx.debug_bounds(selector(&count)).is_some(),
-            "lane {} has a counted band",
-            column.key()
-        );
+#[gpui_kit::gpui::test]
+fn the_board_layout_uses_minimum_lanes_sticky_repository_column_and_a_scrolling_header(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("layout");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_spec(
+        &repo_a,
+        "moving",
+        "ready-for-agent",
+        "A moving run",
+        "Body.",
+    );
+    seed_run(&repo_a, "moving", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo_b, "landed", "done", "A landed run", "Body.");
+    seed_run(&repo_b, "landed", "merged", &[("merge", "-", 1, "merged")]);
+
+    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    // 226 px lanes, 210 px cards and a 160 px repository column at the minimum.
+    let lane = cx
+        .debug_bounds("flow-column-triage")
+        .expect("the first lane header");
+    assert!(
+        (lane.size.width - px(226.)).abs() <= px(1.),
+        "lane width is 226 at the minimum: {:?}",
+        lane.size.width
+    );
+    let card = cx
+        .debug_bounds("flow-card-repo-a-moving")
+        .expect("the moving card");
+    assert!(
+        (card.size.width - px(210.)).abs() <= px(1.),
+        "card width is 210 at the minimum lane: {:?}",
+        card.size.width
+    );
+    let repo_column = cx
+        .debug_bounds("flow-board-repo-cell-repo-a")
+        .expect("the repository cell");
+    assert!(
+        (repo_column.size.width - px(160.)).abs() <= px(1.),
+        "repository column width is 160: {:?}",
+        repo_column.size.width
+    );
+
+    // At 1500 px the board is wider than its viewport and scrolls sideways.
+    let (offset, _viewport, max) = page.read_with(cx, |page, _| {
+        let (offset, viewport) = page.board_scroll_for_probe();
+        (offset, viewport, page.board_max_offset_for_probe())
+    });
+    assert_eq!(offset, Point::default());
+    assert!(
+        max.x > px(0.),
+        "the seven lanes overflow horizontally at 1500 px: {max:?}"
+    );
+    let header_before = cx
+        .debug_bounds("flow-column-merged")
+        .expect("the Landed lane header");
+
+    // End walks to the last card (Landed); the board scrolls horizontally to
+    // show it, the lane header moves with it, and the repository column stays
+    // pinned at the board's left edge.
+    let focus = page.read_with(cx, |page, _| page.board_focus_handle());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("end");
+    settle(cx);
+    let (offset, viewport) = page.read_with(cx, |page, _| page.board_scroll_for_probe());
+    let card = cx
+        .debug_bounds("flow-card-repo-b-landed")
+        .expect("the Landed card is painted");
+    let merged_after = cx
+        .debug_bounds("flow-column-merged")
+        .expect("the Landed lane header");
+    let repo_after = cx
+        .debug_bounds("flow-board-repo-cell-repo-a")
+        .expect("the repository cell after scrolling");
+    assert!(
+        offset.x < px(0.),
+        "End scrolled the board horizontally: {offset:?}"
+    );
+    assert!(
+        card.left() >= viewport.left() && card.right() <= viewport.right() + px(1.),
+        "the Landed card was revealed inside the viewport: card {card:?} viewport {viewport:?}"
+    );
+    assert!(
+        merged_after.origin.x < header_before.origin.x,
+        "the lane header scrolls horizontally with the cards"
+    );
+    assert!(
+        (repo_after.origin.x - repo_column.origin.x).abs() <= px(1.),
+        "the repository column stays pinned: before {repo_column:?} after {repo_after:?}"
+    );
+    assert!(
+        repo_after.left() >= viewport.left() - px(1.)
+            && repo_after.right() <= viewport.left() + px(160.) + px(1.),
+        "the sticky repository column stays inside the board's left edge"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn wide_windows_grow_lanes_and_remove_horizontal_overflow(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("wide");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo_a,
+        "moving",
+        "ready-for-agent",
+        "A moving run",
+        "Body.",
+    );
+    seed_run(&repo_a, "moving", "running", &[("code", "-", 1, "running")]);
+
+    let (handle, page) = open_app_wide(cx, vec![repo_a], 2600., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let max = page.read_with(cx, |page, _| page.board_max_offset_for_probe());
+    assert_eq!(
+        max.x,
+        px(0.),
+        "a wide window grows the lanes instead of scrolling: {max:?}"
+    );
+    let lane = cx.debug_bounds("flow-column-triage").expect("first lane");
+    assert!(
+        lane.size.width > px(226.),
+        "lanes grow past their minimum in a wide window: {:?}",
+        lane.size.width
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn rows_hug_their_tallest_cell_and_the_board_stays_top_aligned(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("rows");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let short = seed_repo(&home, "short");
+    let tall = seed_repo(&home, "tall");
+    seed_spec(&short, "one", "ready-for-agent", "One card", "Body.");
+    seed_run(&short, "one", "running", &[("code", "-", 1, "running")]);
+    for index in 1..=3 {
+        let id = format!("card-{index}");
+        seed_spec(&tall, &id, "ready-for-agent", "A stacked card", "Body.");
+        seed_run(&tall, &id, "running", &[("code", "-", 1, "running")]);
     }
-    for column in [Column::Triage, Column::Waiting, Column::Blocked] {
-        let count = format!("flow-column-{}-count", column.key());
-        assert!(
-            cx.debug_bounds(selector(&count)).is_none(),
-            "lane {} is left out while it is empty",
-            column.key()
+
+    let (handle, _page) = open_app(cx, vec![short, tall]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let short_row = cx.debug_bounds("flow-board-row-short").expect("short row");
+    let tall_row = cx.debug_bounds("flow-board-row-tall").expect("tall row");
+    assert!(
+        tall_row.size.height > short_row.size.height,
+        "a row hugs its tallest cell: short {short_row:?} tall {tall_row:?}"
+    );
+    let (_, viewport) = _page.read_with(cx, |page, _| page.board_scroll_for_probe());
+    assert!(
+        tall_row.bottom() < viewport.bottom(),
+        "the stage stays top-aligned with empty space below: row {tall_row:?} viewport {viewport:?}"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn waiting_and_blocked_cards_carry_attention_edges_and_running_cards_a_progress_line(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("cues");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    warpui_kit_core::motion::set_reduced(false);
+
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "waiting", "ready-for-agent", "Waiting run", "Body.");
+    seed_run(
+        &repo,
+        "waiting",
+        "waiting",
+        &[("review", "-", 1, "waiting")],
+    );
+    seed_spec(&repo, "blocked", "ready-for-agent", "Blocked run", "Body.");
+    seed_run(&repo, "blocked", "blocked", &[("code", "-", 1, "blocked")]);
+    seed_spec(&repo, "moving", "ready-for-agent", "Moving run", "Body.");
+    seed_run(&repo, "moving", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo, "ready", "ready-for-agent", "Ready run", "Body.");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // Only Waiting on you and Blocked cards take an inset attention edge.
+    assert!(cx.debug_bounds("flow-card-edge-repo-a-waiting").is_some());
+    assert!(cx.debug_bounds("flow-card-edge-repo-a-blocked").is_some());
+    assert!(cx.debug_bounds("flow-card-edge-repo-a-moving").is_none());
+    assert!(cx.debug_bounds("flow-card-edge-repo-a-ready").is_none());
+    // Only the running card carries the progress line.
+    assert!(cx.debug_bounds("flow-card-running-repo-a-moving").is_some());
+    assert!(
+        cx.debug_bounds("flow-card-running-repo-a-waiting")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("flow-card-running-repo-a-blocked")
+            .is_none()
+    );
+
+    // Under reduced motion the running line stays as a calm static mark
+    // instead of an animation; the card still names the work.
+    warpui_kit_core::motion::set_reduced(true);
+    settle(cx);
+    assert!(warpui_kit_core::motion::reduced());
+    assert!(
+        cx.debug_bounds("flow-card-running-repo-a-moving").is_some(),
+        "the running line remains under reduced motion"
+    );
+    assert!(
+        cx.debug_bounds("flow-card-repo-a-moving").is_some(),
+        "the card remains under reduced motion"
+    );
+    warpui_kit_core::motion::set_reduced(false);
+    settle(cx);
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_repository_name_opens_repos_and_back_restores_the_board(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("repo-name");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-a", "ready-for-agent", "Run A", "Body.");
+    seed_run(&repo, "run-a", "running", &[("code", "-", 1, "running")]);
+
+    let (handle, page) = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    cx.update(|window, _| {
+        let button = window.find_by_label("Open repo-a in Repos");
+        assert_eq!(button.role(), Some(Role::Button));
+    });
+    click(cx, "flow-board-repo-repo-a");
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.section_for_probe(), Section::Repos);
+        assert_eq!(page.screen_for_probe(), Some(Screen::Workflow));
+        assert_eq!(
+            page.selected_repo_for_probe(),
+            Some(repo.as_path()),
+            "Repos opens on the repository whose name was clicked"
         );
+        assert_eq!(
+            page.history_len_for_probe(),
+            1,
+            "opening a repository from the board pushes one view"
+        );
+    });
+    assert!(cx.debug_bounds("flow-repo-detail").is_some());
+
+    click(cx, "flow-back");
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.section_for_probe(), Section::Runs);
+        assert_eq!(
+            page.selected_repo_for_probe(),
+            None,
+            "Back restores the exact board scope"
+        );
+        assert_eq!(page.history_len_for_probe(), 0);
+    });
+    assert!(cx.debug_bounds("flow-board").is_some());
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn refresh_rescans_and_new_run_opens_the_form(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("actions");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "first", "ready-for-agent", "First run", "Body.");
+    seed_run(&repo, "first", "running", &[("code", "-", 1, "running")]);
+
+    let (handle, _page) = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    assert!(cx.debug_bounds("flow-card-repo-a-first").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-a-second").is_none());
+
+    // A run written after the first scan appears when Refresh rescans.
+    seed_spec(&repo, "second", "ready-for-agent", "Second run", "Body.");
+    seed_run(&repo, "second", "running", &[("code", "-", 1, "running")]);
+    click(cx, "flow-runs-refresh");
+    for _ in 0..8 {
+        settle(cx);
     }
+    assert!(
+        cx.debug_bounds("flow-card-repo-a-second").is_some(),
+        "Refresh rescans the real folders"
+    );
+
+    click(cx, "flow-runs-new");
+    assert!(
+        cx.debug_bounds("flow-new-run").is_some(),
+        "New run opens the form"
+    );
 
     cleanup(home);
 }
@@ -263,7 +1231,7 @@ fn cards_land_in_their_expected_columns(cx: &mut TestAppContext) {
 #[gpui_kit::gpui::test]
 fn an_unconfigured_app_names_the_repo_flag(cx: &mut TestAppContext) {
     let _guard = hold_home();
-    let home = scratch_home("empty");
+    let home = scratch_home("empty-unconfigured");
     cx.update(gpui_kit::init);
     cx.update(theme::apply_kit_theme);
 
@@ -286,367 +1254,6 @@ fn an_unconfigured_app_names_the_repo_flag(cx: &mut TestAppContext) {
         cx.debug_bounds("flow-board").is_none(),
         "there is no board to draw without a repository"
     );
-
-    cleanup(home);
-}
-
-#[gpui_kit::gpui::test]
-fn an_open_question_is_waiting_on_you(cx: &mut TestAppContext) {
-    let _guard = hold_home();
-    let home = scratch_home("question");
-    cx.update(gpui_kit::init);
-    cx.update(theme::apply_kit_theme);
-
-    let repo = seed_repo(&home, "repo-a");
-    // `run.md` says waiting; the open question is what makes it "on you".
-    seed_spec(
-        &repo,
-        "asking",
-        "ready-for-agent",
-        "A run with a question",
-        "Body.",
-    );
-    seed_run(&repo, "asking", "waiting", &[("code", "-", 1, "waiting")]);
-    seed_question(
-        &repo,
-        "asking",
-        1,
-        "open",
-        "Which cases must the probe cover?",
-    );
-    // An open question outranks a status that says the engine is working.
-    seed_spec(
-        &repo,
-        "override",
-        "ready-for-agent",
-        "A running run with a question",
-        "Body.",
-    );
-    seed_run(&repo, "override", "running", &[("code", "-", 1, "running")]);
-    seed_question(&repo, "override", 1, "open", "Still moving?");
-    // A plain waiting status is the same lane.
-    seed_spec(
-        &repo,
-        "waiting",
-        "ready-for-agent",
-        "A waiting run",
-        "Body.",
-    );
-    seed_run(
-        &repo,
-        "waiting",
-        "waiting",
-        &[("approve-plan", "-", 1, "waiting")],
-    );
-    // An answered question is not waiting any more.
-    seed_spec(
-        &repo,
-        "answered",
-        "ready-for-agent",
-        "An answered run",
-        "Body.",
-    );
-    seed_run(&repo, "answered", "running", &[("code", "-", 1, "running")]);
-    seed_question(&repo, "answered", 1, "answered", "Already answered?");
-
-    let (handle, page) = open_app(cx, vec![repo]);
-    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
-    settle(cx);
-
-    page.read_with(cx, |page, _| {
-        let asking = page
-            .snapshot_for_probe()
-            .runs()
-            .find(|run| run.key.id == "asking")
-            .expect("the asking run is scanned");
-        assert_eq!(
-            asking.status,
-            warp_flow::store::RunState::Waiting,
-            "the raw status is kept"
-        );
-        assert_eq!(asking.column, Column::Waiting);
-        assert!(asking.question.is_some(), "the open question is read");
-        let override_run = page
-            .snapshot_for_probe()
-            .runs()
-            .find(|run| run.key.id == "override")
-            .expect("the overridden run is scanned");
-        assert_eq!(override_run.status, warp_flow::store::RunState::Running);
-        assert_eq!(override_run.column, Column::Waiting);
-        let waiting = page
-            .snapshot_for_probe()
-            .runs()
-            .find(|run| run.key.id == "waiting")
-            .expect("the waiting run is scanned");
-        assert_eq!(waiting.column, Column::Waiting);
-        let answered = page
-            .snapshot_for_probe()
-            .runs()
-            .find(|run| run.key.id == "answered")
-            .expect("the answered run is scanned");
-        assert_eq!(answered.column, Column::Running);
-    });
-
-    assert_card_in_column(cx, "flow-card-repo-a-asking", Column::Waiting);
-    assert_card_in_column(cx, "flow-card-repo-a-override", Column::Waiting);
-    assert_card_in_column(cx, "flow-card-repo-a-waiting", Column::Waiting);
-    assert_card_in_column(cx, "flow-card-repo-a-answered", Column::Running);
-
-    cleanup(home);
-}
-
-#[gpui_kit::gpui::test]
-fn selecting_a_repository_filters_the_board(cx: &mut TestAppContext) {
-    let _guard = hold_home();
-    let home = scratch_home("filter");
-    cx.update(gpui_kit::init);
-    cx.update(theme::apply_kit_theme);
-
-    let repo_a = seed_repo(&home, "repo-a");
-    let repo_b = seed_repo(&home, "repo-b");
-    seed_spec(&repo_a, "run-a", "ready-for-agent", "Run A", "Body.");
-    seed_run(&repo_a, "run-a", "running", &[("code", "-", 1, "running")]);
-    seed_spec(&repo_b, "run-b", "ready-for-agent", "Run B", "Body.");
-    seed_run(&repo_b, "run-b", "running", &[("code", "-", 1, "running")]);
-
-    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone()]);
-    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
-    settle(cx);
-    assert!(cx.debug_bounds("flow-card-repo-a-run-a").is_some());
-    assert!(cx.debug_bounds("flow-card-repo-b-run-b").is_some());
-    // Runs has one list: no repository row stands beside the runs
-    assert!(
-        cx.debug_bounds("flow-repo-repo-a").is_none(),
-        "the repositories are the Repos section's list"
-    );
-
-    // the scope menu is where Runs picks a repository
-    click(cx, "flow-runs-scope");
-    click(cx, "flow-scope-repo-repo-a");
-    page.read_with(cx, |page, _| {
-        assert_eq!(
-            page.selected_repo_for_probe(),
-            Some(repo_a.as_path()),
-            "the scope is the filter"
-        );
-    });
-    assert!(
-        cx.debug_bounds("flow-card-repo-a-run-a").is_some(),
-        "the scoped repository keeps its runs"
-    );
-    assert!(
-        cx.debug_bounds("flow-card-repo-b-run-b").is_none(),
-        "the other repository's runs leave the list"
-    );
-
-    click(cx, "flow-runs-scope");
-    click(cx, "flow-scope-all");
-    page.read_with(cx, |page, _| {
-        assert_eq!(page.selected_repo_for_probe(), None);
-    });
-    assert!(cx.debug_bounds("flow-card-repo-a-run-a").is_some());
-    assert!(
-        cx.debug_bounds("flow-card-repo-b-run-b").is_some(),
-        "All repos shows every repository again"
-    );
-
-    cleanup(home);
-}
-
-/// The list is one list: Down walks from a band into the next one, and the
-/// cursor never stands on a row the filter hides.
-#[gpui_kit::gpui::test]
-fn the_cursor_walks_the_bands_and_stays_on_the_filtered_rows(cx: &mut TestAppContext) {
-    let _guard = hold_home();
-    let home = scratch_home("filter-cursor");
-    cx.update(gpui_kit::init);
-    cx.update(theme::apply_kit_theme);
-
-    let repo = seed_repo(&home, "repo-a");
-    seed_spec(&repo, "moving", "ready-for-agent", "A running run", "Body.");
-    seed_run(&repo, "moving", "running", &[("code", "-", 1, "running")]);
-    seed_spec(&repo, "asking", "ready-for-agent", "An asking run", "Body.");
-    seed_run(&repo, "asking", "waiting", &[("code", "-", 1, "waiting")]);
-    seed_question(
-        &repo,
-        "asking",
-        1,
-        "open",
-        "Which cases must the probe cover?",
-    );
-
-    let (handle, page) = open_app(cx, vec![repo]);
-    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
-    cx.update(|window, _| window.activate_window());
-    settle(cx);
-
-    let focus = page.read_with(cx, |page, _| page.board_focus_handle());
-    cx.update(|window, cx| window.focus(&focus, cx));
-    settle(cx);
-
-    let cursor = |cx: &mut VisualTestContext| {
-        page.read_with(cx, |page, _| {
-            page.cursor_for_probe()
-                .map(|key| key.id.clone())
-                .expect("the cursor is on a run")
-        })
-    };
-    // Waiting on you is the first band, Running the next: Down crosses it
-    assert_eq!(cursor(cx), "asking");
-    cx.simulate_keystrokes("down");
-    settle(cx);
-    assert_eq!(
-        cursor(cx),
-        "moving",
-        "Down walks from the band into the next"
-    );
-    cx.simulate_keystrokes("home");
-    settle(cx);
-    assert_eq!(cursor(cx), "asking");
-
-    // Needs you leaves the asking run alone on the list
-    click(cx, "flow-runs-filter");
-    click(cx, "flow-filter-need");
-    assert!(
-        cx.debug_bounds("flow-card-repo-a-moving").is_none(),
-        "the running run is filtered out"
-    );
-    assert!(cx.debug_bounds("flow-card-repo-a-asking").is_some());
-    cx.update(|window, cx| window.focus(&focus, cx));
-    settle(cx);
-
-    // Down and Up have nowhere to go: the hidden row is not a stop
-    for key in ["down", "down", "up"] {
-        cx.simulate_keystrokes(key);
-        settle(cx);
-        assert_eq!(
-            cursor(cx),
-            "asking",
-            "{key} keeps the cursor on the row the filter shows"
-        );
-    }
-
-    cleanup(home);
-}
-
-#[gpui_kit::gpui::test]
-fn clicking_a_card_opens_the_detail_pane_and_renders_the_spec(cx: &mut TestAppContext) {
-    let _guard = hold_home();
-    let home = scratch_home("detail");
-    cx.update(gpui_kit::init);
-    cx.update(theme::apply_kit_theme);
-
-    let repo = seed_repo(&home, "repo-a");
-    let spec_body = "The rail keeps its previous rows while the next commit loads.";
-    seed_spec(
-        &repo,
-        "detail-run",
-        "ready-for-agent",
-        "History tab keeps its list",
-        spec_body,
-    );
-    seed_run(
-        &repo,
-        "detail-run",
-        "running",
-        &[("code", "-", 1, "running")],
-    );
-    seed_task(
-        &repo,
-        "detail-run",
-        1,
-        "Keep the rows",
-        "ready-for-agent",
-        "None",
-    );
-
-    let (handle, page) = open_app(cx, vec![repo]);
-    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
-    settle(cx);
-    assert!(
-        cx.debug_bounds("flow-detail").is_none(),
-        "no run is open before the click"
-    );
-
-    click(cx, "flow-card-repo-a-detail-run");
-    assert!(
-        cx.debug_bounds("flow-detail").is_some(),
-        "the click opens the run pane"
-    );
-    assert!(
-        cx.debug_bounds("flow-run").is_some(),
-        "the run's own tab is the one it opens on"
-    );
-    // the spec and the task files are the Artifacts tab's documents, not the
-    // run pane's own sections
-    click(cx, "flow-nav-artifacts");
-    settle(cx);
-    assert!(
-        cx.debug_bounds("flow-artifacts-rail").is_some(),
-        "the artifacts tab renders the folder"
-    );
-    let spec_doc = page
-        .read_with(cx, |page, cx| {
-            page.screens_for_probe()
-                .artifacts_for_probe()
-                .read(cx)
-                .editor_for_probe()
-        })
-        .expect("the artifacts screen exists");
-    let spec: String = page.read_with(cx, |_, cx| spec_doc.read(cx).value().to_string());
-    assert!(
-        spec.contains(spec_body) || spec.contains("issue.md") || spec.contains("spec.md"),
-        "the artifacts tab shows the folder's documents: {spec:?}"
-    );
-
-    cleanup(home);
-}
-
-#[gpui_kit::gpui::test]
-fn the_board_owns_its_cursor_and_enter_opens_the_run(cx: &mut TestAppContext) {
-    let _guard = hold_home();
-    let home = scratch_home("keyboard");
-    cx.update(gpui_kit::init);
-    cx.update(theme::apply_kit_theme);
-
-    let repo = seed_repo(&home, "repo-a");
-    seed_spec(&repo, "first", "ready-for-agent", "First run", "Body.");
-    seed_run(&repo, "first", "running", &[("code", "-", 1, "running")]);
-    seed_spec(&repo, "second", "ready-for-agent", "Second run", "Body.");
-    seed_run(&repo, "second", "running", &[("code", "-", 1, "running")]);
-
-    let (handle, page) = open_app(cx, vec![repo]);
-    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
-    cx.update(|window, _| window.activate_window());
-    settle(cx);
-
-    let focus = page.read_with(cx, |page, _| page.board_focus_handle());
-    cx.update(|window, cx| window.focus(&focus, cx));
-    settle(cx);
-
-    cx.simulate_keystrokes("down");
-    settle(cx);
-    page.read_with(cx, |page, _| {
-        assert_eq!(
-            page.cursor_for_probe().map(|key| key.id.as_str()),
-            Some("second"),
-            "Down moves the board's own cursor"
-        );
-    });
-
-    cx.simulate_keystrokes("enter");
-    settle(cx);
-    assert!(
-        cx.debug_bounds("flow-detail").is_some(),
-        "Enter opens the run under the cursor"
-    );
-    page.read_with(cx, |page, _| {
-        assert_eq!(
-            page.selected_run_for_probe().map(|key| key.id.as_str()),
-            Some("second"),
-            "the run the cursor was on is the one the pane shows"
-        );
-    });
 
     cleanup(home);
 }

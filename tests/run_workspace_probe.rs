@@ -209,6 +209,24 @@ fn click(cx: &mut VisualTestContext, name: &str) {
     settle(cx);
 }
 
+/// Open a card whose lane is off screen at the probe's 1500 px width.
+///
+/// With no run open the board fills the detail pane, and the right-hand lanes
+/// need a horizontal scroll. Walking the board's cursor from the last card
+/// leftwards uses the real keyboard path and reveals each card before Enter
+/// opens it.
+fn open_card_from_end(cx: &mut VisualTestContext, page: &gpui::Entity<FlowApp>, lefts: usize) {
+    let focus = page.read_with(cx, |page, _| page.board_focus_handle());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("end");
+    for _ in 0..lefts {
+        cx.simulate_keystrokes("left");
+    }
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+}
+
 fn drag(cx: &mut VisualTestContext, from: Point<gpui::Pixels>, to: Point<gpui::Pixels>) {
     cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
     settle(cx);
@@ -1075,10 +1093,10 @@ fn the_blocked_focus_quotes_the_real_repair_and_offers_retry(cx: &mut TestAppCon
         "the gate exited 101: test failed",
     );
 
-    let (handle, _page) = open_app(cx, vec![repo]);
+    let (handle, page) = open_app(cx, vec![repo]);
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
-    click(cx, "flow-card-repo-a-run-blocked");
+    open_card_from_end(cx, &page, 2);
 
     assert!(cx.debug_bounds("flow-run-blocked").is_some());
     assert!(
@@ -1131,7 +1149,7 @@ fn the_paused_focus_names_where_it_stopped_and_offers_resume(cx: &mut TestAppCon
     let (handle, page) = open_app(cx, vec![repo]);
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
-    click(cx, "flow-card-repo-a-run-paused");
+    open_card_from_end(cx, &page, 1);
 
     assert!(cx.debug_bounds("flow-run-paused").is_some());
     assert!(cx.debug_bounds("flow-run-focus-resume").is_some());
@@ -1187,10 +1205,10 @@ fn the_landed_focus_shows_only_real_record_facts(cx: &mut TestAppContext) {
          [[step]]\nid = \"tidy\"\nkind = \"cleanup\"\n",
     );
 
-    let (handle, _page) = open_app(cx, vec![repo]);
+    let (handle, page) = open_app(cx, vec![repo]);
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
-    click(cx, "flow-card-repo-a-run-landed");
+    open_card_from_end(cx, &page, 0);
 
     assert!(cx.debug_bounds("flow-run-focus-landed").is_some());
     assert!(cx.debug_bounds("flow-run-focus-start").is_none());

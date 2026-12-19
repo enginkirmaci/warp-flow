@@ -229,7 +229,19 @@ fn the_back_button_is_disabled_fresh_and_alt_left_pops_one_view(cx: &mut TestApp
     assert_eq!(history_len(handle, cx), 1);
     assert!(back_enabled(handle, cx));
     // Re-opening the same view is not a navigable change and adds no entry.
-    click(cx, "flow-card-repo-a-run-a");
+    // The board is replaced by the open run, so the same navigation is
+    // re-issued through the window's open seam.
+    let open_key = state(handle, cx, |app| {
+        app.selected_run_for_probe()
+            .cloned()
+            .expect("the run is open")
+    });
+    handle
+        .update(cx, |app, window, cx| {
+            app.open_run_for_probe(open_key, window, cx);
+        })
+        .expect("the window is open");
+    settle(cx);
     assert_eq!(
         history_len(handle, cx),
         1,
@@ -425,8 +437,7 @@ fn section_scope_filter_query_list_and_selection_restore(cx: &mut TestAppContext
 
     // A scope change while a run is open pushes the run view, then narrows to
     // the other repository and closes the run out of scope.
-    click(cx, "flow-runs-scope");
-    click(cx, "flow-scope-repo-repo-b");
+    click(cx, "flow-runs-repo-repo-b");
     assert!(
         cx.debug_bounds("flow-detail").is_none(),
         "the out-of-scope run closed"
