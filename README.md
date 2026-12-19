@@ -194,7 +194,7 @@ and Warp Agent's Flow surface is its first client.
 ## Design
 
 The design decisions are the engine's [`docs/adr/`](docs/adr/) — one record per
-decision, from ADR-0008 to ADR-0025; the family's contract decisions stay in
+decision, from ADR-0008 to ADR-0026; the family's contract decisions stay in
 [warp-suite](https://github.com/enginkirmaci/warp-suite/tree/main/docs/adr).
 
 ## License
