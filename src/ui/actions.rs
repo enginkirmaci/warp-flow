@@ -278,6 +278,7 @@ mod tests {
             title: "Demo".to_owned(),
             column: state.column(false),
             status: state,
+            held_result: false,
             step: "analyze".to_owned(),
             workflow: "implement@1".to_owned(),
             attempts: 1,

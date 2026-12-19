@@ -18,9 +18,8 @@ use super::folder_name;
 /// exactly; a status this build does not know is [`RunState::Unknown`], which
 /// takes the Triage lane rather than inventing a state.
 ///
-/// It is not [`Column`]: six lanes are the board's reading of a run, and a
-/// paused run and a fresh one may share a lane while needing different words
-/// and different actions.
+/// It is not [`Column`]: seven lanes are the board's reading of a run; a
+/// paused run has its own lane unless an open question outranks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RunState {
@@ -131,9 +130,10 @@ impl RunState {
         )
     }
 
-    /// The lane this state falls into. An open question outranks the record
-    /// while the run can still take the answer; a terminal run that left a
-    /// question behind is not waiting on anyone.
+    /// The lane this state falls into. An open question outranks an open
+    /// record while the run can still take the answer; a terminal run that
+    /// left a question behind is not waiting on anyone. A paused run is its
+    /// own lane unless a question outranks it.
     pub fn column(self, question_open: bool) -> Column {
         if question_open && !self.is_terminal() {
             return Column::Waiting;
@@ -142,7 +142,8 @@ impl RunState {
             Self::NeedsTriage | Self::NeedsInfo | Self::Unknown => Column::Triage,
             Self::ReadyForAgent | Self::ReadyForHuman => Column::Ready,
             Self::Running => Column::Running,
-            Self::Waiting | Self::Paused => Column::Waiting,
+            Self::Waiting => Column::Waiting,
+            Self::Paused => Column::Paused,
             Self::Blocked | Self::Abandoned | Self::Wontfix => Column::Blocked,
             Self::Done | Self::Merged => Column::Merged,
         }
@@ -169,7 +170,7 @@ impl From<warp_flow_core::run::RunStatus> for RunState {
     }
 }
 
-/// The board's six lanes: the states the issue folders fall into.
+/// The board's seven lanes: the states the issue folders fall into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Column {
@@ -178,28 +179,31 @@ pub enum Column {
     Running,
     Waiting,
     Blocked,
+    Paused,
     Merged,
 }
 
 impl Column {
-    /// Every lane, left to right: the order the six-column board laid them
+    /// Every lane, left to right: the order the seven-column board lays them
     /// out, kept for the keys a probe reads.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Triage,
         Self::Ready,
         Self::Running,
         Self::Waiting,
         Self::Blocked,
+        Self::Paused,
         Self::Merged,
     ];
 
-    /// The lanes in the order the runs list stacks them: the two that need a
-    /// person first, then the work in flight, what has not started, and the
-    /// landed runs last.
-    pub const BOARD: [Self; 6] = [
+    /// The lanes in the order summaries read: the two that need a person
+    /// first, then the work in flight, what has not started, and the landed
+    /// runs last.
+    pub const BOARD: [Self; 7] = [
         Self::Waiting,
         Self::Blocked,
         Self::Running,
+        Self::Paused,
         Self::Ready,
         Self::Triage,
         Self::Merged,
@@ -213,6 +217,7 @@ impl Column {
             Self::Running => "running",
             Self::Waiting => "waiting",
             Self::Blocked => "blocked",
+            Self::Paused => "paused",
             Self::Merged => "merged",
         }
     }
@@ -225,6 +230,7 @@ impl Column {
             Self::Running => "Running",
             Self::Waiting => "Waiting on you",
             Self::Blocked => "Blocked",
+            Self::Paused => "Paused",
             // the design's word: a run that landed, not a merged branch
             Self::Merged => "Landed",
         }
@@ -253,6 +259,7 @@ impl Column {
             Self::Running => "running",
             Self::Waiting => "waiting on you",
             Self::Blocked => "blocked",
+            Self::Paused => "paused",
             Self::Merged => "landed",
         }
     }
@@ -352,9 +359,54 @@ pub struct TaskRow {
     /// The number in the file name (`01` is 1).
     pub number: u32,
     pub title: String,
+    /// The task's `**What to build:**` paragraph, when the file has one.
+    pub intent: Option<String>,
     pub status: Status,
     /// The numbers this task waits on before it may start.
     pub blocked_by: Vec<u32>,
+}
+
+/// A task's progress through the run's per-task lanes, for the rail/card
+/// vocabulary. It is a reading of the record, not a new engine state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskProgress {
+    /// A plan question is open and no per-task work has started.
+    Planned,
+    NotStarted,
+    Running,
+    Waiting,
+    Failed,
+    Paused,
+    Done,
+}
+
+impl TaskProgress {
+    /// A stable key for debug selectors and serialised views.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::NotStarted => "not-started",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Failed => "failed",
+            Self::Paused => "paused",
+            Self::Done => "done",
+        }
+    }
+
+    /// The word a task card shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::NotStarted => "not started",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Failed => "failed",
+            Self::Paused => "paused",
+            Self::Done => "done",
+        }
+    }
 }
 
 /// A step row's state, derived from `run.md`'s log and the task files. This is
@@ -454,6 +506,9 @@ pub struct Run {
     /// every consumer compares one vocabulary instead of the file's strings.
     pub status: RunState,
     pub column: Column,
+    /// The engine's durable `held_result: true` marker after an approve-result
+    /// `no`; never inferred from prose.
+    pub held_result: bool,
     /// `run.md`'s `step`, else the last log row's step.
     pub step: String,
     /// `workflow@revision` when both are recorded.
@@ -526,6 +581,96 @@ impl Run {
     /// Whether this run is in one of the two states that need a person.
     pub fn needs_attention(&self) -> bool {
         self.column.is_attention()
+    }
+
+    /// The step and task a card's meta line names. `running:` may hold one or
+    /// several `step@NN` entries; the first pair wins, then the newest log
+    /// row, then the raw step with no task. Raw `step` stays untouched.
+    pub fn current_step_and_task(&self) -> (String, Option<u32>) {
+        let entries: Vec<&str> = self
+            .step
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        for entry in &entries {
+            if let Some((step, task)) = entry.split_once('@')
+                && !step.trim().is_empty()
+                && let Ok(number) = task.trim().parse::<u32>()
+            {
+                return (step.trim().to_owned(), Some(number));
+            }
+        }
+        if let Some(step) = entries.first().copied().filter(|step| *step != "—") {
+            if let Some(row) = self.rows.iter().rev().find(|row| row.step == step)
+                && let Ok(number) = row.task.trim().parse::<u32>()
+            {
+                return (step.to_owned(), Some(number));
+            }
+            return (step.to_owned(), None);
+        }
+        if let Some(row) = self.rows.last() {
+            let task = row.task.trim().parse::<u32>().ok();
+            return (row.step.clone(), task);
+        }
+        ("—".to_owned(), None)
+    }
+
+    /// A task's progress through the pinned workflow's per-task lanes. Unknown
+    /// tasks have no progress. A plan question with no per-task work is
+    /// `Planned`; `Done` requires every applicable per-task lane to be
+    /// done/skipped with at least one done.
+    pub fn task_progress(&self, number: u32) -> Option<TaskProgress> {
+        let task = self.task_rows.iter().find(|task| task.number == number)?;
+        let lanes: Vec<&LaneView> = self
+            .steps
+            .iter()
+            .filter(|step| step.per_task)
+            .filter_map(|step| step.lanes.iter().find(|lane| lane.number == task.number))
+            .collect();
+        let started = lanes
+            .iter()
+            .any(|lane| !matches!(lane.state, StepState::Idle | StepState::Skipped));
+        let any_done = lanes.iter().any(|lane| lane.state == StepState::Done);
+        let all_complete = !lanes.is_empty()
+            && lanes
+                .iter()
+                .all(|lane| matches!(lane.state, StepState::Done | StepState::Skipped))
+            && any_done;
+
+        if !started && self.at_question_step() {
+            return Some(TaskProgress::Planned);
+        }
+        if lanes.iter().any(|lane| lane.state == StepState::Failed) {
+            return Some(TaskProgress::Failed);
+        }
+        if lanes.iter().any(|lane| lane.state == StepState::Waiting) {
+            return Some(TaskProgress::Waiting);
+        }
+        if lanes.iter().any(|lane| lane.state == StepState::Running) {
+            return Some(TaskProgress::Running);
+        }
+        if self.status == RunState::Paused && started {
+            return Some(TaskProgress::Paused);
+        }
+        if all_complete {
+            return Some(TaskProgress::Done);
+        }
+        if started {
+            Some(TaskProgress::Running)
+        } else {
+            Some(TaskProgress::NotStarted)
+        }
+    }
+
+    /// Whether the open question belongs to a question step (the plan gate in
+    /// the shipped template); a harness question is not a plan gate.
+    fn at_question_step(&self) -> bool {
+        self.question.as_ref().is_some_and(|question| {
+            self.steps
+                .iter()
+                .any(|step| step.id == question.asked_by && step.kind == Some(StepKind::Question))
+        })
     }
 }
 
@@ -621,18 +766,10 @@ pub struct RepoView {
 }
 
 impl RepoView {
-    /// Runs per state in the design's summary order: the two that need a
-    /// person first, then running, landed, and the quiet lanes last.
+    /// Runs per state in the design's summary order: attention first, then
+    /// work in flight, quiet lanes, and landed last.
     pub fn state_counts(&self) -> Vec<(Column, usize)> {
-        const ORDER: [Column; 6] = [
-            Column::Waiting,
-            Column::Blocked,
-            Column::Running,
-            Column::Merged,
-            Column::Ready,
-            Column::Triage,
-        ];
-        ORDER
+        Column::BOARD
             .into_iter()
             .map(|column| {
                 let count = self.runs.iter().filter(|run| run.column == column).count();
@@ -676,6 +813,19 @@ impl Snapshot {
             .iter()
             .filter(move |view| repo.is_none_or(|path| view.path == path))
             .flat_map(|view| view.runs.iter())
+    }
+
+    /// Every lane's count across the whole board, in workflow order, zeros
+    /// included. The title bar, board header and list summaries all read this
+    /// one vocabulary.
+    pub fn lane_counts(&self) -> Vec<(Column, usize)> {
+        Column::ALL
+            .into_iter()
+            .map(|column| {
+                let count = self.runs().filter(|run| run.column == column).count();
+                (column, count)
+            })
+            .collect()
     }
 
     /// The run with `key`, if the snapshot still holds it.

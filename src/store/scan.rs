@@ -447,6 +447,10 @@ fn scan_run(
         run_doc.as_ref().and_then(|doc| doc.value("status")),
         spec_status,
     );
+    let held_result = run_doc
+        .as_ref()
+        .and_then(|doc| doc.value("held_result"))
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
     let rows = table_rows(run_body);
     // An "attempt" is work the engine tried, not every log row: a `sent-back`
     // row records the edge a step took, a `waiting` row says a question was
@@ -523,6 +527,7 @@ fn scan_run(
         title,
         column: Column::from_state(status, question.is_some()),
         status,
+        held_result,
         step,
         workflow,
         attempts,

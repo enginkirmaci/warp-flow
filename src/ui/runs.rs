@@ -1207,7 +1207,7 @@ pub(crate) fn state_hue(column: Column) -> gpui::Rgba {
         Column::Blocked => theme::DANGER,
         Column::Running => theme::BEHIND,
         Column::Merged => theme::OK,
-        Column::Ready | Column::Triage => theme::text_muted(),
+        Column::Ready | Column::Triage | Column::Paused => theme::text_muted(),
     }
 }
 
@@ -1219,6 +1219,7 @@ pub(crate) fn state_icon(column: Column) -> &'static str {
         Column::Running => "icons/icon-arc.svg",
         Column::Waiting => "icons/icon-shield.svg",
         Column::Blocked => "icons/icon-close.svg",
+        Column::Paused => "icons/icon-pause.svg",
         Column::Merged => "icons/icon-check.svg",
     }
 }

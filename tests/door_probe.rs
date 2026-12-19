@@ -767,6 +767,44 @@ fn runs_answers_the_published_board_plus_the_hosts_live_runs() {
 }
 
 #[test]
+fn runs_serialises_a_paused_question_free_record_as_paused() {
+    let fixture = Fixture::new("paused-wire", WORKFLOW);
+    fs::write(
+        fixture.issue.join("spec.md"),
+        "---\nstatus: paused\n---\n\n# Probe run\n\nBody.\n",
+    )
+    .expect("paused spec");
+    let scratch = ScratchDir::new("paused-wire-publish");
+    let publish = scratch.path().join("publish");
+
+    let board = SharedBoard::new();
+    let scanned = store::scan(std::slice::from_ref(&fixture.repo));
+    assert_eq!(scanned.runs().count(), 1);
+    assert_eq!(scanned.repos[0].runs[0].column.key(), "paused");
+    board.publish(scanned);
+
+    let host = Arc::new(Host::new());
+    let server = Door::start_in(publish.clone(), Arc::clone(&host), board).expect("the door binds");
+    let mut client = Client::connect(&publish);
+    let answer = client.request(door::cmd::RUNS, json!({}));
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["schema_version"], 1);
+    let repos = answer["repos"]
+        .as_array()
+        .expect("the board's repositories");
+    let board_runs = repos[0]["runs"].as_array().expect("the board's runs");
+    assert_eq!(
+        board_runs[0]["column"], "paused",
+        "the additive wire value names the Paused lane"
+    );
+
+    host.shutdown_within(Duration::from_secs(1));
+    drop(client);
+    server.close();
+    server.unpublish();
+}
+
+#[test]
 fn run_answers_one_runs_detail_and_names_an_unknown_issue() {
     let fixture = Fixture::new("run-detail", WORKFLOW);
     let scratch = ScratchDir::new("run-detail-publish");

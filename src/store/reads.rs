@@ -334,6 +334,7 @@ pub(super) fn read_tasks(dir: &Path, note: &mut Option<String>) -> (String, Vec<
                 .map(|task| TaskRow {
                     number: task.number,
                     title: task.title.clone(),
+                    intent: task_intent(&task.path),
                     status: task.status,
                     blocked_by: task.blocked_by.clone(),
                 })
@@ -350,6 +351,30 @@ pub(super) fn read_tasks(dir: &Path, note: &mut Option<String>) -> (String, Vec<
             )
         }
     }
+}
+
+/// The task's `**What to build:**` paragraph, trimmed and joined across its
+/// continuation lines. The task file remains the source; nothing is invented
+/// when the field is absent or blank.
+fn task_intent(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.trim().strip_prefix("**What to build:**") else {
+            continue;
+        };
+        let mut parts = vec![rest.trim().to_owned()];
+        for line in lines.by_ref() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("**") || trimmed.starts_with('#') {
+                break;
+            }
+            parts.push(trimmed.to_owned());
+        }
+        let intent = parts.join(" ").trim().to_owned();
+        return (!intent.is_empty()).then_some(intent);
+    }
+    None
 }
 
 fn synthesize_tasks(tasks: &[Task]) -> String {

@@ -697,8 +697,9 @@ pub(crate) fn state_rank(column: Column) -> usize {
         Column::Waiting => 0,
         Column::Blocked => 1,
         Column::Running => 2,
-        Column::Merged => 3,
+        Column::Paused => 3,
         Column::Ready => 4,
         Column::Triage => 5,
+        Column::Merged => 6,
     }
 }

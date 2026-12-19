@@ -22,7 +22,7 @@ mod views;
 
 pub use model::{
     Column, LaneView, LogGroup, Question, Repair, RepoView, Run, RunFilter, RunKey, RunRow,
-    RunState, Session, Snapshot, StepState, StepView, TaskRow, age_words,
+    RunState, Session, Snapshot, StepState, StepView, TaskProgress, TaskRow, age_words,
 };
 pub use reads::{is_attempt_row, step_attempts};
 pub use scan::{Scanner, scan};
@@ -287,9 +287,9 @@ mod tests {
         assert_eq!(column("ready-for-human"), Column::Ready);
         assert_eq!(column("running"), Column::Running);
         assert_eq!(
-            column("paused"),
-            Column::Waiting,
-            "a paused run waits for the person who paused it"
+            column("paused").key(),
+            "paused",
+            "a paused run belongs in its own lane"
         );
         assert_eq!(column("waiting"), Column::Waiting);
         assert_eq!(column("blocked"), Column::Blocked);
@@ -391,7 +391,17 @@ mod tests {
         let keys: Vec<&str> = Column::ALL.iter().map(|column| column.key()).collect();
         assert_eq!(
             keys,
-            ["triage", "ready", "running", "waiting", "blocked", "merged"]
+            [
+                "triage", "ready", "running", "waiting", "blocked", "paused", "merged"
+            ]
+        );
+        let summary: Vec<&str> = Column::BOARD.iter().map(|column| column.key()).collect();
+        assert_eq!(
+            summary,
+            [
+                "waiting", "blocked", "running", "paused", "ready", "triage", "merged"
+            ],
+            "summaries lead with what needs a person and end with landings"
         );
         assert_eq!(Column::Waiting.label(), "Waiting on you");
     }
@@ -414,10 +424,313 @@ mod tests {
                 ("running", "running"),
                 ("waiting", "waiting on you"),
                 ("blocked", "blocked"),
+                ("paused", "paused"),
                 ("merged", "landed"),
             ]
         );
         assert_eq!(Column::Waiting.label(), "Waiting on you");
+    }
+
+    #[test]
+    fn a_paused_run_is_its_own_column_unless_a_question_outranks_it() {
+        let dir = scratch_dir("paused-column");
+        let issue = dir.join(".scratch/demo");
+        fs::create_dir_all(issue.join("questions")).expect("issue folder");
+        fs::write(issue.join("spec.md"), "# Demo\n").expect("spec");
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: paused\n\
+             started: 2026-01-01T00:00:00Z\n---\n\n# Run\n",
+        )
+        .expect("run.md");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let run = &snapshot.repos[0].runs[0];
+        assert_eq!(run.column.key(), "paused");
+
+        fs::write(
+            issue.join("questions/01.md"),
+            "---\nkind: approve\noptions: yes, no\nasked_by: approve-plan\n\
+             state: open\n---\n\n# Question\n\nApprove?\n",
+        )
+        .expect("question");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let run = &snapshot.repos[0].runs[0];
+        assert_eq!(
+            run.column.key(),
+            "waiting",
+            "an open question outranks a pause"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lane_counts_use_the_board_order_and_summaries_lead_with_attention() {
+        let dir = scratch_dir("lane-counts");
+        let statuses = [
+            ("triage", "needs-triage"),
+            ("ready", "ready-for-agent"),
+            ("running", "running"),
+            ("waiting", "waiting"),
+            ("blocked", "blocked"),
+            ("paused", "paused"),
+            ("landed", "merged"),
+        ];
+        for (id, status) in statuses {
+            let issue = dir.join(".scratch").join(id);
+            fs::create_dir_all(&issue).expect("issue folder");
+            fs::write(issue.join("spec.md"), format!("# {id}\n")).expect("spec");
+            fs::write(
+                issue.join("run.md"),
+                format!(
+                    "---\nissue: {id}\nworkflow: implement\nrevision: 1\n\
+                     status: {status}\nstarted: 2026-01-01T00:00:00Z\n---\n\n# Run\n"
+                ),
+            )
+            .expect("run.md");
+        }
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let keys: Vec<&str> = snapshot
+            .lane_counts()
+            .into_iter()
+            .map(|(column, _)| column.key())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "triage", "ready", "running", "waiting", "blocked", "paused", "merged"
+            ]
+        );
+
+        let summary: Vec<(&str, usize)> = snapshot.repos[0]
+            .state_counts()
+            .into_iter()
+            .map(|(column, count)| (column.key(), count))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("waiting", 1),
+                ("blocked", 1),
+                ("running", 1),
+                ("paused", 1),
+                ("ready", 1),
+                ("triage", 1),
+                ("merged", 1),
+            ],
+            "summaries lead with attention and keep landed last"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn current_step_and_task_prefers_running_names_and_falls_back_to_the_log() {
+        let dir = scratch_dir("current-step");
+        let issue = |id: &str| {
+            let path = dir.join(".scratch").join(id);
+            fs::create_dir_all(&path).expect("issue folder");
+            path
+        };
+        let inflight = issue("inflight");
+        fs::write(inflight.join("spec.md"), "# Inflight\n").expect("spec");
+        fs::write(
+            inflight.join("run.md"),
+            "---\nissue: inflight\nworkflow: implement\nrevision: 1\nstatus: running\n\
+             running: code@02, review@01\nstarted: 2026-01-01T00:00:00Z\n---\n\n# Run\n",
+        )
+        .expect("inflight run");
+
+        let logged = issue("logged");
+        fs::write(logged.join("spec.md"), "# Logged\n").expect("spec");
+        fs::write(
+            logged.join("run.md"),
+            "---\nissue: logged\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+             started: 2026-01-01T00:00:00Z\n---\n\n# Run\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | analyze | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+             | review | 03 | 1 | done | 2026-01-01T00:02:00Z |\n",
+        )
+        .expect("logged run");
+
+        let bare = issue("bare");
+        fs::write(bare.join("spec.md"), "# Bare\n").expect("spec");
+        fs::write(
+            bare.join("run.md"),
+            "---\nissue: bare\nworkflow: implement\nrevision: 1\nstatus: running\n\
+             running: analyze\nstarted: 2026-01-01T00:00:00Z\n---\n\n# Run\n",
+        )
+        .expect("bare run");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let find = |id: &str| {
+            snapshot
+                .runs()
+                .find(|run| run.key.id == id)
+                .expect("run was scanned")
+        };
+        assert_eq!(
+            find("inflight").current_step_and_task(),
+            ("code".to_owned(), Some(2))
+        );
+        assert_eq!(find("inflight").step, "code@02, review@01");
+        assert_eq!(
+            find("logged").current_step_and_task(),
+            ("review".to_owned(), Some(3))
+        );
+        assert_eq!(
+            find("bare").current_step_and_task(),
+            ("analyze".to_owned(), None)
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn task_intent_and_progress_follow_the_task_files_and_per_task_lanes() {
+        let dir = scratch_dir("task-progress");
+        let workflow = r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+depends_on = ["analyze"]
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+depends_on = ["approve-plan"]
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+depends_on = ["code"]
+"#;
+        let seed = |id: &str,
+                    status: &str,
+                    running: Option<&str>,
+                    rows: &[(&str, &str, &str)],
+                    question: Option<(&str, Option<u32>)>| {
+            let issue = dir.join(".scratch").join(id);
+            fs::create_dir_all(issue.join("issues")).expect("issue folder");
+            fs::write(issue.join("spec.md"), format!("# {id}\n")).expect("spec");
+            fs::write(layout::pinned_workflow(&issue), workflow).expect("workflow");
+            fs::write(
+                issue.join("issues/01-first.md"),
+                "# 01: First task\n\n**What to build:** Ship the first slice.\n\
+                 **Blocked by:** None\n**Status:** ready-for-agent\n\
+                 **Category:** feature\n",
+            )
+            .expect("task file");
+            let running = running.map_or(String::new(), |value| format!("running: {value}\n"));
+            let mut markdown = format!(
+                "---\nissue: {id}\nworkflow: implement\nrevision: 1\nstatus: {status}\n\
+                 {running}started: 2026-01-01T00:00:00Z\n---\n\n# Run\n"
+            );
+            if !rows.is_empty() {
+                markdown.push_str(
+                    "\n## Log\n\n| Step | Task | Attempt | Outcome | At |\n\
+                     | --- | --- | --- | --- | --- |\n",
+                );
+                for (step, task, outcome) in rows {
+                    markdown.push_str(&format!(
+                        "| {step} | {task} | 1 | {outcome} | 2026-01-01T00:01:00Z |\n"
+                    ));
+                }
+            }
+            fs::write(issue.join("run.md"), markdown).expect("run.md");
+            if let Some((asked_by, task)) = question {
+                fs::create_dir_all(issue.join("questions")).expect("questions");
+                let task_line = task.map_or(String::new(), |number| format!("task: {number:02}\n"));
+                fs::write(
+                    issue.join("questions/01.md"),
+                    format!(
+                        "---\nkind: question\nasked_by: {asked_by}\n{task_line}state: open\n\
+                         ---\n\n# Question\n\nWhat next?\n"
+                    ),
+                )
+                .expect("question");
+            }
+        };
+
+        seed("plan", "waiting", None, &[], Some(("approve-plan", None)));
+        seed("not-started", "ready-for-agent", None, &[], None);
+        seed("running", "running", Some("code@01"), &[], None);
+        seed(
+            "blocked",
+            "blocked",
+            None,
+            &[("code", "01", "blocked")],
+            None,
+        );
+        seed("paused", "paused", None, &[("code", "01", "done")], None);
+        seed(
+            "done",
+            "done",
+            None,
+            &[("code", "01", "done"), ("review", "01", "done")],
+            None,
+        );
+        seed(
+            "waiting",
+            "blocked",
+            None,
+            &[("code", "01", "done")],
+            Some(("review", Some(1))),
+        );
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let run = |id: &str| {
+            snapshot
+                .runs()
+                .find(|run| run.key.id == id)
+                .expect("run was scanned")
+        };
+        assert_eq!(run("plan").task_progress(1), Some(TaskProgress::Planned));
+        assert_eq!(
+            run("not-started").task_progress(1),
+            Some(TaskProgress::NotStarted)
+        );
+        assert_eq!(run("running").task_progress(1), Some(TaskProgress::Running));
+        assert_eq!(run("blocked").task_progress(1), Some(TaskProgress::Failed));
+        assert_eq!(run("paused").task_progress(1), Some(TaskProgress::Paused));
+        assert_eq!(run("done").task_progress(1), Some(TaskProgress::Done));
+        assert_eq!(run("waiting").task_progress(1), Some(TaskProgress::Waiting));
+        assert_eq!(run("done").task_progress(99), None);
+        assert_eq!(
+            run("not-started").task_rows[0].intent.as_deref(),
+            Some("Ship the first slice.")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn held_result_is_read_from_run_md_front_matter() {
+        let dir = scratch_dir("held-result");
+        let issue = dir.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::write(issue.join("spec.md"), "# Demo\n").expect("spec");
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+             held_result: true\nstarted: 2026-01-01T00:00:00Z\n---\n\n# Run\n",
+        )
+        .expect("run.md");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        assert!(snapshot.repos[0].runs[0].held_result);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -497,6 +810,7 @@ mod tests {
         TaskRow {
             number,
             title: format!("Task {number:02}"),
+            intent: None,
             status: Status::ReadyForAgent,
             blocked_by: blocked_by.to_vec(),
         }

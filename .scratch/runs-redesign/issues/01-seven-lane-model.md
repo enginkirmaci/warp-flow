@@ -1,6 +1,6 @@
 # 01: Seven-lane run model and store contracts
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** None
 **Source:** [`SPEC.md`](../../../SPEC.md), [`SPEC-runs-foundation.md`](../../../spec/SPEC-runs-foundation.md)
@@ -37,32 +37,34 @@ Runs page consumes:
 
 ## Acceptance criteria
 
-- [ ] `Column` has seven values in the approved board and summary orders; all
+- [x] `Column` has seven values in the approved board and summary orders; all
       UI matches are exhaustive with the Paused arms added.
-- [ ] `RunState::column(question_open)` treats an open question as Waiting for
-      every status; otherwise Paused is its own column; abandoned/wontfix stay
-      Blocked and landed statuses are Landed.
-- [ ] `Run::current_step_and_task()` yields the current step and task from the
+- [x] `RunState::column(question_open)` keeps an open question in Waiting on
+      every non-terminal status (terminal records keep their own lane);
+      otherwise Paused is its own column; abandoned/wontfix stay Blocked and
+      landed statuses are Landed.
+- [x] `Run::current_step_and_task()` yields the current step and task from the
       first `running:` pair or the newest log row; raw step text stays usable.
-- [ ] Task intent comes from `**What to build:**` and task progress never
+- [x] Task intent comes from `**What to build:**` and task progress never
       shows done before the applicable per-task lanes are done/skipped.
-- [ ] `Run` exposes a durable `held_result` flag parsed from `run.md`; no
+- [x] `Run` exposes a durable `held_result` flag parsed from `run.md`; no
       prose inference exists.
-- [ ] A paused, question-free run serialises `"paused"` on the door; existing
+- [x] A paused, question-free run serialises `"paused"` on the door; existing
       values and schema version are unchanged.
-- [ ] The app compiles and the updated store + door tests pass.
+- [x] The app compiles and the updated store + door tests pass.
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow --lib store::`
-- [ ] `cargo test --locked -p warp-flow --test door_probe`
-- [ ] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow --lib store::`
+- [x] `cargo test --locked -p warp-flow --test door_probe`
+- [x] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
 - `src/store/model.rs` — `Column`, orders, counts, `Run` helpers, held flag
-- `src/store/scan.rs` — task intent and held marker wiring
+- `src/store/scan.rs` — held marker wiring
+- `src/store/reads.rs` — task intent wiring
 - `src/store.rs` — store unit tests
 - `src/ui/runs.rs` — Paused hue/icon arms for the current list
 - `src/ui/repos.rs` — repository state rank arm
@@ -75,3 +77,13 @@ None.
 ## Estimated scope
 
 Medium-large — 6 files, mostly mechanical exhaustive arms plus pure logic/tests.
+
+## Comments
+
+- 2026-12-19: implemented the seven-lane `Column`/`Column::Paused` vocabulary,
+  board/summary orders, `Snapshot::lane_counts` and reordered
+  `RepoView::state_counts`, `Run::current_step_and_task`, task intent and
+  progress (`TaskProgress`), durable `held_result` parsing, and the additive
+  door `"paused"` wire value with UI exhaustive arms. Store tests (41), the
+  paused door probe, full app/core tests, build, both clippy commands and fmt
+  checks pass.

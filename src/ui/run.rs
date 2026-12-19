@@ -3147,6 +3147,7 @@ mod tests {
             title: "Demo".to_owned(),
             column: Column::Blocked,
             status: crate::store::RunState::Blocked,
+            held_result: false,
             step: "analyze".to_owned(),
             workflow: "implement@1".to_owned(),
             attempts: 3,
@@ -3305,6 +3306,7 @@ mod tests {
         TaskRow {
             number,
             title: title.to_owned(),
+            intent: None,
             status: Status::ReadyForAgent,
             blocked_by: Vec::new(),
         }
