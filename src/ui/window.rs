@@ -206,6 +206,9 @@ impl RunTab {
 /// [`FlowApp::go_back`] consumes exactly that entry.
 pub(crate) type OverlayId = Option<&'static str>;
 
+/// The shared review-confirmation dialog's overlay key in a view snapshot.
+pub(crate) const REVIEW_CONFIRM_OVERLAY: &str = "review-confirm";
+
 /// One view the Back stack can return to, captured at the window seam.
 ///
 /// Equality is the view's identity: every field except the scroll offsets
@@ -282,6 +285,15 @@ pub(crate) struct RunScreenState {
     /// screen state so moving to another run or closing the pane takes it
     /// away, and its presence is the history snapshot's overlay identity.
     pub brief: Option<crate::ui::run::BriefState>,
+    /// The shared review-confirmation modal, while one is open over Changes
+    /// or the Run tab. It is part of the per-run screen state so moving to
+    /// another run takes it away; its presence is the snapshot's overlay
+    /// identity (`review-confirm`).
+    pub review_modal: Option<crate::ui::review_modal::ReviewModalState>,
+    /// Whether a held-result approval was just sent and the next scan has not
+    /// shown it yet. Like `answer_pending`, it keeps both the Changes bar and
+    /// the Run held-result card from offering the approval a second time.
+    pub held_approval_pending: bool,
     /// Why the last start, resume, pause or abandon could not run, in the
     /// engine's own words.
     pub action_error: Option<String>,
@@ -469,6 +481,14 @@ pub struct FlowApp {
     /// Monotonic tokens for the brief's background folder/task reads, so a
     /// read started before a brief was closed can never paint into a later one.
     pub(crate) brief_reads: crate::ui::task_read::ReadGeneration,
+    /// The shared confirmation's note field (used by Request changes).
+    pub(crate) review_note: Entity<InputState>,
+    /// The confirmation dialog's focus handle: focused while it is up so Esc
+    /// closes the dialog rather than the screen behind it.
+    pub(crate) review_modal_focus: FocusHandle,
+    /// Monotonic tokens for the confirmation's result-scope task reads, so a
+    /// read started before the dialog closed can never paint into a later one.
+    pub(crate) review_reads: crate::ui::task_read::ReadGeneration,
     /// Whether the Run tab's rail separator is being dragged.
     pub(crate) rail_resizing: bool,
     /// The Runs detail itself: where the focus waits while the list is folded,
@@ -564,9 +584,12 @@ impl FlowApp {
         let run_focus = cx.focus_handle();
         let rail_focus = cx.focus_handle();
         let brief_focus = cx.focus_handle();
+        let review_modal_focus = cx.focus_handle();
         let detail_focus = cx.focus_handle();
         let answer_field =
             cx.new(|cx| InputState::new(window, cx).placeholder("Or write the answer yourself"));
+        let review_note =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Write what should change"));
         let search_field = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::ui::chrome::SEARCH_RUNS_PLACEHOLDER)
         });
@@ -586,6 +609,8 @@ impl FlowApp {
         // The answer field is FlowApp state: a keystroke must repaint the
         // Submit button that reads whether the field is empty.
         cx.observe(&answer_field, |_, _, cx| cx.notify()).detach();
+        // The confirmation's note field decides whether its confirm is enabled.
+        cx.observe(&review_note, |_, _, cx| cx.notify()).detach();
         window.focus(&board_focus, cx);
         let window_handle = cx.entity().downgrade();
         let screens = Screens::new(Arc::clone(&host), settings.clone(), Some(window_handle), cx);
@@ -648,6 +673,9 @@ impl FlowApp {
             rail_focus,
             brief_focus,
             brief_reads: crate::ui::task_read::ReadGeneration::default(),
+            review_note,
+            review_modal_focus,
+            review_reads: crate::ui::task_read::ReadGeneration::default(),
             rail_resizing: false,
             detail_focus,
             run_scroll: ScrollHandle::new(),
@@ -986,7 +1014,13 @@ impl FlowApp {
                 .new_run
                 .as_ref()
                 .map(|_| crate::ui::new_run::NEW_RUN_OVERLAY)
-                .or_else(|| self.run_ui.brief.is_some().then_some("open-brief")),
+                .or_else(|| self.run_ui.brief.is_some().then_some("open-brief"))
+                .or_else(|| {
+                    self.run_ui
+                        .review_modal
+                        .is_some()
+                        .then_some(REVIEW_CONFIRM_OVERLAY)
+                }),
             board_scroll: self.board_scroll.offset(),
             run_scroll: self.run_scroll.offset(),
             documents_scroll: self.screens.documents_scroll(),
@@ -1170,10 +1204,21 @@ impl FlowApp {
         } else {
             self.run_ui.brief = None;
         }
+        // The shared confirmation is an overlay on the saved view: leaving a
+        // view with no confirmation closes it, and a saved view that held one
+        // keeps the modal it still has (the dialog cannot be rebuilt from the
+        // snapshot's key alone, and effectful navigation never happens under
+        // it).
+        if saved.overlay != Some(REVIEW_CONFIRM_OVERLAY) {
+            self.run_ui.review_modal = None;
+        }
         self.refresh_screens(cx);
         self.focus_screen(window, cx);
         if self.run_ui.brief.is_some() {
             window.focus(&self.brief_focus, cx);
+        }
+        if self.run_ui.review_modal.is_some() {
+            window.focus(&self.review_modal_focus, cx);
         }
         cx.notify();
     }
@@ -1182,7 +1227,7 @@ impl FlowApp {
     /// Run tab, the board when no run is open, and the detail wrapper itself
     /// for the run's other screens (which track no focus handle of their own
     /// until the Run workspace's tabs do).
-    fn focus_screen(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_screen(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.section == Section::Runs {
             match self.screen {
                 Some(Screen::Run) => window.focus(&self.run_focus, cx),
@@ -1593,6 +1638,9 @@ impl FlowApp {
         else {
             return;
         };
+        if !run.held_result {
+            self.run_ui.held_approval_pending = false;
+        }
         let driving = self
             .host_snapshot
             .run(&run.dir)
@@ -2178,6 +2226,47 @@ impl FlowApp {
         self.run_ui.brief.is_some()
     }
 
+    /// Whether the shared review-confirmation dialog is up, for probes.
+    #[doc(hidden)]
+    pub fn review_modal_open_for_probe(&self) -> bool {
+        self.run_ui.review_modal.is_some()
+    }
+
+    /// The confirmation's real rows, for probes.
+    #[doc(hidden)]
+    pub fn review_modal_content_for_probe(
+        &self,
+    ) -> Option<crate::ui::changes_model::ConfirmContent> {
+        self.run_ui
+            .review_modal
+            .as_ref()
+            .map(|modal| modal.content_for_probe())
+    }
+
+    /// Why the last confirmation could not be sent, for probes.
+    #[doc(hidden)]
+    pub fn review_modal_error_for_probe(&self) -> Option<String> {
+        self.run_ui
+            .review_modal
+            .as_ref()
+            .and_then(|modal| modal.error_for_probe())
+    }
+
+    /// Whether a confirmation is in flight, for probes.
+    #[doc(hidden)]
+    pub fn review_modal_pending_for_probe(&self) -> bool {
+        self.run_ui
+            .review_modal
+            .as_ref()
+            .is_some_and(|modal| modal.pending_for_probe())
+    }
+
+    /// Whether a held-result approval is waiting for the next scan, for probes.
+    #[doc(hidden)]
+    pub fn held_approval_pending_for_probe(&self) -> bool {
+        self.run_ui.held_approval_pending
+    }
+
     /// Whether Back is enabled: the history stack is non-empty.
     #[doc(hidden)]
     pub fn back_enabled_for_probe(&self) -> bool {
@@ -2325,6 +2414,12 @@ impl Render for FlowApp {
         // keep the live width in step before either pane reads it. Auto-fold
         // changes only whether the list is drawn, never its stored width.
         self.list_width = self.effective_list_width();
+        // A Changes-desk action asks for the shared confirmation through this
+        // one frame seam: the window owns the history push, the focus and the
+        // real window the modal needs.
+        if let Some(request) = self.screens.take_pending_review_modal(cx) {
+            self.open_review_modal(request, window, cx);
+        }
         let detail = match self.section {
             Section::Runs => self.render_runs_detail(window, cx),
             Section::Repos => self.render_repos_detail(window, cx),
@@ -2361,6 +2456,13 @@ impl Render for FlowApp {
             .brief
             .is_some()
             .then(|| self.render_brief(window, cx));
+        // The shared review confirmation is a blocking surface over the whole
+        // window too; it is used by Changes and by the Run held-result card.
+        let review_modal = self
+            .run_ui
+            .review_modal
+            .is_some()
+            .then(|| self.render_review_modal(window, cx));
         div()
             .size_full()
             .flex()
@@ -2434,6 +2536,7 @@ impl Render for FlowApp {
                 root.child(self.render_shortcuts(cx))
             })
             .children(brief)
+            .children(review_modal)
             .child(self.text_menu.clone())
             .when(self.list_resizing, |root| {
                 root.child(self.render_list_drag_overlay(cx))

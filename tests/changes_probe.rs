@@ -13,10 +13,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use gpui::{Entity, Modifiers, Point, TestAppContext, VisualTestContext, WindowHandle, px, size};
+use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
-use warp_flow::host::Host;
+use warp_flow::host::{Driver, Host};
 use warp_flow::store::{self, TaskProgress};
 use warp_flow::theme;
 use warp_flow::ui::changes_model::{EmptyState, TaskStats};
@@ -175,6 +177,292 @@ depends_on = ["approve-plan"]
     repo
 }
 
+/// A real review loop whose `review` step declares a `verdict_changes` edge
+/// back to `code`; `lint` sits between them so a derived chain proves it is
+/// not the fixed `code, review` pair.
+const REVIEW_CHAIN_WORKFLOW: &str = r#"schema = 3
+name = "implement"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "lint"
+kind = "harness"
+skill = "code"
+per_task = true
+depends_on = ["code"]
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["lint"]
+
+[[step.edges]]
+to = "code"
+when = "verdict_changes"
+max = 2
+"#;
+
+/// The shipped result shape: a closing report, the result gate and cleanup.
+const RESULT_GATE_WORKFLOW: &str = r#"schema = 3
+name = "implement"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "summary"
+kind = "harness"
+skill = "summary"
+produces = "summary.md"
+
+[[step]]
+id = "approve-result"
+kind = "question"
+depends_on = ["summary"]
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+depends_on = ["approve-result"]
+"#;
+
+fn write_workflow(issue: &Path, text: &str) {
+    fs::write(warp_flow_core::layout::pinned_workflow(issue), text).expect("the pinned workflow");
+}
+
+fn write_task(
+    issue: &Path,
+    number: u32,
+    slug: &str,
+    title: &str,
+    status: &str,
+    branch: Option<&str>,
+) {
+    let issues = issue.join("issues");
+    fs::create_dir_all(&issues).expect("issues folder");
+    let branch = branch
+        .map(|branch| format!("**Branch:** {branch}\n"))
+        .unwrap_or_default();
+    fs::write(
+        issues.join(format!("{number:02}-{slug}.md")),
+        format!(
+            "# {number:02}: {title}\n\n\
+             **What to build:** the {number:02} slice.\n\
+             **Blocked by:** None\n\
+             **Status:** {status}\n\
+             **Category:** feature\n\
+             {branch}\n\
+             - [ ] Acceptance criterion\n"
+        ),
+    )
+    .expect("task file");
+}
+
+/// A committed repository with a completed review for task 01, a real recorded
+/// branch with one commit, and a `blocked` run that can still be reviewed.
+/// `with_review = false` leaves task 01's review uncompleted; `with_branch =
+/// false` leaves it without a recorded branch.
+fn seed_review_repo_custom(home: &Path, with_review: bool, with_branch: bool) -> PathBuf {
+    let repo = home.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("repository folder");
+    run_git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+    run_git(&repo, &["config", "user.email", "probe@example.com"]);
+    run_git(&repo, &["config", "user.name", "UI Probe"]);
+    run_git(&repo, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo.join("src/lib.rs"), "alpha\n").expect("main's file");
+
+    let issue = repo.join(".scratch/demo");
+    fs::create_dir_all(&issue).expect("issue folder");
+    fs::write(
+        issue.join("spec.md"),
+        "---\nstatus: ready-for-agent\n---\n\n# Review run\n\nBody.\n",
+    )
+    .expect("spec.md");
+    write_workflow(&issue, REVIEW_CHAIN_WORKFLOW);
+    write_task(
+        &issue,
+        1,
+        "first",
+        "First task",
+        "ready-for-agent",
+        with_branch.then_some("agent/01-first"),
+    );
+    write_task(&issue, 2, "second", "Second task", "needs-triage", None);
+    let mut rows = String::from(
+        "| code | 01 | 1 | done | 2026-12-19T10:01:00Z |\n\
+         | lint | 01 | 1 | done | 2026-12-19T10:02:00Z |\n",
+    );
+    if with_review {
+        rows.push_str("| review | 01 | 1 | done | 2026-12-19T10:03:00Z |\n");
+        fs::write(
+            issue.join("review-01.md"),
+            "---\nverdict: ready\n---\n\n# Review\n\nOne finding.\n",
+        )
+        .expect("review artifact");
+    }
+    let step = if with_review { "review" } else { "lint" };
+    fs::write(
+        issue.join("run.md"),
+        format!(
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+             step: {step}\nmax_attempts: 5\nstarted: 2026-12-19T10:00:00Z\n\
+             updated: 2026-12-19T10:05:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n{rows}"
+        ),
+    )
+    .expect("run.md");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "the review fixture"]);
+
+    if with_branch {
+        run_git(&repo, &["checkout", "-b", "agent/01-first"]);
+        fs::write(repo.join("src/lib.rs"), "alpha\nbeta\n").expect("branch file");
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "--quiet", "-m", "the task's work"]);
+        run_git(&repo, &["checkout", "main"]);
+    }
+    repo
+}
+
+fn seed_review_repo(home: &Path) -> PathBuf {
+    seed_review_repo_custom(home, true, true)
+}
+
+/// A committed repository waiting at an open `approve-result` question with a
+/// real summary and a merged task branch.
+fn seed_result_gate_repo(home: &Path) -> PathBuf {
+    let repo = home.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("repository folder");
+    run_git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+    run_git(&repo, &["config", "user.email", "probe@example.com"]);
+    run_git(&repo, &["config", "user.name", "UI Probe"]);
+    run_git(&repo, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo.join("src/lib.rs"), "alpha\n").expect("main's file");
+
+    let issue = repo.join(".scratch/demo");
+    fs::create_dir_all(issue.join("questions")).expect("issue folder");
+    fs::write(
+        issue.join("spec.md"),
+        "---\nstatus: ready-for-agent\n---\n\n# Result run\n\nBody.\n",
+    )
+    .expect("spec.md");
+    fs::write(issue.join("summary.md"), "# Summary\n\nOne landed task.\n").expect("summary.md");
+    write_workflow(&issue, RESULT_GATE_WORKFLOW);
+    write_task(&issue, 1, "demo", "Demo", "resolved", Some("agent/01-demo"));
+    fs::write(
+        issue.join("questions/01.md"),
+        "---\nkind: approve\noptions: yes, no\nasked_by: approve-result\nstate: open\n---\n\n\
+         # Question 01: Approve the result?\n\nAn answer is written back into this file.\n",
+    )
+    .expect("open result question");
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: waiting\n\
+         step: approve-result\nmax_attempts: 4\nstarted: 2026-12-19T10:00:00Z\n\
+         updated: 2026-12-19T10:05:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | summary | - | 1 | done | 2026-12-19T10:01:00Z |\n\
+         | approve-result | - | 1 | waiting | 2026-12-19T10:02:00Z |\n",
+    )
+    .expect("run.md");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "the result fixture"]);
+
+    run_git(&repo, &["checkout", "-b", "agent/01-demo"]);
+    fs::write(repo.join("src/lib.rs"), "alpha\nbeta\n").expect("branch file");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "the task's work"]);
+    run_git(&repo, &["checkout", "main"]);
+    repo
+}
+
+/// A committed repository whose result is durably on hold: the `no` was
+/// consumed, `held_result: true` is recorded, cleanup has not started and the
+/// merged task's branch still exists.
+fn seed_held_repo(home: &Path) -> PathBuf {
+    let repo = home.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("repository folder");
+    run_git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+    run_git(&repo, &["config", "user.email", "probe@example.com"]);
+    run_git(&repo, &["config", "user.name", "UI Probe"]);
+    run_git(&repo, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo.join("src/lib.rs"), "alpha\n").expect("main's file");
+
+    let issue = repo.join(".scratch/demo");
+    fs::create_dir_all(issue.join("questions")).expect("issue folder");
+    fs::write(
+        issue.join("spec.md"),
+        "---\nstatus: ready-for-agent\n---\n\n# Held run\n\nBody.\n",
+    )
+    .expect("spec.md");
+    fs::write(issue.join("summary.md"), "# Summary\n\nOne landed task.\n").expect("summary.md");
+    write_workflow(&issue, RESULT_GATE_WORKFLOW);
+    write_task(&issue, 1, "demo", "Demo", "resolved", Some("agent/01-demo"));
+    fs::write(
+        issue.join("questions/01.md"),
+        "---\nkind: approve\noptions: yes, no\nasked_by: approve-result\n\
+         state: consumed\nanswer: no\n---\n\n# Question 01: Approve the result?\n",
+    )
+    .expect("consumed question");
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+         step: approve-result\nheld_result: true\nmax_attempts: 4\n\
+         started: 2026-12-19T10:00:00Z\nupdated: 2026-12-19T10:05:00Z\n---\n\n\
+         # Run: implement\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | summary | - | 1 | done | 2026-12-19T10:01:00Z |\n\
+         | approve-result | - | 1 | waiting | 2026-12-19T10:02:00Z |\n\
+         | approve-result | - | 1 | held | 2026-12-19T10:03:00Z |\n",
+    )
+    .expect("run.md");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "the held fixture"]);
+
+    run_git(&repo, &["checkout", "-b", "agent/01-demo"]);
+    fs::write(repo.join("src/lib.rs"), "alpha\nbeta\n").expect("branch file");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "the task's work"]);
+    run_git(&repo, &["checkout", "main"]);
+    repo
+}
+
+/// Open the one run via the board's keyboard path (the card may sit in a lane
+/// off the right edge of the window), switch to Changes and wait for its reads.
+fn open_changes(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext) {
+    for _ in 0..12 {
+        settle(cx);
+        let focus = state(handle, cx, |app| app.board_focus_handle());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        settle(cx);
+        cx.simulate_keystrokes("home");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        if cx.debug_bounds("flow-nav-diff").is_some() {
+            break;
+        }
+    }
+    assert!(
+        cx.debug_bounds("flow-nav-diff").is_some(),
+        "the run opened from the board"
+    );
+    click(cx, "flow-nav-diff");
+    settle(cx);
+}
+
 /// The scan's reading of the repository's one run, as the window would hand it
 /// to the screen.
 fn screen_run(repo: &Path) -> ScreenRun {
@@ -260,6 +548,17 @@ fn run_git(dir: &Path, args: &[&str]) {
     );
 }
 
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 /// The record a conflicted merge attempt leaves in `repairs/`: front matter
 /// naming the task and the outcome, then the `~~~` block of conflicting paths.
 fn write_conflicted_repair(repo: &Path) {
@@ -307,6 +606,30 @@ fn open_app(cx: &mut TestAppContext, repos: Vec<PathBuf>) -> WindowHandle<FlowAp
     })
 }
 
+/// A driver that stops immediately: a review action is applied by the engine
+/// before the continuation driver runs, so the UI probes never reach
+/// warp-agent's door.
+struct ProbeDriver;
+
+impl Driver for ProbeDriver {
+    fn run(&mut self) -> warp_flow_core::Result<warp_flow_core::run::RunStatus> {
+        Ok(warp_flow_core::run::RunStatus::Blocked)
+    }
+}
+
+/// A host whose review actions apply through the real engine and whose
+/// continuation driver stops without a session.
+fn probe_host() -> Arc<Host> {
+    Arc::new(Host::with_factory(|_| Ok(Box::new(ProbeDriver))))
+}
+
+fn open_probe_app(cx: &mut TestAppContext, repos: Vec<PathBuf>) -> WindowHandle<FlowApp> {
+    let host = probe_host();
+    cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        FlowApp::with_host(Launch { repos }, host, window, cx)
+    })
+}
+
 fn state<T>(
     handle: WindowHandle<FlowApp>,
     cx: &mut VisualTestContext,
@@ -319,6 +642,30 @@ fn state<T>(
 
 fn history_len(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext) -> usize {
     state(handle, cx, |app| app.history_len_for_probe())
+}
+
+fn advance_scan(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+    settle(cx);
+}
+
+fn labels(cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .collect()
+    })
+}
+
+fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
+    cx.update(|window, _| window.try_find_by_label(label).is_some())
+}
+
+fn has_label_containing(cx: &mut VisualTestContext, needle: &str) -> bool {
+    labels(cx).iter().any(|label| label.contains(needle))
 }
 
 #[gpui_kit::gpui::test]
@@ -1069,6 +1416,855 @@ fn clicking_tasks_and_files_pushes_history_and_back_restores_the_exact_selection
     assert!(
         cx.debug_bounds("flow-diff-patch").is_some(),
         "the first task's diff is back"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn landed_review_bar_is_quiet_and_names_real_landing_facts(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-landed");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home);
+    let issue = repo.join(".scratch/demo");
+    resolve_first_task(&repo);
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: done\n\
+         step: cleanup\nmax_attempts: 4\nstarted: 2026-12-19T10:00:00Z\n\
+         updated: 2026-12-19T10:05:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | code | 01 | 1 | done | 2026-12-19T10:01:00Z |\n\
+         | cleanup | - | 1 | done | 2026-12-19T10:06:00Z |\n",
+    )
+    .expect("landed run");
+
+    let handle = open_probe_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+
+    assert!(
+        cx.debug_bounds("flow-review-bar").is_some(),
+        "the bar draws"
+    );
+    assert!(
+        has_label(cx, "Landed"),
+        "the bar is quiet and says it landed: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Workflow: implement@1"),
+        "the bar names the real workflow: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Recorded tasks: 1/2"),
+        "the bar names the real task facts: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Recorded attempts: 2"),
+        "the bar names the recorded attempts: {:?}",
+        labels(cx)
+    );
+    for selector in [
+        "flow-review-approve",
+        "flow-review-request",
+        "flow-review-restart",
+        "flow-review-overflow",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} must not be offered on a landed run"
+        );
+    }
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn open_result_gate_approve_answers_the_run_question_once(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-open-gate");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    cx.update(warp_flow::app::bind_keys);
+    let repo = seed_result_gate_repo(&home);
+    let question = repo.join(".scratch/demo/questions/01.md");
+    let run_before = fs::read_to_string(repo.join(".scratch/demo/run.md")).expect("run.md");
+
+    let handle = open_probe_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+    let base = history_len(handle, cx);
+
+    assert!(cx.debug_bounds("flow-review-bar").is_some());
+    assert!(
+        has_label(cx, "Result gate open"),
+        "the open result gate has its own bar state: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-review-approve").is_some(),
+        "the open result gate offers Approve result"
+    );
+    assert!(
+        cx.debug_bounds("flow-review-request").is_none()
+            && cx.debug_bounds("flow-review-restart").is_none()
+            && cx.debug_bounds("flow-review-overflow").is_none(),
+        "the task actions are hidden while the engine refuses them"
+    );
+    assert!(
+        has_label_containing(cx, "merged work is already on main"),
+        "the helper says the merges are already on main: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-patch").is_some(),
+        "the diff is intact"
+    );
+
+    // Opening pushes one history step; every close path consumes it and
+    // sends no answer.
+    click(cx, "flow-review-approve");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_some(),
+        "the modal opens"
+    );
+    assert_eq!(history_len(handle, cx), base + 1, "opening pushes once");
+    assert!(cx.debug_bounds("flow-review-card").is_some());
+    assert!(
+        has_label_containing(cx, "task 01"),
+        "the modal's Scope names the real task: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "1 file"),
+        "the modal's Scope names the real file count: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "summary.md is published"),
+        "the modal names the published summary: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "agent/01-demo"),
+        "the modal names the real merged branch: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "nothing merged is touched"),
+        "the modal's Not touched row is honest: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Answers the open result question with yes"),
+        "the modal says the answer is yes: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-review-note").is_none(),
+        "Approve has no note field"
+    );
+
+    click(cx, "flow-review-cancel");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "Cancel closes"
+    );
+    assert_eq!(
+        history_len(handle, cx),
+        base,
+        "Cancel consumes its one step"
+    );
+    assert!(
+        !fs::read_to_string(&question)
+            .expect("question")
+            .contains("answer:")
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-patch").is_some(),
+        "diff stays intact"
+    );
+
+    click(cx, "flow-review-approve");
+    assert_eq!(history_len(handle, cx), base + 1);
+    click(cx, "flow-review-x");
+    assert!(cx.debug_bounds("flow-review-modal").is_none(), "× closes");
+    assert_eq!(history_len(handle, cx), base);
+    assert!(
+        !fs::read_to_string(&question)
+            .expect("question")
+            .contains("answer:")
+    );
+
+    click(cx, "flow-review-approve");
+    assert_eq!(history_len(handle, cx), base + 1);
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-review-modal").is_none(), "Esc closes");
+    assert_eq!(history_len(handle, cx), base);
+    assert!(
+        !fs::read_to_string(&question)
+            .expect("question")
+            .contains("answer:")
+    );
+
+    click(cx, "flow-review-approve");
+    assert_eq!(history_len(handle, cx), base + 1);
+    let card = cx
+        .debug_bounds("flow-review-card")
+        .expect("the card bounds are known");
+    let outside = Point {
+        x: card.origin.x - px(30.),
+        y: card.origin.y + card.size.height / 2.,
+    };
+    cx.simulate_click(outside, Modifiers::default());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "the scrim closes"
+    );
+    assert_eq!(history_len(handle, cx), base);
+    assert!(
+        !fs::read_to_string(&question)
+            .expect("question")
+            .contains("answer:")
+    );
+
+    click(cx, "flow-review-approve");
+    assert_eq!(history_len(handle, cx), base + 1);
+    cx.simulate_keystrokes("alt-left");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "Back closes"
+    );
+    assert_eq!(history_len(handle, cx), base);
+    assert!(
+        cx.debug_bounds("flow-diff").is_some(),
+        "Back stays on Changes"
+    );
+    assert!(
+        !fs::read_to_string(&question)
+            .expect("question")
+            .contains("answer:")
+    );
+
+    // Confirm sends one Host::answer with literal yes, closes, and neither
+    // surface offers the answered gate again.
+    click(cx, "flow-review-approve");
+    assert_eq!(history_len(handle, cx), base + 1);
+    click(cx, "flow-review-confirm");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "confirm closes the modal"
+    );
+    assert_eq!(
+        history_len(handle, cx),
+        base,
+        "confirm consumes its one step"
+    );
+    let answered = fs::read_to_string(&question).expect("question");
+    assert!(answered.contains("answer: yes"), "{answered}");
+    assert!(answered.contains("state: answered"), "{answered}");
+    assert_eq!(
+        answered.matches("answer: yes").count(),
+        1,
+        "the question is answered exactly once:\n{answered}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".scratch/demo/run.md")).expect("run.md"),
+        run_before,
+        "Host::answer writes only the question"
+    );
+    assert!(
+        cx.debug_bounds("flow-review-approve").is_none(),
+        "the answered gate is not offered twice before the scan"
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-patch").is_some(),
+        "the diff is untouched"
+    );
+
+    // The Run card shares the same one-shot answer guard before the scan.
+    click(cx, "flow-nav-run");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-answer-pending").is_some(),
+        "the Run card knows the shared question was just answered"
+    );
+    assert_eq!(
+        fs::read_to_string(&question)
+            .expect("question")
+            .matches("answer: yes")
+            .count(),
+        1,
+        "the Run card cannot send a second answer"
+    );
+
+    advance_scan(cx);
+    assert!(
+        cx.debug_bounds("flow-run-question").is_none(),
+        "the Run card stops offering the answered question"
+    );
+    click(cx, "flow-nav-diff");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-review-approve").is_none(),
+        "the Changes bar stops offering the answered gate after the scan"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn held_result_approval_uses_the_host_action_and_shows_real_cleanup_scope(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-held");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_held_repo(&home);
+    let run_path = repo.join(".scratch/demo/run.md");
+    let question = repo.join(".scratch/demo/questions/01.md");
+
+    let handle = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+    let base = history_len(handle, cx);
+
+    assert!(
+        has_label(cx, "Result on hold"),
+        "the durable held marker is its own bar state: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-review-approve").is_some(),
+        "the held result offers the host's held approval"
+    );
+    assert!(
+        cx.debug_bounds("flow-review-request").is_none()
+            && cx.debug_bounds("flow-review-restart").is_none()
+            && cx.debug_bounds("flow-review-overflow").is_none(),
+        "no task reset is offered on a held result"
+    );
+    assert!(
+        has_label_containing(cx, "cleanup")
+            && has_label_containing(cx, "nothing has been removed yet"),
+        "the helper says cleanup starts and nothing was removed yet: {:?}",
+        labels(cx)
+    );
+
+    click(cx, "flow-review-approve");
+    assert!(cx.debug_bounds("flow-review-modal").is_some());
+    assert_eq!(history_len(handle, cx), base + 1);
+    assert!(has_label_containing(cx, "task 01"));
+    assert!(has_label_containing(cx, "summary.md is published"));
+    assert!(has_label_containing(cx, "agent/01-demo"));
+    assert!(
+        has_label_containing(cx, "nothing merged is touched"),
+        "the held approval leaves merged work alone: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "earlier hold stays in the record"),
+        "the modal does not rewrite the earlier no: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "budget 4"),
+        "the attempt row reads the record's budget, not a fixed 3: {:?}",
+        labels(cx)
+    );
+
+    click(cx, "flow-review-confirm");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "confirm closes"
+    );
+    assert_eq!(history_len(handle, cx), base);
+    let run = fs::read_to_string(&run_path).expect("run.md");
+    assert!(
+        run.contains("held result approved"),
+        "the host approval is durable in the record:\n{run}"
+    );
+    assert!(
+        run.contains("| approve-result | - | 1 | done |"),
+        "the result gate is satisfied:\n{run}"
+    );
+    assert!(
+        !run.contains("held_result: true"),
+        "the durable held marker is cleared:\n{run}"
+    );
+    let question_text = fs::read_to_string(&question).expect("question");
+    assert!(question_text.contains("state: consumed"), "{question_text}");
+    assert!(question_text.contains("answer: no"), "{question_text}");
+    assert!(
+        cx.debug_bounds("flow-review-approve").is_none(),
+        "the held approval is not offered twice before the scan"
+    );
+    advance_scan(cx);
+    assert!(
+        cx.debug_bounds("flow-review-approve").is_none(),
+        "the held approval is gone after the scan"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_blocked_run_without_the_held_marker_offers_no_held_approval(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-not-held");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_held_repo(&home);
+    let run_path = repo.join(".scratch/demo/run.md");
+    let text = fs::read_to_string(&run_path).expect("run.md");
+    fs::write(
+        &run_path,
+        text.replace("held_result: true", "held_result: false"),
+    )
+    .expect("unheld run.md");
+
+    let handle = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+
+    assert!(cx.debug_bounds("flow-review-bar").is_some());
+    assert!(
+        cx.debug_bounds("flow-review-approve").is_none(),
+        "an ordinary blocked run never offers the held approval"
+    );
+    assert!(
+        cx.debug_bounds("flow-review-request").is_none()
+            && cx.debug_bounds("flow-review-restart").is_none()
+            && cx.debug_bounds("flow-review-overflow").is_none(),
+        "the engine refuses every reset once a merge has landed"
+    );
+    assert!(
+        has_label_containing(cx, "merge has already landed"),
+        "the bar shows the engine's real reason instead of dead buttons: {:?}",
+        labels(cx)
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn review_bar_actions_and_modal_rows_come_from_eligibility_and_the_pinned_graph(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("review-actions");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_review_repo(&home);
+
+    let handle = open_probe_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+    let base = history_len(handle, cx);
+
+    assert!(
+        has_label(cx, "Review"),
+        "the task review state is its own bar: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "task 01 · First task"),
+        "the bar names the selected task: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Actions apply to task 01 · First task"),
+        "the helper says what the actions apply to: {:?}",
+        labels(cx)
+    );
+    assert!(cx.debug_bounds("flow-review-request").is_some());
+    assert!(cx.debug_bounds("flow-review-restart").is_some());
+    assert!(cx.debug_bounds("flow-review-overflow").is_some());
+    assert!(cx.debug_bounds("flow-review-approve").is_none());
+
+    // Request changes: real next code attempt/budget, real graph chain and
+    // the current review/gates/result approval as the discarded facts.
+    click(cx, "flow-review-request");
+    assert!(cx.debug_bounds("flow-review-modal").is_some());
+    assert_eq!(history_len(handle, cx), base + 1);
+    assert!(
+        has_label_containing(cx, "attempt 2 of 5"),
+        "the attempt is the record's next code attempt and real budget: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "code, lint, review"),
+        "the Will run row is the graph's real chain: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "current review, gates and result approval for task 01"),
+        "the Discarded row names the task's current review state: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "round 1 of 2"),
+        "the real verdict_changes edge round is shown: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-review-note").is_some(),
+        "Request changes needs a note"
+    );
+    assert!(cx.debug_bounds("flow-review-destructive").is_none());
+    click(cx, "flow-review-cancel");
+    assert!(cx.debug_bounds("flow-review-modal").is_none());
+    assert_eq!(history_len(handle, cx), base);
+
+    // Restart from code: a fresh attempt window and the graph-derived reopened
+    // chain; the result gate and current review/gates are discarded.
+    click(cx, "flow-review-restart");
+    assert!(cx.debug_bounds("flow-review-modal").is_some());
+    assert_eq!(history_len(handle, cx), base + 1);
+    assert!(
+        has_label_containing(cx, "attempt 1 of 5"),
+        "a restart opens a fresh window at attempt 1 with the real budget: {:?}",
+        labels(cx)
+    );
+    assert!(has_label_containing(cx, "code, lint, review"));
+    assert!(
+        has_label_containing(cx, "result gate and current review/gates for task 01"),
+        "the Discarded row names what the restart clears: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "fresh attempt window"),
+        "the Then row states the real restart consequence: {:?}",
+        labels(cx)
+    );
+    assert!(cx.debug_bounds("flow-review-destructive").is_none());
+    click(cx, "flow-review-cancel");
+    assert_eq!(history_len(handle, cx), base);
+
+    // Restore last good: the destructive confirmation, the recorded branch and
+    // the pause at code.
+    click(cx, "flow-review-overflow");
+    assert!(cx.debug_bounds("flow-review-overflow-menu").is_some());
+    click(cx, "flow-review-restore");
+    assert!(cx.debug_bounds("flow-review-modal").is_some());
+    assert_eq!(history_len(handle, cx), base + 1);
+    assert!(
+        has_label_containing(cx, "agent/01-first"),
+        "the Will revert row names the recorded branch: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "journal notes are kept"),
+        "the revert preserves history: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "pauses at code"),
+        "the Then row states the pause: {:?}",
+        labels(cx)
+    );
+    assert!(has_label_containing(cx, "attempt 1 of 5"));
+    assert!(has_label_containing(cx, "code, lint, review"));
+    assert!(
+        cx.debug_bounds("flow-review-destructive").is_some(),
+        "Restore's confirm is destructive-styled"
+    );
+    click(cx, "flow-review-cancel");
+    assert!(cx.debug_bounds("flow-review-modal").is_none());
+    assert_eq!(history_len(handle, cx), base);
+    assert!(
+        cx.debug_bounds("flow-diff-patch").is_some(),
+        "Cancel leaves the diff"
+    );
+    assert!(
+        !git_stdout(&repo, &["branch", "--list", "agent/01-first"])
+            .trim()
+            .is_empty(),
+        "Cancel never removes the branch"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn eligibility_disables_supported_actions_with_the_engine_reason(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-disabled");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_review_repo_custom(&home, false, true);
+    let issue = repo.join(".scratch/demo");
+
+    let handle = open_probe_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+    let base = history_len(handle, cx);
+
+    assert!(
+        cx.debug_bounds("flow-review-request").is_some(),
+        "an ineligible supported action is shown disabled"
+    );
+    assert!(
+        cx.debug_bounds("flow-review-restart").is_some(),
+        "the eligible action stays live beside it"
+    );
+    assert!(
+        has_label_containing(cx, "has no completed review step"),
+        "the disabled action carries the engine's reason: {:?}",
+        labels(cx)
+    );
+    click(cx, "flow-review-request");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "a disabled action opens nothing"
+    );
+    assert_eq!(history_len(handle, cx), base);
+    assert!(
+        !issue.join("findings").exists(),
+        "a disabled action sends nothing to the host"
+    );
+    click(cx, "flow-review-restart");
+    assert!(cx.debug_bounds("flow-review-modal").is_some());
+    click(cx, "flow-review-cancel");
+    assert_eq!(history_len(handle, cx), base);
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn an_ineligible_restore_stays_in_the_overflow_with_its_real_reason(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-restore-disabled");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_review_repo_custom(&home, true, false);
+
+    let handle = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+    let base = history_len(handle, cx);
+
+    assert!(cx.debug_bounds("flow-review-request").is_some());
+    assert!(cx.debug_bounds("flow-review-restart").is_some());
+    assert!(cx.debug_bounds("flow-review-overflow").is_some());
+    click(cx, "flow-review-overflow");
+    assert!(cx.debug_bounds("flow-review-overflow-menu").is_some());
+    assert!(cx.debug_bounds("flow-review-restore").is_some());
+    assert!(
+        has_label_containing(cx, "no recorded branch yet"),
+        "the overflow item carries the engine's reason: {:?}",
+        labels(cx)
+    );
+    click(cx, "flow-review-restore");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "the refused restore opens nothing"
+    );
+    assert_eq!(history_len(handle, cx), base);
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn request_changes_requires_a_note_and_confirms_one_finding(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-request-note");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_review_repo(&home);
+    let issue = repo.join(".scratch/demo");
+    let run_before = fs::read_to_string(issue.join("run.md")).expect("run.md");
+
+    let handle = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+    let base = history_len(handle, cx);
+
+    click(cx, "flow-review-request");
+    assert!(cx.debug_bounds("flow-review-modal").is_some());
+    assert_eq!(history_len(handle, cx), base + 1);
+    assert!(cx.debug_bounds("flow-review-note").is_some());
+
+    // An empty note cannot confirm and sends nothing.
+    click(cx, "flow-review-confirm");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_some(),
+        "the modal stays open without a note"
+    );
+    assert_eq!(history_len(handle, cx), base + 1);
+    assert!(
+        has_label_containing(cx, "Write what should change"),
+        "the empty-note error is shown: {:?}",
+        labels(cx)
+    );
+    assert!(!issue.join("findings").exists(), "nothing was written");
+    assert_eq!(
+        fs::read_to_string(issue.join("run.md")).expect("run.md"),
+        run_before
+    );
+
+    click(cx, "flow-review-note");
+    cx.simulate_input("Handle the empty list.");
+    settle(cx);
+    click(cx, "flow-review-confirm");
+
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "confirm closes: {:?}",
+        state(handle, cx, |app| app.review_modal_error_for_probe())
+    );
+    assert_eq!(
+        history_len(handle, cx),
+        base,
+        "confirm consumes its one step"
+    );
+    let findings: Vec<_> = fs::read_dir(issue.join("findings"))
+        .expect("the finding was written")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(findings.len(), 1, "exactly one finding was written");
+    let finding = fs::read_to_string(findings[0].path()).expect("finding body");
+    assert!(
+        finding.contains("\n\nHandle the empty list.\n"),
+        "the note passes unchanged into the finding:\n{finding}"
+    );
+    let run = fs::read_to_string(issue.join("run.md")).expect("run.md");
+    assert!(
+        run.contains("| review | 01 | 1 | sent-back:code:verdict_changes |"),
+        "one edge round was taken:\n{run}"
+    );
+    assert_eq!(
+        run.matches("sent-back:code:verdict_changes").count(),
+        1,
+        "exactly one host call was sent:\n{run}"
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-patch").is_some(),
+        "success never removes the diff ahead of the engine scan"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn host_errors_show_in_the_modal_and_mutate_nothing(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-host-error");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_review_repo(&home);
+    let issue = repo.join(".scratch/demo");
+    let run_before = fs::read_to_string(issue.join("run.md")).expect("run.md");
+
+    let handle = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+    let base = history_len(handle, cx);
+
+    click(cx, "flow-review-request");
+    click(cx, "flow-review-note");
+    cx.simulate_input("Send it back.");
+    settle(cx);
+    assert_eq!(history_len(handle, cx), base + 1);
+
+    // The record changes under the open modal: the host now refuses because a
+    // question is open, and nothing is mutated.
+    fs::create_dir_all(issue.join("questions")).expect("questions folder");
+    fs::write(
+        issue.join("questions/01.md"),
+        "---\nkind: text\nasked_by: review\nstate: open\n---\n\n# Question 01: Which?\n",
+    )
+    .expect("open question");
+    click(cx, "flow-review-confirm");
+
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_some(),
+        "the modal stays open on a host error"
+    );
+    assert_eq!(history_len(handle, cx), base + 1);
+    assert!(cx.debug_bounds("flow-review-error").is_some());
+    assert!(
+        has_label_containing(cx, "still open"),
+        "the engine's refusal is shown: {:?}",
+        labels(cx)
+    );
+    assert!(!issue.join("findings").exists(), "a refusal writes nothing");
+    assert_eq!(
+        fs::read_to_string(issue.join("run.md")).expect("run.md"),
+        run_before
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-patch").is_some(),
+        "the diff is intact"
+    );
+
+    click(cx, "flow-review-cancel");
+    assert!(cx.debug_bounds("flow-review-modal").is_none());
+    assert_eq!(history_len(handle, cx), base);
+    assert!(!issue.join("findings").exists());
+    assert_eq!(
+        fs::read_to_string(issue.join("run.md")).expect("run.md"),
+        run_before
+    );
+    assert!(cx.debug_bounds("flow-diff-patch").is_some());
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_merged_run_with_no_eligible_action_shows_the_engine_reason_instead_of_buttons(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("review-merged");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_review_repo(&home);
+    let task = repo.join(".scratch/demo/issues/01-first.md");
+    let text = fs::read_to_string(&task).expect("task 01");
+    fs::write(
+        &task,
+        text.replace("**Status:** ready-for-agent", "**Status:** resolved"),
+    )
+    .expect("resolved task");
+
+    let handle = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+
+    assert!(cx.debug_bounds("flow-review-bar").is_some());
+    for selector in [
+        "flow-review-request",
+        "flow-review-restart",
+        "flow-review-overflow",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} is not shown as a dead button"
+        );
+    }
+    assert!(
+        has_label_containing(cx, "merge has already landed"),
+        "the bar shows the engine's reason: {:?}",
+        labels(cx)
     );
 
     cleanup(home);

@@ -13,6 +13,7 @@ pub mod graph;
 pub mod history;
 pub mod new_run;
 pub mod repos;
+pub mod review_modal;
 pub mod run;
 pub mod runs;
 pub mod screens;

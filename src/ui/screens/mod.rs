@@ -241,6 +241,27 @@ impl Screens {
             .update(cx, |view, cx| view.show_with_selection(run, task, file, cx));
     }
 
+    /// Tell the Changes desk its result-gate answer was sent, so the bar does
+    /// not offer the same answered question again before the next scan.
+    pub(crate) fn note_gate_answered(&mut self, question: PathBuf, cx: &mut App) {
+        self.changes
+            .update(cx, |view, cx| view.note_gate_answered(question, cx));
+    }
+
+    /// Tell the Changes desk the held approval was sent, for the same wait.
+    pub(crate) fn note_held_approved(&mut self, cx: &mut App) {
+        self.changes
+            .update(cx, |view, cx| view.note_held_approved(cx));
+    }
+
+    /// The confirmation the Changes desk asked the window to open, once.
+    pub(crate) fn take_pending_review_modal(
+        &mut self,
+        cx: &mut App,
+    ) -> Option<crate::ui::review_modal::ReviewModalRequest> {
+        self.changes.update(cx, |view, _| view.take_pending_modal())
+    }
+
     /// Render `screen` as the main area's content. `Screen::Run` is the
     /// window's own, so it renders the placeholder here and never in practice.
     pub fn render(&self, screen: Screen) -> AnyElement {

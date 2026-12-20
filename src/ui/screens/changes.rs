@@ -21,25 +21,36 @@
 //! each side of the file's change from the branch's patch, marked `ours` (the
 //! base) and `theirs` (the run's branch), under the design's danger frame.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Render,
-    ScrollHandle, SharedString, WeakEntity, Window, div, px, relative,
+    Anchor, AnyElement, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, IntoElement,
+    KeyDownEvent, MouseButton, Render, Role, ScrollHandle, SharedString, WeakEntity, Window,
+    anchored, deferred, div, point, px, relative,
 };
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::ElementExt as _;
 use warp_flow_core::artifact::Status;
 use warp_flow_core::diff::{BASE_BRANCH, FileChange, FileStatus, TaskDiff};
+use warpui_kit_core::controls;
 use warpui_kit_core::list_nav::{self, ListKey};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, icon, motion, palette, shell};
 use warpui_kit_diff::{DiffMode, DiffOptions, DiffScrollHandles, render_diff_with_scroll};
 
-use crate::host::Host;
+use crate::host::{ApproveHeldResultEligibility, Host, ReviewEligibility};
 use crate::store::{TaskProgress, TaskRow};
 use crate::theme;
-use crate::ui::changes_model::{self, EmptyState, TaskCard, TaskStats};
+use crate::ui::changes_model::{
+    self, BarAction, EmptyState, ReviewAction, ReviewBar, ReviewBarState, TaskBranch, TaskCard,
+    TaskStats,
+};
+use crate::ui::review_modal::{ReviewModalRequest, review_button};
 use crate::ui::task_read::{
     self, PatchKind, PatchLine, ReadGeneration, ReadToken, parse_patch_section, patch_section,
 };
@@ -86,6 +97,9 @@ struct RailRow {
 pub struct ChangesScreen {
     /// The run this screen shows; `None` until the window opens it.
     run: Option<ScreenRun>,
+    /// The engine host whose read-only eligibility query decides which review
+    /// actions apply. It is queried off the UI thread with the task read.
+    host: Arc<Host>,
     /// The window's back-reference, so a task or file click can push history
     /// through the Task 09 navigation seam. `None` when a probe builds the
     /// screen on its own.
@@ -102,6 +116,27 @@ pub struct ChangesScreen {
     generation: ReadGeneration,
     /// Loaded task stats for the rail cards. A task missing here shows `—`.
     stats: BTreeMap<u32, TaskStats>,
+    /// The recorded branches and worktrees the loaded task diffs carry, for
+    /// the result/cleanup scope of the confirmation.
+    branches: BTreeMap<u32, TaskBranch>,
+    /// The host's task-scoped review eligibility for `eligibility_task`.
+    eligibility: Option<Result<ReviewEligibility, String>>,
+    eligibility_task: Option<u32>,
+    /// The host's run-scoped held-result eligibility.
+    held_eligibility: Option<Result<ApproveHeldResultEligibility, String>>,
+    /// The open result question this screen just answered, until the scan
+    /// closes it: keeps Approve result from being offered twice.
+    answered_gate: Option<PathBuf>,
+    /// Whether this screen just sent the held approval, until the scan shows
+    /// the durable marker cleared.
+    held_approved: bool,
+    /// A confirmation the screen asked the window to open; drained on the next
+    /// frame, where the window owns the history push and focus.
+    pending_modal: Option<ReviewModalRequest>,
+    /// Whether the review bar's overflow menu is open, and where its trigger
+    /// painted last frame so the deferred menu sits under it.
+    overflow_open: bool,
+    overflow_anchor: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
     /// The tasks whose summary read has been requested for the current run.
     summary_requested: BTreeSet<u32>,
     /// Monotonic token for the current run's summary reads.
@@ -137,9 +172,10 @@ impl ChangesScreen {
     /// The host is accepted so every screen has the same constructor; this
     /// screen is read-only and never calls it. `app` is the window's weak
     /// handle, used only to push task/file selection history.
-    pub fn new(_host: Arc<Host>, app: Option<WeakEntity<FlowApp>>, cx: &mut Context<Self>) -> Self {
+    pub fn new(host: Arc<Host>, app: Option<WeakEntity<FlowApp>>, cx: &mut Context<Self>) -> Self {
         Self {
             run: None,
+            host,
             app,
             cursor: None,
             diff: None,
@@ -147,6 +183,15 @@ impl ChangesScreen {
             loading: false,
             generation: ReadGeneration::default(),
             stats: BTreeMap::new(),
+            branches: BTreeMap::new(),
+            eligibility: None,
+            eligibility_task: None,
+            held_eligibility: None,
+            answered_gate: None,
+            held_approved: false,
+            pending_modal: None,
+            overflow_open: false,
+            overflow_anchor: Rc::new(RefCell::new(None)),
             summary_requested: BTreeSet::new(),
             summary_generation: ReadGeneration::default(),
             summary_token: None,
@@ -185,14 +230,35 @@ impl ChangesScreen {
             .is_none_or(|current| current.run.dir != run.run.dir);
         let numbers: Vec<u32> = run.run.task_rows.iter().map(|task| task.number).collect();
         let current = run.run.current_step_and_task().1;
+        let open_question_paths: Vec<PathBuf> = run
+            .run
+            .open_questions
+            .iter()
+            .map(|question| question.path.clone())
+            .collect();
+        let held = run.run.held_result;
         self.run = Some(run);
         if switched {
             self.cursor = None;
             self.clear_panel();
             self.stats.clear();
+            self.branches.clear();
+            self.held_eligibility = None;
+            self.answered_gate = None;
+            self.held_approved = false;
+            self.overflow_open = false;
+            self.pending_modal = None;
             self.summary_requested.clear();
             self.summary_token = Some(self.summary_generation.begin());
             self.task_rail_scroll = ScrollHandle::new();
+        }
+        if let Some(path) = &self.answered_gate
+            && !open_question_paths.iter().any(|open| open == path)
+        {
+            self.answered_gate = None;
+        }
+        if !held {
+            self.held_approved = false;
         }
 
         let resolved = changes_model::resolve_task_selection(&numbers, stored_task, current);
@@ -255,6 +321,28 @@ impl ChangesScreen {
         self.empty_state()
     }
 
+    /// The review bar's pure reading, for probes.
+    pub fn review_bar_for_probe(&self) -> ReviewBar {
+        self.review_bar()
+    }
+
+    /// The result gate this screen just answered, until the scan closes it.
+    pub(crate) fn note_gate_answered(&mut self, question: PathBuf, cx: &mut Context<Self>) {
+        self.answered_gate = Some(question);
+        cx.notify();
+    }
+
+    /// The held approval this screen just sent, until the scan shows it.
+    pub(crate) fn note_held_approved(&mut self, cx: &mut Context<Self>) {
+        self.held_approved = true;
+        cx.notify();
+    }
+
+    /// The confirmation this screen asked the window to open, once.
+    pub(crate) fn take_pending_modal(&mut self) -> Option<ReviewModalRequest> {
+        self.pending_modal.take()
+    }
+
     /// The changes-rail rows as drawn — path, status letter, added, removed —
     /// for probes.
     pub fn file_rows_for_probe(&self) -> Vec<(String, &'static str, usize, usize)> {
@@ -293,6 +381,40 @@ impl ChangesScreen {
         })
     }
 
+    /// The review bar, read from the scanned run and the host's eligibility
+    /// verdicts for the selected task.
+    fn review_bar(&self) -> ReviewBar {
+        let Some(run) = self.run.as_ref() else {
+            return ReviewBar {
+                state: ReviewBarState::Unavailable,
+                task: None,
+                scope: None,
+                helper: "No run is open.".to_owned(),
+                actions: Vec::new(),
+                overflow: Vec::new(),
+                facts: Vec::new(),
+            };
+        };
+        let eligibility = self
+            .eligibility
+            .as_ref()
+            .filter(|_| self.eligibility_task == self.cursor);
+        let gate_pending = self.answered_gate.as_ref().is_some_and(|path| {
+            run.run
+                .open_questions
+                .iter()
+                .any(|question| &question.path == path)
+        });
+        changes_model::review_bar(
+            &run.run,
+            self.cursor,
+            eligibility,
+            self.held_eligibility.as_ref(),
+            gate_pending,
+            self.held_approved,
+        )
+    }
+
     /// The empty state the diff body shows, when there is one.
     fn empty_state(&self) -> Option<EmptyState> {
         let run = self.run.as_ref()?;
@@ -318,6 +440,9 @@ impl ChangesScreen {
     fn clear_panel(&mut self) {
         self.diff = None;
         self.error = None;
+        self.eligibility = None;
+        self.eligibility_task = None;
+        self.overflow_open = false;
         self.conflicts.clear();
         self.conflict_note = None;
         self.selected_file = None;
@@ -377,22 +502,47 @@ impl ChangesScreen {
         let repo = run.repo.clone();
         let issue = run.run.dir.clone();
         let store_run = Arc::clone(&run.run);
+        let host = Arc::clone(&self.host);
         self.loading = true;
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move { task_read::read_task(&repo, &issue, number, &store_run) })
+                .spawn(async move {
+                    let read = task_read::read_task(&repo, &issue, number, &store_run);
+                    let eligibility = host
+                        .review_eligibility(&issue, number)
+                        .map_err(|error| error.to_string());
+                    let held = host
+                        .held_result_eligibility(&issue)
+                        .map_err(|error| error.to_string());
+                    (read, eligibility, held)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.generation.is_current(token) {
                     return;
                 }
                 this.loading = false;
-                match loaded {
+                let (read, eligibility, held) = loaded;
+                this.eligibility_task = Some(number);
+                this.eligibility = Some(eligibility);
+                this.held_eligibility = Some(held);
+                match read {
                     Ok(loaded) => {
                         this.error = None;
                         this.stats
                             .insert(number, TaskStats::from_diff(&loaded.diff));
+                        if loaded.diff.exists && !loaded.diff.branch.is_empty() {
+                            this.branches.insert(
+                                number,
+                                TaskBranch {
+                                    branch: loaded.diff.branch.clone(),
+                                    worktree: loaded.diff.worktree.clone(),
+                                },
+                            );
+                        } else {
+                            this.branches.remove(&number);
+                        }
                         this.conflicts = loaded.conflicts.paths;
                         this.conflict_note = loaded.conflicts.note;
                         this.diff = Some(loaded.diff);
@@ -450,10 +600,17 @@ impl ChangesScreen {
                     missing
                         .into_iter()
                         .map(|number| {
-                            let stats = task_read::read_task(&repo, &issue, number, &store_run)
+                            let summary = task_read::read_task(&repo, &issue, number, &store_run)
                                 .ok()
-                                .map(|read| TaskStats::from_diff(&read.diff));
-                            (number, stats)
+                                .map(|read| {
+                                    let branch = (read.diff.exists && !read.diff.branch.is_empty())
+                                        .then(|| TaskBranch {
+                                            branch: read.diff.branch.clone(),
+                                            worktree: read.diff.worktree.clone(),
+                                        });
+                                    (TaskStats::from_diff(&read.diff), branch)
+                                });
+                            (number, summary)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -464,16 +621,29 @@ impl ChangesScreen {
                 }
                 let selected = this.cursor;
                 let mut changed = false;
-                for (number, stats) in loaded {
+                for (number, summary) in loaded {
                     // The selected task's own read has priority over a summary
                     // that started before the selection moved to it.
                     if Some(number) == selected {
                         continue;
                     }
-                    if let Some(stats) = stats {
+                    if let Some((stats, branch)) = summary {
                         let previous = this.stats.insert(number, stats);
                         if previous != Some(stats) {
                             changed = true;
+                        }
+                        match branch {
+                            Some(branch) => {
+                                if this.branches.get(&number) != Some(&branch) {
+                                    this.branches.insert(number, branch);
+                                    changed = true;
+                                }
+                            }
+                            None => {
+                                if this.branches.remove(&number).is_some() {
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -513,6 +683,12 @@ impl ChangesScreen {
     /// The task rail's keys: arrows step, Home/End jump. The screen owns them
     /// because it owns the rail's focus.
     fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && self.overflow_open {
+            self.overflow_open = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let Some(key) = list_nav::list_key(event) else {
             return;
         };
@@ -602,16 +778,27 @@ impl ChangesScreen {
         };
         if run.run.task_rows.is_empty() {
             let empty = EmptyState::no_tasks();
-            return empty_block(
-                "icons/icon-task.svg",
-                empty.title,
-                &empty.detail,
-                "flow-diff-empty-tasks",
-            );
+            let bar = self.render_review_bar(cx);
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h_0()
+                .w_full()
+                .child(bar)
+                .child(empty_block(
+                    "icons/icon-task.svg",
+                    empty.title,
+                    &empty.detail,
+                    "flow-diff-empty-tasks",
+                ))
+                .into_any_element();
         }
         let narrow = f32::from(window.bounds().size.width) < theme::NARROW_WINDOW_WIDTH;
         let cards = self.cards();
         let task_rail = self.render_task_rail(&cards, cx);
+        let review_bar = self.render_review_bar(cx);
         let head = self.render_head(&run, cx);
         let (conflicts, changed) = self.rail_rows();
         // A rail with nothing in it is a 320-px column saying what the path bar
@@ -651,6 +838,7 @@ impl ChangesScreen {
             .min_h_0()
             .w_full()
             .child(task_rail)
+            .child(review_bar)
             .child(head)
             .children(bar)
             .child(row)
@@ -777,6 +965,325 @@ impl ChangesScreen {
                     ),
             )
             .into_any_element()
+    }
+
+    /// The review bar beneath the task rail: the honest state, the host's
+    /// eligibility-backed actions, the selected task's scope and one helper.
+    fn render_review_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let bar = self.review_bar();
+        let word = bar.state.word();
+        let (hue, glyph) = match bar.state {
+            ReviewBarState::Landed => (theme::ADD, "icons/icon-check.svg"),
+            ReviewBarState::Closed => (theme::text_muted(), "icons/icon-minus.svg"),
+            ReviewBarState::OpenResult | ReviewBarState::Held => {
+                (theme::CHANGES, "icons/icon-shield.svg")
+            }
+            ReviewBarState::Review => (theme::accent_ink(), "icons/icon-arc.svg"),
+            ReviewBarState::Waiting => (theme::CHANGES, "icons/icon-shield.svg"),
+            ReviewBarState::Unavailable => (theme::DANGER, "icons/icon-help.svg"),
+        };
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon(glyph, px(theme::icon_small()), hue))
+                    .child(
+                        div()
+                            .id("flow-review-state")
+                            .debug_selector(|| "flow-review-state".into())
+                            .role(Role::Status)
+                            .aria_label(word)
+                            .test_support()
+                            .text_size(px(theme::font_meta()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hue)
+                            .child(word),
+                    ),
+            )
+            .child(div().flex_1());
+        if let Some(scope) = &bar.scope {
+            row = row.child(
+                div()
+                    .id("flow-review-scope")
+                    .debug_selector(|| "flow-review-scope".into())
+                    .role(Role::Status)
+                    .aria_label(scope.clone())
+                    .test_support()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(scope.clone()),
+            );
+        }
+        for action in &bar.actions {
+            row = row.child(self.render_bar_action(action, cx));
+        }
+        if !bar.overflow.is_empty() {
+            let was_open = self.overflow_open;
+            let recorded = Rc::clone(&self.overflow_anchor);
+            let trigger = div()
+                .id("flow-review-overflow")
+                .debug_selector(|| "flow-review-overflow".into())
+                .role(Role::Button)
+                .aria_label("More review actions")
+                .aria_expanded(was_open)
+                .test_support()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(shell::control_height())
+                .px(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme::line_strong())
+                .bg(theme::panel())
+                .text_size(px(theme::font_control()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .hover(|style| style.bg(theme::raised()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_prepaint(move |bounds, _, _| {
+                    *recorded.borrow_mut() = Some(bounds);
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.overflow_open = !was_open;
+                    cx.notify();
+                }))
+                .child("⋯");
+            let mut slot = div()
+                .debug_selector(|| "flow-review-overflow-slot".into())
+                .relative()
+                .flex()
+                .items_center()
+                .child(trigger);
+            let anchor = *self.overflow_anchor.borrow();
+            if self.overflow_open
+                && let Some(anchor) = anchor
+            {
+                let menu = self.render_overflow_menu(&bar.overflow, cx);
+                slot = slot.child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopRight)
+                            .position(point(
+                                anchor.right(),
+                                anchor.bottom() + px(theme::scaled(4.)),
+                            ))
+                            .snap_to_window_with_margin(px(theme::scaled(8.)))
+                            .child(menu),
+                    )
+                    .with_priority(1),
+                );
+            }
+            row = row.child(slot);
+        }
+        let mut bar_div = div()
+            .id("flow-review-bar")
+            .debug_selector(|| "flow-review-bar".into())
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(10.))
+            .bg(theme::surface())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(row)
+            .child(
+                div()
+                    .id("flow-review-helper")
+                    .debug_selector(|| "flow-review-helper".into())
+                    .role(Role::Status)
+                    .aria_label(bar.helper.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.43))
+                    .text_color(theme::text_muted())
+                    .child(bar.helper.clone()),
+            );
+        let reasons: Vec<String> = bar
+            .actions
+            .iter()
+            .chain(bar.overflow.iter())
+            .filter_map(|action| {
+                action
+                    .reason
+                    .as_ref()
+                    .map(|reason| format!("{} unavailable: {reason}", action.action.label()))
+            })
+            .collect();
+        for (index, reason) in reasons.into_iter().enumerate() {
+            let selector = format!("flow-review-reason-{index}");
+            bar_div = bar_div.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .role(Role::Status)
+                    .aria_label(reason.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.43))
+                    .text_color(theme::text_dim())
+                    .child(reason),
+            );
+        }
+        bar_div.into_any_element()
+    }
+
+    /// One bar button: a filled primary for Approve result, quiet chips for
+    /// the task actions. A refused supported action stays disabled with the
+    /// engine's reason in its tooltip and in the bar's reason lines.
+    fn render_bar_action(&self, action: &BarAction, cx: &mut Context<Self>) -> AnyElement {
+        let selector = match &action.action {
+            ReviewAction::ApproveResultOpen { .. } | ReviewAction::ApproveResultHeld => {
+                "flow-review-approve"
+            }
+            ReviewAction::RequestChanges { .. } => "flow-review-request",
+            ReviewAction::RestartFromCode { .. } => "flow-review-restart",
+            ReviewAction::RestoreLastGood { .. } => "flow-review-restore",
+        };
+        let enabled = action.enabled;
+        let action_for_click = action.action.clone();
+        let click = cx.listener(move |this, _, _window, cx| {
+            if !enabled {
+                return;
+            }
+            this.open_review_action(action_for_click.clone(), cx);
+        });
+        let mut wrapper = div()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .flex_shrink_0()
+            .child(review_button(
+                format!("{selector}-button"),
+                action.action.label(),
+                action.action.is_approve().then(theme::accent),
+                enabled,
+                click,
+            ));
+        if let Some(reason) = &action.reason {
+            wrapper = wrapper.tooltip(tooltip_text(reason.clone()));
+        }
+        wrapper.into_any_element()
+    }
+
+    /// The overflow menu: Restore last good, enabled or disabled with the
+    /// engine's reason.
+    fn render_overflow_menu(
+        &mut self,
+        actions: &[BarAction],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut menu = controls::popover_card()
+            .id("flow-review-overflow-menu")
+            .debug_selector(|| "flow-review-overflow-menu".into())
+            .role(Role::Menu)
+            .aria_label("Review actions")
+            .min_w(px(theme::scaled(240.)))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.overflow_open = false;
+                cx.notify();
+            }));
+        for action in actions {
+            let selector = match &action.action {
+                ReviewAction::RestoreLastGood { .. } => "flow-review-restore",
+                _ => "flow-review-more-action",
+            };
+            let enabled = action.enabled;
+            let action_for_click = action.action.clone();
+            let click = cx.listener(move |this, _, _window, cx| {
+                if !enabled {
+                    return;
+                }
+                this.overflow_open = false;
+                this.open_review_action(action_for_click.clone(), cx);
+            });
+            let row = controls::menu_row(
+                SharedString::from(format!("{selector}-row")),
+                action.action.label(),
+                None,
+                false,
+                theme::font_control(),
+                click,
+            );
+            let mut item = div()
+                .id(selector)
+                .debug_selector(move || selector.into())
+                .w_full()
+                .role(Role::MenuItem)
+                .aria_label(action.action.label())
+                .test_support()
+                .child(row);
+            if !enabled {
+                item = item.opacity(0.55);
+            }
+            if let Some(reason) = &action.reason {
+                let reason_text = reason.clone();
+                let reason_selector = format!("{selector}-reason");
+                item = item.tooltip(tooltip_text(reason.clone())).child(
+                    div()
+                        .id(SharedString::from(reason_selector.clone()))
+                        .debug_selector(move || reason_selector.clone())
+                        .role(Role::Status)
+                        .aria_label(reason_text.clone())
+                        .test_support()
+                        .px(px(10.))
+                        .pb(px(6.))
+                        .text_size(px(theme::font_sub()))
+                        .line_height(relative(1.43))
+                        .text_color(theme::text_muted())
+                        .child(reason_text),
+                );
+            }
+            menu = menu.child(item);
+        }
+        menu.into_any_element()
+    }
+
+    /// Build the shared confirmation request from the current reading.
+    fn review_modal_request(&self, action: ReviewAction) -> Option<ReviewModalRequest> {
+        let run = self.run.as_ref()?;
+        Some(ReviewModalRequest {
+            key: run.run.key.clone(),
+            action,
+            eligibility: self
+                .eligibility
+                .as_ref()
+                .and_then(|result| result.as_ref().ok().cloned()),
+            held_eligibility: self
+                .held_eligibility
+                .as_ref()
+                .and_then(|result| result.as_ref().ok().cloned()),
+            stats: self.stats.clone(),
+            branches: self.branches.clone(),
+        })
+    }
+
+    /// Open the shared confirmation in the window for `action`.
+    fn open_review_action(&mut self, action: ReviewAction, cx: &mut Context<Self>) {
+        self.overflow_open = false;
+        let Some(request) = self.review_modal_request(action) else {
+            return;
+        };
+        // The window owns the history push and focus; it drains this on the
+        // next frame, where it has both the real window and the scanned run.
+        self.pending_modal = Some(request);
+        cx.notify();
     }
 
     /// The 320 changes rail: Conflicts first, then Changed, each a group head

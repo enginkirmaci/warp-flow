@@ -74,7 +74,7 @@ each completed task is marked `resolved`.
 ## Phase 5 — Changes and held-result approval
 
 - [x] [22 — Changes task rail and diff desk](../.scratch/runs-redesign/issues/22-changes-task-rail-and-diff.md)
-- [ ] [23 — Changes review bar, confirmation modal and actions](../.scratch/runs-redesign/issues/23-changes-review-bar-and-modals.md)
+- [x] [23 — Changes review bar, confirmation modal and actions](../.scratch/runs-redesign/issues/23-changes-review-bar-and-modals.md)
 - [ ] [24 — Run held-result approval action](../.scratch/runs-redesign/issues/24-run-held-result-approval.md)
 
 ### Checkpoint: Changes
