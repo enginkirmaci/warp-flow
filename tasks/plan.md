@@ -109,7 +109,7 @@ The completed runs-redesign plan is archived at
     `crates/warp-flow-core/src/run/session.rs`.
   - Dependencies: Task 03.
 
-- [ ] **Task 06 — Record evidence for inline harness and merge steps**
+- [x] **Task 06 — Record evidence for inline harness and merge steps**
   - Acceptance: the merge's inline repair harness attempts record measured
     duration and session id; a merge records its duration and landed commit;
     failed inline attempts record their outcome.

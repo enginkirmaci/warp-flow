@@ -190,6 +190,20 @@ fn a_merge_step_marks_the_task_resolved_and_the_run_is_done() {
         Some(merge_commit.as_str()),
         "the task file records the merge commit that landed it"
     );
+    let evidence =
+        crate::evidence::StepEvidence::read(&root.join(".scratch/demo/steps/merge-task-01.md"))
+            .expect("the merge step wrote evidence");
+    assert_eq!(evidence.kind, "merge");
+    assert_eq!(evidence.outcome, "merged");
+    assert_eq!(
+        evidence.commit.as_deref(),
+        Some(merge_commit.as_str()),
+        "the evidence names the commit the merge landed"
+    );
+    assert!(
+        !evidence.finished.is_empty(),
+        "the merge attempt has a real finish stamp"
+    );
     assert!(root.join("feature.txt").is_file(), "the branch landed");
     let merges = run_git(&root, &["log", "--merges", "--format=%s", "main"]);
     assert!(merges.contains("flow: merge task 01"), "{merges}");

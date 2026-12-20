@@ -481,6 +481,108 @@ skill = "code"
 }
 
 #[test]
+fn an_inline_harness_attempt_records_its_session_and_duration() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    #[derive(Clone)]
+    struct InlineHarness;
+    impl Harness for InlineHarness {
+        fn run(&mut self, request: &StepRequest) -> Result<StepOutcome> {
+            *request
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(crate::harness::SessionRecord {
+                    harness: "fake".to_owned(),
+                    session: "ses-inline".to_owned(),
+                    status: "done".to_owned(),
+                    text: "finished inline".to_owned(),
+                });
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(StepOutcome::Done {
+                wrote: Vec::new(),
+                text: "finished inline".to_owned(),
+            })
+        }
+    }
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), InlineHarness);
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    let step = workflow.step("code").cloned().expect("the step");
+
+    let outcome = runner
+        .run_step_inner(&step, None, "code")
+        .expect("the inline step runs");
+    assert!(matches!(outcome, StepRun::Done), "the inline step finished");
+
+    let evidence = crate::evidence::StepEvidence::read(&issue.join("steps/code.md"))
+        .expect("the inline harness wrote evidence");
+    assert_eq!(evidence.kind, "harness");
+    assert_eq!(evidence.outcome, "done");
+    assert_eq!(evidence.session.as_deref(), Some("ses-inline"));
+    assert!(evidence.duration_ms >= 10, "{}", evidence.duration_ms);
+}
+
+#[test]
+fn a_failed_inline_harness_attempt_records_its_blocked_outcome() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "fix"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    #[derive(Clone)]
+    struct BlockedHarness;
+    impl Harness for BlockedHarness {
+        fn run(&mut self, _request: &StepRequest) -> Result<StepOutcome> {
+            Ok(StepOutcome::Blocked {
+                reason: "could not finish".to_owned(),
+            })
+        }
+    }
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), BlockedHarness);
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    let step = workflow.step("fix").cloned().expect("the step");
+
+    let outcome = runner
+        .run_step_inner(&step, None, "fix")
+        .expect("the inline step runs");
+    assert!(
+        matches!(outcome, StepRun::Blocked),
+        "the inline step blocked"
+    );
+
+    let evidence = crate::evidence::StepEvidence::read(&issue.join("steps/fix.md"))
+        .expect("the failed inline attempt wrote evidence");
+    assert_eq!(evidence.outcome, "blocked");
+}
+
+#[test]
 fn a_per_task_prompt_names_its_numbered_artifact_in_both_paragraphs() {
     let dir = TempDir::new();
     let issue = issue(&dir);

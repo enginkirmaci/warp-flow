@@ -16,7 +16,7 @@ Plan: [`plan.md`](plan.md) · Spec: [`../SPEC-step-evidence.md`](../SPEC-step-ev
 - [x] 03 — Add the core evidence file format and writer
 - [x] 04 — Scan evidence files into the run
 - [x] 05 — Record timing and gate evidence for dispatched steps
-- [ ] 06 — Record evidence for inline harness and merge steps
+- [x] 06 — Record evidence for inline harness and merge steps
 - [ ] 07 — Record question wait and answer evidence
 
 ### Checkpoint: evidence capture

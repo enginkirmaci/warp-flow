@@ -1081,6 +1081,8 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// Run one step's attempts, writing rows and repairs, until it passes.
     pub(crate) fn run_step(&mut self, step: &Step, task: Option<&Task>) -> Result<StepRun> {
         let label = step_label(step, task);
+        let started = timestamp(SystemTime::now());
+        let clock = Instant::now();
         // Record which step is running before the first attempt, so the run
         // strip names it while its session works — a step can run for minutes
         // and `run.md` otherwise only changes when it finishes.
@@ -1091,20 +1093,70 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // and a record that kept naming it would describe a run that is not
         // the one on disk.
         self.clear_running(&step.id, task.map(|task| task.number));
-        outcome
-            .map_err(|error| {
+        match outcome {
+            Ok(outcome) => {
+                self.write_run()?;
+                if step.kind == StepKind::Merge {
+                    self.record_merge_evidence(step, task, &started, &clock, &outcome);
+                }
+                Ok(outcome)
+            }
+            Err(error) => {
                 // An inline attempt that fails at the engine boundary is still
                 // a stop the record must describe: no dead worker stays under
                 // `running:` and the status says the run failed at this step.
                 self.status = RunStatus::Blocked;
                 self.note = Some(error.to_string());
                 let _ = self.write_run();
-                error
-            })
-            .and_then(|outcome| {
-                self.write_run()?;
-                Ok(outcome)
-            })
+                if step.kind == StepKind::Merge {
+                    self.record_merge_evidence(step, task, &started, &clock, &StepRun::Blocked);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Record one merge turn's evidence after it returns, using the task's
+    /// freshly written `**Merged:**` reference as the landed commit.
+    fn record_merge_evidence(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        started: &str,
+        clock: &Instant,
+        outcome: &StepRun,
+    ) {
+        let Some(task) = task else {
+            return;
+        };
+        let outcome_word = match outcome {
+            StepRun::Done => "merged",
+            StepRun::Waiting(_) => "waiting",
+            StepRun::Blocked | StepRun::Looped | StepRun::Stopped(_) => "failed",
+        };
+        let attempt = self
+            .attempts
+            .get(&(step.id.clone(), Some(task.number)))
+            .copied()
+            .unwrap_or(1);
+        let commit = Issue::open(&self.issue)
+            .ok()
+            .and_then(|issue| issue.task(task.number).cloned())
+            .and_then(|task| task.merged);
+        let mut evidence = AttemptEvidence {
+            started: started.to_owned(),
+            commit,
+            ..AttemptEvidence::default()
+        };
+        self.write_inline_evidence(
+            step,
+            Some(task.number),
+            attempt,
+            outcome_word,
+            clock,
+            &mut evidence,
+            None,
+        );
     }
 
     /// Run one step's attempts with `running:` already naming it.
@@ -1443,6 +1495,30 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// attempt rather than a run error: that is what the dispatched path does
     /// with a worker's report, and a step the merge runs inline (its conflict
     /// step) must fail the same way.
+    /// Finish an inline attempt's evidence with its real end stamp and
+    /// measured duration, attach the session id when there was one, and write
+    /// it. Best effort, as with dispatched evidence.
+    fn write_inline_evidence(
+        &mut self,
+        step: &Step,
+        task: Option<u32>,
+        attempt: u32,
+        outcome: &str,
+        clock: &Instant,
+        evidence: &mut AttemptEvidence,
+        session: Option<&SessionRecord>,
+    ) {
+        evidence.finished = timestamp(SystemTime::now());
+        evidence.duration_ms = clock.elapsed().as_millis() as u64;
+        if let Some(record) = session {
+            let id = record.session.trim();
+            if !id.is_empty() {
+                evidence.session = Some(id.to_owned());
+            }
+        }
+        self.write_evidence(step, task, attempt, outcome, evidence);
+    }
+
     pub(crate) fn attempt_harness(
         &mut self,
         step: &Step,
@@ -1454,13 +1530,20 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // question is consumed so the same answer cannot be read twice, and
         // the prompt below names it (ADR-0025).
         self.consume_answer(step, task)?;
+        let task_number = task.map(|task| task.number);
+        let started = timestamp(SystemTime::now());
+        let clock = Instant::now();
+        let mut evidence = AttemptEvidence {
+            started,
+            ..AttemptEvidence::default()
+        };
         let session = Arc::new(Mutex::new(None));
         let request = StepRequest {
             step: step.clone(),
             issue: self.issue.clone(),
             workdir,
             prompt: self.prompt(step, task)?,
-            task: task.map(|task| task.number),
+            task: task_number,
             attempt,
             session: Arc::clone(&session),
         };
@@ -1470,11 +1553,21 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 return Ok(Attempt::Unavailable(error));
             }
             Err(error) => {
-                return Ok(Attempt::Failed(Failure {
+                let failure = Failure {
                     outcome: FailureOutcome::Blocked,
                     summary: error.to_string(),
                     detail: None,
-                }));
+                };
+                self.write_inline_evidence(
+                    step,
+                    task_number,
+                    attempt,
+                    failure.outcome.as_str(),
+                    &clock,
+                    &mut evidence,
+                    None,
+                );
+                return Ok(Attempt::Failed(failure));
             }
         };
         let questions_before = crate::run::session::snapshot_questions(&self.issue);
@@ -1484,11 +1577,21 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 return Ok(Attempt::Unavailable(error));
             }
             Err(error) => {
-                return Ok(Attempt::Failed(Failure {
+                let failure = Failure {
                     outcome: FailureOutcome::Blocked,
                     summary: error.to_string(),
                     detail: None,
-                }));
+                };
+                self.write_inline_evidence(
+                    step,
+                    task_number,
+                    attempt,
+                    failure.outcome.as_str(),
+                    &clock,
+                    &mut evidence,
+                    None,
+                );
+                return Ok(Attempt::Failed(failure));
             }
         };
         let record = session
@@ -1496,32 +1599,76 @@ impl<H: Harness + Send + 'static> Runner<H> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(record) = &record {
-            self.write_session(step, task.map(|task| task.number), attempt, record);
+            self.write_session(step, task_number, attempt, record);
         }
         // A session that could not decide writes a question and stops. That is
         // a wait, not a failure and not a done: the step is not marked, and
         // the answer arrives in the file rather than in `run.md` (ADR-0025).
         match self.open_question_from(step, task, Some(&questions_before)) {
-            Ok(Some(path)) => return Ok(Attempt::Waiting(path)),
+            Ok(Some(path)) => {
+                self.write_inline_evidence(
+                    step,
+                    task_number,
+                    attempt,
+                    "waiting",
+                    &clock,
+                    &mut evidence,
+                    record.as_ref(),
+                );
+                return Ok(Attempt::Waiting(path));
+            }
             Ok(None) => {}
             Err(error) => {
-                return Ok(Attempt::Failed(Failure {
+                let failure = Failure {
                     outcome: FailureOutcome::Blocked,
                     summary: format!(
                         "a question written by `{}` could not be read: {error}",
                         step.id
                     ),
                     detail: None,
-                }));
+                };
+                self.write_inline_evidence(
+                    step,
+                    task_number,
+                    attempt,
+                    failure.outcome.as_str(),
+                    &clock,
+                    &mut evidence,
+                    record.as_ref(),
+                );
+                return Ok(Attempt::Failed(failure));
             }
         }
         match outcome {
-            StepOutcome::Done { .. } => Ok(Attempt::Done),
-            StepOutcome::Blocked { reason } => Ok(Attempt::Failed(Failure {
-                outcome: FailureOutcome::Blocked,
-                summary: format!("harness blocked: {reason}"),
-                detail: None,
-            })),
+            StepOutcome::Done { .. } => {
+                self.write_inline_evidence(
+                    step,
+                    task_number,
+                    attempt,
+                    "done",
+                    &clock,
+                    &mut evidence,
+                    record.as_ref(),
+                );
+                Ok(Attempt::Done)
+            }
+            StepOutcome::Blocked { reason } => {
+                let failure = Failure {
+                    outcome: FailureOutcome::Blocked,
+                    summary: format!("harness blocked: {reason}"),
+                    detail: None,
+                };
+                self.write_inline_evidence(
+                    step,
+                    task_number,
+                    attempt,
+                    failure.outcome.as_str(),
+                    &clock,
+                    &mut evidence,
+                    record.as_ref(),
+                );
+                Ok(Attempt::Failed(failure))
+            }
         }
     }
 
