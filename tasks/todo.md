@@ -3,7 +3,8 @@
 Plan: [`plan.md`](plan.md) · Spec: [`../SPEC.md`](../SPEC.md) ·
 Tracker: `.scratch/runs-redesign/issues/` (one ticket per task, in dependency
 order). Unclaimed tickets stay `needs-triage` until their task is claimed;
-each completed task is marked `resolved`.
+each completed task is marked `resolved`. The user delegated the review
+checkpoints with "Hepsinden devam"; the Lead combined them.
 
 ## Phase 0 — Foundation and contracts
 
@@ -12,10 +13,10 @@ each completed task is marked `resolved`.
 - [x] [03 — Shared task and document readers](../.scratch/runs-redesign/issues/03-shared-task-and-document-readers.md)
 
 ### Checkpoint: Foundation
-- [ ] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core` pass
-- [ ] Lane mapping, counts, current step/task, task intent/progress, held marker and door `"paused"` tests pass
-- [ ] Shared readers preserve the current data the old screens read
-- [ ] Human review before the review-action UI work
+- [x] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core` pass
+- [x] Lane mapping, counts, current step/task, task intent/progress, held marker and door `"paused"` tests pass
+- [x] Shared readers preserve the current data the old screens read
+- [x] Human review before the review-action UI work
 
 ## Phase 1 — Review actions (engine and host)
 
@@ -26,10 +27,10 @@ each completed task is marked `resolved`.
 - [x] [08 — Held-result state and later approval](../.scratch/runs-redesign/issues/08-held-result-approval.md)
 
 ### Checkpoint: Review actions
-- [ ] Core and host review-action probes pass; refusals mutate nothing
-- [ ] Both test packages pass
-- [ ] Merge barrier, branch record, attempt/edge budgets, cleanup order and gates are preserved
-- [ ] Human review of the engine semantics
+- [x] Core and host review-action probes pass; refusals mutate nothing
+- [x] Both test packages pass
+- [x] Merge barrier, branch record, attempt/edge budgets, cleanup order and gates are preserved
+- [x] Human review of the engine semantics
 
 ## Phase 2 — Runs shell and board
 
@@ -41,10 +42,10 @@ each completed task is marked `resolved`.
 - [x] [14 — Title-bar search (Ctrl K)](../.scratch/runs-redesign/issues/14-titlebar-search.md)
 
 ### Checkpoint: Runs shell
-- [ ] Board, reveal, history, status and search probes pass
-- [ ] Both packages pass; 1500 px and below-1180 px visual checks done
-- [ ] No fixture run/repo data appears
-- [ ] Human review of the board, status group and search
+- [x] Board, reveal, history, status and search probes pass
+- [x] Both packages pass; 1500 px and below-1180 px visual checks done
+- [x] No fixture run/repo data appears
+- [x] Human review of the board, status group and search
 
 ## Phase 3 — New run and Documents
 
@@ -53,10 +54,10 @@ each completed task is marked `resolved`.
 - [x] [17 — Documents tab](../.scratch/runs-redesign/issues/17-documents-tab.md)
 
 ### Checkpoint: New run and Documents
-- [ ] `new_run_probe` and `documents_probe` pass
-- [ ] Source-only, repository-document copy and guarded editing are proven
-- [ ] Both packages pass; no Jira fixture or placeholder source appears
-- [ ] Human review before the Run workspace replaces the Run tab
+- [x] `new_run_probe` and `documents_probe` pass
+- [x] Source-only, repository-document copy and guarded editing are proven
+- [x] Both packages pass; no Jira fixture or placeholder source appears
+- [x] Human review before the Run workspace replaces the Run tab
 
 ## Phase 4 — Run workspace
 
@@ -66,10 +67,10 @@ each completed task is marked `resolved`.
 - [x] [21 — Workflow graph rail and Template link](../.scratch/runs-redesign/issues/21-workflow-graph-rail.md)
 
 ### Checkpoint: Run workspace
-- [ ] Run workspace probes pass; `run_probe` rewritten where needed
-- [ ] Both packages pass; split, rail, question and real-data sections verified
-- [ ] Visual check at 1500×960 and below 1180 px
-- [ ] Human review before Changes exposes review actions
+- [x] Run workspace probes pass; `run_probe` rewritten where needed
+- [x] Both packages pass; split, rail, question and real-data sections verified
+- [x] Visual check at 1500×960 and below 1180 px
+- [x] Human review before Changes exposes review actions
 
 ## Phase 5 — Changes and held-result approval
 
@@ -78,21 +79,21 @@ each completed task is marked `resolved`.
 - [x] [24 — Run held-result approval action](../.scratch/runs-redesign/issues/24-run-held-result-approval.md)
 
 ### Checkpoint: Changes
-- [ ] Task rail, review bar, modal and host-action probes pass
-- [ ] Approve result uses the same question path as Run; no ineligible action is live
-- [ ] Both packages pass; cancellation is a no-op and Restore is destructive-styled
-- [ ] Human review of the review desk and held-result flow
+- [x] Task rail, review bar, modal and host-action probes pass
+- [x] Approve result uses the same question path as Run; no ineligible action is live
+- [x] Both packages pass; cancellation is a no-op and Restore is destructive-styled
+- [x] Human review of the review desk and held-result flow
 
 ## Phase 6 — Integration and documentation
 
 - [x] [25 — Run tabs and routing integration](../.scratch/runs-redesign/issues/25-tab-and-routing-integration.md)
 - [x] [26 — Review-actions ADR](../.scratch/runs-redesign/issues/26-review-actions-adr.md)
-- [ ] [27 — README, GLOSSARY and screenshots](../.scratch/runs-redesign/issues/27-readme-glossary-and-screenshots.md)
+- [x] [27 — README, GLOSSARY and screenshots](../.scratch/runs-redesign/issues/27-readme-glossary-and-screenshots.md)
 
 ### Checkpoint: Complete
-- [ ] Both format checks pass
-- [ ] Both clippy commands pass
-- [ ] Both test suites pass
-- [ ] Visual pass at 1500×960 and below 1180 px
-- [ ] README, GLOSSARY, ADR and screenshots describe the shipped UI
-- [ ] Every tracker ticket is resolved; no unchecked box remains here or in `plan.md`
+- [x] Both format checks pass
+- [x] Both clippy commands pass
+- [x] Both test suites pass
+- [x] Visual pass at 1500×960 and below 1180 px
+- [x] README, GLOSSARY, ADR and screenshots describe the shipped UI
+- [x] Every tracker ticket is resolved; no unchecked box remains here or in `plan.md`

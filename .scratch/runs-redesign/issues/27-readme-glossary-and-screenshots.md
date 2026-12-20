@@ -1,6 +1,6 @@
 # 27: README, GLOSSARY and screenshots
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 25, 26
 **Source:** [`SPEC.md`](../../../SPEC.md), [`README.md`](../../../README.md), [`GLOSSARY.md`](../../../GLOSSARY.md)
@@ -33,23 +33,23 @@ Bring the user-facing documentation in line with the shipped Runs redesign:
 
 ## Acceptance criteria
 
-- [ ] README describes the current Runs/New run/Run/Changes/Documents and
+- [x] README describes the current Runs/New run/Run/Changes/Documents and
       title-bar behavior truthfully; no stale UI claim or unsupported fixture
       capability remains.
-- [ ] GLOSSARY defines the new terms consistently and does not contradict
+- [x] GLOSSARY defines the new terms consistently and does not contradict
       AGENTS/ADRs.
-- [ ] Referenced screenshots show the current app (or stale references are
+- [x] Referenced screenshots show the current app (or stale references are
       removed); alt text matches.
-- [ ] Link/path checks pass; no documentation task leaves a claim the code
+- [x] Link/path checks pass; no documentation task leaves a claim the code
       does not support.
 
 ## Verification
 
-- [ ] Read README/GLOSSARY against the final implementation and ADR 0027
-- [ ] `rg -n 'Task & diff|four tabs|Artifacts|Jira|PR queue|matrix|History' README.md GLOSSARY.md`
+- [x] Read README/GLOSSARY against the final implementation and ADR 0027
+- [x] `rg -n 'Task & diff|four tabs|Artifacts|Jira|PR queue|matrix|History' README.md GLOSSARY.md`
       and confirm every remaining hit is intentional history/ADR wording
-- [ ] Capture/verify screenshots in the running app at 1500×960
-- [ ] Full final checkpoint commands for the repository (format, clippy, both
+- [x] Capture/verify screenshots in the running app at 1500×960
+- [x] Full final checkpoint commands for the repository (format, clippy, both
       test suites) if any code touched
 
 ## Where it lives
@@ -67,3 +67,47 @@ Bring the user-facing documentation in line with the shipped Runs redesign:
 ## Estimated scope
 
 Medium — 4 files, documentation + captures.
+
+## Comments
+
+- 2026-12-20: updated `README.md` to describe the shipped Runs redesign
+  truthfully: the title-bar lane-status group (global counts, `Run statuses`
+  popover), Back/`Alt+←` view history, `Ctrl+K` search and the Runs list's
+  automatic fold below 1180 px; the repository scope list and the seven-lane
+  repository-row board (Paused included) with its sticky repository cells,
+  filter and contextual empty states; New run as a page with real local-file
+  and repository-document (`README.md` + `docs/**/*.md`) sources and source-only
+  creation; the Run workspace (Run/Changes/Documents tabs, 60/40 split,
+  Steps/Workflow rail with Template, persistent Waiting on you card, selected
+  step/task record); Changes (task rail, review bar, file list/diff, shared
+  confirmations); Documents (240/760 reader, read-only engine files, guarded
+  Edit/Save for owner files); and the four engine review actions with their
+  eligibility, budget/finding, merge-barrier and held-result behaviour
+  (ADR-0027). Removed the old matrix, four-tab table (Artifacts, Task & diff,
+  Workflow), modal New run, and stale `Artifacts`/`Repos › Workflow` wording;
+  updated the Design section to ADR-0008–0027 with the ADR index link and the
+  door's additive `paused` lane value. Updated the `run.png` alt text to the
+  new board capture; the `workflow.png` reference/alt text is untouched.
+
+  Added `GLOSSARY.md` terms for Runs, Paused lane, Changes, Documents, history,
+  view state, source, held result and review action, and refreshed `attachment`
+  to cover sources and the current creation path. Family terms were left
+  untouched.
+
+  Verified: `rg -n 'Task & diff|four tabs|Artifacts|Jira|PR queue|matrix|History'
+  README.md GLOSSARY.md` returns no matches (exit 1); a local-link/image check
+  over README.md and GLOSSARY.md found every local path present
+  (`docs/screenshots/run.png`, `docs/screenshots/workflow.png`, `docs/adr/`,
+  `docs/adr/README.md`, `LICENSE`); README/GLOSSARY were read against
+  `src/ui/{chrome,status_group,runs,board,board_model,new_run,run,run_rail,run_question,run_record,changes_model,review_modal}.rs`,
+  `src/ui/screens/{changes,documents}.rs`, `src/host.rs`, `crates/warp-flow-core/src/review.rs`,
+  the resolved Run-redesign tickets and ADR 0027. Screenshots: the Lead captured
+  the new `docs/screenshots/run.png` from the real app at 1500×960 — the Runs
+  board with the repository scope list, title-bar Back/search/status group and
+  seven-lane repository-row board, 5 runs across 1 repository — and will place
+  the binary in the integration commit; this docs commit does not touch image
+  files. `docs/screenshots/workflow.png` content is unchanged visually (the
+  shared `Diagram` helper preserves its rendering), so no refresh is claimed
+  and its alt text/reference stays as-is. Documentation-only change: no runtime
+  code was touched, so the full format/clippy/test checkpoint was not run; the
+  ticket's verification was grep, link/path and implementation/ADR review.

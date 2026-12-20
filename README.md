@@ -16,7 +16,7 @@ GPUI.
 The install bundle, the per-app release assets and the app table are in
 [warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
-![Warp Flow: a running session-refresh run, its step-by-task matrix and the runs board](docs/screenshots/run.png)
+![Warp Flow: the Runs board — the repository scope list with 5 runs across 1 repository beside a seven-lane repository-row board holding two Triage and three Landed runs, under the title bar's Back, Ctrl-K search and run-status group](docs/screenshots/run.png)
 
 ## Run
 
@@ -36,51 +36,173 @@ a while. It needs the usual Wayland/Vulkan development packages.
 The app is the process that drives a run, and it wears the suite's one shell:
 a 76 rail of sections, one list — folded away and back by the title bar's
 toggle or `Ctrl+\` — then the detail. Which list it is depends on the section.
-`Runs` lists the runs, the board read downwards: one lane band per state the
-issue folders fall into, the lanes that need a person first, and a scope menu
-that picks whose runs it shows — every repository, or one. `Repos` lists the
-repositories and opens the selected one's workflow graph; it is also where a
-repository is added, starred and forgotten.
+The title bar also carries **Back** (`Alt+←`) through the window's in-memory
+view history — disabled on a fresh board, and restoring the section, run, Run
+tab, scope, filter, query, list visibility, per-run selections and scroll
+offsets when popped — the section's search field (`Ctrl+K`: "Search runs,
+repos, gates…" on Runs, "Search repositories…" on Repos, and no search in
+Settings or About), and — when the scan has runs — one compact lane-status
+group with an icon and count per non-empty lane. Those counts are the whole
+scan's, the same on every section and independent of scope, filter, search or
+open run; activating the group opens a `Run statuses` popover listing each
+non-empty lane's runs, and choosing one opens it with the Runs list retained.
+Opening a run, switching section or Run tab, selecting a
+step/task/file/document, opening the New run page or an overlay, or changing
+scope while a run is open each leaves one view on the stack; closing an overlay
+consumes that entry, and a filter change, search typing or scroll pushes none.
+Typing in the search field filters the board's cards by title, id,
+repository, lane word, current step and task (the Runs list keeps every
+repository and its unfiltered totals); on Repos it narrows the repository list
+by name or path. Clearing the query restores every match, and Back restores the
+query and the filtered view. `Repos` lists the repositories and opens the
+selected one's workflow graph; it is also where a repository is added, starred
+and forgotten.
+
+`Runs` is the repository scope list beside the seven-lane board. The list is
+headed by Runs, Refresh and the one filled **New run**, then the real "N runs
+across M repositories" line: an All Repos row, then Favorites and Repositories
+bands with every configured repository — one with no runs says so, one whose
+scan failed shows its note — its star, latest age and state counts in words.
+Clicking All Repos clears the scope; clicking a repository narrows the board to
+that one row and titles it with the repository name. Below 1180 px the Runs list
+folds away automatically without losing the stored visibility or width, and
+returns when the window widens; the board keeps all seven lanes and scrolls
+horizontally.
+
+The board's seven lanes follow the workflow: **Triage, Ready, Running, Waiting
+on you, Blocked, Paused, Landed**. Its header shows the scope title, the visible
+state summary in words, the visible run count and a filter (`All runs`, `Needs
+you`, `Running`, `Landed`, with `Clear filters` while one is active). Rows are
+repositories with at least one visible card; each begins with a sticky
+repository cell (star, repository name, matching count and age) and holds its
+cards in the lane cells. A card shows the run's title, its current step and
+task (or an honest state word) and its lane cue; a Waiting on you or Blocked
+card takes an attention edge and a running card shows a progress line, while
+the other lanes stay borderless. No card invents an age, duration or pull
+request. Cards and repository rows are keyboard reachable, the repository name
+opens that repository in `Repos`, and a card opens its run with the Runs list
+retained. A search or filter that hides every card says which it was (`No run
+matches this search.`, `No runs match this filter.`, `No runs yet. A new run
+starts in Triage.`), and the board's keyboard cursor skips empty cells.
 
 The runs list's **New run** is the one screen action that creates an issue
-folder: the request becomes `.scratch/<slug>/spec.md`, its first line is the
-run's title, and a folder already in use gets `-2`, `-3`, …. The next scan
-lands the run in Triage, and the window opens it with **Start run** in reach.
-Files attached to the request are copied into the folder's `attachments/` and
-named in `spec.md`, so the step sessions read them where the request lives.
+folder, and it is a page in the detail pane with the Runs list kept beside it.
+The request becomes `.scratch/<slug>/spec.md`; the request's first line is the
+run's title, and a folder already in use gets `-2`, `-3`, …. A real **source**
+can stand in for the request: a local file chosen through the file picker or
+dropped on the page, or a repository document — the repository's `README.md` or
+a Markdown file under `docs/` — picked from the repository's actual files,
+previewed at full size and removable like any other source. In a configured
+repository, a prompt or at least one picked source enables **Create run**; with
+no request the first source's title names the run and the brief still names the
+chosen sources. Every source is copied into the folder's `attachments/` under a
+unique name and listed in `spec.md` with its mime, so the step sessions read it
+where the request lives. The write is atomic: a failure removes any partial
+folder and leaves the form with its content and an inline error. Nothing
+executes until Start is pressed; the next scan lands the run in Triage, and the
+window opens it with **Start run** in reach.
 
 The run's head offers one verb at a time, decided from the record's own state:
 **Start run** for a run with no record, **Resume** for a paused, failed or
 answered one, **Retry gate** or **Retry step** for a blocked one — the word
-follows what the blocked step is — and nothing at all for a finished one. A run
-this window is not driving shows **Resume**, not a spinner. `Ctrl+/` opens the
-keyboard reference, which lists every key
-the window answers to.
+follows what the blocked step is — and nothing at all for a finished one; it
+also carries **Pause** and **Abandon** when the record allows them. A waiting
+question's card owns its **Answer**, and a held result moves its one verb,
+**Approve result**, to the Run tab's held card. A run this window is not driving
+never shows the running spinner; a record left `running` with no worker behind
+it offers **Resume** instead. `Ctrl+/` opens the keyboard reference, which lists
+every key the window answers to, the title-bar Back and search included.
 
 The rail is `Runs`, `Repos`, then `Settings` at its foot. Opening a run puts its
-four tabs in the run's head:
+three tabs in the run's head:
 
 | Screen | What it is |
 | --- | --- |
-| Run | the workflow as a matrix — steps down, tasks across, one cell per crossing — the task chips, the question, the attempt history, the engine's log and the harness sessions each step recorded |
-| Artifacts | the issue folder's documents: the plan and its edits, the documents steps wrote (`summary.md`, `review-NN.md`), the record, the sessions and the repairs, read in place and saved atomically where a person owns the file |
-| Task & diff | the task's branch, its files and diff while the run holds them, and the run's gates with the outcome each last produced |
-| Workflow | the revision the run uses, read-only: the template is edited in Repos › Workflow |
+| Run | the run's workspace: the state focus or the one persistent **Waiting on you** question card, then the selected step's real record, beside a sticky Steps rail that toggles to the run's pinned workflow graph |
+| Changes | the review desk: the task rail, the review bar with the real review actions, the selected task's file list and unified/split diff, and one confirmation dialog before every action |
+| Documents | the issue folder's real markdown documents in a 240 px list beside a 760 px reader; engine files are read-only, person-owned files keep guarded Edit/Save |
 
-`Repos` is the window a person edits: its `Workflow` tab is the repository's
-step graph with its revisions, drawn as a graph of nodes and arrows — a node
-per step, an arrow per dependency and a loop per back-edge, so a fork, a join
-and a loop are visible as such. The file is read downwards: a step that names
-nothing waits for every step above it, `depends_on = []` is a root, and a list
-is exactly what the step waits for — so a pipeline needs no `depends_on` list,
-and the shipped template names only its explicit chains (the gates from `code`,
-the merge's repair steps and the close from `merge`) (ADR-0018). A repository
-with no template opens on the default menu: the shipped template's 14 steps in
-template order — `analyze`, `approve-plan`, `code`, `fmt`, `clippy`, `test`,
-`review`, `bump`, `merge`, `resolve-conflict`, `fix-gates`, `summary`,
-`approve-result`, `cleanup` — with every step off. The menu keeps both human
-gates and the `summary → approve-result → cleanup` close; its three check gates
-carry repository-agnostic commands (`cargo fmt --all --check`,
+The **Run** tab is a two-column workspace: the main column and the rail split
+60/40 by default, with the divider draggable or movable from the keyboard
+(clamped to a 25–60% rail) and the rail collapsible to a 56 px mini rail; the
+ratio and collapsed state last for the session. The main column opens with the
+state focus — or, while the run has an open question, the one **Waiting on you**
+card above the selected-step detail, whatever step is selected — and continues
+into the selected step and task's real record: what happened, the primary
+document, the pinned gate's command and results, the selected task's changed
+files with inline unified diffs, the step's other real documents and sessions,
+attempts, and the log lines the record scopes to it. A section with no real
+data is omitted and a missing file says so in one line; another task's files or
+logs never appear. The rail lists every step of the run's **pinned** workflow in
+graph-derived phases with real `N / M done` progress (a workflow that fits no
+phase gets one Steps group); a step with no job reads `skipped` or "not run
+yet", never done. Its Workflow view draws the same pinned graph read-only with
+the selected step highlighted, selecting a node selects that step just as a row
+does, and **Template** opens the repository's workflow editor in `Repos`. The
+question card is the engine's approval in the UI: the two shipped gates offer
+their real choices and consequences (Approve the plan / Send it back with
+notes; Approve the result / Hold the result), a choice is required before
+**Answer** is enabled — a note alone is not an answer — and the answer writes
+the literal `yes` or `no` plus an optional `: note`. **Open brief** shows the
+real planning or result evidence in a read-only dialog and can open the same
+document in Documents. The state focus is drawn from the record alone: Triage
+or Ready shows the request and **Start run**, Running the current step/task and
+what the pinned graph makes ready next, Blocked the recorded failure/repair and
+**Retry**, Paused where it stopped and **Resume**, Landed only the real landing
+facts, and a held result "The result is on hold" with **Approve result**.
+
+The **Changes** tab is the review desk. A task rail of the real tasks — number,
+title, intent, progress, file count and `+/-` diffstat — sits above the review
+bar and the selected task's file list and diff; selecting a task scopes both and
+pushes one history step, and a task with no files says so while the rail stays
+visible. The bar offers only what the engine reports eligible for the selected
+task, through the host's own eligibility query: **Approve result** at an open
+result gate (the same `yes` answer the Run card writes) or in the durable held
+state, **Request changes**, **Restart from code** and **Restore last good**.
+Request changes requires a note; the engine records it as a numbered finding
+under `findings/` and takes the review step's declared `verdict_changes` edge
+and one round of its budget — a person's note and a model's `changes` verdict
+share that budget. Restart from code un-completes the task's code lane and
+opens a fresh attempt window while keeping the earlier rows, findings and review
+artifacts. Restore last good resets the selected task's recorded branch to its
+base, removes its worktree, leaves the run paused at code and starts no session;
+nothing is pushed and `main` is never reset. Every action first opens one
+confirmation dialog stating the real scope, the downstream steps derived from
+the pinned graph, the real attempt and budget, and what is discarded or left
+untouched; closing it sends nothing, confirming sends exactly one host call,
+and a refusal is shown as the engine's sentence with no file, branch or worktree
+changed. The three task-resetting actions are refused once a merge has started,
+landed or is in flight, and a closed record offers no action (ADR-0027).
+
+The **Documents** tab lists the issue folder's real markdown in one order —
+`spec.md`, `tasks.md`, the task files under `issues/`, produced documents
+(`summary.md`, `review-NN.md`, a plan, anything else a step wrote), `run.md`,
+questions, sessions and repairs — beside the markdown reader; `workflow.toml`
+and `attachments/` are not listed. Task lists render as read-only checkboxes.
+Engine-owned files are read-only; person-owned files (`spec.md`, `tasks.md`,
+task files) show **Edit** only when the engine is idle and the folder's
+permission allows it, otherwise they read Read-only with a one-line note naming
+the owner. Edit opens the live markdown editor, Save writes atomically (a temp
+file renamed beside the target), Cancel leaves edit mode without writing, and
+an unsaved draft is kept per file when switching documents. Selecting a
+document, or following **Open in Documents** from the Run evidence, pushes
+history and restores the selection and scroll on Back.
+
+`Repos` is the window a person edits: opening a repository shows its workflow
+editor — the repository's step graph with its revisions, drawn as a graph of
+nodes and arrows — a node per step, an arrow per dependency and a loop per
+back-edge, so a fork, a join and a loop are visible as such. The file is read
+downwards: a step that names nothing waits for every step above it,
+`depends_on = []` is a root, and a list is exactly what the step waits for — so
+a pipeline needs no `depends_on` list, and the shipped template names only its
+explicit chains (the gates from `code`, the merge's repair steps and the close
+from `merge`) (ADR-0018). A repository with no template opens on the default
+menu: the shipped template's 14 steps in template order — `analyze`,
+`approve-plan`, `code`, `fmt`, `clippy`, `test`, `review`, `bump`, `merge`,
+`resolve-conflict`, `fix-gates`, `summary`, `approve-result`, `cleanup` — with
+every step off. The menu keeps both human gates and the
+`summary → approve-result → cleanup` close; its three check gates carry
+repository-agnostic commands (`cargo fmt --all --check`,
 `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`),
 the bump gate keeps `python3 scripts/bump.py`, and `merge` names no conflict or
 gate-failure step while those steps are off, because validation refuses a named
@@ -147,22 +269,33 @@ round — the plan is rewritten, not parked (ADR-0022). The second is
 `approve-result`, right after `summary`: a person reads the closing report and
 accepts it, and only then does `cleanup` run; `approve-result` deliberately
 carries no edge, so a `no` there blocks the run — and the cleanup — for a
-person to look at. The cleanup names the approval (not the merge and not the
-summary), so the chain is `summary` → `approve-result` → `cleanup`: the report
-is written and read while each landed task's branch still exists, the cleanup
-removes those worktrees and branches afterwards, and the issue folder outlives
-the run while the working debris does not (ADR-0020, ADR-0021). An approval
-question expects a yes or no word: yes and no are recognised
-(case-insensitively, as the first word; a rejection may carry its reason after
-it), and an answer that is neither is not read as permission or as rejection —
+person to look at. That `no` is a durable **held result**: the engine sets
+`held_result: true` in `run.md`, records the gate's row as `held`, leaves the
+run Blocked and starts no cleanup, so the branches, worktrees and summary stay,
+and a resume does not ask the result gate again. The later **Approve result** —
+on the Run page's held card or in Changes — is the only action that clears the
+marker, records the gate `done` and lets the host continue to cleanup, while
+the earlier question stays consumed with its `no` intact (ADR-0027). The
+cleanup names the approval (not the merge and not the summary), so the chain is
+`summary` → `approve-result` → `cleanup`: the report is written and read while
+each landed task's branch still exists, the cleanup removes those worktrees
+and branches afterwards, and the issue folder outlives the run while the working
+debris does not (ADR-0020, ADR-0021). An approval question expects a yes or no
+word: yes and no are recognised (case-insensitively, as the first word; a
+rejection may carry its reason after it), and an answer that is neither is not
+read as permission or as rejection —
 the run blocks with a repair naming the answer (ADR-0023). The engine produces
 only this yes/no `approve` kind for a question step today. Neither gate carries
 a skill: a question is the engine's pause, not a session.
 
-The engine owns an issue folder while it drives a run: Artifacts refuses an
-edit then (one line says why), while the repository's Workflow template may
-save — it validates before writing, and a run that is already driving keeps the
-copy it pinned when it started, so a save reaches the next run.
+The four engine review actions are **Request changes**, **Restart from code**,
+**Restore last good** and the held-result approval above; an open result gate's
+**Approve result** is the ordinary `yes` answer to its question, not a fifth
+action (ADR-0027). The engine owns an issue folder while it drives a run:
+Documents refuses an edit then (one line says why), while the repository's
+Workflow template may save — it validates before writing, and a run that is
+already driving keeps the copy it pinned when it started, so a save reaches the
+next run.
 
 `warp-flow-cli` drives the same engine from a terminal (`run`, `status`,
 `answer`, `--dry-run`); it is a second binary of this package, not a separate
@@ -177,7 +310,8 @@ writing `answer:` and `state: answered` into the file.
 Not implemented today: `flow gc` (collecting old issue folders or a blocked
 run's debris), the `pr` merge mode (a merge's `mode` is `local`), and question
 steps of kind `select`, `multi` or `text` (the engine produces only the yes/no
-`approve` kind for a question step; a harness session's ask is free text).
+`approve` kind for a question step; a harness session's ask is free text). The
+review actions are app and host operations, not `warp-flow-cli` commands.
 
 ## What a repository carries
 
@@ -198,8 +332,8 @@ the workflow's `max_parallel` (ADR-0018).
 
 `warp-flow-core`'s `layout` module owns the path, so the engine and the app
 cannot disagree about where the file lives. A repository that has never been
-driven has no `.flow/` yet: the first save from `Repos › Workflow` creates the
-folder.
+driven has no `.flow/` yet: the first save from the repository's workflow
+editor creates the folder.
 
 An issue folder keeps its own pinned copy beside its other artifacts
 (`.scratch/<feature-slug>/workflow.toml`): that is the revision the run started
@@ -213,9 +347,10 @@ The app publishes a loopback door the way its siblings do
 `127.0.0.1`, protocol 1. The verbs are `runs` (the board the window is showing
 and the live runs), `run` (one issue folder's detail and phase), `answer`,
 `pause`, `resume`, `abandon` and `subscribe` (run pushes, plus a contentless
-board notification to re-ask `runs`). `ping` reports the app (`warp-flow`),
-warp-flow's own wire protocol (`protocol`) and the document schema version
-(`schema_version`); it does not report a binary version.
+board notification to re-ask `runs`); the `runs` answer carries the additive
+`paused` lane value for a paused, question-free run. `ping` reports the app
+(`warp-flow`), warp-flow's own wire protocol (`protocol`) and the document
+schema version (`schema_version`); it does not report a binary version.
 
 There is no start verb: starting a run is the app's own action. The contract is
 in `warp-suite`'s
@@ -235,8 +370,9 @@ and Warp Agent's Flow surface is its first client.
 ## Design
 
 The design decisions are the engine's [`docs/adr/`](docs/adr/) — one record per
-decision, from ADR-0008 to ADR-0026; the family's contract decisions stay in
-[warp-suite](https://github.com/enginkirmaci/warp-suite/tree/main/docs/adr).
+decision, from ADR-0008 to ADR-0027 and indexed in
+[`docs/adr/README.md`](docs/adr/README.md); the family's contract decisions stay
+in [warp-suite](https://github.com/enginkirmaci/warp-suite/tree/main/docs/adr).
 
 ## License
 

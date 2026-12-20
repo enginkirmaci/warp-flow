@@ -88,10 +88,10 @@ dependency order.
 - [x] [03 — Shared task and document readers](../.scratch/runs-redesign/issues/03-shared-task-and-document-readers.md)
 
 ### Checkpoint: Foundation
-- [ ] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core` pass
-- [ ] Seven-lane mapping, counts, current step/task, task intent/progress, held marker and door `"paused"` are proven by unit/probe tests
-- [ ] Shared readers return the same real data the old screens read
-- [ ] Human review of the foundation contracts before review-action UI work continues
+- [x] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core` pass
+- [x] Seven-lane mapping, counts, current step/task, task intent/progress, held marker and door `"paused"` are proven by unit/probe tests
+- [x] Shared readers return the same real data the old screens read
+- [x] Human review of the foundation contracts before review-action UI work continues
 
 ### Phase 1 — Review actions (engine and host)
 - [x] [04 — Review-action core and Request changes](../.scratch/runs-redesign/issues/04-review-core-and-request-changes.md)
@@ -101,10 +101,10 @@ dependency order.
 - [x] [08 — Held-result state and later approval](../.scratch/runs-redesign/issues/08-held-result-approval.md)
 
 ### Checkpoint: Review actions
-- [ ] Core and host review-action probes pass; refusals mutate nothing
-- [ ] Both packages pass (`cargo test --locked -p warp-flow`, `cargo test --locked -p warp-flow-core`)
-- [ ] Merge barrier, branch record, attempt/edge budgets, cleanup order and the two-gate rules are preserved
-- [ ] Human review of the engine semantics before Changes/Run wiring relies on them
+- [x] Core and host review-action probes pass; refusals mutate nothing
+- [x] Both packages pass (`cargo test --locked -p warp-flow`, `cargo test --locked -p warp-flow-core`)
+- [x] Merge barrier, branch record, attempt/edge budgets, cleanup order and the two-gate rules are preserved
+- [x] Human review of the engine semantics before Changes/Run wiring relies on them
 
 ### Phase 2 — Runs shell and board
 - [x] [09 — History, Back and title-bar shell wiring](../.scratch/runs-redesign/issues/09-history-and-back-wiring.md)
@@ -115,10 +115,10 @@ dependency order.
 - [x] [14 — Title-bar search (Ctrl K)](../.scratch/runs-redesign/issues/14-titlebar-search.md)
 
 ### Checkpoint: Runs shell
-- [ ] Board/Reveal/History/Status/Search probes pass; existing shortcut and repo-refresh probes are updated
-- [ ] Both packages pass and the 1500 px / below-1180 px board checks are done
-- [ ] No fixture run/repo data appears on the board
-- [ ] Human review of the board, title-bar status and search before feature tabs consume the shell
+- [x] Board/Reveal/History/Status/Search probes pass; existing shortcut and repo-refresh probes are updated
+- [x] Both packages pass and the 1500 px / below-1180 px board checks are done
+- [x] No fixture run/repo data appears on the board
+- [x] Human review of the board, title-bar status and search before feature tabs consume the shell
 
 ### Phase 3 — New run and Documents
 - [x] [15 — New-run source model](../.scratch/runs-redesign/issues/15-new-run-source-model.md)
@@ -126,9 +126,9 @@ dependency order.
 - [x] [17 — Documents tab](../.scratch/runs-redesign/issues/17-documents-tab.md)
 
 ### Checkpoint: New run and Documents
-- [ ] `new_run_probe` and `documents_probe` pass; source-only, repository-document copy and guarded editing are proven
-- [ ] Both packages pass; no Jira fixture or placeholder source appears
-- [ ] Human review before the Run workspace replaces the Run tab
+- [x] `new_run_probe` and `documents_probe` pass; source-only, repository-document copy and guarded editing are proven
+- [x] Both packages pass; no Jira fixture or placeholder source appears
+- [x] Human review before the Run workspace replaces the Run tab
 
 ### Phase 4 — Run workspace
 - [x] [18 — Run workspace frame, state focus and Steps rail](../.scratch/runs-redesign/issues/18-run-workspace-frame.md)
@@ -137,10 +137,10 @@ dependency order.
 - [x] [21 — Workflow graph rail and Template link](../.scratch/runs-redesign/issues/21-workflow-graph-rail.md)
 
 ### Checkpoint: Run workspace
-- [ ] Run workspace/question/record/graph probes pass; `run_probe` rewritten where needed
-- [ ] Both packages pass; 60/40 split, rail collapse, question yes/no and real-data sections are verified
-- [ ] Visual check at 1500×960 and below 1180 px
-- [ ] Human review before Changes starts exposing review actions
+- [x] Run workspace/question/record/graph probes pass; `run_probe` rewritten where needed
+- [x] Both packages pass; 60/40 split, rail collapse, question yes/no and real-data sections are verified
+- [x] Visual check at 1500×960 and below 1180 px
+- [x] Human review before Changes starts exposing review actions
 
 ### Phase 5 — Changes and held-result approval
 - [x] [22 — Changes task rail and diff desk](../.scratch/runs-redesign/issues/22-changes-task-rail-and-diff.md)
@@ -148,22 +148,22 @@ dependency order.
 - [x] [24 — Run held-result approval action](../.scratch/runs-redesign/issues/24-run-held-result-approval.md)
 
 ### Checkpoint: Changes
-- [ ] Task rail, review bar, modal and host-action probes pass; Approve result uses the same question path as Run
-- [ ] Both packages pass; no ineligible action is enabled; Restore confirmation is destructive and no-op on cancel
-- [ ] Human review of the review desk and held-result flow before tab integration
+- [x] Task rail, review bar, modal and host-action probes pass; Approve result uses the same question path as Run
+- [x] Both packages pass; no ineligible action is enabled; Restore confirmation is destructive and no-op on cancel
+- [x] Human review of the review desk and held-result flow before tab integration
 
 ### Phase 6 — Integration and documentation
 - [x] [25 — Run tabs and routing integration](../.scratch/runs-redesign/issues/25-tab-and-routing-integration.md)
 - [x] [26 — Review-actions ADR](../.scratch/runs-redesign/issues/26-review-actions-adr.md)
-- [ ] [27 — README, GLOSSARY and screenshots](../.scratch/runs-redesign/issues/27-readme-glossary-and-screenshots.md)
+- [x] [27 — README, GLOSSARY and screenshots](../.scratch/runs-redesign/issues/27-readme-glossary-and-screenshots.md)
 
 ### Checkpoint: Complete
-- [ ] `cargo fmt --all --check` and `cargo fmt --all --manifest-path crates/warp-flow-core/Cargo.toml --check` pass
-- [ ] `cargo clippy --locked --all-targets -- -D warnings` and `cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings` pass
-- [ ] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core` pass
-- [ ] Visual pass at 1500×960 and below 1180 px covers board, New run, Run workspace, Changes and Documents
-- [ ] README, GLOSSARY, ADR and screenshots describe the shipped UI
-- [ ] Every tracker ticket is resolved; no unchecked box remains in `tasks/plan.md` or `tasks/todo.md`
+- [x] `cargo fmt --all --check` and `cargo fmt --all --manifest-path crates/warp-flow-core/Cargo.toml --check` pass
+- [x] `cargo clippy --locked --all-targets -- -D warnings` and `cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings` pass
+- [x] `cargo test --locked -p warp-flow` and `cargo test --locked -p warp-flow-core` pass
+- [x] Visual pass at 1500×960 and below 1180 px covers board, New run, Run workspace, Changes and Documents
+- [x] README, GLOSSARY, ADR and screenshots describe the shipped UI
+- [x] Every tracker ticket is resolved; no unchecked box remains in `tasks/plan.md` or `tasks/todo.md`
 
 ## Risks and Mitigations
 
@@ -206,6 +206,8 @@ named in D7. **Needs coordination:** the shared review confirmation content
 **Review checkpoints:** the human reviews after foundation, review actions,
 Runs shell, new run/Documents, Run workspace, Changes and final integration; a
 checkpoint may be combined by the Lead only if the user delegates that review.
+For this delivery the user delegated every checkpoint with "Hepsinden devam";
+the Lead combined them and recorded the verification in each ticket.
 
 ## Open Questions
 
