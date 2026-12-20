@@ -82,6 +82,27 @@ id = "ask"
 kind = "question"
 "#;
 
+/// A question that sends a rejected plan back to the step that wrote it.
+const PLAN_REWORK_WORKFLOW: &str = r#"
+schema = 3
+name = "probe"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+
+[[step.edges]]
+to = "analyze"
+when = "answer_no"
+max = 2
+"#;
+
 /// A gate that always fails, for the attempt-budget probe: the run spends its
 /// whole budget in one worker and writes one repair per attempt.
 const FAILING_GATE_WORKFLOW: &str = r#"
@@ -652,6 +673,69 @@ fn answering_a_question_continues_the_run_this_host_drives() {
     assert!(
         log.iter().any(|line| line.contains("answered by")),
         "the engine records the answer it picked up: {log:?}"
+    );
+
+    host.shutdown_within(Duration::from_secs(1));
+}
+
+#[test]
+fn rejecting_a_plan_with_a_prompt_runs_analyze_again() {
+    let fixture = Fixture::new("answer-rework", PLAN_REWORK_WORKFLOW);
+    let gate = Arc::new(ProbeGate::default());
+    gate.release.store(true, Ordering::SeqCst);
+    let host = Host::with_factory(probe_factory(gate));
+
+    host.start(&fixture.issue).expect("start");
+    wait_for_phase(&host, &fixture.issue, Phase::Waiting);
+    let question = fixture.issue.join("questions/01.md");
+    assert!(
+        question.is_file(),
+        "the question step wrote its first question"
+    );
+
+    let outcome = host
+        .answer(&fixture.issue, &question, "no: make it one task")
+        .expect("the answer is written");
+    assert_eq!(
+        outcome,
+        AnswerOutcome::Resumed,
+        "the window that drove the run to its question continues it"
+    );
+
+    let second = fixture.issue.join("questions/02.md");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !second.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "the run did not ask its second plan question; run.md: {:?}",
+            run_status(&fixture.issue)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    wait_for_phase(&host, &fixture.issue, Phase::Waiting);
+
+    let record = Document::read(fixture.issue.join("run.md")).expect("run.md parses");
+    assert!(
+        record
+            .body
+            .contains("| approve-plan | - | 1 | sent-back:analyze:answer_no |"),
+        "the rejection took the answer_no edge back to analyze: {}",
+        record.body
+    );
+    assert!(
+        record.body.matches("| analyze | - | ").count() == 2,
+        "analyze ran again after the prompt: {}",
+        record.body
+    );
+    let first = Document::read(&question).expect("the first question parses");
+    assert_eq!(first.front.get("state"), Some("consumed"));
+    let second = Document::read(&second).expect("the second question parses");
+    assert_eq!(second.front.get("state"), Some("open"));
+    let log = log_tail(&host, &fixture.issue);
+    assert!(
+        log.iter()
+            .any(|line| line.contains("answered `no: make it one task`")),
+        "the engine log names the prompt it acted on: {log:?}"
     );
 
     host.shutdown_within(Duration::from_secs(1));

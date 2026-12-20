@@ -2,8 +2,9 @@
 
 Status: proposed  
 Date: 2026-12-19  
-Design source: OpenDesign project `workflow` — Kapsam (P2), `prototype-p2-kapsam.html`
-and its project README. The current prototype code and README define three Run
+Design source: OpenDesign project `warp-flow` (formerly `workflow`; the project
+id is still `workflow`) — Kapsam (P2), `prototype-p2-kapsam.html` and its
+project README. The current prototype code and README define three Run
 tabs (Run, Changes, Documents). Several older screenshots still show the retired
 five-tab UI and are not authoritative.
 

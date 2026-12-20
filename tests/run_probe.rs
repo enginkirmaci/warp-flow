@@ -184,6 +184,15 @@ fn wait_for_bounds(cx: &mut VisualTestContext, name: &str) {
     panic!("{name} did not arrive");
 }
 
+/// Open the phase group holding `step` when the design's default left it
+/// folded (Plan and Close fold unless they hold the current step).
+fn reveal_rail_step(cx: &mut VisualTestContext, group: &str, step: &str) {
+    let step_selector = format!("flow-rail-step-{step}");
+    if cx.debug_bounds(selector(&step_selector)).is_none() {
+        click(cx, &format!("flow-rail-group-{group}"));
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "a probe seeds a file field by field; one call per session reads better than a builder"
@@ -301,6 +310,7 @@ fn the_selected_step_record_shows_only_its_own_sessions_and_expands_them(cx: &mu
     );
 
     // Selecting the analyze step brings only its own session.
+    reveal_rail_step(cx, "plan", "analyze");
     click(cx, "flow-rail-step-analyze");
     wait_for_bounds(cx, "flow-record-artifact-sessions-analyze-md");
     assert!(
@@ -390,6 +400,7 @@ fn the_run_screen_lists_the_pinned_workflow_in_the_steps_rail(cx: &mut TestAppCo
         cx.debug_bounds("flow-runs-all").is_some(),
         "the Runs scope list stays beside the open run"
     );
+    reveal_rail_step(cx, "plan", "analyze");
     assert!(
         cx.debug_bounds("flow-run-workflow-note").is_none(),
         "a readable workflow.toml needs no fallback note"
@@ -488,6 +499,7 @@ fn the_rail_derives_the_phases_and_keeps_the_old_matrix_out(cx: &mut TestAppCont
     settle(cx);
     click(cx, "flow-card-repo-a-run-matrix");
 
+    reveal_rail_step(cx, "plan", "analyze");
     for step in ["analyze", "code", "review", "test"] {
         let name = format!("flow-rail-step-{step}");
         assert!(
@@ -723,6 +735,8 @@ fn the_shipped_template_lists_every_pinned_step_once_in_its_phases(cx: &mut Test
     settle(cx);
     click(cx, "flow-card-repo-a-run-twelve");
 
+    reveal_rail_step(cx, "plan", "analyze");
+    reveal_rail_step(cx, "close", "cleanup");
     for step in [
         "analyze",
         "approve-plan",
@@ -762,7 +776,7 @@ fn the_shipped_template_lists_every_pinned_step_once_in_its_phases(cx: &mut Test
         );
     }
     assert!(
-        cx.update(|window, _| window.try_find_by_label("1/12 done").is_some()),
+        cx.update(|window, _| window.try_find_by_label("1 / 12 done").is_some()),
         "the rail counts the real done steps"
     );
 
@@ -1358,4 +1372,78 @@ fn c_copies_the_cursors_run_id(cx: &mut TestAppContext) {
     assert_eq!(copied.as_deref(), Some("run-copy"));
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A run whose step could not start because warp-agent's door is missing is a
+/// warning about the environment, not a person's turn: it shows the engine's
+/// reason and Resume instead of the Waiting on you focus.
+#[gpui_kit::gpui::test]
+fn a_door_wait_shows_a_warning_with_the_engine_reason(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("door-warning");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-door", "ready-for-agent", "Door wait", "Body.");
+    let dir = issue_dir(&repo, "run-door");
+    std::fs::write(
+        dir.join("run.md"),
+        "---\nissue: run-door\nworkflow: implement\nrevision: 1\nstatus: waiting\n\
+         waiting_for: warp-agent\nmax_attempts: 3\nstarted: 2026-11-21 11:00\n\
+         updated: 2026-11-21 12:00\n---\n\n\
+         # Run: implement\n\n## Log\n\n| Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n\n\
+         **Run stopped:** waiting for the warp-agent door: the door endpoint file \
+         /home/test/.warp/agent/ipc.token is missing or empty\n",
+    )
+    .expect("run.md");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    let run = page.read_with(cx, |page, _| {
+        page.snapshot_for_probe()
+            .runs()
+            .find(|run| run.key.id == "run-door")
+            .cloned()
+            .expect("the scan sees the waiting run")
+    });
+    assert!(run.waiting_for_door);
+    assert_eq!(
+        run.column,
+        Column::Running,
+        "the warning stays out of the attention lanes"
+    );
+    assert!(
+        cx.debug_bounds("flow-card-edge-repo-a-run-door").is_none(),
+        "the card takes no attention edge"
+    );
+
+    click(cx, "flow-card-repo-a-run-door");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-run").is_some());
+    assert!(
+        cx.debug_bounds("flow-run-warning").is_some(),
+        "the door wait is drawn as a warning card"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-warning-reason").is_some(),
+        "the warning carries the engine's own reason"
+    );
+    assert!(cx.debug_bounds("flow-run-focus-waiting").is_none());
+    assert!(
+        cx.debug_bounds("flow-run-focus-resume").is_some(),
+        "Resume continues the run once Warp Agent is running"
+    );
+    assert!(
+        cx.update(|window, _| window
+            .try_find_by_label("Warp Agent is not running")
+            .is_some()),
+        "the warning names the missing program"
+    );
+
+    cleanup(home);
 }

@@ -68,7 +68,9 @@ and shows the reader as read-only.
 
 - Renders markdown through the family markdown kit at the reading measure;
   task lists render as checkboxes (read-only ticks); headings, code, lists and
-  images follow the existing renderer. Non-markdown is not listed here.
+  images follow the existing renderer, with relative image links resolved from
+  the issue folder so an `attachments/<name>` link works in any of its
+  documents. Non-markdown is not listed here.
 - A missing/unreadable document shows a one-line notice (the path and reason),
   not a half-rendered page. A produced document not yet written is absent from
   the list rather than a fake empty shell.

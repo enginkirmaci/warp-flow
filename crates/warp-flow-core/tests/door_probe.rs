@@ -73,6 +73,10 @@ enum Mode {
     SubscribeOverflow,
     /// Close the connection when the prompt is sent, after the session exists.
     CloseOnPrompt,
+    /// Publish dsh enabled but stopped until `harness start`, then ready.
+    DshStopped,
+    /// Publish dsh enabled but stopped even after `harness start` answers ok.
+    DshStillStopped,
 }
 
 /// One request the fake received, in order.
@@ -193,6 +197,7 @@ fn serve(
     }
 
     let mut subscription: Option<String> = None;
+    let mut dsh_ready = !matches!(mode, Mode::DshStopped | Mode::DshStillStopped);
     let mut prompt = String::new();
     loop {
         line.clear();
@@ -228,7 +233,7 @@ fn serve(
             ),
             ("harness", Some("metadata")) => send(
                 &mut writer,
-                &json!({"id": id, "ok": true, "harnesses": harness_metadata()}),
+                &json!({"id": id, "ok": true, "harnesses": harness_metadata(dsh_ready)}),
             ),
             ("models", _) => send(
                 &mut writer,
@@ -240,7 +245,14 @@ fn serve(
                     "harnesses": [{"id": "opencode-v2", "label": "opencode v2"}, {"id": HARNESS, "label": "DeepSeek (dsh)"}],
                 }),
             ),
-            ("harness", Some("start")) => send(&mut writer, &json!({"id": id, "ok": true})),
+            ("harness", Some("start")) => {
+                if matches!(mode, Mode::DshStopped)
+                    && params.get("harness").and_then(Value::as_str) == Some(HARNESS)
+                {
+                    dsh_ready = true;
+                }
+                send(&mut writer, &json!({"id": id, "ok": true}))
+            }
             ("subscribe", _) => {
                 subscription = frame
                     .get("subscription")
@@ -342,7 +354,7 @@ fn serve(
 
 /// The enabled harness set: `dsh` is managed; `opencode-v2` is attached; the
 /// disabled and the unavailable entries must not be selected.
-fn harness_metadata() -> Value {
+fn harness_metadata(dsh_available: bool) -> Value {
     json!([
         {
             "id": "opencode-v2",
@@ -357,8 +369,8 @@ fn harness_metadata() -> Value {
             "label": "DeepSeek (dsh)",
             "connection": "managed",
             "enabled": true,
-            "available": true,
-            "state": "ready",
+            "available": dsh_available,
+            "state": if dsh_available { "ready" } else { "stopped" },
         },
         {
             "id": "opencode",
@@ -527,7 +539,12 @@ fn pushes(
     }
     if matches!(
         mode,
-        Mode::RoundTrip | Mode::TitlelessFirst | Mode::IdleAtCreate | Mode::TranscriptError
+        Mode::RoundTrip
+            | Mode::TitlelessFirst
+            | Mode::IdleAtCreate
+            | Mode::TranscriptError
+            | Mode::DshStopped
+            | Mode::DshStillStopped
     ) {
         push_event(
             stream,
@@ -842,6 +859,124 @@ fn a_session_that_keeps_streaming_past_the_cap_finishes() {
             .iter()
             .all(|record| record.method.as_deref() != Some("interrupt")),
         "a working session must not be interrupted: {records:#?}"
+    );
+}
+
+#[test]
+fn a_named_stopped_harness_is_started_before_the_catalog_refuses_it() {
+    let fake = FakeDoor::start(Mode::DshStopped);
+    let mut harness = DoorHarness::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let mut request = step_request(PROMPT);
+    request.step.harness = Some(HARNESS.to_owned());
+    request.step.model = Some(MODEL.to_owned());
+    request.step.effort = Some("max".to_owned());
+
+    let outcome = harness
+        .run(&request)
+        .expect("the named harness starts and the step completes");
+    assert!(
+        matches!(outcome, StepOutcome::Done { ref text, .. } if text == "ok"),
+        "expected Done, got {outcome:?}"
+    );
+    let records = fake.records();
+    let metadata: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            record.cmd == "harness" && record.method.as_deref() == Some("metadata")
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let start = records
+        .iter()
+        .position(|record| record.cmd == "harness" && record.method.as_deref() == Some("start"))
+        .expect("the stopped named harness was started");
+    let create = records
+        .iter()
+        .position(|record| record.cmd == "harness" && record.method.as_deref() == Some("create"))
+        .expect("the session was created");
+    assert_eq!(metadata.len(), 2, "the catalog is re-read after starting");
+    assert!(
+        metadata[0] < start && start < metadata[1],
+        "the start sits between the two catalog reads: {records:#?}"
+    );
+    assert_eq!(records[start].params()["harness"], json!(HARNESS));
+    assert_eq!(
+        records[start].params()["directory"],
+        json!(request.workdir.to_string_lossy().into_owned())
+    );
+    assert!(metadata[1] < create, "the create follows the ready catalog");
+    assert_eq!(records[create].params()["model"], json!(MODEL));
+    let prompt = records
+        .iter()
+        .position(|record| {
+            record.cmd == "harness" && record.method.as_deref() == Some("send_prompt")
+        })
+        .expect("the prompt was sent");
+    assert_eq!(
+        records[prompt].params()["variant"],
+        json!("max"),
+        "the declared effort survives the start-then-choose path"
+    );
+}
+
+#[test]
+fn a_named_harness_that_stays_unavailable_is_refused() {
+    let fake = FakeDoor::start(Mode::DshStillStopped);
+    let mut harness = DoorHarness::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let mut request = step_request(PROMPT);
+    request.step.harness = Some(HARNESS.to_owned());
+
+    let error = harness
+        .run(&request)
+        .expect_err("a harness still stopped after start blocks the step");
+    let text = error.to_string();
+    assert!(
+        text.contains("step `code`") && text.contains("`dsh`") && text.contains("unavailable"),
+        "the refusal names the step and the harness: {text}"
+    );
+    let records = fake.records();
+    let start = records
+        .iter()
+        .position(|record| record.cmd == "harness" && record.method.as_deref() == Some("start"))
+        .expect("starting the named harness was attempted");
+    let metadata_after = records
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, record)| record.cmd == "harness" && record.method.as_deref() == Some("metadata"))
+        .map(|(index, _)| index)
+        .expect("the catalog is re-read after the start");
+    assert!(start < metadata_after);
+    assert!(
+        !records
+            .iter()
+            .any(|record| record.cmd == "harness" && record.method.as_deref() == Some("create")),
+        "no session is created for an unavailable harness: {records:#?}"
+    );
+}
+
+#[test]
+fn an_unknown_named_harness_is_refused_without_starting_anything() {
+    let fake = FakeDoor::start(Mode::DshStopped);
+    let mut harness = DoorHarness::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let mut request = step_request(PROMPT);
+    request.step.harness = Some("nowhere".to_owned());
+
+    let error = harness
+        .run(&request)
+        .expect_err("a harness the door does not publish is refused");
+    let text = error.to_string();
+    assert!(
+        text.contains("does not publish") && text.contains("`nowhere`"),
+        "the refusal names the unknown harness: {text}"
+    );
+    assert!(
+        !fake
+            .records()
+            .iter()
+            .any(|record| record.cmd == "harness" && record.method.as_deref() == Some("start")),
+        "an unknown name is not sent to start"
     );
 }
 

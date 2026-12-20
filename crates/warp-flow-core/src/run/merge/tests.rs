@@ -1423,7 +1423,12 @@ fn the_shipped_template_runs_only_its_per_task_gates_at_merge() {
         .collect();
     assert_eq!(
         gates,
-        vec!["fmt".to_owned(), "clippy".to_owned(), "test".to_owned()],
+        vec![
+            "version".to_owned(),
+            "fmt".to_owned(),
+            "clippy".to_owned(),
+            "test".to_owned()
+        ],
         "the merge re-runs the repository's own checks, in declaration order"
     );
     assert!(

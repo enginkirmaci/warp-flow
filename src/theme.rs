@@ -47,6 +47,26 @@ pub fn ok_bg() -> gpui::Hsla {
     tint(OK)
 }
 
+/// Blend an opaque overlay into a base at `alpha` (0..=1). Used by the Run
+/// workspace's tinted bands, which need one opaque colour rather than a
+/// translucent fill over an unknown parent.
+pub fn mix(base: gpui::Rgba, overlay: gpui::Rgba, alpha: f32) -> gpui::Rgba {
+    let alpha = alpha.clamp(0., 1.);
+    gpui::Rgba {
+        r: base.r + (overlay.r - base.r) * alpha,
+        g: base.g + (overlay.g - base.g) * alpha,
+        b: base.b + (overlay.b - base.b) * alpha,
+        a: 1.,
+    }
+}
+
+/// The waiting-question band: the rail's dark tone with the smallest warm
+/// changes cast, close to the E2 question surface without leaving the live
+/// palette.
+pub fn run_question_bg() -> gpui::Rgba {
+    mix(window_chrome(), CHANGES, 0.03)
+}
+
 // ---- shell metrics ----------------------------------------------------------
 
 /// The title bar's height, from the shared shell.
@@ -110,4 +130,124 @@ pub fn apply_kit_theme(cx: &mut gpui::App) {
         ramp.base,
         cx,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::Rgba;
+
+    use super::palette::{self, RAMPS};
+
+    /// WCAG's relative luminance for one sRGB channel in 0..=1.
+    fn linear(channel: f32) -> f64 {
+        let channel = f64::from(channel);
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance(color: Rgba) -> f64 {
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+
+    fn contrast(left: Rgba, right: Rgba) -> f64 {
+        let left = luminance(left);
+        let right = luminance(right);
+        let (high, low) = if left >= right {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        (high + 0.05) / (low + 0.05)
+    }
+
+    /// The plan card and Run screen text pairs clear WCAG AA for normal text
+    /// in every palette the settings offer, and the focus indicator clears the
+    /// 3:1 non-text threshold on the surfaces it is drawn over.
+    #[test]
+    fn plan_card_and_run_text_clear_wcag_aa_in_every_palette() {
+        for ramp in &RAMPS {
+            let surfaces = [
+                ("well", ramp.well),
+                ("chrome", ramp.chrome),
+                ("base", ramp.base),
+                ("panel", ramp.panel),
+                ("raised", ramp.raised),
+            ];
+            for (fg_name, fg) in [
+                ("text", ramp.text),
+                ("text_dim", ramp.text_dim),
+                ("text_muted", ramp.text_muted),
+            ] {
+                for (bg_name, bg) in surfaces {
+                    let ratio = contrast(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{}: {fg_name} on {bg_name} is {ratio:.2}:1, below AA 4.5:1",
+                        ramp.key
+                    );
+                }
+            }
+            for (bg_name, bg) in [
+                ("base", ramp.base),
+                ("panel", ramp.panel),
+                ("accent_soft", ramp.accent_soft),
+                ("raised", ramp.raised),
+            ] {
+                let ratio = contrast(ramp.accent_ink, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: accent_ink on {bg_name} is {ratio:.2}:1, below AA",
+                    ramp.key
+                );
+            }
+            for (bg_name, bg) in [("accent", ramp.accent), ("accent_hover", ramp.accent_hover)] {
+                let ratio = contrast(ramp.on_accent, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: on_accent on {bg_name} is {ratio:.2}:1, below AA",
+                    ramp.key
+                );
+            }
+            for (fg_name, fg) in [
+                ("warning", palette::WARN),
+                ("changes", palette::CHANGES),
+                ("danger", palette::DANGER),
+            ] {
+                for (bg_name, bg) in [
+                    ("base", ramp.base),
+                    ("panel", ramp.panel),
+                    ("raised", ramp.raised),
+                ] {
+                    let ratio = contrast(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{}: {fg_name} on {bg_name} is {ratio:.2}:1, below AA",
+                        ramp.key
+                    );
+                }
+            }
+            for (bg_name, bg) in [
+                ("base", ramp.base),
+                ("panel", ramp.panel),
+                ("raised", ramp.raised),
+                ("accent_soft", ramp.accent_soft),
+            ] {
+                let ratio = contrast(ramp.accent, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{}: focus ring on {bg_name} is {ratio:.2}:1, below 3:1",
+                    ramp.key
+                );
+            }
+            let focus_border = contrast(ramp.on_accent, ramp.accent);
+            assert!(
+                focus_border >= 3.0,
+                "{}: focused primary border is {focus_border:.2}:1, below 3:1",
+                ramp.key
+            );
+        }
+    }
 }

@@ -331,7 +331,7 @@ fn new_step(id: &str, kind: StepKind, depends_on: Option<&[&str]>) -> Step {
 /// steps their project has instead of deleting the ones it does not. The shape
 /// mirrors this repository's own `.flow/workflow.toml` — analyze the request
 /// and write the plan (ADR-0022), let a person approve it, then per-task code,
-/// the three gates cheapest first, review and its return to code, the bump
+/// the CI checks cheapest first, review and its return to code, the bump
 /// gate, the merge with its conflict and gate-failure repair steps (ADR-0020,
 /// ADR-0024), the closing summary, the result approval and cleanup (ADR-0021).
 ///
@@ -379,11 +379,24 @@ pub(super) fn new_graph() -> Workflow {
             approve
         },
         harness("code", "code", None, true, None),
-        // The three checks are repository-agnostic, cheapest first, so a task
-        // fails on fmt before it spends half an hour in the test suite. Each
+        // The CI checks run cheapest first, so a task fails on a mismatch or
+        // formatting before it spends half an hour in the test suite. Each
         // names the step it measures, so the lane hangs off `code` rather than
         // off the header above it.
-        gate("fmt", "cargo fmt --all --check", 300, true, Some(&["code"])),
+        gate(
+            "version",
+            "python3 scripts/version.py check",
+            300,
+            true,
+            Some(&["code"]),
+        ),
+        gate(
+            "fmt",
+            "cargo fmt --all --check",
+            300,
+            true,
+            Some(&["version"]),
+        ),
         gate(
             "clippy",
             "cargo clippy --locked --all-targets -- -D warnings",

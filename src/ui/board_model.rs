@@ -302,6 +302,7 @@ mod tests {
             status,
             column: Column::from_state(status, false),
             held_result: false,
+            waiting_for_door: false,
             step: step.to_owned(),
             workflow: "implement@1".to_owned(),
             attempts: 0,

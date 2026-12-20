@@ -509,6 +509,10 @@ pub struct Run {
     /// The engine's durable `held_result: true` marker after an approve-result
     /// `no`; never inferred from prose.
     pub held_result: bool,
+    /// The engine's durable `waiting_for: warp-agent` marker: the run is
+    /// waiting for warp-agent's door, not for a person or a failing step.
+    /// The scanner also reads the older record's stop sentence as a fallback.
+    pub waiting_for_door: bool,
     /// `run.md`'s `step`, else the last log row's step.
     pub step: String,
     /// `workflow@revision` when both are recorded.

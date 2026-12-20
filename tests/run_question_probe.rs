@@ -451,12 +451,15 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
         "the real question title is on the card"
     );
     assert!(
-        has_label(cx, "Approve the plan") && has_label(cx, "Send it back with notes"),
+        has_label(cx, "Approve the plan") && has_label(cx, "Send it back to analyze"),
         "the plan gate offers its two labelled sides"
     );
     assert!(
-        has_label(cx, "Nothing moves until you answer."),
-        "the plan helper says nothing moves until answered"
+        has_label(
+            cx,
+            "Nothing moves until you answer. A prompt alone sends the plan back to analyze."
+        ),
+        "the plan helper says nothing moves until answered and a prompt returns to analyze"
     );
     assert!(has_label(cx, "Answer"), "the primary Answer is on the card");
     assert!(
@@ -485,7 +488,7 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
 
     let card = bounds(cx, "flow-run-question");
     let bottom = card.origin.y + card.size.height;
-    for panel in ["flow-record-what-happened", "flow-record-log"] {
+    for panel in ["flow-record-primary", "flow-record-log"] {
         assert!(
             bounds(cx, panel).origin.y >= bottom,
             "{panel} stays below the card, not inside it"
@@ -517,7 +520,7 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
 }
 
 #[gpui_kit::gpui::test]
-fn a_plan_approval_needs_a_side_and_writes_yes_with_the_note(cx: &mut TestAppContext) {
+fn a_plan_approval_takes_yes_with_its_note(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("plan-answer");
     cx.update(gpui_kit::init);
@@ -529,21 +532,6 @@ fn a_plan_approval_needs_a_side_and_writes_yes_with_the_note(cx: &mut TestAppCon
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
     click(cx, "flow-card-repo-a-run-plan");
-
-    // A note alone is not an approval: the disabled Answer writes nothing.
-    click(cx, "flow-answer-field");
-    cx.simulate_input("looks good");
-    settle(cx);
-    click(cx, "flow-answer-submit");
-    let text = fs::read_to_string(&question).expect("the question file");
-    assert!(
-        text.contains("state: open") && !text.contains("answer:"),
-        "a note alone is not an approval:\n{text}"
-    );
-    assert!(
-        cx.debug_bounds("flow-answer-error").is_some(),
-        "the card says why nothing was sent"
-    );
 
     // Picking a side names the outcome but does not send on its own.
     click(cx, "flow-answer-yes");
@@ -557,6 +545,9 @@ fn a_plan_approval_needs_a_side_and_writes_yes_with_the_note(cx: &mut TestAppCon
         "picking a side alone does not answer:\n{text}"
     );
 
+    click(cx, "flow-answer-field");
+    cx.simulate_input("looks good");
+    settle(cx);
     click(cx, "flow-answer-submit");
     let text = fs::read_to_string(&question).expect("the question file");
     assert!(
@@ -606,7 +597,7 @@ fn a_plan_rejection_writes_literal_no_with_its_note(cx: &mut TestAppContext) {
 
     click(cx, "flow-answer-no");
     assert!(
-        has_label(cx, "Send back to analyze"),
+        has_label(cx, "Send prompt to analyze"),
         "the plan rejection CTA names where it goes"
     );
     click(cx, "flow-answer-field");
@@ -624,6 +615,115 @@ fn a_plan_rejection_writes_literal_no_with_its_note(cx: &mut TestAppContext) {
         "the answer is the engine's word, not the button's:\n{text}"
     );
     assert!(text.contains("state: answered"), "{text}");
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_plan_prompt_alone_sends_the_plan_back_to_analyze(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("plan-prompt");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_plan_repo(&home);
+    let question = repo.join(".scratch/run-plan/questions/01.md");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-plan");
+    assert!(
+        has_label(cx, "Send it back to analyze"),
+        "the plan gate names the return to analyze"
+    );
+
+    // No side is picked: the prompt is itself the answer `no`.
+    click(cx, "flow-answer-field");
+    cx.simulate_input("keep the rail but add a task");
+    settle(cx);
+    assert!(
+        has_label(cx, "Send prompt to analyze"),
+        "typing a prompt arms the return to analyze"
+    );
+    click(cx, "flow-answer-submit");
+
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(
+        text.contains("answer: no: keep the rail but add a task"),
+        "the prompt travels as `no: <prompt>`:\n{text}"
+    );
+    assert!(text.contains("state: answered"), "{text}");
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_plan_gate_is_keyboard_only_reachable_and_usable(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("plan-keyboard");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_plan_repo(&home);
+    let question = repo.join(".scratch/run-plan/questions/01.md");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-plan");
+
+    // A new question takes focus on its title, so a screen reader announces
+    // what the run is waiting for; Tab then walks the controls in order.
+    let (title, yes, no) = page.read_with(cx, |page, _| page.question_focus_for_probe());
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        title,
+        "a new question focuses its title for announcement"
+    );
+    cx.simulate_keystrokes("tab");
+    settle(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        yes,
+        "Tab after the title reaches the first radio side"
+    );
+    cx.simulate_keystrokes("space");
+    // `simulate_keystrokes` dispatches KeyDown only; GPUI's keyboard click is
+    // completed by the matching KeyUp, as a real keyboard sends.
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("space").expect("the space keystroke"),
+    });
+    settle(cx);
+    assert!(
+        has_label(cx, "Approve and start coding"),
+        "Space on the focused first radio chooses it"
+    );
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    assert!(
+        has_label(cx, "Send prompt to analyze"),
+        "an arrow key moves the radio choice to the other side"
+    );
+    cx.simulate_keystrokes("tab");
+    settle(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        no,
+        "Tab moves to the second radio side"
+    );
+    cx.simulate_keystrokes("tab");
+    settle(cx);
+    cx.simulate_input("keep the rail but add a task");
+    settle(cx);
+    assert!(
+        has_label(cx, "Send prompt to analyze"),
+        "typing into the focused prompt field keeps the return action armed"
+    );
+    assert!(
+        !fs::read_to_string(&question)
+            .expect("question file")
+            .contains("answer:"),
+        "keyboard selection alone does not submit the answer"
+    );
 
     cleanup(home);
 }

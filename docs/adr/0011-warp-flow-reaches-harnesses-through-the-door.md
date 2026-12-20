@@ -2,7 +2,9 @@
 
 _Status: accepted. Moved from warp-suite, 2026-11-22. Amended 2026-12-19: the
 verbs the client actually calls are recorded, and door unavailability waits
-before a session exists while a transport loss after it is a failed attempt._
+before a session exists while a transport loss after it is a failed attempt.
+Amended 2026-12-20: the record marks that wait as `waiting_for: warp-agent` and
+the app shows it as a warning, not as Waiting on you or an error._
 
 warp-flow does not spawn `opencode` or `dsh` and does not speak either
 harness's protocol itself. It attaches to warp-agent's door — `~/.warp/agent/`

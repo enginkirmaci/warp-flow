@@ -220,6 +220,15 @@ pub fn plan(run: &Run, phase: Option<Phase>) -> Plan {
         };
     }
 
+    if run.waiting_for_door {
+        return Plan {
+            primary: Some(Primary::Resume),
+            primary_reason: Some("Warp Agent is not running; start it, then resume the run."),
+            abandon,
+            ..Plan::default()
+        };
+    }
+
     if phase == Some(Phase::Waiting) || run.status == RunState::Waiting {
         return Plan {
             primary: Some(Primary::Resume),
@@ -279,6 +288,7 @@ mod tests {
             column: state.column(false),
             status: state,
             held_result: false,
+            waiting_for_door: false,
             step: "analyze".to_owned(),
             workflow: "implement@1".to_owned(),
             attempts: 1,
@@ -414,6 +424,25 @@ mod tests {
         assert_eq!(plan.primary, None);
         assert!(plan.pause.is_none(), "a waiting run has no worker to pause");
         assert!(plan.abandon.is_some_and(|flag| flag.enabled));
+    }
+
+    #[test]
+    fn a_door_wait_resumes_with_a_warp_agent_reason() {
+        let mut run = run(RunState::Waiting);
+        run.waiting_for_door = true;
+        run.column = Column::Running;
+        let plan = plan(&run, Some(Phase::Waiting));
+        assert_eq!(plan.primary, Some(Primary::Resume));
+        let reason = plan.primary_reason.expect("the reason is shown");
+        assert!(reason.contains("Warp Agent"), "{reason}");
+        assert!(
+            reason.contains("start it"),
+            "the warning names what to do before resuming: {reason}"
+        );
+        assert!(
+            !reason.contains("question"),
+            "a door wait is not a person's answer: {reason}"
+        );
     }
 
     /// A pause asked while the run waited on a question is visible in the plan:

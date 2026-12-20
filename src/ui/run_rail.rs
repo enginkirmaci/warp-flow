@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, Role, SharedString, div, px};
+use gpui::{AnyElement, Context, FontWeight, Role, SharedString, div, px, relative};
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::graph::{Step, StepKind, Workflow};
 use warpui_kit_core::tooltip::tooltip_text;
@@ -20,7 +20,7 @@ use crate::theme;
 use crate::ui::view_state::RailView;
 use crate::ui::window::FlowApp;
 
-use super::{duration_words, kind_icon, kind_word, stamp_seconds, state_color, state_icon};
+use super::{count_word, duration_words, kind_word, stamp_seconds, state_color, state_icon};
 
 /// The width the collapsed rail keeps: enough for one glyph and its progress.
 pub(crate) const MINI_RAIL_WIDTH: f32 = 56.;
@@ -61,11 +61,6 @@ impl Phase {
 pub(crate) struct RailGroup {
     pub(crate) name: String,
     pub(crate) step_ids: Vec<String>,
-}
-
-/// The group names the window seeds as expanded when a run is first opened.
-pub(crate) fn group_names(run: &Run) -> Vec<String> {
-    groups(run).into_iter().map(|group| group.name).collect()
 }
 
 /// The run's rail groups: the pinned graph's phases, or one `Steps` fallback
@@ -293,6 +288,95 @@ pub(crate) fn progress(run: &Run) -> (usize, usize) {
     (done, run.steps.len())
 }
 
+/// The strip segment's tone: pending/skipped steps are quiet, never the bright
+/// idle glyph colour that belongs on a label.
+fn segment_color(state: StepState) -> gpui::Rgba {
+    match state {
+        StepState::Idle | StepState::Skipped => theme::line_strong(),
+        other => state_color(other),
+    }
+}
+
+/// The workflow rail's one-line state summary in the design's order.
+fn workflow_summary(run: &Run) -> Vec<String> {
+    let mut done = 0;
+    let mut running = 0;
+    let mut waiting = 0;
+    let mut failed = 0;
+    let mut skipped = 0;
+    let mut not_run = 0;
+    for step in &run.steps {
+        match step.state {
+            StepState::Done => done += 1,
+            StepState::Running => running += 1,
+            StepState::Waiting => waiting += 1,
+            StepState::Failed => failed += 1,
+            StepState::Skipped => skipped += 1,
+            StepState::Idle => not_run += 1,
+        }
+    }
+    let mut parts = Vec::new();
+    for (count, label) in [
+        (done, "done"),
+        (running, "running"),
+        (waiting, "waiting"),
+        (failed, "failed"),
+        (skipped, "skipped"),
+        (not_run, "not run yet"),
+    ] {
+        if count > 0 {
+            parts.push(format!("{count} {label}"));
+        }
+    }
+    parts
+}
+
+/// The trigger edges that point back to an ancestor: the workflow rail's
+/// legend. A forward edge is already drawn as the graph's dependency and is
+/// not a loop.
+fn back_edges(workflow: &Workflow) -> Vec<String> {
+    let mut edges = Vec::new();
+    for step in &workflow.steps {
+        let ancestors = ancestors_of(workflow, step);
+        for edge in &step.edges {
+            if ancestors.contains(&edge.to) {
+                let label = format!("{} → {}", step.id, edge.to);
+                if !edges.contains(&label) {
+                    edges.push(label);
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// One 24 px icon button for the rail header. It is the same shape in both the
+/// Steps and Workflow views: quiet glyph, hover wash, focus ring.
+fn rail_icon_button(
+    selector: &'static str,
+    icon_path: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .a11y_button(label)
+        .test_support()
+        .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(|style| style.bg(theme::raised()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(theme::scaled(24.)))
+        .rounded(px(4.))
+        .hover(|style| style.bg(theme::raised()))
+        .on_click(on_click)
+        .child(icon(icon_path, px(theme::scaled(15.)), theme::text_muted()))
+        .into_any_element()
+}
+
 fn current_step_id(run: &Run) -> Option<String> {
     let (step, _) = run.current_step_and_task();
     (step != "—" && !step.is_empty()).then_some(step)
@@ -338,30 +422,116 @@ fn dependency_wait(run: &Run, step: &StepView) -> Option<String> {
 
 /// The human outcome of one step, from the real state and log row.
 pub(crate) fn step_outcome(run: &Run, step: &StepView) -> String {
-    match step.state {
+    let latest = latest_outcome(run, step);
+    outcome_text(run, step, step.state, latest)
+}
+
+/// The human outcome line shared by the rail row and the selected step's
+/// header. The engine records words like `done`; the screen names what that
+/// outcome means for the canonical steps, and falls back to the recorded word
+/// for a custom workflow's steps. Nothing here invents data: every sentence
+/// follows the real state, the pinned id and the run's real task count.
+pub(crate) fn outcome_text(
+    run: &Run,
+    step: &StepView,
+    state: StepState,
+    latest: Option<&str>,
+) -> String {
+    let latest = latest.filter(|outcome| outcome_state(outcome) == state);
+    let tasks = run.tasks_total;
+    let tasks_word = count_word(tasks, "task");
+    match state {
         StepState::Skipped => "skipped".to_owned(),
         StepState::Idle => dependency_wait(run, step)
             .map(|waiting| format!("waits for {waiting}"))
             .unwrap_or_else(|| "not run yet".to_owned()),
-        StepState::Waiting => "waiting on you".to_owned(),
-        StepState::Running => latest_outcome(run, step)
-            .filter(|outcome| outcome_state(outcome) == StepState::Running)
-            .map(str::to_owned)
-            .unwrap_or_else(|| "running".to_owned()),
-        StepState::Failed => latest_outcome(run, step)
-            .filter(|outcome| outcome_state(outcome) == StepState::Failed)
-            .map(str::to_owned)
-            .unwrap_or_else(|| "failed".to_owned()),
-        StepState::Done => latest_outcome(run, step)
-            .filter(|outcome| outcome_state(outcome) == StepState::Done)
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if step.kind == Some(StepKind::Question) {
-                    "answered".to_owned()
-                } else {
-                    "done".to_owned()
+        StepState::Waiting => {
+            if step.kind == Some(StepKind::Question) {
+                match run
+                    .question
+                    .as_ref()
+                    .filter(|question| question.asked_by == step.id)
+                    .map(|question| question.asked_by.as_str())
+                {
+                    Some("approve-plan") => "waiting for your plan approval".to_owned(),
+                    Some("approve-result") => "waiting for your result approval".to_owned(),
+                    Some(_) => "waiting for your answer".to_owned(),
+                    None => "waiting for you".to_owned(),
                 }
-            }),
+            } else if step.kind == Some(StepKind::Merge) {
+                "waiting for your answer on the queue".to_owned()
+            } else {
+                "waiting for you".to_owned()
+            }
+        }
+        StepState::Running => match step.kind {
+            Some(StepKind::Question) => "asking for your answer".to_owned(),
+            Some(StepKind::Gate) => {
+                // A gate can already have a failed attempt behind it while the
+                // step is still the run's current one; keep that real word.
+                if latest_outcome(run, step)
+                    .is_some_and(|outcome| outcome_state(outcome) == StepState::Failed)
+                {
+                    latest_outcome(run, step)
+                        .unwrap_or("gate-failed")
+                        .to_owned()
+                } else {
+                    "running the gate".to_owned()
+                }
+            }
+            Some(StepKind::Merge) => "merging the queue".to_owned(),
+            Some(StepKind::Cleanup) => "removing the task worktrees".to_owned(),
+            _ => latest.unwrap_or("running").to_owned(),
+        },
+        StepState::Failed => latest.unwrap_or("failed").to_owned(),
+        StepState::Done => done_outcome(run, step, latest, tasks, &tasks_word),
+    }
+}
+
+/// The done-state sentence for the canonical steps; a custom id keeps the
+/// recorded outcome instead of a fixture phrase.
+fn done_outcome(
+    _run: &Run,
+    step: &StepView,
+    latest: Option<&str>,
+    tasks: usize,
+    tasks_word: &str,
+) -> String {
+    match step.kind {
+        Some(StepKind::Question) => match step.id.as_str() {
+            "approve-plan" | "approve-result" => "answered".to_owned(),
+            _ => latest.unwrap_or("answered").to_owned(),
+        },
+        Some(StepKind::Harness) => match step.id.as_str() {
+            "analyze" if tasks > 0 => format!("wrote spec.md · {tasks_word}"),
+            "analyze" => "wrote spec.md".to_owned(),
+            "code" if tasks > 0 => format!("{tasks_word} written in worktrees"),
+            "code" => "work written in worktrees".to_owned(),
+            "review" if tasks > 0 => format!("{tasks_word} reviewed"),
+            "review" => "reviewed".to_owned(),
+            "summary" => "wrote summary.md".to_owned(),
+            "resolve-conflict" if tasks > 0 => format!("{tasks_word} repaired"),
+            "resolve-conflict" => "repaired".to_owned(),
+            "fix-gates" if tasks > 0 => format!("{tasks_word} fixed"),
+            "fix-gates" => "fixed".to_owned(),
+            _ => latest.unwrap_or("done").to_owned(),
+        },
+        Some(StepKind::Gate) => match step.id.as_str() {
+            "fmt" if tasks > 0 => format!("{tasks_word} formatted cleanly"),
+            "fmt" => "formatted cleanly".to_owned(),
+            "clippy" if tasks > 0 => format!("{tasks_word} clippy-clean"),
+            "clippy" => "clippy-clean".to_owned(),
+            "test" if tasks > 0 => format!("{tasks_word} passed"),
+            "test" => "tests passed".to_owned(),
+            "bump" => "version bumped on main".to_owned(),
+            "version" => "version checked".to_owned(),
+            _ => latest.unwrap_or("passed").to_owned(),
+        },
+        Some(StepKind::Merge) if tasks > 0 => format!("merged {tasks_word} into main"),
+        Some(StepKind::Merge) => "merged into main".to_owned(),
+        Some(StepKind::Cleanup) if tasks > 0 => format!("removed {tasks_word} and branches"),
+        Some(StepKind::Cleanup) => "removed worktrees and branches".to_owned(),
+        None => latest.unwrap_or("done").to_owned(),
     }
 }
 
@@ -448,7 +618,7 @@ impl FlowApp {
             .w(px(width))
             .h_full()
             .min_h_0()
-            .bg(theme::panel())
+            .bg(theme::window_chrome())
             .border_l_1()
             .border_color(theme::hairline());
 
@@ -461,101 +631,153 @@ impl FlowApp {
             .min_h_0()
             .w_full();
 
+        let key = run.key.clone();
         let mut header = div()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .px(px(12.))
-            .py(px(10.))
+            .w_full()
+            .min_h(px(theme::scaled(40.)))
+            .pl(px(theme::scaled(16.)))
+            .pr(px(theme::scaled(10.)))
             .border_b_1()
-            .border_color(theme::hairline())
-            .child(self.render_rail_mode_toggle(run, view, cx))
-            .child(
-                div()
-                    .id("flow-rail-progress")
-                    .debug_selector(|| "flow-rail-progress".into())
-                    .role(Role::Status)
-                    .aria_label(format!("{done}/{total} done"))
-                    .test_support()
-                    .flex_shrink_0()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_muted())
-                    .child(format!("{done}/{total} done")),
-            )
-            .child(div().flex_1());
-        if run.status == RunState::Paused {
-            header = header.child(
-                div()
-                    .id("flow-rail-paused")
-                    .debug_selector(|| "flow-rail-paused".into())
-                    .role(Role::Status)
-                    .aria_label("paused")
-                    .test_support()
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_meta()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text_dim())
-                    .child("paused"),
+            .border_color(theme::border_light());
+
+        let collapse = rail_icon_button(
+            "flow-rail-collapse",
+            "icons/icon-panel-left.svg",
+            "Collapse the Steps rail",
+            cx.listener(|this, _, _, cx| {
+                this.view_state.set_rail_collapsed(true);
+                cx.notify();
+            }),
+        );
+
+        if view == RailView::Steps {
+            header = header
+                .child(
+                    div()
+                        .text_size(px(theme::font_control()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(relative(1.28))
+                        .text_color(theme::text())
+                        .child("Steps"),
+                )
+                .child(
+                    div()
+                        .id("flow-rail-progress")
+                        .debug_selector(|| "flow-rail-progress".into())
+                        .role(Role::Status)
+                        .aria_label(format!("{done} / {total} done"))
+                        .test_support()
+                        .flex_shrink_0()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(format!("{done} / {total} done")),
+                )
+                .child(div().flex_1());
+            let graph_key = key;
+            let graph = rail_icon_button(
+                "flow-rail-mode-workflow",
+                "icons/icon-chart.svg",
+                "Show workflow",
+                cx.listener(move |this, _, _, cx| {
+                    this.view_state
+                        .set_rail_view(&graph_key, RailView::Workflow);
+                    cx.notify();
+                }),
             );
-        }
-        if view == RailView::Workflow {
-            header = header.child(self.render_rail_template(run, cx));
-        }
-        header = header.child(
-            div()
-                .id("flow-rail-collapse")
-                .debug_selector(|| "flow-rail-collapse".into())
-                .cursor_pointer()
-                .a11y_button("Collapse the Steps rail")
+            header = header
+                .child(
+                    div()
+                        .debug_selector(|| "flow-rail-mode".into())
+                        .flex()
+                        .items_center()
+                        .child(graph),
+                )
+                .child(collapse);
+            content = content.child(header);
+
+            // One 4 px segment per pinned step: a real state strip, not a fill.
+            let mut segments = div()
+                .debug_selector(|| "flow-rail-segments".into())
                 .flex()
                 .items_center()
-                .justify_center()
-                .size(px(theme::scaled(24.)))
-                .rounded(px(6.))
-                .hover(|style| style.bg(theme::raised()))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_state.set_rail_collapsed(true);
+                .gap(px(2.))
+                .w_full()
+                .px(px(theme::scaled(16.)))
+                .pt(px(theme::scaled(8.)))
+                .pb(px(theme::scaled(10.)));
+            for step in &run.steps {
+                let selector = format!("flow-rail-segment-{}", step.id);
+                let outcome = step_outcome(run, step);
+                segments = segments.child(
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .role(Role::Status)
+                        .aria_label(format!("{} segment: {}", step.id, outcome))
+                        .test_support()
+                        .flex_1()
+                        .min_w(px(2.))
+                        .h(px(theme::scaled(4.)))
+                        .bg(segment_color(step.state)),
+                );
+            }
+            content = content.child(segments);
+        } else {
+            let revision = run
+                .graph
+                .as_ref()
+                .map(|graph| graph.revision.to_string())
+                .or_else(|| {
+                    run.workflow
+                        .rsplit_once('@')
+                        .map(|(_, revision)| revision.trim().to_owned())
+                });
+            let meta = match revision {
+                Some(revision) => format!("{total} steps · rev {revision}"),
+                None => format!("{total} steps"),
+            };
+            header = header
+                .child(
+                    div()
+                        .text_size(px(theme::font_control()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(relative(1.28))
+                        .text_color(theme::text())
+                        .child("Workflow"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(meta),
+                )
+                .child(div().flex_1())
+                .child(self.render_rail_template(run, cx));
+            let steps_key = key;
+            let steps = rail_icon_button(
+                "flow-rail-mode-steps",
+                "icons/icon-list.svg",
+                "Back to steps",
+                cx.listener(move |this, _, _, cx| {
+                    this.view_state.set_rail_view(&steps_key, RailView::Steps);
                     cx.notify();
-                }))
-                .child(icon(
-                    "icons/icon-chevron-up.svg",
-                    px(theme::icon_small()),
-                    theme::text_muted(),
-                )),
-        );
-        content = content.child(header);
-
-        // One segment per pinned step: a real state strip, not a fill.
-        let mut segments = div()
-            .debug_selector(|| "flow-rail-segments".into())
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .w_full()
-            .px(px(12.))
-            .py(px(6.))
-            .border_b_1()
-            .border_color(theme::hairline());
-        for step in &run.steps {
-            let selector = format!("flow-rail-segment-{}", step.id);
-            let outcome = step_outcome(run, step);
-            segments = segments.child(
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .role(Role::Status)
-                    .aria_label(format!("{} segment: {}", step.id, outcome))
-                    .test_support()
-                    .flex_1()
-                    .min_w(px(2.))
-                    .h(px(4.))
-                    .rounded(px(2.))
-                    .bg(state_color(step.state)),
+                }),
             );
+            header = header
+                .child(
+                    div()
+                        .debug_selector(|| "flow-rail-mode".into())
+                        .flex()
+                        .items_center()
+                        .child(steps),
+                )
+                .child(collapse);
+            content = content.child(header);
         }
-        content = content.child(segments);
 
         if view == RailView::Workflow {
             content = content.child(self.render_rail_graph(run, selected, cx));
@@ -587,57 +809,52 @@ impl FlowApp {
                 let group_key = group_name.to_ascii_lowercase();
                 let selector = format!("flow-rail-group-{group_key}");
                 let expanded = self.view_state.group_expanded(&run.key, &group_name);
-                let group_done = group
-                    .step_ids
-                    .iter()
-                    .filter(|id| {
-                        run.steps
-                            .iter()
-                            .any(|step| &step.id == *id && step.state == StepState::Done)
-                    })
-                    .count();
                 let toggle_name = group_name.clone();
                 let key = run.key.clone();
                 let header = div()
                     .id(SharedString::from(selector.clone()))
                     .debug_selector(move || selector.clone())
                     .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme::raised()))
                     .a11y_toggle(format!("{group_name} group"), expanded)
                     .test_support()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(7.))
                     .w_full()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .hover(|style| style.bg(theme::raised()))
+                    .min_h(px(theme::scaled(26.)))
+                    .pl(px(theme::scaled(16.)))
+                    .pr(px(theme::scaled(16.)))
+                    .py(px(theme::scaled(4.)))
+                    .hover(|style| style.bg(theme::surface()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.view_state.toggle_group(&key, toggle_name.clone());
                         cx.notify();
                     }))
                     .child(icon(
                         if expanded {
-                            "icons/icon-chevron-up.svg"
+                            "icons/icon-chevron-down.svg"
                         } else {
-                            "icons/icon-arrow-right.svg"
+                            "icons/icon-chevron-right.svg"
                         },
-                        px(theme::icon_tiny()),
+                        px(theme::scaled(13.)),
                         theme::text_muted(),
                     ))
                     .child(
                         div()
-                            .text_size(px(theme::font_meta()))
+                            .text_size(px(theme::font_micro()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_dim())
-                            .child(group_name.clone()),
+                            .text_color(theme::text_muted())
+                            .child(group_name.to_uppercase()),
                     )
                     .child(div().flex_1())
                     .child(
                         div()
                             .font_family(theme::code_font())
-                            .text_size(px(theme::font_mono_meta()))
+                            .text_size(px(theme::font_micro()))
                             .text_color(theme::text_muted())
-                            .child(format!("{group_done}/{}", group.step_ids.len())),
+                            .child(group.step_ids.len().to_string()),
                     );
                 list = list.child(header);
                 if expanded {
@@ -654,71 +871,6 @@ impl FlowApp {
         root.into_any_element()
     }
 
-    /// The header's Steps/Workflow toggle: view state for the open run, not
-    /// navigation. The selection lives on its own, so switching the picture
-    /// never moves it.
-    fn render_rail_mode_toggle(
-        &self,
-        run: &Run,
-        view: RailView,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let key = run.key.clone();
-        let mut group = div()
-            .id("flow-rail-mode")
-            .debug_selector(|| "flow-rail-mode".into())
-            .flex_shrink_0()
-            .h(px(theme::scaled(26.)))
-            .p(px(2.))
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .rounded(px(6.))
-            .bg(theme::well());
-        for candidate in RailView::ALL {
-            let selected = candidate == view;
-            let selector = format!("flow-rail-mode-{}", candidate.key());
-            let word = candidate.label();
-            let click_key = key.clone();
-            group = group.child(
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector({
-                        let selector = selector.clone();
-                        move || selector.clone()
-                    })
-                    .a11y_toggle(format!("{word} view"), selected)
-                    .test_support()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .h(px(theme::scaled(22.)))
-                    .px(px(8.))
-                    .rounded(px(4.))
-                    .text_size(px(theme::font_control()))
-                    .when(selected, |segment| {
-                        segment
-                            .bg(theme::raised())
-                            .text_color(theme::text())
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!selected, |segment| {
-                        segment
-                            .text_color(theme::text_dim())
-                            .hover(|style| style.text_color(theme::text()))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.view_state.rail_view(&click_key) != candidate {
-                            this.view_state.set_rail_view(&click_key, candidate);
-                            cx.notify();
-                        }
-                    }))
-                    .child(word),
-            );
-        }
-        group.into_any_element()
-    }
-
     /// The Workflow header's Template action: the repository's existing
     /// Workflow editor in Repos, with the view being left pushed for Back.
     fn render_rail_template(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
@@ -729,14 +881,17 @@ impl FlowApp {
             .a11y_button("Template")
             .test_support()
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::raised()))
             .flex_shrink_0()
             .flex()
             .items_center()
+            .gap(px(5.))
             .h(px(theme::scaled(24.)))
-            .px(px(6.))
+            .px(px(7.))
             .rounded(px(6.))
-            .text_size(px(theme::font_control()))
-            .text_color(theme::accent_ink())
+            .text_size(px(theme::font_meta()))
+            .text_color(theme::text_dim())
             .hover(|style| style.bg(theme::raised()))
             .tooltip(tooltip_text(
                 "Open this repository's workflow editor in Repos.",
@@ -744,6 +899,11 @@ impl FlowApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_run_template(repo.clone(), window, cx);
             }))
+            .child(icon(
+                "icons/icon-external.svg",
+                px(theme::scaled(14.)),
+                theme::text_muted(),
+            ))
             .child("Template")
             .into_any_element()
     }
@@ -792,21 +952,71 @@ impl FlowApp {
             },
             cx,
         );
-        div()
-            .id("flow-rail-graph-scroll")
-            .debug_selector(|| "flow-rail-graph-scroll".into())
+        let summary = workflow_summary(run);
+        let edges = back_edges(workflow);
+        let mut body = div()
             .flex()
             .flex_col()
+            .gap(px(theme::scaled(10.)))
             .flex_1()
-            .w_full()
-            .min_w_0()
             .min_h_0()
-            .overflow_x_scroll()
-            .overflow_y_scroll()
-            .px(px(theme::scaled(crate::ui::graph::DIAGRAM_PADDING)))
-            .py(px(theme::scaled(crate::ui::graph::DIAGRAM_PADDING)))
-            .child(diagram)
-            .into_any_element()
+            .w_full()
+            .px(px(theme::scaled(10.)))
+            .pt(px(theme::scaled(10.)))
+            .pb(px(theme::scaled(14.)));
+        body = body.child(
+            div()
+                .debug_selector(|| "flow-rail-graph-summary".into())
+                .flex()
+                .flex_wrap()
+                .w_full()
+                .text_size(px(theme::font_micro()))
+                .line_height(relative(1.4))
+                .text_color(theme::text_muted())
+                .child(if summary.is_empty() {
+                    "The run has not started.".to_owned()
+                } else {
+                    summary.join(" · ")
+                }),
+        );
+        body = body.child(
+            div()
+                .id("flow-rail-graph-scroll")
+                .debug_selector(|| "flow-rail-graph-scroll".into())
+                .flex()
+                .flex_col()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_x_scroll()
+                .overflow_y_scroll()
+                .child(diagram),
+        );
+        if !edges.is_empty() {
+            body = body.child(
+                div()
+                    .debug_selector(|| "flow-rail-graph-legend".into())
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .w_full()
+                    .text_size(px(theme::font_micro()))
+                    .line_height(relative(1.4))
+                    .text_color(theme::text_muted())
+                    .child(icon(
+                        "icons/icon-refresh.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    ))
+                    .child(div().flex_1().min_w_0().whitespace_normal().child(format!(
+                        "{} — {}",
+                        count_word(edges.len(), "back-edge"),
+                        edges.join(" · ")
+                    ))),
+            );
+        }
+        body.into_any_element()
     }
 
     fn render_rail_row(
@@ -817,7 +1027,7 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let outcome = step_outcome(run, step);
-        let duration = step_duration(run, step).unwrap_or_else(|| "—".to_owned());
+        let duration = step_duration(run, step);
         let attention = step_attention(run, step);
         let is_selected = selected == Some(step.id.as_str());
         let color = state_color(step.state);
@@ -828,21 +1038,38 @@ impl FlowApp {
         let attention_selector = format!("flow-rail-attention-{}", step.id);
         let id_for_click = step.id.clone();
 
-        let mut detail = div().flex().items_center().gap(px(6.)).min_w_0().child(
-            div()
-                .id(SharedString::from(outcome_selector.clone()))
-                .debug_selector({
-                    let selector = outcome_selector.clone();
-                    move || selector.clone()
-                })
-                .role(Role::Status)
-                .aria_label(format!("{}: {}", step.id, outcome))
-                .test_support()
-                .truncate()
-                .text_size(px(theme::font_meta()))
-                .text_color(theme::text_dim())
-                .child(outcome.clone()),
-        );
+        let detail = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(theme::font_sub()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(relative(1.3))
+                    .text_color(theme::text())
+                    .child(step.id.clone()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(outcome_selector.clone()))
+                    .debug_selector({
+                        let selector = outcome_selector.clone();
+                        move || selector.clone()
+                    })
+                    .role(Role::Status)
+                    .aria_label(format!("{}: {}", step.id, outcome))
+                    .test_support()
+                    .truncate()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(outcome.clone()),
+            );
+
+        let mut right = div().flex().flex_shrink_0().items_center().gap(px(6.));
         if let Some(word) = attention {
             let attention_color = match word {
                 "running" => theme::BEHIND,
@@ -850,7 +1077,7 @@ impl FlowApp {
                 "failed" => theme::DANGER,
                 _ => theme::text_dim(),
             };
-            detail = detail.child(
+            right = right.child(
                 div()
                     .id(SharedString::from(attention_selector.clone()))
                     .debug_selector(move || attention_selector.clone())
@@ -864,48 +1091,8 @@ impl FlowApp {
                     .child(word),
             );
         }
-
-        div()
-            .id(SharedString::from(row_selector.clone()))
-            .debug_selector(move || row_selector.clone())
-            .a11y_option(format!("Step {}", step.id), is_selected)
-            .test_support()
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .px(px(12.))
-            .py(px(8.))
-            .when(is_selected, |row| {
-                row.bg(theme::accent_soft())
-                    .border_l_2()
-                    .border_color(theme::accent())
-            })
-            .hover(|style| style.bg(theme::raised()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_run_step(id_for_click.clone(), cx);
-            }))
-            .child(icon(state_icon(step.state), px(theme::icon_small()), color))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(theme::code_font())
-                            .text_size(px(theme::font_mono_meta()))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text())
-                            .child(step.id.clone()),
-                    )
-                    .child(detail),
-            )
-            .child(
+        if let Some(duration) = duration {
+            right = right.child(
                 div()
                     .id(SharedString::from(duration_selector.clone()))
                     .debug_selector(move || duration_selector.clone())
@@ -914,10 +1101,40 @@ impl FlowApp {
                     .test_support()
                     .flex_shrink_0()
                     .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
+                    .text_size(px(theme::font_micro()))
                     .text_color(theme::text_muted())
                     .child(duration),
-            )
+            );
+        }
+
+        div()
+            .id(SharedString::from(row_selector.clone()))
+            .debug_selector(move || row_selector.clone())
+            .a11y_option(format!("Step {}", step.id), is_selected)
+            .test_support()
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::raised()))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_h(px(theme::scaled(37.)))
+            .pl(px(theme::scaled(16.)))
+            .pr(px(theme::scaled(12.)))
+            .py(px(theme::scaled(4.)))
+            .when(is_selected, |row| {
+                row.bg(theme::surface())
+                    .border_l_2()
+                    .border_color(theme::accent())
+            })
+            .hover(|style| style.bg(theme::surface()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_run_step(id_for_click.clone(), cx);
+            }))
+            .child(icon(state_icon(step.state), px(theme::icon_small()), color))
+            .child(detail)
+            .child(right)
             .into_any_element()
     }
 
@@ -927,7 +1144,6 @@ impl FlowApp {
         selected: Option<&str>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (done, total) = progress(run);
         let root = div()
             .id("flow-rail-mini")
             .debug_selector(|| "flow-rail-mini".into())
@@ -939,7 +1155,7 @@ impl FlowApp {
             .w(px(theme::scaled(MINI_RAIL_WIDTH)))
             .h_full()
             .min_h_0()
-            .bg(theme::panel())
+            .bg(theme::window_chrome())
             .border_l_1()
             .border_color(theme::hairline())
             .py(px(8.))
@@ -948,35 +1164,25 @@ impl FlowApp {
                     .id("flow-rail-expand")
                     .debug_selector(|| "flow-rail-expand".into())
                     .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme::raised()))
                     .a11y_button("Restore the Steps rail")
                     .test_support()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(theme::scaled(28.)))
-                    .rounded(px(6.))
+                    .size(px(theme::scaled(24.)))
+                    .rounded(px(4.))
                     .hover(|style| style.bg(theme::raised()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.view_state.set_rail_collapsed(false);
                         cx.notify();
                     }))
                     .child(icon(
-                        "icons/icon-arrow-right.svg",
-                        px(theme::icon_small()),
+                        "icons/icon-panel-left-on.svg",
+                        px(theme::scaled(16.)),
                         theme::text_muted(),
                     )),
-            )
-            .child(
-                div()
-                    .id("flow-rail-mini-progress")
-                    .debug_selector(|| "flow-rail-mini-progress".into())
-                    .role(Role::Status)
-                    .aria_label(format!("{done}/{total} done"))
-                    .test_support()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_micro()))
-                    .text_color(theme::text_muted())
-                    .child(format!("{done}/{total}")),
             );
         let mut list = div()
             .id("flow-rail-mini-list")
@@ -984,39 +1190,58 @@ impl FlowApp {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(5.))
+            .gap(px(2.))
             .w_full()
             .min_h_0()
             .overflow_y_scroll();
-        for step in &run.steps {
-            let selector = format!("flow-rail-mini-step-{}", step.id);
-            let is_selected = selected == Some(step.id.as_str());
-            let color = state_color(step.state);
-            let id_for_click = step.id.clone();
-            list = list.child(
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .role(Role::Status)
-                    .aria_label(format!("Step {}", step.id))
-                    .test_support()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(theme::scaled(26.)))
-                    .rounded(px(6.))
-                    .when(is_selected, |item| {
-                        item.bg(theme::accent_soft())
-                            .border_1()
-                            .border_color(theme::accent())
-                    })
-                    .hover(|style| style.bg(theme::raised()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_run_step(id_for_click.clone(), cx);
-                    }))
-                    .child(icon(state_icon(step.state), px(theme::icon_tiny()), color)),
-            );
+        for (index, group) in groups(run).into_iter().enumerate() {
+            if index > 0 {
+                list = list.child(
+                    div()
+                        .w(px(theme::scaled(32.)))
+                        .h(px(1.))
+                        .my(px(2.))
+                        .bg(theme::border_light()),
+                );
+            }
+            let mut group_div = div().flex().flex_col().items_center().gap(px(2.));
+            for id in &group.step_ids {
+                let Some(step) = run.steps.iter().find(|step| &step.id == id) else {
+                    continue;
+                };
+                let selector = format!("flow-rail-mini-step-{}", step.id);
+                let is_selected = selected == Some(step.id.as_str());
+                let color = state_color(step.state);
+                let id_for_click = step.id.clone();
+                group_div = group_div.child(
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .role(Role::Status)
+                        .aria_label(format!("Step {}", step.id))
+                        .test_support()
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(|style| style.bg(theme::raised()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(theme::scaled(32.)))
+                        .h(px(theme::scaled(30.)))
+                        .rounded(px(4.))
+                        .when(is_selected, |item| {
+                            item.bg(theme::raised())
+                                .border_l_2()
+                                .border_color(theme::accent())
+                        })
+                        .hover(|style| style.bg(theme::surface()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_run_step(id_for_click.clone(), cx);
+                        }))
+                        .child(icon(state_icon(step.state), px(theme::icon_small()), color)),
+                );
+            }
+            list = list.child(group_div);
         }
         root.child(list).into_any_element()
     }
@@ -1025,11 +1250,6 @@ impl FlowApp {
 /// The row's kind word, for a label that names what a step is.
 pub(crate) fn step_kind_word(step: &StepView) -> &'static str {
     kind_word(step.kind)
-}
-
-/// The kind glyph, for the selected-step band.
-pub(crate) fn step_kind_icon(step: &StepView) -> &'static str {
-    kind_icon(step.kind)
 }
 
 #[cfg(test)]
@@ -1067,6 +1287,7 @@ mod tests {
             status: RunState::Running,
             column: Column::Running,
             held_result: false,
+            waiting_for_door: false,
             step: "code@01".to_owned(),
             workflow: "implement@7".to_owned(),
             attempts: 0,
@@ -1111,7 +1332,7 @@ mod tests {
             assert_eq!(phases.get(id), Some(&Phase::Plan), "{id} plans");
         }
         assert_eq!(phases.get("code"), Some(&Phase::Build));
-        for id in ["fmt", "clippy", "test", "review", "bump"] {
+        for id in ["version", "fmt", "clippy", "test", "review", "bump"] {
             assert_eq!(phases.get(id), Some(&Phase::Verify), "{id} verifies");
         }
         for id in ["merge", "resolve-conflict", "fix-gates"] {
@@ -1148,7 +1369,6 @@ mod tests {
                 step_ids: vec!["alpha".to_owned(), "beta".to_owned()],
             }]
         );
-        assert_eq!(group_names(&run), vec!["Steps".to_owned()]);
     }
 
     #[test]

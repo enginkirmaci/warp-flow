@@ -941,17 +941,18 @@ fn a_loop_takes_the_nearest_lane_inside_the_picture() {
         right("analyze") + LOOP_CLEAR,
         "the loop to `analyze` passes nothing wider than the chain"
     );
-    // `fmt`'s loop climbs a stretch of the same lane and never meets the
-    // plan's, so it stays in it rather than taking one of its own.
-    let from_fmt = link(&layout, "fmt", "code");
+    // `version`'s loop climbs the gap just under `code`, a stretch the plan's
+    // loop never meets, so it stays in that lane rather than taking one of its
+    // own.
+    let from_version = link(&layout, "version", "code");
     assert_eq!(
-        from_fmt.lane, to_analyze.lane,
-        "and the loop from `fmt` shares it: the two line up"
+        from_version.lane, to_analyze.lane,
+        "and the loop from `version` shares it: the two line up"
     );
-    // The three gates below `fmt` are all busy over the gap under `code`,
-    // so each one's loop takes the next lane out rather than running along
-    // its neighbour's line.
-    let mut lanes = vec![from_fmt.lane];
+    // `fmt` and the gates below it all pass the gap under `code`, where
+    // `version`'s loop already runs, so each one's loop takes the next lane
+    // out rather than running along its neighbour's line.
+    let mut lanes = vec![from_version.lane, link(&layout, "fmt", "code").lane];
     for from in ["clippy", "test", "review"] {
         lanes.push(link(&layout, from, "code").lane);
     }

@@ -84,6 +84,10 @@ opens that repository in `Repos`, and a card opens its run with the Runs list
 retained. A search or filter that hides every card says which it was (`No run
 matches this search.`, `No runs match this filter.`, `No runs yet. A new run
 starts in Triage.`), and the board's keyboard cursor skips empty cells.
+A run whose engine stopped because warp-agent's door was unavailable carries
+`waiting_for: warp-agent` in `run.md`: it is a warning about the environment,
+not a person's turn, so it stays in the Running lane without a progress line
+and its run head shows an amber warning instead of Waiting on you.
 
 The runs list's **New run** is the one screen action that creates an issue
 folder, and it is a page in the detail pane with the Runs list kept beside it.
@@ -96,11 +100,13 @@ previewed at full size and removable like any other source. In a configured
 repository, a prompt or at least one picked source enables **Create run**; with
 no request the first source's title names the run and the brief still names the
 chosen sources. Every source is copied into the folder's `attachments/` under a
-unique name and listed in `spec.md` with its mime, so the step sessions read it
-where the request lives. The write is atomic: a failure removes any partial
-folder and leaves the form with its content and an inline error. Nothing
-executes until Start is pressed; the next scan lands the run in Triage, and the
-window opens it with **Start run** in reach.
+unique name and listed in `spec.md`'s `## Attachments`: an image is embedded as
+`![](attachments/<name>)` and any other file is a Markdown link to its copied
+path with its mime beside it, so the spec shows the attachment and a step
+session reads it where the request lives. The write is atomic: a failure
+removes any partial folder and leaves the form with its content and an inline
+error. Nothing executes until Start is pressed; the next scan lands the run in
+Triage, and the window opens it with **Start run** in reach.
 
 The run's head offers one verb at a time, decided from the record's own state:
 **Start run** for a run with no record, **Resume** for a paused, failed or
@@ -112,6 +118,10 @@ question's card owns its **Answer**, and a held result moves its one verb,
 never shows the running spinner; a record left `running` with no worker behind
 it offers **Resume** instead. `Ctrl+/` opens the keyboard reference, which lists
 every key the window answers to, the title-bar Back and search included.
+When the engine stopped because warp-agent's door was missing, the Run tab
+shows an amber warning naming the door and the step's Resume action instead of
+an error or a question card; resuming retries the step once Warp Agent is
+running.
 
 The rail is `Runs`, `Repos`, then `Settings` at its foot. Opening a run puts its
 three tabs in the run's head:
@@ -140,12 +150,25 @@ yet", never done. Its Workflow view draws the same pinned graph read-only with
 the selected step highlighted, selecting a node selects that step just as a row
 does, and **Template** opens the repository's workflow editor in `Repos`. The
 question card is the engine's approval in the UI: the two shipped gates offer
-their real choices and consequences (Approve the plan / Send it back with
-notes; Approve the result / Hold the result), a choice is required before
-**Answer** is enabled — a note alone is not an answer — and the answer writes
-the literal `yes` or `no` plus an optional `: note`. **Open brief** shows the
-real planning or result evidence in a read-only dialog and can open the same
-document in Documents. The state focus is drawn from the record alone: Triage
+their real choices and consequences (Approve the plan / Send it back to
+analyze; Approve the result / Hold the result). On the plan gate the prompt
+field is itself the return path: writing what should change and pressing
+**Send prompt to analyze** sends the answer `no: <prompt>` back to `analyze`
+without picking a side first; a side chosen beside an optional note writes the
+literal `yes` or `no` plus `: note`. The other approvals still require a side
+before **Answer** is enabled — a note alone is not their answer. **Open brief**
+shows the real planning or result evidence in a read-only dialog and can open
+the same document in Documents. The question card is also keyboard- and
+screen-reader-operable: when a question arrives, focus lands on its title so
+the reader announces it. The card's controls are tab stops — **Open brief**,
+the title, the approval sides, the prompt, **Answer** and **Abandon** — so
+from the title Tab moves to the first side and Shift+Tab reaches **Open
+brief**; the arrow keys move between the two approval sides, and Space or
+Enter chooses. Focus
+returns to the Run pane when the card closes; inside the pane Tab stays on its
+controls, and Tab from the pane root still reaches the Runs list. The plan
+card's text pairs clear WCAG AA in every palette, checked by a unit test in
+`theme.rs`. The state focus is drawn from the record alone: Triage
 or Ready shows the request and **Start run**, Running the current step/task and
 what the pinned graph makes ready next, Blocked the recorded failure/repair and
 **Retry**, Paused where it stopped and **Resume**, Landed only the real landing
@@ -179,6 +202,9 @@ The **Documents** tab lists the issue folder's real markdown in one order —
 (`summary.md`, `review-NN.md`, a plan, anything else a step wrote), `run.md`,
 questions, sessions and repairs — beside the markdown reader; `workflow.toml`
 and `attachments/` are not listed. Task lists render as read-only checkboxes.
+Relative image links resolve from the issue folder, so an `attachments/<name>`
+link in `spec.md` renders and stays linked when the same markdown is shown
+from a task file or another issue document.
 Engine-owned files are read-only; person-owned files (`spec.md`, `tasks.md`,
 task files) show **Edit** only when the engine is idle and the folder's
 permission allows it, otherwise they read Read-only with a one-line note naming
@@ -197,26 +223,30 @@ downwards: a step that names nothing waits for every step above it,
 a pipeline needs no `depends_on` list, and the shipped template names only its
 explicit chains (the gates from `code`, the merge's repair steps and the close
 from `merge`) (ADR-0018). A repository with no template opens on the default
-menu: the shipped template's 14 steps in template order — `analyze`,
-`approve-plan`, `code`, `fmt`, `clippy`, `test`, `review`, `bump`, `merge`,
-`resolve-conflict`, `fix-gates`, `summary`, `approve-result`, `cleanup` — with
-every step off. The menu keeps both human gates and the
-`summary → approve-result → cleanup` close; its three check gates carry
-repository-agnostic commands (`cargo fmt --all --check`,
-`cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`),
-the bump gate keeps `python3 scripts/bump.py`, and `merge` names no conflict or
-gate-failure step while those steps are off, because validation refuses a named
-step that is disabled. A step is added at the front, after the selection or at
-the end, which is what decides what it waits for; a step can be disabled, and
-its dependents then inherit its own dependencies so the pipeline closes over
-it. An edge's exhaustion policy is edited with the edge — `block` or `continue`
-— so `on_exhausted` is authored in the same form as its trigger and budget. A
+menu: the shipped template's 15 steps in template order — `analyze`,
+`approve-plan`, `code`, `version`, `fmt`, `clippy`, `test`, `review`, `bump`,
+`merge`, `resolve-conflict`, `fix-gates`, `summary`, `approve-result`,
+`cleanup` — with every step off. The menu keeps both human gates and the
+`summary → approve-result → cleanup` close; its four check gates carry the
+repository-agnostic checks (`python3 scripts/version.py check`,
+`cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`
+and `cargo test --locked`), the bump gate keeps `python3 scripts/bump.py`, and
+`merge` names no conflict or gate-failure step while those steps are off,
+because validation refuses a named step that is disabled. A step is added at
+the front, after the selection or at the end, which is what decides what it
+waits for; a step can be disabled, and its dependents then inherit its own
+dependencies so the pipeline closes over it. An edge's exhaustion policy is
+edited with the edge — `block` or `continue` — so `on_exhausted` is authored in
+the same form as its trigger and budget. A
 harness step picks its harness, model and effort from the door's catalog —
 three selects beside the text fields, each cascading to the next, with an empty
 choice meaning the engine's own — and the engine
 runs exactly what the step names: a harness it does not publish is a step that
 stops at its own boundary with a repair naming it, never a silent substitution
-(ADR-0017). `Settings` is a list of groups — Appearance, Notifications, Engine,
+(ADR-0017). A harness the door publishes but reports stopped is asked to start
+through the door before the step is refused; one that still does not become
+available blocks with the same repair. `Settings` is a list of groups —
+Appearance, Notifications, Engine,
 Files and About: they hold the reduce-motion switch, which run events the
 window announces (a question, a block, a finished run) and whether the desktop
 hears them too, where the app keeps its files, and the door's state and the

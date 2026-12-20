@@ -1388,6 +1388,7 @@ mod tests {
             column: state.column(false),
             status: state,
             held_result: false,
+            waiting_for_door: false,
             step: "review".to_owned(),
             workflow: "implement@1".to_owned(),
             attempts: 1,

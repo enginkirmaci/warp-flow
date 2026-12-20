@@ -186,6 +186,11 @@ impl PartialEq for ViewSnapshot {
 pub(crate) struct DocSlot {
     key: RunKey,
     source: String,
+    /// The folder relative image and file links resolve against: the issue
+    /// folder, so a link such as `attachments/<name>` keeps pointing at the
+    /// same file when its markdown is shown from a task file or another
+    /// document inside the issue.
+    base_dir: Option<PathBuf>,
     editor: Entity<LiveEditorState>,
 }
 
@@ -198,6 +203,13 @@ pub(crate) struct DocSlot {
 pub(crate) struct RunScreenState {
     /// The open question's rendered markdown.
     pub question: Option<DocSlot>,
+    /// The open question's title and the two approval sides. The title takes
+    /// focus when a new question arrives so a screen reader announces it, and
+    /// the two sides keep their own handles so Tab and the arrow keys move
+    /// through the real radio group.
+    pub question_title: Option<FocusHandle>,
+    pub question_yes: Option<FocusHandle>,
+    pub question_no: Option<FocusHandle>,
     /// The question the window's shared answer field belongs to. The field is
     /// one input for every run and every question, so its text is only valid
     /// for the question it was typed for; when this path changes (or the
@@ -229,6 +241,11 @@ pub(crate) struct RunScreenState {
     pub action_error: Option<String>,
     /// The run whose Abandon is waiting for its one-step confirmation.
     pub abandon_confirm: Option<RunKey>,
+    /// Whether the run head's overflow menu is open, and where its trigger
+    /// painted last frame. It is part of the per-run view state and resets
+    /// with the pane.
+    pub run_menu_open: bool,
+    pub run_menu_anchor: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
     /// The issue folder the run screen is showing, for the host's calls.
     pub issue: Option<PathBuf>,
     /// The selected step/task record's background read state and markdown
@@ -251,10 +268,11 @@ impl DocSlot {
         &self.editor
     }
 
-    /// Whether this slot already holds `source` for `key`, so the record's
-    /// prepare pass does not rebuild an unchanged document every frame.
-    pub(crate) fn shows(&self, key: &RunKey, source: &str) -> bool {
-        &self.key == key && self.source.as_str() == source
+    /// Whether this slot already holds `source` for `key` at the same base
+    /// folder, so the record's prepare pass does not rebuild an unchanged
+    /// document every frame.
+    pub(crate) fn shows(&self, key: &RunKey, source: &str, base_dir: Option<&Path>) -> bool {
+        &self.key == key && self.source.as_str() == source && self.base_dir.as_deref() == base_dir
     }
 }
 
@@ -511,7 +529,7 @@ impl FlowApp {
         }
         let board_focus = cx.focus_handle();
         let runs_list_focus = cx.focus_handle();
-        let run_focus = cx.focus_handle();
+        let run_focus = cx.focus_handle().tab_stop(true);
         let rail_focus = cx.focus_handle();
         let brief_focus = cx.focus_handle();
         let review_modal_focus = cx.focus_handle();
@@ -2246,6 +2264,23 @@ impl FlowApp {
         self.run_focus.clone()
     }
 
+    /// The open question's title and radio handles, for the keyboard probes:
+    /// `(title, yes, no)`.
+    #[doc(hidden)]
+    pub fn question_focus_for_probe(
+        &self,
+    ) -> (
+        Option<FocusHandle>,
+        Option<FocusHandle>,
+        Option<FocusHandle>,
+    ) {
+        (
+            self.run_ui.question_title.clone(),
+            self.run_ui.question_yes.clone(),
+            self.run_ui.question_no.clone(),
+        )
+    }
+
     /// The host snapshot the current frame renders.
     #[doc(hidden)]
     pub fn host_snapshot_for_probe(&self) -> &HostSnapshot {
@@ -2832,18 +2867,23 @@ pub(crate) fn ensure_document(
     slot: &mut Option<DocSlot>,
     key: &RunKey,
     source: String,
+    base_dir: Option<PathBuf>,
     window: &mut Window,
     cx: &mut Context<FlowApp>,
 ) -> Option<Entity<LiveEditorState>> {
     let current = slot
         .as_ref()
-        .is_some_and(|slot| &slot.key == key && slot.source == source);
+        .is_some_and(|slot| slot.shows(key, &source, base_dir.as_deref()));
     if !current {
         let editor =
             warpui_kit_markdown::read_only_document(SharedString::from(source.clone()), window, cx);
+        if let Some(dir) = base_dir.clone() {
+            editor.update(cx, |state, cx| state.set_base_dir(Some(dir), cx));
+        }
         *slot = Some(DocSlot {
             key: key.clone(),
             source,
+            base_dir,
             editor,
         });
     }

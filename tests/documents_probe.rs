@@ -970,16 +970,22 @@ fn selecting_and_revealing_documents_follow_history_and_restore_scroll(cx: &mut 
     for _ in 0..30 {
         settle(cx);
         if cx
-            .debug_bounds(selector("flow-record-artifact-open-sessions-analyze-md"))
+            .debug_bounds(selector("flow-record-artifact-sessions-analyze-md"))
             .is_some()
         {
             break;
         }
     }
     assert!(
+        cx.debug_bounds("flow-record-artifact-sessions-analyze-md")
+            .is_some(),
+        "the selected step's artifact row is in the record"
+    );
+    click(cx, "flow-record-artifact-sessions-analyze-md");
+    assert!(
         cx.debug_bounds("flow-record-artifact-open-sessions-analyze-md")
             .is_some(),
-        "the selected step's artifact offers its Open in Documents control"
+        "the expanded artifact offers its Open in Documents control"
     );
     let before_reveal = history_len(handle, cx);
     click(cx, "flow-record-artifact-open-sessions-analyze-md");

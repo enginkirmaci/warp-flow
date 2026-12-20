@@ -745,6 +745,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if self.held_result {
             front.set(HELD_RESULT_KEY, "true");
         }
+        // The door being unavailable is a wait on the environment, not a
+        // question or a failed step: the app shows it as a warning rather
+        // than as waiting on a person (ADR-0011).
+        if self.door_wait && self.status == RunStatus::Waiting {
+            front.set(WAITING_FOR_KEY, WAITING_FOR_WARP_AGENT);
+        }
         // `running:` names every step in flight, comma separated. It replaced
         // `step:` when a run could have more than one: a single field could
         // only ever name one of them, and a screen reading it would show a

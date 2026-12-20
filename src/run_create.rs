@@ -37,6 +37,50 @@ pub struct Attachment {
     pub image: Option<Arc<gpui::RenderImage>>,
 }
 
+impl Attachment {
+    /// The file's path relative to the issue folder, `/`-separated.
+    pub fn relative_path(&self) -> String {
+        format!(
+            "{}/{}",
+            warp_flow_core::artifact::ATTACHMENTS_DIR,
+            self.name
+        )
+    }
+
+    /// The Markdown reference a document in the issue folder uses: an image is
+    /// embedded, every other file is an ordinary link, and the destination is
+    /// percent-escaped so a name with spaces or punctuation still resolves.
+    ///
+    /// The link is relative to the issue folder, where `attachments/` lives,
+    /// so it keeps pointing at the copied file when the same markdown is shown
+    /// from another issue document.
+    pub fn markdown_reference(&self) -> String {
+        let path = self.relative_path();
+        let href = markdown_href(&path);
+        if self.mime.starts_with("image/") {
+            format!("![]({href})")
+        } else {
+            format!("[{path}]({href})")
+        }
+    }
+}
+
+/// Percent-escape a relative Markdown link destination, leaving only URL
+/// unreserved bytes and the `/` separators readable. Plain attachment names
+/// pass through unchanged; spaces, parentheses and other punctuation become
+/// escapes so the link still ends where the image or file name ends.
+fn markdown_href(path: &str) -> String {
+    let mut href = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            href.push(byte as char);
+        } else {
+            href.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    href
+}
+
 /// The most one request file may weigh: its bytes are committed inside the
 /// issue folder, so the cap keeps one screenshot from growing a run's history
 /// with every attempt. It is far larger than warp-agent's 512 KB because there
@@ -721,9 +765,11 @@ fn write_attachments(issue: &Path, attachments: &[Attachment]) -> Result<(), Str
 /// is not repeated: the body is the request after it. When the line was cut to
 /// [`TITLE_LIMIT`], the whole request stays as the body so nothing typed is
 /// lost. An empty body writes the heading alone. `attachments`, when not empty,
-/// follows the body as an `## Attachments` section — one
-/// `` `attachments/<name>` — <mime> `` line per file in attach order — and with
-/// none the document is byte for byte the one the form has always written.
+/// follows the body as an `## Attachments` section — one line per file in
+/// attach order, an image embedded as `![](attachments/<name>)` and any other
+/// file linked as `[attachments/<name>](attachments/<name>) — <mime>` — and
+/// with none the document is byte for byte the one the form has always
+/// written.
 pub fn spec_document(title: &str, request: &str, attachments: &[Attachment]) -> String {
     spec_document_for(title, request, &[], attachments)
 }
@@ -758,12 +804,16 @@ fn spec_document_for(
     if !attachments.is_empty() {
         document.push_str("\n## Attachments\n\n");
         for attachment in attachments {
-            document.push_str(&format!(
-                "- `{}/{}` — {}\n",
-                warp_flow_core::artifact::ATTACHMENTS_DIR,
-                attachment.name,
-                attachment.mime,
-            ));
+            if attachment.mime.starts_with("image/") {
+                document.push_str(&attachment.markdown_reference());
+                document.push('\n');
+            } else {
+                document.push_str(&format!(
+                    "- {} — {}\n",
+                    attachment.markdown_reference(),
+                    attachment.mime,
+                ));
+            }
         }
     }
     document
@@ -1186,7 +1236,21 @@ mod tests {
     fn an_attachment_section_follows_an_empty_body() {
         assert_eq!(
             spec_document("A heading", "A heading", &[attachment("notes.txt")]),
-            "# A heading\n\n## Attachments\n\n- `attachments/notes.txt` — text/plain\n"
+            "# A heading\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
+        );
+    }
+
+    #[test]
+    fn images_are_embedded_and_other_attachments_are_linked() {
+        let shot = Attachment {
+            name: "shot (2).png".to_owned(),
+            mime: "image/png",
+            bytes: Arc::new(Vec::new()),
+            image: None,
+        };
+        assert_eq!(
+            spec_document("Shots", "Shots", &[shot, attachment("notes.txt")]),
+            "# Shots\n\n## Attachments\n\n![](attachments/shot%20%282%29.png)\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
         );
     }
 
@@ -1223,7 +1287,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-            "# Attach the log\n\nSo the step can read it.\n\n## Attachments\n\n- `attachments/notes.txt` — text/plain\n- `attachments/shot.png` — image/png\n"
+            "# Attach the log\n\nSo the step can read it.\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n![](attachments/shot.png)\n"
         );
         assert_eq!(
             warp_flow_core::artifact::attachments(&issue),
@@ -1491,7 +1555,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-            "# Warp Flow\n\nThis run was created from the selected sources: `README.md`, `docs/guide.md`, `notes.txt`.\n\n## Attachments\n\n- `attachments/README.md` — text/plain\n- `attachments/guide.md` — text/plain\n- `attachments/notes.txt` — text/plain\n"
+            "# Warp Flow\n\nThis run was created from the selected sources: `README.md`, `docs/guide.md`, `notes.txt`.\n\n## Attachments\n\n- [attachments/README.md](attachments/README.md) — text/plain\n- [attachments/guide.md](attachments/guide.md) — text/plain\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1527,9 +1591,9 @@ mod tests {
             b"# Local readme\n"
         );
         let spec = fs::read_to_string(issue.join("spec.md")).expect("spec");
-        assert!(spec.contains("- `attachments/README.md` — text/plain"));
-        assert!(spec.contains("- `attachments/README-2.md` — text/plain"));
-        assert!(spec.contains("- `attachments/README-3.md` — text/plain"));
+        assert!(spec.contains("- [attachments/README.md](attachments/README.md) — text/plain"));
+        assert!(spec.contains("- [attachments/README-2.md](attachments/README-2.md) — text/plain"));
+        assert!(spec.contains("- [attachments/README-3.md](attachments/README-3.md) — text/plain"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1554,7 +1618,9 @@ mod tests {
         );
         let spec = fs::read_to_string(issue.join("spec.md")).expect("spec");
         assert_eq!(
-            spec.matches("attachments/notes.txt").count(),
+            spec.lines()
+                .filter(|line| line.contains("attachments/notes.txt"))
+                .count(),
             1,
             "a duplicate source identity is copied and listed once: {spec}"
         );
@@ -1586,7 +1652,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(issue.join("spec.md")).expect("spec"),
-            "# Fix the login\n\nBecause the retry loops.\n\n## Attachments\n\n- `attachments/notes.txt` — text/plain\n"
+            "# Fix the login\n\nBecause the retry loops.\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
         );
         let _ = fs::remove_dir_all(&dir);
     }

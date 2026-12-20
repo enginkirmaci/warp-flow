@@ -360,6 +360,11 @@ pub struct Runner<H> {
     pub(crate) edge_floor: usize,
     /// The cross-process claim on this run, held until the runner drops.
     pub(crate) _run_lock: crate::lock::RunLock,
+    /// Whether the run stopped because warp-agent's door was unavailable
+    /// before a session existed. This is a wait for the environment, not a
+    /// step failure or a question for a person; `run.md` records it as
+    /// `waiting_for: warp-agent` so the app can show a warning.
+    pub(crate) door_wait: bool,
     /// A typed door-unavailable error raised by an inline (merge-turn) step.
     ///
     /// An inline step returns `StepRun::Blocked` because the merge turn owns
@@ -609,6 +614,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             resume,
             edge_floor: 0,
             _run_lock: run_lock,
+            door_wait: false,
             inline_door_wait: None,
         })
     }

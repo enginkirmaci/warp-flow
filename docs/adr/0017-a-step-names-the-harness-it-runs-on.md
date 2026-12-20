@@ -1,6 +1,7 @@
 # A step names the harness it runs on
 
-_Status: accepted. 2026-11-23._
+_Status: accepted. 2026-11-23. Amended 2026-12-20: a named harness the door
+publishes but reports stopped is asked to start before it is refused._
 
 A harness step may declare `harness`, `model` and `effort`. The three are
 resolved together against the door's live catalog when the step's turn comes:
@@ -17,7 +18,10 @@ around. Dispatch refuses it and the run blocks with a repair that names the
 step, the value and what the door does publish. The same holds for a harness the
 door reports unavailable, a model the chosen harness does not carry, and an
 effort the chosen model does not offer. There is no fallback anywhere on this
-path.
+path. A harness the door publishes and reports stopped is not refused at once:
+the engine asks the door to start exactly that harness — a managed harness such
+as dsh is one shared server started on demand — and reads the catalog once
+more; only one that is still unavailable then blocks. The name never changes.
 
 Three things decide it. The first is that this is why a workflow is a file
 rather than a setting: analysis can run on the strongest model while a gate runs

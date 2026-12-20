@@ -89,9 +89,11 @@ preview, repository-document source or source-only creation. The existing
   selected sources; it must not be an empty spec.
 - Every selected source is copied into `.scratch/<slug>/attachments/` under a
   unique name (repository documents included) and listed under `## Attachments`
-  with its mime, exactly as local files are today. No source is kept only as a
-  path or only in memory. Existing byte cap, mime sniffing by extension, folder
-  preview and "first line names the run" copy stay accurate for both modes.
+  exactly as local files are today: an image is embedded as
+  `![](attachments/<name>)` and any other file is a Markdown link to its copied
+  path with its mime. No source is kept only as a path or only in memory.
+  Existing byte cap, mime sniffing by extension, folder preview and "first
+  line names the run" copy stay accurate for both modes.
 - The write is atomic: on any failure the partially created issue folder is
   removed and the form keeps its content with an inline error saying what
   failed. The existing folder-name uniqueness and path-confinement checks

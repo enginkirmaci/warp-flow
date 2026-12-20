@@ -1,17 +1,19 @@
 //! The persistent Waiting on you card and the Open brief dialog.
 //!
 //! When a run has an open question, [`FlowApp::render_waiting_card`] draws the
-//! one card the Run tab keeps above the selected-step detail for every
-//! selection. The card carries the real question's title and explanation, its
-//! controls, an optional note, the primary Answer, a helper and Abandon; gate
-//! stats, evidence and the step record stay below it in the main column.
+//! one full-bleed question band the Run tab keeps above the selected-step
+//! record for every selection. The band carries the real question's title and
+//! explanation, its evidence row, the real radio choices (side by side for two
+//! or three), an optional note, the primary Answer, a helper and Abandon; the
+//! selected step's record stays below it in the main column.
 //!
-//! Engine approval questions (`kind: approve`) are two radio-choice cards with
-//! real labels and consequences, and the primary button writes the literal
-//! `yes` or `no` the engine reads (plus an optional `: note`). A note alone is
-//! never an approval. The two shipped human gates get their approved copy;
-//! other approvals derive their consequence text from the pinned graph.
-//! Non-approval kinds keep the existing generic controls.
+//! Engine approval questions (`kind: approve`) are radio-choice cards with real
+//! labels and consequences, and the primary button writes the literal `yes` or
+//! `no` the engine reads (plus an optional `: note`). On the plan gate
+//! a prompt alone is the answer `no`: it sends the plan back to analyze; the
+//! other approvals require a chosen side. The two shipped human gates get
+//! their approved copy; other approvals derive their consequence text from the
+//! pinned graph. Non-approval kinds keep the existing generic controls.
 //!
 //! The Open brief dialog is the read-only evidence behind the two shipped
 //! gates: real planning documents for `approve-plan`, `summary.md` and the
@@ -39,7 +41,7 @@ use crate::ui::document::{self, DocumentKind, FolderRead};
 use crate::ui::task_read::{self, TaskRead};
 use crate::ui::window::{DocSlot, FlowApp, ensure_document, tag};
 
-use super::{ghost_button, primary_button, probed};
+use super::{count_word, ghost_button, primary_button, probed};
 
 /// Which shipped evidence the Open brief dialog shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +257,20 @@ fn gate_kind(question: &Question) -> GateKind {
     }
 }
 
+/// The pinned workflow revision a run names: the graph's revision when it was
+/// read, else the `workflow@revision` record the scan carries.
+fn run_revision(run: &Run) -> Option<String> {
+    run.graph
+        .as_ref()
+        .map(|graph| graph.revision.to_string())
+        .or_else(|| {
+            run.workflow
+                .rsplit_once('@')
+                .map(|(_, revision)| revision.trim().to_owned())
+        })
+        .filter(|revision| !revision.is_empty() && revision != "—")
+}
+
 /// The brief a question has, if the question is one of the two shipped gates.
 fn brief_scope(question: &Question) -> Option<BriefScope> {
     if question.kind != "approve" {
@@ -284,10 +300,10 @@ fn approve_copy(run: &Run, question: &Question) -> ApproveCopy {
             yes_label: "Approve the plan",
             yes_consequence: "Starts coding the tasks in the plan.".to_owned(),
             yes_cta: "Approve and start coding",
-            no_label: "Send it back with notes",
-            no_consequence: "Sends the run back to analyze with your note.".to_owned(),
-            no_cta: "Send back to analyze",
-            helper: "Nothing moves until you answer.",
+            no_label: "Send it back to analyze",
+            no_consequence: "Sends the plan back to analyze with your prompt.".to_owned(),
+            no_cta: "Send prompt to analyze",
+            helper: "Nothing moves until you answer. A prompt alone sends the plan back to analyze.",
         },
         GateKind::Result => ApproveCopy {
             yes_label: "Approve the result",
@@ -397,6 +413,174 @@ fn approve_side<'a>(question: &Question, picked: &'a [String]) -> Option<&'a str
 impl FlowApp {
     // ---- the waiting question card -----------------------------------------
 
+    /// The persistent waiting strip above the workspace: the state, the real
+    /// question title and the step/task the answer belongs to. It is the same
+    /// line on every step while a question is open, so selecting another rail
+    /// row never loses what the run is waiting for.
+    pub(super) fn render_waiting_strip(&self, question: &Question) -> AnyElement {
+        let mut meta = question.asked_by.clone();
+        if let Some(task) = &question.task
+            && !task.trim().is_empty()
+        {
+            meta.push_str(&format!(" · task {task}"));
+        }
+        div()
+            .id("flow-run-waiting-strip")
+            .debug_selector(|| "flow-run-waiting-strip".into())
+            .role(Role::Status)
+            .aria_label(format!("Waiting on you: {}", question.title))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(px(theme::scaled(10.)))
+            .w_full()
+            .min_h(px(theme::scaled(36.)))
+            .px(px(theme::scaled(20.)))
+            .py(px(theme::scaled(7.)))
+            .bg(theme::window_chrome())
+            .border_b_1()
+            .border_color(theme::border_light())
+            .child(icon(
+                "icons/icon-shield.svg",
+                px(theme::scaled(15.)),
+                theme::CHANGES,
+            ))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_sub()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::CHANGES)
+                    .child("Waiting on you"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(question.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(theme::scaled(280.)))
+                    .truncate()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child(meta),
+            )
+            .into_any_element()
+    }
+
+    /// The real gate row between the question's explanation and its choices:
+    /// what is being decided, how large it is and (for the two shipped gates)
+    /// the read-only brief. Counts come from the scanned run and pinned graph;
+    /// there is no fixture evidence on this row.
+    fn render_question_evidence(
+        &self,
+        run: &Run,
+        question: &Question,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let revision = run_revision(run);
+        let (glyph, word, mut stats) = match gate_kind(question) {
+            GateKind::Plan => (
+                "icons/icon-file.svg",
+                "Plan",
+                count_word(run.tasks_total, "task"),
+            ),
+            GateKind::Result => (
+                "icons/icon-check.svg",
+                "Result",
+                count_word(run.tasks_total, "task"),
+            ),
+            GateKind::Other => (
+                "icons/icon-shield.svg",
+                "Decision",
+                count_word(run.tasks_total, "task"),
+            ),
+        };
+        if let Some(revision) = revision {
+            stats.push_str(&format!(" · revision {revision}"));
+        }
+
+        let mut row = div()
+            .debug_selector(|| "flow-question-evidence".into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .py(px(theme::scaled(10.)))
+            .my(px(theme::scaled(4.)))
+            .border_t_1()
+            .border_b_1()
+            .border_color(theme::border_light())
+            .child(icon(glyph, px(theme::icon_tiny()), theme::text_muted()))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_dim())
+                    .child(word.to_uppercase()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_muted())
+                    .child(stats),
+            );
+        if brief_scope(question).is_some() {
+            let question = question.clone();
+            row = row.child(
+                div()
+                    .id("flow-question-brief-button")
+                    .debug_selector(|| "flow-question-brief".into())
+                    .role(Role::Button)
+                    .aria_label("Open brief")
+                    .test_support()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    // Open brief sits in the evidence row above the radio sides
+                    // but stays just before the title in the tab ring, so Tab
+                    // from the title still enters the answer controls and
+                    // Shift+Tab reaches the brief.
+                    .tab_index(-1)
+                    .focus_visible(|style| {
+                        style.border_color(theme::accent()).bg(theme::accent_soft())
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(theme::scaled(26.)))
+                    .px(px(7.))
+                    .rounded(px(6.))
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::accent_ink())
+                    .hover(|style| style.bg(theme::raised()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_brief(question.clone(), window, cx);
+                    }))
+                    .child(icon(
+                        "icons/icon-file.svg",
+                        px(theme::icon_tiny()),
+                        theme::accent_ink(),
+                    ))
+                    .child("Open brief"),
+            );
+        }
+        row.into_any_element()
+    }
+
     /// The one persistent Waiting on you card: the real question, its
     /// controls, the note field, the primary Answer, the helper and Abandon.
     pub(super) fn render_waiting_card(
@@ -419,21 +603,39 @@ impl FlowApp {
             .iter()
             .any(|choice| question.options.iter().any(|option| option == choice));
         let copy = is_approve.then(|| approve_copy(run, question));
+        // A plan prompt is itself the answer `no`: typing what should change
+        // and pressing the prompt action sends the plan back to analyze
+        // without making the person pick the radio first.
+        let plan_prompt = is_approve
+            && gate_kind(question) == GateKind::Plan
+            && selected.is_none()
+            && !typed.trim().is_empty();
         let answer_enabled = if is_approve {
-            selected.is_some() && !pending
+            (selected.is_some() || plan_prompt) && !pending
         } else {
             !pending && (picked.is_some() || ticked || !typed.trim().is_empty())
         };
 
-        let mut head = div()
+        // The question band is the E2 focus: a full-bleed band of the main
+        // column, not a card inset inside it. The waiting strip above carries
+        // the one-line summary; this band carries the question and its answer.
+        let total = run.open_questions.len();
+        let task_meta = question
+            .task
+            .as_deref()
+            .filter(|task| !task.trim().is_empty())
+            .map(|task| format!(" · task {task}"))
+            .unwrap_or_default();
+        // Several open questions arrive when a per-task question asks one per
+        // task: the band answers the first and names how many are behind it.
+        let mut kicker = div()
             .flex()
             .items_center()
+            .flex_wrap()
             .gap(px(8.))
-            .child(icon(
-                "icons/icon-shield.svg",
-                px(theme::icon_small()),
-                theme::CHANGES,
-            ))
+            .font_family(theme::code_font())
+            .text_size(px(theme::font_micro()))
+            .font_weight(FontWeight::MEDIUM)
             .child(
                 div()
                     .id("flow-question-heading")
@@ -441,52 +643,55 @@ impl FlowApp {
                     .role(Role::Status)
                     .aria_label("Waiting on you")
                     .test_support()
-                    .text_size(px(theme::font_body()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
+                    .text_color(theme::CHANGES)
                     .child("Waiting on you"),
+            )
+            .child(div().text_color(theme::text_muted()).child("·"))
+            .child(
+                div()
+                    .text_color(theme::text_muted())
+                    .child(format!("{}{}", question.asked_by, task_meta).to_uppercase()),
             );
-        // Several open questions arrive when a per-task question asks one per
-        // task: the card answers the first and names how many are behind it.
-        let total = run.open_questions.len();
         if total > 1 {
             let position = run
                 .open_questions
                 .iter()
                 .position(|open| open.path == question.path)
                 .map_or(1, |index| index + 1);
-            head = head.child(
+            kicker = kicker.child(
                 div()
                     .debug_selector(|| "flow-question-count".into())
                     .child(tag(format!("{position} of {total}"))),
             );
         }
-        head = head.child(div().flex_1());
-        if brief_scope(question).is_some() {
-            let question = question.clone();
-            head = head.child(
+        let titles = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .child(kicker)
+            .child(
                 div()
-                    .id("flow-question-brief-button")
-                    .debug_selector(|| "flow-question-brief".into())
-                    .role(Role::Button)
-                    .aria_label("Open brief")
+                    .id("flow-question-title")
+                    .debug_selector(|| "flow-question-title".into())
+                    .role(Role::Heading)
+                    .aria_label(question.title.clone())
+                    .track_focus(
+                        self.run_ui
+                            .question_title
+                            .as_ref()
+                            .expect("the question title has a focus handle"),
+                    )
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme::raised()))
                     .test_support()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .rounded(px(6.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(px(theme::font_control()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::accent_ink())
-                    .hover(|style| style.bg(theme::accent_soft()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_brief(question.clone(), window, cx);
-                    }))
-                    .child("Open brief"),
+                    .mt(px(3.))
+                    .text_size(px(theme::font_heading()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(relative(1.35))
+                    .text_color(theme::text())
+                    .child(question.title.clone()),
             );
-        }
 
         let mut card = div()
             .id("flow-run-question-card")
@@ -494,26 +699,23 @@ impl FlowApp {
             .flex()
             .flex_col()
             .w_full()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme::CHANGES)
-            .bg(theme::surface())
-            .px(px(14.))
-            .py(px(12.))
-            .child(head)
+            .bg(theme::run_question_bg())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .px(px(theme::scaled(20.)))
+            .pt(px(theme::scaled(12.)))
             .child(
                 div()
-                    .id("flow-question-title")
-                    .debug_selector(|| "flow-question-title".into())
-                    .role(Role::Heading)
-                    .aria_label(question.title.clone())
-                    .test_support()
-                    .mt(px(8.))
-                    .text_size(px(theme::font_body()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(relative(1.43))
-                    .text_color(theme::text())
-                    .child(question.title.clone()),
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .w_full()
+                    .child(div().flex_shrink_0().mt(px(2.)).child(icon(
+                        "icons/icon-shield.svg",
+                        px(theme::scaled(20.)),
+                        theme::CHANGES,
+                    )))
+                    .child(titles),
             );
 
         if let Some(body) = body {
@@ -521,22 +723,27 @@ impl FlowApp {
                 div()
                     .debug_selector(|| "flow-question-explanation".into())
                     .mt(px(6.))
-                    .text_size(px(theme::font_meta()))
-                    .line_height(relative(1.43))
-                    .text_color(theme::text_muted())
+                    .max_w(px(theme::scaled(710.)))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.5))
+                    .text_color(theme::text_dim())
                     .child(warpui_kit_core::text_menu::attach(
                         "flow-run-question-menu",
-                        warpui_kit_markdown::render_read_only_document_in_card(body, cx),
+                        crate::ui::document::render_flush_document(body, theme::font_sub(), cx),
                         warpui_kit_core::text_menu::focus(cx),
                         Some("Ctrl C".into()),
                     )),
             );
         }
 
-        let mut options = div().mt(px(10.)).flex().flex_col().gap(px(8.)).w_full();
-        let mut has_options = false;
         if is_approve {
-            has_options = true;
+            card = card.child(self.render_question_evidence(run, question, cx));
+        }
+
+        // Choices sit side by side when the question has two or three, as the
+        // design's answer grid does; one or many keep the vertical stack.
+        let mut option_elements: Vec<AnyElement> = Vec::new();
+        if is_approve {
             let copy = copy.as_ref().expect("an approval has its copy");
             for (side, label, consequence, selector) in [
                 (
@@ -554,6 +761,18 @@ impl FlowApp {
             ] {
                 let picked_here = selected == Some(side);
                 let side = side.to_owned();
+                let focus = if side == "yes" {
+                    self.run_ui
+                        .question_yes
+                        .clone()
+                        .expect("the plan gate has a yes focus handle")
+                } else {
+                    self.run_ui
+                        .question_no
+                        .clone()
+                        .expect("the plan gate has a no focus handle")
+                };
+                let other_side = if side == "yes" { "no" } else { "yes" };
                 let on_click = cx.listener(
                     move |this, _, _window: &mut Window, cx: &mut Context<Self>| {
                         if this.run_ui.answer_pending.is_some() {
@@ -565,18 +784,31 @@ impl FlowApp {
                         cx.notify();
                     },
                 );
-                options = options.child(radio_card(
+                let on_arrow = cx.listener(
+                    move |this, _: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>| {
+                        if this.run_ui.answer_pending.is_some() {
+                            return;
+                        }
+                        this.run_ui.abandon_confirm = None;
+                        this.run_ui.multi = vec![other_side.to_owned()];
+                        this.run_ui.answer_error = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    },
+                );
+                option_elements.push(radio_card(
                     selector,
                     label,
                     consequence,
                     picked_here,
+                    focus,
                     on_click,
+                    on_arrow,
                 ));
             }
         } else {
             match question.kind.as_str() {
                 "select" if !question.options.is_empty() => {
-                    has_options = true;
                     for (index, option) in question.options.iter().enumerate() {
                         let picked_here = picked == Some(option.as_str());
                         let question = question.clone();
@@ -592,7 +824,7 @@ impl FlowApp {
                                 this.submit_answer(question.clone(), choice.clone(), window, cx);
                             },
                         );
-                        options = options.child(option_row(
+                        option_elements.push(option_row(
                             format!("flow-answer-option-{index}"),
                             option,
                             picked_here,
@@ -602,7 +834,6 @@ impl FlowApp {
                     }
                 }
                 "multi" if !question.options.is_empty() => {
-                    has_options = true;
                     for (index, option) in question.options.iter().enumerate() {
                         let picked_here = self.run_ui.multi.contains(option);
                         let choice = option.clone();
@@ -616,7 +847,7 @@ impl FlowApp {
                                 cx.notify();
                             },
                         );
-                        options = options.child(option_row(
+                        option_elements.push(option_row(
                             format!("flow-answer-option-{index}"),
                             option,
                             picked_here,
@@ -628,35 +859,36 @@ impl FlowApp {
                 _ => {}
             }
         }
-        if has_options {
-            card = card.child(options);
+        if !option_elements.is_empty() {
+            let as_row = (2..=3).contains(&option_elements.len());
+            let mut options = if as_row {
+                div().flex().flex_row().items_stretch().gap(px(6.)).w_full()
+            } else {
+                div().flex().flex_col().gap(px(6.)).w_full()
+            };
+            for option in option_elements {
+                options = options.child(if as_row {
+                    div().flex_1().min_w_0().child(option).into_any_element()
+                } else {
+                    option
+                });
+            }
+            card = card.child(div().mt(px(theme::scaled(10.))).w_full().child(options));
         }
 
         let helper = copy.as_ref().map_or_else(
             || generic_helper(&question.kind).to_owned(),
             |copy| copy.helper.to_owned(),
         );
-        card = card.child(
-            div()
-                .id("flow-question-helper")
-                .debug_selector(|| "flow-question-helper".into())
-                .role(Role::Status)
-                .aria_label(helper.clone())
-                .test_support()
-                .mt(px(8.))
-                .text_size(px(theme::font_sub()))
-                .line_height(relative(1.43))
-                .text_color(theme::text_muted())
-                .child(helper),
-        );
 
         let submit_label = match (copy.as_ref(), selected) {
             (Some(copy), Some("yes")) => copy.yes_cta.to_owned(),
             (Some(copy), Some("no")) => copy.no_cta.to_owned(),
+            (Some(copy), None) if plan_prompt => copy.no_cta.to_owned(),
             _ => "Answer".to_owned(),
         };
         let question_for_answer = question.clone();
-        let needs_side = is_approve && selected.is_none() && !pending;
+        let needs_side = is_approve && selected.is_none() && !pending && !plan_prompt;
         let on_submit = cx.listener(
             move |this, _, window: &mut Window, cx: &mut Context<Self>| {
                 if answer_enabled {
@@ -702,17 +934,41 @@ impl FlowApp {
 
         card = card.child(
             div()
-                .mt(px(10.))
                 .flex()
-                .items_end()
+                .items_center()
                 .gap(px(8.))
+                .w_full()
+                .pt(px(theme::scaled(12.)))
                 .child(div().flex_1().min_w_0().child(warpui_kit_core::field::text(
                     "flow-answer-field",
                     &self.answer_field,
                     window,
                     cx,
                 )))
-                .child(answer)
+                .child(answer),
+        );
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(10.))
+                .w_full()
+                .pt(px(theme::scaled(9.)))
+                .child(
+                    div()
+                        .id("flow-question-helper")
+                        .debug_selector(|| "flow-question-helper".into())
+                        .role(Role::Status)
+                        .aria_label(helper.clone())
+                        .test_support()
+                        .flex_1()
+                        .min_w(px(theme::scaled(180.)))
+                        .text_size(px(theme::font_sub()))
+                        .line_height(relative(1.45))
+                        .text_color(theme::text_muted())
+                        .child(helper),
+                )
                 .child(abandon),
         );
         if let Some(error) = &self.run_ui.answer_error {
@@ -723,7 +979,7 @@ impl FlowApp {
                     .role(Role::Status)
                     .aria_label(error.clone())
                     .test_support()
-                    .mt(px(8.))
+                    .pt(px(theme::scaled(6.)))
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::DANGER)
                     .child(error.clone()),
@@ -737,7 +993,7 @@ impl FlowApp {
                     .role(Role::Status)
                     .aria_label("Answer sent; waiting for the next scan to close the card.")
                     .test_support()
-                    .mt(px(8.))
+                    .pt(px(theme::scaled(6.)))
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::text_muted())
                     .child("Answer sent; waiting for the next scan to close the card."),
@@ -775,10 +1031,11 @@ impl FlowApp {
                 .role(Role::Status)
                 .aria_label(footer_copy)
                 .test_support()
-                .mt(px(10.))
-                .text_size(px(theme::font_sub()))
-                .line_height(relative(1.43))
-                .text_color(theme::text_muted())
+                .pt(px(theme::scaled(4.)))
+                .pb(px(theme::scaled(11.)))
+                .text_size(px(theme::font_micro()))
+                .line_height(relative(1.45))
+                .text_color(theme::text_dim())
                 .child(footer_copy),
         )
         .into_any_element()
@@ -797,10 +1054,16 @@ impl FlowApp {
     ) {
         let typed = self.answer_field.read(cx).value().trim().to_owned();
         if question.kind == "approve" {
-            let Some(side) = approve_side(&question, &self.run_ui.multi).map(str::to_owned) else {
-                self.run_ui.answer_error = Some("Choose a side before answering.".to_owned());
-                cx.notify();
-                return;
+            let side = match approve_side(&question, &self.run_ui.multi) {
+                Some(side) => side.to_owned(),
+                None if gate_kind(&question) == GateKind::Plan && !typed.is_empty() => {
+                    "no".to_owned()
+                }
+                None => {
+                    self.run_ui.answer_error = Some("Choose a side before answering.".to_owned());
+                    cx.notify();
+                    return;
+                }
             };
             let answer = if typed.is_empty() {
                 side
@@ -1027,10 +1290,18 @@ impl FlowApp {
                     "Reading the issue folder…".to_owned(),
                 ));
             }
+            let base_dir = Some(brief.issue.clone());
             for (index, file) in brief.files.iter_mut().enumerate() {
                 let relative = file.relative.clone();
                 let source = file.text.clone();
-                let editor = ensure_document(&mut file.slot, &run_key, source, window, cx);
+                let editor = ensure_document(
+                    &mut file.slot,
+                    &run_key,
+                    source,
+                    base_dir.clone(),
+                    window,
+                    cx,
+                );
                 let mut section = div()
                     .id(SharedString::from(format!("flow-brief-file-{index}")))
                     .debug_selector({
@@ -1307,28 +1578,36 @@ fn option_row(
         .id(SharedString::from(format!("{selector}-row")))
         .debug_selector(move || selector.clone())
         .flex()
-        .items_center()
-        .gap(px(8.))
+        .items_start()
+        .gap(px(9.))
         .w_full()
         .min_h(shell::control_height())
-        .px(px(12.))
-        .py(px(6.))
+        .px(px(theme::scaled(12.)))
+        .py(px(theme::scaled(10.)))
         .rounded(px(6.))
         .border_1()
         .border_color(if picked {
             theme::accent()
         } else {
-            theme::line_strong()
+            theme::hairline()
         })
         .bg(if picked {
             theme::accent_soft()
         } else {
-            theme::panel()
+            theme::well()
         })
         .text_size(px(theme::font_control()))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text())
         .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(move |style| {
+            if picked {
+                style.bg(theme::raised())
+            } else {
+                style.border_color(theme::accent()).bg(theme::raised())
+            }
+        })
         .hover(move |style| {
             if picked {
                 style.bg(theme::accent_soft())
@@ -1338,33 +1617,16 @@ fn option_row(
         })
         .on_click(on_click)
         // The empty state is an outline — a circle for one answer, a square for
-        // several — so an option reads as a choice and not as a text field. A
-        // picked one takes the check in the accent.
-        .child(if picked {
-            icon(
-                "icons/icon-check.svg",
-                px(theme::icon_small()),
-                theme::accent_ink(),
-            )
-            .into_any_element()
-        } else {
+        // several — and the picked one carries an inset accent dot.
+        .child(radio_marker(picked, multi))
+        .child(
             div()
-                .flex_shrink_0()
-                .size(px(theme::icon_small()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .size(px(theme::icon_small() - 4.))
-                        .border_1()
-                        .border_color(theme::line_strong())
-                        .when(multi, |square| square.rounded(px(3.)))
-                        .when(!multi, |ring| ring.rounded_full()),
-                )
-                .into_any_element()
-        })
-        .child(div().flex_1().min_w_0().child(label.to_owned()));
+                .flex_1()
+                .min_w_0()
+                .pt(px(theme::scaled(1.)))
+                .line_height(relative(1.4))
+                .child(label.to_owned()),
+        );
     let row = if multi {
         row.a11y_toggle(label.to_owned(), picked)
     } else {
@@ -1380,7 +1642,9 @@ fn radio_card(
     label: &str,
     consequence: &str,
     picked: bool,
+    focus: gpui::FocusHandle,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_arrow: impl Fn(&KeyDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let consequence_label = consequence.to_owned();
     div()
@@ -1389,27 +1653,40 @@ fn radio_card(
         .role(Role::RadioButton)
         .aria_label(label.to_owned())
         .aria_description(consequence.to_owned())
-        .aria_selected(picked)
+        .track_focus(&focus)
+        .aria_toggled(if picked {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
         .test_support()
         .flex()
         .items_start()
-        .gap(px(10.))
+        .gap(px(9.))
         .w_full()
-        .px(px(12.))
-        .py(px(9.))
+        .px(px(theme::scaled(12.)))
+        .py(px(theme::scaled(10.)))
         .rounded(px(6.))
         .border_1()
         .border_color(if picked {
             theme::accent()
         } else {
-            theme::line_strong()
+            theme::hairline()
         })
         .bg(if picked {
             theme::accent_soft()
         } else {
-            theme::panel()
+            theme::well()
         })
         .cursor_pointer()
+        .tab_index(0)
+        .focus_visible(move |style| {
+            if picked {
+                style.bg(theme::raised())
+            } else {
+                style.border_color(theme::accent()).bg(theme::raised())
+            }
+        })
         .hover(move |style| {
             if picked {
                 style.bg(theme::accent_soft())
@@ -1418,29 +1695,17 @@ fn radio_card(
             }
         })
         .on_click(on_click)
-        .child(if picked {
-            icon(
-                "icons/icon-check.svg",
-                px(theme::icon_small()),
-                theme::accent_ink(),
-            )
-            .into_any_element()
-        } else {
-            div()
-                .flex_shrink_0()
-                .size(px(theme::icon_small()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .size(px(theme::icon_small() - 4.))
-                        .border_1()
-                        .border_color(theme::line_strong())
-                        .rounded_full(),
-                )
-                .into_any_element()
-        })
+        .on_key_down(
+            move |event: &KeyDownEvent, window: &mut Window, cx: &mut gpui::App| {
+                if matches!(
+                    event.keystroke.key.as_str(),
+                    "up" | "down" | "left" | "right"
+                ) {
+                    on_arrow(event, window, cx);
+                }
+            },
+        )
+        .child(radio_marker(picked, false))
         .child(
             div()
                 .flex_1()
@@ -1450,27 +1715,80 @@ fn radio_card(
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(theme::font_control()))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(theme::font_meta()))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::text())
                         .child(label.to_owned()),
                 )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{selector}-consequence")))
-                        .debug_selector({
-                            let selector = format!("{selector}-consequence");
-                            move || selector.clone()
-                        })
-                        .role(Role::Status)
-                        .aria_label(consequence_label)
-                        .test_support()
-                        .text_size(px(theme::font_sub()))
-                        .line_height(relative(1.43))
-                        .text_color(theme::text_muted())
-                        .child(consequence.to_owned()),
-                ),
+                .when(!consequence.is_empty(), |column| {
+                    column.child(
+                        div()
+                            .id(SharedString::from(format!("{selector}-consequence")))
+                            .debug_selector({
+                                let selector = format!("{selector}-consequence");
+                                move || selector.clone()
+                            })
+                            .role(Role::Status)
+                            .aria_label(consequence_label)
+                            .test_support()
+                            .text_size(px(theme::font_micro()))
+                            .line_height(relative(1.45))
+                            .text_color(theme::text_muted())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(4.))
+                                    .child(div().flex_shrink_0().mt(px(theme::scaled(3.))).child(
+                                        icon(
+                                            "icons/icon-arrow-right.svg",
+                                            px(theme::scaled(12.)),
+                                            theme::text_muted(),
+                                        ),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .whitespace_normal()
+                                            .child(consequence.to_owned()),
+                                    ),
+                            ),
+                    )
+                }),
         )
+        .into_any_element()
+}
+
+/// The radio (or checkbox) mark of one choice: a 16 px outline with an inset
+/// accent dot when picked. It is decorative; the surrounding row/card carries
+/// the radio role, name and toggled state.
+fn radio_marker(picked: bool, multi: bool) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .mt(px(theme::scaled(2.)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(theme::scaled(16.)))
+        .when(multi, |marker| marker.rounded(px(3.)))
+        .when(!multi, |marker| marker.rounded_full())
+        .border_1()
+        .border_color(if picked {
+            theme::accent()
+        } else {
+            theme::line_strong()
+        })
+        .bg(theme::well())
+        .when(picked, |marker| {
+            marker.child(
+                div()
+                    .size(px(theme::scaled(8.)))
+                    .when(multi, |dot| dot.rounded(px(2.)))
+                    .when(!multi, |dot| dot.rounded_full())
+                    .bg(theme::accent()),
+            )
+        })
         .into_any_element()
 }
 

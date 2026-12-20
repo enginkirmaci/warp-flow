@@ -14,7 +14,6 @@ use warpui_kit_core::{A11y as _, controls, icon, shell};
 
 use crate::store::{self, Run, RunState};
 use crate::theme;
-use crate::ui::plural;
 use crate::ui::runs::{state_hue, state_icon};
 use crate::ui::screens::Screen;
 use crate::ui::view_state::RunTab;
@@ -84,18 +83,22 @@ impl FlowApp {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.))
+            .gap(px(9.))
             .text_size(px(theme::font_sub()))
-            .text_color(theme::text_muted())
+            .text_color(theme::text_dim())
             .child(
                 div()
-                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_sub()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
                     .child(crate::ui::window::repo_label(&run.key.repo)),
             )
             .child(div().text_color(theme::line_strong()).child("·"))
             .child(
                 div()
                     .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_dim())
                     .child(run.key.id.clone()),
             );
         if run.workflow.trim() != "—" && !run.workflow.trim().is_empty() {
@@ -103,15 +106,33 @@ impl FlowApp {
                 .child(div().text_color(theme::line_strong()).child("·"))
                 .child(
                     div()
-                        .font_family(theme::code_font())
-                        .child(run.workflow.clone()),
+                        .debug_selector(|| "flow-run-workflow-pill".into())
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .h(px(theme::scaled(24.)))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .bg(theme::well())
+                        .child(icon(
+                            "icons/icon-chart.svg",
+                            px(theme::scaled(13.)),
+                            theme::BRANCH,
+                        ))
+                        .child(
+                            div()
+                                .font_family(theme::code_font())
+                                .text_size(px(theme::font_mono_meta()))
+                                .text_color(theme::text_dim())
+                                .child(run.workflow.clone()),
+                        ),
                 );
         }
         sub = sub
             .child(div().text_color(theme::line_strong()).child("·"))
             .child(div().child(match run.age() {
-                Some(age) if age == "now" => "updated now".to_owned(),
-                Some(age) => format!("updated {age} ago"),
+                Some(age) if age == "now" => "Updated now".to_owned(),
+                Some(age) => format!("Updated {age} ago"),
                 None => "no timestamp".to_owned(),
             }));
 
@@ -120,19 +141,9 @@ impl FlowApp {
             .flex()
             .items_end()
             .gap_0p5()
-            .child(run_tab(
-                RunTab::Run,
-                Some(plural(run.attempts, "attempt")),
-                tab,
-                cx,
-            ))
-            .child(run_tab(
-                RunTab::Changes,
-                Some(plural(run.tasks_total, "task")),
-                tab,
-                cx,
-            ))
-            .child(run_tab(RunTab::Documents, None, tab, cx));
+            .child(run_tab(RunTab::Run, tab, cx))
+            .child(run_tab(RunTab::Changes, tab, cx))
+            .child(run_tab(RunTab::Documents, tab, cx));
 
         div()
             .id("flow-run-head")
@@ -140,7 +151,6 @@ impl FlowApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(8.))
             .px(px(theme::scaled(shell::DETAIL_PADDING)))
             .pt(px(16.))
             .bg(theme::panel())
@@ -148,38 +158,57 @@ impl FlowApp {
             .border_color(theme::hairline())
             .child(
                 div()
+                    .id("flow-run-back")
+                    .debug_selector(|| "flow-run-back".into())
+                    .role(gpui::Role::Button)
+                    .aria_label("Back to Runs")
+                    .test_support()
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme::raised()))
                     .flex()
-                    .items_start()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(theme::scaled(24.)))
+                    .mb(px(2.))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_detail(cx);
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        "icons/icon-arrow-left.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    ))
+                    .child("Runs"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
                     .gap(px(10.))
+                    .mt(px(2.))
+                    .min_h(px(theme::scaled(34.)))
                     .child(
                         div()
                             .debug_selector(|| "flow-run-title".into())
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .whitespace_normal()
+                            .line_clamp(2)
                             .text_size(px(theme::font_screen_title()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.2))
+                            .line_height(relative(1.27))
                             .text_color(theme::text())
                             .child(run.title.clone()),
                     )
                     .child(state_pill(run, self.driving(&run.key)))
-                    .child(self.render_run_actions(run, cx))
-                    .child(
-                        controls::icon_button("flow-run-back-button", "Close the run")
-                            .debug_selector(|| "flow-run-back".into())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_detail(cx);
-                                cx.notify();
-                            }))
-                            .child(icon(
-                                "icons/icon-close.svg",
-                                px(theme::icon_small()),
-                                theme::text_muted(),
-                            )),
-                    ),
+                    .child(self.render_run_actions(run, cx)),
             )
-            .child(sub)
+            .child(sub.mt(px(7.)))
             .child({
                 tabs = tabs.on_mouse_down(
                     gpui::MouseButton::Left,
@@ -189,13 +218,6 @@ impl FlowApp {
                 );
                 tabs
             })
-            .child(
-                div()
-                    .h(px(1.))
-                    .w_full()
-                    .bg(theme::hairline())
-                    .debug_selector(|| "flow-run-rule".into()),
-            )
             .child(div().debug_selector(move || format!("run-{}", selected.id)))
             .into_any_element()
     }
@@ -312,16 +334,43 @@ impl FlowApp {
 /// no worker behind it is a takeover — a spinner there would claim motion the
 /// window cannot see.
 fn state_pill(run: &Run, driving: bool) -> AnyElement {
-    let hue = state_hue(run.column);
-    let word = if run.question.is_some() && !run.status.is_terminal() {
-        "waiting on you".to_owned()
-    } else if matches!(
-        run.status,
-        RunState::Paused | RunState::Abandoned | RunState::Done
-    ) {
-        run.status.as_str().to_owned()
-    } else {
-        run.column.state_word().to_owned()
+    let (hue, word, glyph, spinning) =
+        if run.waiting_for_door && !driving && !run.status.is_terminal() {
+            // Waiting for warp-agent's door is a warning about the environment,
+            // not a person's turn and not a failing step.
+            (
+                theme::WARN,
+                "warning".to_owned(),
+                "icons/icon-info.svg",
+                false,
+            )
+        } else {
+            let hue = state_hue(run.column);
+            let word = if run.question.is_some() && !run.status.is_terminal() {
+                "waiting on you".to_owned()
+            } else if matches!(
+                run.status,
+                RunState::Paused | RunState::Abandoned | RunState::Done
+            ) {
+                run.status.as_str().to_owned()
+            } else {
+                run.column.state_word().to_owned()
+            };
+            (
+                hue,
+                word,
+                state_icon(run.column),
+                driving && run.column == store::Column::Running,
+            )
+        };
+    // The Run head names the lane the way the design does: a capitalised word
+    // in the pill, while the list and board keep the quiet lowercase vocabulary.
+    let shown = {
+        let mut chars = word.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => word,
+        }
     };
     div()
         .flex_shrink_0()
@@ -335,12 +384,12 @@ fn state_pill(run: &Run, driving: bool) -> AnyElement {
         .text_color(hue)
         .text_size(px(theme::font_meta()))
         .font_weight(FontWeight::MEDIUM)
-        .child(if driving && run.column == store::Column::Running {
+        .child(if spinning {
             motion_spinner()
         } else {
-            icon(state_icon(run.column), px(theme::icon_tiny()), hue).into_any_element()
+            icon(glyph, px(theme::icon_tiny()), hue).into_any_element()
         })
-        .child(word)
+        .child(shown)
         .into_any_element()
 }
 
@@ -354,31 +403,18 @@ fn motion_spinner() -> AnyElement {
     )
 }
 
-/// One run tab, with its count when it has one.
-fn run_tab(
-    tab: RunTab,
-    count: Option<String>,
-    open: RunTab,
-    cx: &mut Context<FlowApp>,
-) -> AnyElement {
+/// One run tab. The strip carries the three names only, as the design does.
+fn run_tab(tab: RunTab, open: RunTab, cx: &mut Context<FlowApp>) -> AnyElement {
     let selected = tab == open;
     let selector = format!("flow-nav-{}", tab.key());
-    let mut element =
-        shell::detail_tab(SharedString::from(selector.clone()), tab.label(), selected)
-            .debug_selector(move || selector.clone())
-            .a11y_tab(tab.label(), selected)
-            .test_support()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_run_tab(tab, window, cx);
-            }));
-    if let Some(count) = count {
-        element = element.child(
-            div()
-                .font_family(theme::code_font())
-                .text_size(px(theme::font_micro()))
-                .text_color(theme::text_muted())
-                .child(count),
-        );
-    }
-    element.into_any_element()
+    shell::detail_tab(SharedString::from(selector.clone()), tab.label(), selected)
+        .debug_selector(move || selector.clone())
+        .a11y_tab(tab.label(), selected)
+        .test_support()
+        .tab_index(0)
+        .focus_visible(|style| style.bg(theme::raised()))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_run_tab(tab, window, cx);
+        }))
+        .into_any_element()
 }

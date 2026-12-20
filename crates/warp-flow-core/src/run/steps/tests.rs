@@ -632,6 +632,11 @@ skill = "code"
     assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
     let record = run_md(&issue);
     assert_eq!(record.front.get("status"), Some("waiting"));
+    assert_eq!(
+        record.front.get("waiting_for"),
+        Some("warp-agent"),
+        "the record says the wait is on warp-agent, not a person"
+    );
     assert_eq!(record.front.get("running"), None);
     assert!(
         record.body.contains("warp-agent door") && record.body.contains("missing or empty"),
@@ -665,6 +670,11 @@ skill = "code"
         vec!["code - 1 done"],
         "the resumed step starts at attempt 1, not 2: {}",
         run_md(&issue).body
+    );
+    assert_eq!(
+        run_md(&issue).front.get("waiting_for"),
+        None,
+        "the warning marker is gone once the door answers"
     );
 }
 
@@ -771,6 +781,11 @@ skill = "code"
     assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
     let record = run_md(&issue);
     assert_eq!(record.front.get("status"), Some("waiting"));
+    assert_eq!(
+        record.front.get("waiting_for"),
+        Some("warp-agent"),
+        "a harness that reports the unavailable door records the same wait"
+    );
     assert!(record.body.contains("warp-agent door"), "{}", record.body);
     assert!(!record.body.contains("| code |"), "{}", record.body);
     assert!(!issue.join("repairs").exists());

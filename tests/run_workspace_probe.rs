@@ -358,6 +358,15 @@ fn click(cx: &mut VisualTestContext, name: &str) {
     settle(cx);
 }
 
+/// Open the phase group holding `step` when the design's default left it
+/// folded (Plan and Close fold unless they hold the current step).
+fn reveal_rail_step(cx: &mut VisualTestContext, group: &str, step: &str) {
+    let step_selector = format!("flow-rail-step-{step}");
+    if cx.debug_bounds(selector(&step_selector)).is_none() {
+        click(cx, &format!("flow-rail-group-{group}"));
+    }
+}
+
 /// Open a card whose lane is off screen at the probe's 1500 px width.
 ///
 /// With no run open the board fills the detail pane, and the right-hand lanes
@@ -518,9 +527,9 @@ fn the_run_tab_is_a_sixty_forty_split_with_a_sticky_full_height_rail(cx: &mut Te
     );
     assert!(
         cx.debug_bounds("flow-rail-mode").is_some()
-            && cx.debug_bounds("flow-rail-mode-steps").is_some()
-            && cx.debug_bounds("flow-rail-mode-workflow").is_some(),
-        "the rail header carries the Steps/Workflow mode toggle"
+            && cx.debug_bounds("flow-rail-mode-workflow").is_some()
+            && cx.debug_bounds("flow-rail-mode-steps").is_none(),
+        "the Steps header carries the graph button instead of a text toggle"
     );
     assert!(cx.debug_bounds("flow-run-workflow-note").is_none());
     for old in [
@@ -729,14 +738,13 @@ fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
         "there is no top-level Workflow tab: the pinned graph is reached from the Run rail"
     );
     assert_eq!(
-        cx.update(|window, _| window.find_by_label("Steps view").checked()),
-        Some(true),
-        "the Steps segment is on"
+        cx.update(|window, _| window.find_by_label("Show workflow").role()),
+        Some(Role::Button),
+        "the Steps header's graph button is a real button"
     );
-    assert_eq!(
-        cx.update(|window, _| window.find_by_label("Workflow view").checked()),
-        Some(false),
-        "the Workflow segment is off"
+    assert!(
+        cx.update(|window, _| window.try_find_by_label("Back to steps").is_none()),
+        "the Workflow-only back button is not drawn while Steps is open"
     );
 
     // Workflow draws the pinned graph with the shared ui::graph layout.
@@ -756,6 +764,11 @@ fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
     assert!(
         cx.debug_bounds("flow-rail-template").is_some(),
         "the Workflow rail header carries Template"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("Back to steps").role()),
+        Some(Role::Button),
+        "the Workflow header's list button returns to Steps"
     );
     for id in ["draft", "build", "check", "sign-off", "off"] {
         let name = format!("flow-rail-node-{id}");
@@ -822,6 +835,7 @@ fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
     assert!(cx.debug_bounds("flow-rail-graph").is_none());
     assert_eq!(selected_step(cx, &page).as_deref(), Some("draft"));
     assert!(cx.debug_bounds("flow-selected-step-draft").is_some());
+    reveal_rail_step(cx, "plan", "draft");
     let row = cx.update(|window, _| window.find_by_label("Step draft"));
     assert_eq!(row.selected(), Some(true));
     assert!(cx.debug_bounds("flow-rail-step-draft").is_some());
@@ -1148,6 +1162,7 @@ fn the_rail_collapses_to_a_56_px_mini_rail_and_keeps_its_ratio(cx: &mut TestAppC
     settle(cx);
     click(cx, "flow-card-repo-a-run-collapse");
 
+    reveal_rail_step(cx, "plan", "draft");
     click(cx, "flow-rail-step-draft");
     click(cx, "flow-rail-separator");
     cx.simulate_keystrokes("left");
@@ -1242,6 +1257,8 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
     click(cx, "flow-card-repo-a-run-groups");
+    reveal_rail_step(cx, "plan", "draft");
+    reveal_rail_step(cx, "close", "report");
 
     for group in ["plan", "build", "verify", "merge", "close"] {
         let name = format!("flow-rail-group-{group}");
@@ -1295,7 +1312,7 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
         "the latest template's step never enters the pinned rail"
     );
 
-    let progress = cx.update(|window, _| window.find_by_label("2/13 done"));
+    let progress = cx.update(|window, _| window.find_by_label("2 / 13 done"));
     assert_eq!(progress.role(), Some(Role::Status));
     assert!(
         cx.debug_bounds("flow-rail-progress").is_some(),
@@ -1326,11 +1343,14 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
     assert_eq!(attention.role(), Some(Role::Status));
 
     // The two log rows for build-all are 12:02 and 12:07: a real five-minute
-    // span. A step with no timestamps keeps the dash.
+    // span. A step with no timestamps omits the duration instead of drawing a
+    // dash the design does not use.
     let duration = cx.update(|window, _| window.find_by_label("build-all duration: 5m 00s"));
     assert_eq!(duration.role(), Some(Role::Status));
-    let no_duration = cx.update(|window, _| window.find_by_label("unit duration: —"));
-    assert_eq!(no_duration.role(), Some(Role::Status));
+    assert!(
+        cx.update(|window, _| window.try_find_by_label("unit duration: —").is_none()),
+        "a step with no real duration draws no dash"
+    );
 
     cleanup(home);
 }
@@ -1374,6 +1394,7 @@ fn selecting_a_rail_step_selects_it_in_the_main_column_and_pushes_history(cx: &m
         "the current step starts selected in the main column"
     );
 
+    reveal_rail_step(cx, "plan", "analyze");
     click(cx, "flow-rail-step-analyze");
     assert_eq!(history_len(cx, &page), 2);
     assert_eq!(selected_step(cx, &page).as_deref(), Some("analyze"));
@@ -1507,7 +1528,7 @@ fn a_custom_graph_falls_back_to_one_steps_group(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("flow-rail-step-alpha").is_some());
     assert!(cx.debug_bounds("flow-rail-step-beta").is_some());
     assert!(
-        cx.update(|window, _| window.try_find_by_label("1/2 done").is_some()),
+        cx.update(|window, _| window.try_find_by_label("1 / 2 done").is_some()),
         "the fallback still reports the real progress"
     );
 
@@ -1882,7 +1903,16 @@ fn the_waiting_question_and_the_selected_step_record_share_the_left_column(
         "an open question never shows the held-result focus"
     );
     assert!(cx.debug_bounds("flow-selected-step").is_some());
-    assert!(cx.debug_bounds("flow-record-what-happened").is_some());
+    for _ in 0..20 {
+        settle(cx);
+        if cx.debug_bounds("flow-record-primary").is_some() {
+            break;
+        }
+    }
+    assert!(
+        cx.debug_bounds("flow-record-primary").is_some(),
+        "the selected approve-plan step renders its real spec fallback below the card"
+    );
     for old in [
         "flow-tasks",
         "flow-run-attempts",

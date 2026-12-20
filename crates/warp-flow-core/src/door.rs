@@ -873,10 +873,10 @@ impl DoorHarness {
 
     /// Run one step as one harness session.
     fn run_step(&self, request: &StepRequest) -> Result<StepOutcome> {
-        let choice = self.choose_harness(&request.step)?;
+        let directory = request.workdir.to_string_lossy().into_owned();
+        let choice = self.choose_harness(&request.step, &directory)?;
         let harness = choice.harness.as_str();
         let model = choice.model.as_str();
-        let directory = request.workdir.to_string_lossy().into_owned();
 
         // `harness start` is what attaches the event pump for a
         // workspace-scoped harness; it is a fast no-op for an already ready
@@ -1116,12 +1116,34 @@ impl DoorHarness {
     /// [`choose`], which is pure, so every rule about a named pick is tested
     /// without a door. A door that publishes no harness at all is an error
     /// saying so, rather than a session started nowhere.
-    fn choose_harness(&self, step: &Step) -> Result<Choice> {
+    fn choose_harness(&self, step: &Step, directory: &str) -> Result<Choice> {
+        let mut catalog = self.live_catalog()?;
+        // A managed harness such as dsh is published enabled but stopped on a
+        // fresh warp-agent: the shared server starts on demand. The door's
+        // `harness start` is that demand, so a step naming such a harness asks
+        // for exactly that harness and re-reads the catalog once. Only one
+        // the door still reports unavailable after that blocks the step
+        // (ADR-0017); no other harness is substituted.
+        if let Some(id) = step.declared_harness()
+            && catalog
+                .iter()
+                .any(|harness| harness.id == id && !harness.available)
+        {
+            let _ = self.call("start", base_params(id, directory));
+            catalog = self.live_catalog()?;
+        }
+        choose(&catalog, step)
+    }
+
+    /// The door's live harness catalog, without the editor's enabled filter:
+    /// dispatch must also see a harness the door reports disabled so the
+    /// refusal can name it.
+    fn live_catalog(&self) -> Result<Vec<CatalogHarness>> {
         let metadata = self
             .client
             .request("harness", json!({"method": "metadata", "params": {}}))?;
         let models = self.client.request("models", json!({"refresh": false}))?;
-        choose(&parse_catalog(&metadata, &models)?, step)
+        parse_catalog(&metadata, &models)
     }
 
     /// Wait for the push that names the session `harness create` just made.

@@ -282,6 +282,15 @@ fn wait_for_bounds(cx: &mut VisualTestContext, name: &str) {
     panic!("{name} did not arrive");
 }
 
+/// Open the phase group holding `step` when the design's default left it
+/// folded (Plan and Close fold unless they hold the current step).
+fn reveal_rail_step(cx: &mut VisualTestContext, group: &str, step: &str) {
+    let step_selector = format!("flow-rail-step-{step}");
+    if cx.debug_bounds(selector(&step_selector)).is_none() {
+        click(cx, &format!("flow-rail-group-{group}"));
+    }
+}
+
 fn selector(selector: &str) -> &'static str {
     Box::leak(selector.to_string().into_boxed_str())
 }
@@ -539,7 +548,10 @@ fn the_record_header_and_task_selector_are_real_and_scoped_selection_pushes_hist
     assert!(has_label(cx, "Build the first thing."));
     assert!(!has_label(cx, "Build the second thing."));
     assert_eq!(role_of(cx, "duration 2m 00s"), Some(Role::Status));
-    assert!(has_label(cx, "Selected step code: done"));
+    assert!(has_label(
+        cx,
+        "Selected step code: 2 tasks written in worktrees"
+    ));
 
     // Reselecting the shown task is not navigation.
     click(cx, "flow-record-task-01");
@@ -700,6 +712,7 @@ fn primary_documents_show_real_declared_artifacts_verdicts_and_missing_explanati
 
     // `spec.md` is declared by analyze; its prose `verdict: ready` is not a
     // front-matter verdict.
+    reveal_rail_step(cx, "plan", "analyze");
     click(cx, "flow-rail-step-analyze");
     wait_for_bounds(cx, "flow-record-primary-spec-md");
     assert!(
@@ -732,6 +745,7 @@ fn primary_documents_show_real_declared_artifacts_verdicts_and_missing_explanati
         labels(cx)
     );
 
+    reveal_rail_step(cx, "close", "summary");
     click(cx, "flow-rail-step-summary");
     wait_for_bounds(cx, "flow-record-primary-summary-md");
     assert_eq!(
@@ -1001,6 +1015,7 @@ fn artifacts_expand_inline_scope_to_the_task_and_open_in_documents(cx: &mut Test
     );
 
     // Selecting another step shows that step's own artifact set.
+    reveal_rail_step(cx, "plan", "analyze");
     click(cx, "flow-rail-step-analyze");
     wait_for_bounds(cx, "flow-record-artifact-sessions-analyze-md");
     assert!(
@@ -1311,6 +1326,7 @@ fn custom_step_ids_render_generically_and_empty_sections_are_omitted(cx: &mut Te
     }
 
     // A custom harness step with a declared real document shows it as primary.
+    reveal_rail_step(cx, "plan", "gather");
     click(cx, "flow-rail-step-gather");
     wait_for_bounds(cx, "flow-record-primary-dossier-md");
     assert_eq!(
@@ -1341,7 +1357,10 @@ fn custom_step_ids_render_generically_and_empty_sections_are_omitted(cx: &mut Te
         );
     }
     assert_cx_label(cx, "Kind: harness");
-    assert_cx_label(cx, "Task scope: once per run");
+    assert!(
+        !has_label(cx, "Task scope: once per run"),
+        "a once-per-run step carries no redundant scope word"
+    );
     assert!(has_label(cx, "Selected step idle-step: waits for ship-it"));
 
     cleanup(home);

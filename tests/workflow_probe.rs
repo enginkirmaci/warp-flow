@@ -375,9 +375,9 @@ fn meta_of(
 }
 
 /// The default document a repository with no `.flow/workflow.toml` starts
-/// from: the shipped template's 14-step pipeline in template order, every step
-/// off, the gates repository-agnostic, and the merge naming no disabled repair
-/// step.
+/// from: the shipped template's 15-step pipeline in template order, every step
+/// off, the CI checks in their repository-agnostic form, and the merge naming
+/// no disabled repair step.
 fn assert_default_pipeline(graph: &Workflow) {
     assert_eq!(
         graph
@@ -389,6 +389,7 @@ fn assert_default_pipeline(graph: &Workflow) {
             "analyze",
             "approve-plan",
             "code",
+            "version",
             "fmt",
             "clippy",
             "test",
@@ -432,11 +433,12 @@ fn assert_default_pipeline(graph: &Workflow) {
     // `Workflow::dependencies` is the resolver the run reads: an omitted set
     // expands to every step above, so the resolved chain must match the
     // template instead of only counting its steps.
-    let expected: [(&str, &[&str]); 14] = [
+    let expected: [(&str, &[&str]); 15] = [
         ("analyze", &[]),
         ("approve-plan", &["analyze"]),
         ("code", &["analyze", "approve-plan"]),
-        ("fmt", &["code"]),
+        ("version", &["code"]),
+        ("fmt", &["version"]),
         ("clippy", &["fmt"]),
         ("test", &["clippy"]),
         ("review", &["test"]),
@@ -446,6 +448,7 @@ fn assert_default_pipeline(graph: &Workflow) {
                 "analyze",
                 "approve-plan",
                 "code",
+                "version",
                 "fmt",
                 "clippy",
                 "test",
@@ -458,6 +461,7 @@ fn assert_default_pipeline(graph: &Workflow) {
                 "analyze",
                 "approve-plan",
                 "code",
+                "version",
                 "fmt",
                 "clippy",
                 "test",
@@ -484,7 +488,7 @@ fn assert_default_pipeline(graph: &Workflow) {
     }
 
     // The pipeline's shape: the analyze session writes the spec, then the
-    // first human gate, then per-task code and its three gates.
+    // first human gate, then per-task code and its four gates.
     let analyze = graph.step("analyze").expect("analyze");
     assert_eq!(analyze.kind, StepKind::Harness);
     assert_eq!(analyze.skill.as_deref(), Some("analyze"));
@@ -495,9 +499,11 @@ fn assert_default_pipeline(graph: &Workflow) {
     assert_eq!(code.skill.as_deref(), Some("code"));
     assert!(code.per_task);
 
-    // The gates are repository-agnostic: the template's core-crate commands
-    // would fail in a fresh repository that has no core crate.
+    // The checks are the CI checks in their repository-agnostic form: the
+    // template's core-crate commands would fail in a fresh repository that has
+    // no core crate.
     for (id, command) in [
+        ("version", "python3 scripts/version.py check"),
         ("fmt", "cargo fmt --all --check"),
         (
             "clippy",
@@ -800,7 +806,7 @@ fn a_run_with_no_workflow_starts_from_the_shipped_shape(cx: &mut TestAppContext)
         .expect("the editor created the file");
     assert_eq!(
         on_disk.steps.len(),
-        15,
+        16,
         "the default document, plus the step the editor added"
     );
     assert_eq!(on_disk.revision, 2, "a fresh graph starts at revision 1");
@@ -812,7 +818,7 @@ fn a_run_with_no_workflow_starts_from_the_shipped_shape(cx: &mut TestAppContext)
 }
 
 /// A repository with no `.flow/workflow.toml` opens `Repos › Workflow` on the
-/// same 14-step default document: the profile the new-run path offers is the
+/// same 15-step default document: the profile the new-run path offers is the
 /// one the editor shows a fresh repository.
 #[gpui_kit::gpui::test]
 fn a_fresh_repository_template_starts_from_the_shipped_pipeline(cx: &mut TestAppContext) {
@@ -828,7 +834,7 @@ fn a_fresh_repository_template_starts_from_the_shipped_pipeline(cx: &mut TestApp
 
     let graph = graph_of(&handle, cx);
     assert_default_pipeline(&graph);
-    assert_eq!(graph.steps.len(), 14);
+    assert_eq!(graph.steps.len(), 15);
     assert!(
         cx.debug_bounds("flow-workflow-dirty").is_some(),
         "the default shape is offered unsaved until the first Save"

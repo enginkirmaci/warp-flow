@@ -946,6 +946,74 @@ depends_on = []
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// A door wait is a warning about the environment, not a person's turn:
+    /// the record says `waiting_for: warp-agent`, the run stays out of the
+    /// attention lanes, and an older record without the field reads the same
+    /// from the engine's stop sentence.
+    #[test]
+    fn a_door_wait_reads_as_a_warning_not_waiting_on_a_person() {
+        let dir = scratch_dir("door-wait");
+        let issue = dir.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::write(issue.join("spec.md"), "# Demo\n").expect("spec");
+        let record = |waiting_for: Option<&str>| {
+            let field = waiting_for
+                .map(|value| format!("waiting_for: {value}\n"))
+                .unwrap_or_default();
+            format!(
+                "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: waiting\n\
+                 {field}started: 2026-01-01T00:00:00Z\nupdated: 2026-01-01T00:01:00Z\n---\n\n\
+                 # Run: implement\n\n## Log\n\n\
+                 | Step | Task | Attempt | Outcome | At |\n\
+                 | --- | --- | --- | --- | --- |\n\n\
+                 **Run stopped:** waiting for the warp-agent door: the door endpoint file \
+                 /tmp/warp-agent/ipc.token is missing or empty\n"
+            )
+        };
+
+        fs::write(issue.join("run.md"), record(Some("warp-agent"))).expect("run.md");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let run = &snapshot.repos[0].runs[0];
+        assert!(run.waiting_for_door, "the typed field is read");
+        assert_eq!(
+            run.column,
+            Column::Running,
+            "a door wait stays in flight, not in an attention lane"
+        );
+        assert!(!run.needs_attention(), "the person is not being asked");
+
+        fs::write(issue.join("run.md"), record(None)).expect("legacy run.md");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let run = &snapshot.repos[0].runs[0];
+        assert!(
+            run.waiting_for_door,
+            "an older record's door sentence is the same wait"
+        );
+        assert_eq!(run.column, Column::Running);
+
+        // A question wait still belongs to Waiting on you: the door marker is
+        // not a blanket exemption for every waiting record.
+        fs::create_dir_all(issue.join("questions")).expect("questions folder");
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: waiting\n\
+             started: 2026-01-01T00:00:00Z\n---\n\n# Run: implement\n",
+        )
+        .expect("question run.md");
+        fs::write(
+            issue.join("questions/01.md"),
+            "---\nkind: approve\noptions: yes, no\nasked_by: approve-plan\nstate: open\n---\n\n\
+             # Question\n\nApprove?\n",
+        )
+        .expect("question");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let run = &snapshot.repos[0].runs[0];
+        assert!(!run.waiting_for_door);
+        assert_eq!(run.column, Column::Waiting);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn attempts_count_work_not_every_log_row() {
         let dir = scratch_dir("attempts");

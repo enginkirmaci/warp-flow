@@ -776,6 +776,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             };
             self.note = Some(format!("waiting for the warp-agent door: {reason}"));
             self.status = RunStatus::Waiting;
+            self.door_wait = true;
             self.write_run()?;
             self.log_line(&format!(
                 "{label}: waiting for the warp-agent door: {reason}"
@@ -1296,6 +1297,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         .to_owned();
                     self.note = Some(format!("waiting for the warp-agent door: {reason}"));
                     self.status = RunStatus::Waiting;
+                    self.door_wait = true;
                     self.inline_door_wait = Some(error);
                     self.log_line(&format!(
                         "{label}: waiting for the warp-agent door: {reason}"

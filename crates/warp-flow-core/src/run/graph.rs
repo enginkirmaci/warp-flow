@@ -306,6 +306,15 @@ pub(crate) const RESTORED_KEY: &str = "restored";
 /// marker; only the engine writes it.
 pub(crate) const HELD_RESULT_KEY: &str = "held_result";
 
+/// The run record field that names what a `waiting` run is waiting for when
+/// the wait is not a person's answer: today only `warp-agent`, meaning the
+/// door was unavailable before a session existed. The store reads it as the
+/// durable warning marker; only the engine writes it.
+pub(crate) const WAITING_FOR_KEY: &str = "waiting_for";
+
+/// The `waiting_for` value for a run waiting on warp-agent's door.
+pub(crate) const WAITING_FOR_WARP_AGENT: &str = "warp-agent";
+
 /// The fresh attempt window a Restart from code opened for one task's lane.
 ///
 /// The window is the row boundary the action recorded before it wrote
@@ -761,6 +770,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.edge_floor = 0;
         self.record.clear();
         self.note = None;
+        self.door_wait = false;
         self.inline_door_wait = None;
         // One timestamp for the record and the skipped rows: they are written
         // together, before anything runs.
@@ -861,6 +871,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             .get(HELD_RESULT_KEY)
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
         self.record = replay.record;
+        self.door_wait = false;
         self.inline_door_wait = None;
         self.edge_floor = edge_floor.min(self.rows.len());
         if let Some(list) = document.front.get("retried") {

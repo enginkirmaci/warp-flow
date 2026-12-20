@@ -700,6 +700,13 @@ impl FlowApp {
             return;
         };
         let key = format!("{}:{}:{}", source.id, kind.key(), text.len());
+        // A Markdown source may link images relative to where it came from;
+        // resolve them from that folder while it is previewed here.
+        let base_dir = source
+            .source
+            .as_ref()
+            .and_then(|origin| origin.path().parent())
+            .map(Path::to_path_buf);
         let needs_new = form
             .preview
             .as_ref()
@@ -708,6 +715,9 @@ impl FlowApp {
             return;
         }
         let editor = warpui_kit_markdown::read_only_document(SharedString::from(text), window, cx);
+        if let Some(dir) = base_dir {
+            editor.update(cx, |state, cx| state.set_base_dir(Some(dir), cx));
+        }
         if let Some(form) = self.new_run.as_mut() {
             form.preview = Some(PreviewDoc { key, editor });
         }

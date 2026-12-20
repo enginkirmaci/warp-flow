@@ -877,7 +877,7 @@ fn source_only_create_writes_title_slug_brief_and_copies_the_document(cx: &mut T
     let issue = repo.join(".scratch/user-guide");
     assert_eq!(
         fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-        "# User guide\n\nThis run was created from the selected source: `docs/guide.md`.\n\n## Attachments\n\n- `attachments/guide.md` — text/plain\n"
+        "# User guide\n\nThis run was created from the selected source: `docs/guide.md`.\n\n## Attachments\n\n- [attachments/guide.md](attachments/guide.md) — text/plain\n"
     );
     assert_eq!(
         fs::read(issue.join("attachments/guide.md")).expect("copied document"),
@@ -1010,7 +1010,7 @@ fn new_run_attaches_files_to_the_request(cx: &mut TestAppContext) {
     );
     assert_eq!(
         fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-        "# Probe the attached request\n\nCreate a run with attachments.\n\n## Attachments\n\n- `attachments/shot.png` — image/png\n- `attachments/notes.txt` — text/plain\n"
+        "# Probe the attached request\n\nCreate a run with attachments.\n\n## Attachments\n\n![](attachments/shot.png)\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
     );
     cleanup(&home);
 }
@@ -1080,8 +1080,8 @@ fn new_run_pastes_an_image_into_the_request(cx: &mut TestAppContext) {
     assert!(
         fs::read_to_string(issue.join("spec.md"))
             .expect("spec.md")
-            .contains("`attachments/paste-1.png` — image/png"),
-        "spec.md names the pasted image"
+            .contains("![](attachments/paste-1.png)"),
+        "spec.md embeds the pasted image"
     );
     cleanup(&home);
 }

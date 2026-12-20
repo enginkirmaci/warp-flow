@@ -360,13 +360,13 @@ fn a_plan_rejection_takes_its_note_and_sends_it_with_the_no(cx: &mut TestAppCont
         "the open question draws its card"
     );
     assert!(
-        window_has_label(cx, "Approve the plan") && window_has_label(cx, "Send it back with notes"),
+        window_has_label(cx, "Approve the plan") && window_has_label(cx, "Send it back to analyze"),
         "the plan gate offers its two sides"
     );
 
     click(cx, "flow-answer-no");
     assert!(
-        window_has_label(cx, "Send back to analyze"),
+        window_has_label(cx, "Send prompt to analyze"),
         "the rejection CTA names where the run goes"
     );
     let path = repo.join(".scratch/demo-run/questions/01.md");

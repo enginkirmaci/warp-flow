@@ -1,6 +1,6 @@
 schema = 3
 name = "implement"
-revision = 3
+revision = 4
 max_parallel = 2
 
 # ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════
@@ -46,9 +46,27 @@ per_task = true
 push = false
 
 # ═══ 3. DETERMİNİSTİK KAPILAR (ucuz, LLM'den ÖNCE) ═════════════════════════
-# Sıra: en hızlı fail eden en başta (fmt → clippy → test).
+# Sıra: en hızlı fail eden en başta (version → fmt → clippy → test).
 # İpucu: fmt'yi LLM'e hiç göndermemek için komutu `--check`siz çalıştırıp
 # otomatik düzelttirebilirsin; engine worktree değişikliklerini commit'liyorsa.
+# İlk kapı CI'daki version consistency kontrolüdür: version.toml, Cargo.toml
+# dosyaları ve Cargo.lock (core crate dahil) aynı sürümü söylemelidir.
+[[step]]
+id = "version"
+kind = "gate"
+enabled = true
+command = "python3 scripts/version.py check"
+cwd = "."
+timeout_secs = 300
+depends_on = ["code"]
+per_task = true
+push = false
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 1
+
 [[step]]
 id = "fmt"
 kind = "gate"
@@ -56,7 +74,7 @@ enabled = true
 command = "cargo fmt --all --check && cargo fmt --all --manifest-path crates/warp-flow-core/Cargo.toml --check"
 cwd = "."
 timeout_secs = 300
-depends_on = ["code"]
+depends_on = ["version"]
 per_task = true
 push = false
 

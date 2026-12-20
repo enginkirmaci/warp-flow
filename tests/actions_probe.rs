@@ -258,6 +258,29 @@ fn click(cx: &mut VisualTestContext, name: &str) {
     settle(cx);
 }
 
+/// Open the run head's overflow menu, or leave it open if a previous step did.
+fn open_run_menu(cx: &mut VisualTestContext) {
+    if cx.debug_bounds("flow-run-menu").is_none() {
+        click(cx, "flow-run-overflow");
+    }
+    assert!(
+        cx.debug_bounds("flow-run-menu").is_some(),
+        "the run head's overflow menu opens"
+    );
+}
+
+/// Close the open overflow menu through its own trigger. Escape is the other
+/// path and is covered by the menu-specific probe.
+fn close_run_menu(cx: &mut VisualTestContext) {
+    if cx.debug_bounds("flow-run-menu").is_some() {
+        click(cx, "flow-run-overflow");
+    }
+    assert!(
+        cx.debug_bounds("flow-run-menu").is_none(),
+        "the overflow menu closes"
+    );
+}
+
 /// Advance the host's 250 ms poll and paint until the run's phase satisfies
 /// `ready`.
 fn pump_until_phase(
@@ -341,22 +364,28 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
         cx.debug_bounds("flow-run-start").is_some(),
         "a run that has never started offers Start"
     );
+    open_run_menu(cx);
     assert!(cx.debug_bounds("flow-run-pause").is_none());
+    assert!(cx.debug_bounds("flow-run-abandon").is_none());
     assert!(cx.debug_bounds("flow-run-resume").is_none());
+    close_run_menu(cx);
     assert!(
         cx.debug_bounds("flow-record-log").is_none(),
         "nothing is driving it, so its selected step has no log"
     );
 
     click(cx, "flow-run-start");
-    pump_until_phase(cx, &page, &issue, "the run to be driven", Phase::is_driving);
+    pump_until_phase(cx, &page, &issue, "the run to be driven", |phase| {
+        phase == Phase::Running
+    });
+    open_run_menu(cx);
     assert!(
         cx.debug_bounds("flow-run-pause").is_some(),
-        "a driven run offers Pause"
+        "a driven run offers Pause in the overflow menu"
     );
     assert!(
         cx.debug_bounds("flow-run-abandon").is_some(),
-        "a driven run offers Abandon"
+        "a driven run offers Abandon in the overflow menu"
     );
     assert!(
         cx.debug_bounds("flow-run-start").is_none(),
@@ -385,10 +414,12 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
         cx.debug_bounds("flow-run-resume").is_some(),
         "a paused run offers Resume"
     );
+    open_run_menu(cx);
     assert!(
         cx.debug_bounds("flow-run-pause").is_none(),
-        "Pause leaves once the run is paused"
+        "Pause leaves the menu once the run is paused"
     );
+    close_run_menu(cx);
 
     click(cx, "flow-run-resume");
     pump_until_phase(cx, &page, &issue, "the run to finish", |phase| {
@@ -399,13 +430,15 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
         "a done run offers no Start at all, not a disabled one"
     );
     assert!(
-        cx.debug_bounds("flow-run-abandon").is_none(),
-        "a finished run has nothing to abandon"
-    );
-    assert!(
         cx.debug_bounds("flow-run-resume").is_none(),
         "a done run cannot be resumed"
     );
+    open_run_menu(cx);
+    assert!(
+        cx.debug_bounds("flow-run-abandon").is_none(),
+        "a finished run has nothing to abandon"
+    );
+    close_run_menu(cx);
 
     stop_host(cx, &page);
     cleanup(home);
@@ -459,31 +492,32 @@ fn abandon_asks_once_and_then_stops_at_a_boundary(cx: &mut TestAppContext) {
 
     open_run_screen(cx);
     click(cx, "flow-run-start");
-    pump_until_phase(cx, &page, &issue, "the run to be driven", Phase::is_driving);
+    pump_until_phase(cx, &page, &issue, "the run to be driven", |phase| {
+        phase == Phase::Running
+    });
 
+    open_run_menu(cx);
     click(cx, "flow-run-abandon");
     assert!(
-        cx.debug_bounds("flow-run-abandon-confirm").is_some(),
-        "Abandon asks once before it acts"
-    );
-    assert!(
-        cx.debug_bounds("flow-run-abandon-yes").is_some()
-            && cx.debug_bounds("flow-run-abandon-no").is_some(),
-        "the confirmation is a small yes/no row, not a modal"
-    );
-
-    click(cx, "flow-run-abandon-no");
-    assert!(
-        cx.debug_bounds("flow-run-abandon-confirm").is_none(),
-        "No closes the confirmation"
+        cx.debug_bounds("flow-run-menu").is_some(),
+        "arming Abandon keeps the menu open for the second press"
     );
     assert!(
         phase_of(cx, &page, &issue).is_some_and(Phase::is_driving),
-        "No leaves the run driving"
+        "the first press leaves the run driving"
+    );
+
+    // Leaving the menu disarms the press, so one press in the reopened menu
+    // arms again instead of abandoning.
+    close_run_menu(cx);
+    open_run_menu(cx);
+    click(cx, "flow-run-abandon");
+    assert!(
+        phase_of(cx, &page, &issue).is_some_and(Phase::is_driving),
+        "closing the menu disarms the confirmation"
     );
 
     click(cx, "flow-run-abandon");
-    click(cx, "flow-run-abandon-yes");
     pump_until_phase(cx, &page, &issue, "the run to abandon", |phase| {
         phase == Phase::Abandoned
     });
@@ -620,7 +654,9 @@ fn pausing_a_waiting_question_shows_the_pause_and_answers_for_resume(cx: &mut Te
 
     open_run_screen(cx);
     click(cx, "flow-run-start");
-    pump_until_phase(cx, &page, &issue, "the run to be driven", Phase::is_driving);
+    pump_until_phase(cx, &page, &issue, "the run to be driven", |phase| {
+        phase == Phase::Running
+    });
     // The run's session writes its question while the engine is still
     // driving; the scan brings the card in before the person pauses it.
     seed_open_question(&issue);
@@ -631,9 +667,10 @@ fn pausing_a_waiting_question_shows_the_pause_and_answers_for_resume(cx: &mut Te
         cx.debug_bounds("flow-run-question").is_some(),
         "the seeded open question draws its card while the run is driven"
     );
+    open_run_menu(cx);
     assert!(
         cx.debug_bounds("flow-run-pause").is_some(),
-        "a driven run can be paused while its question waits"
+        "a driven run can be paused from the menu while its question waits"
     );
 
     click(cx, "flow-run-pause");
@@ -656,10 +693,12 @@ fn pausing_a_waiting_question_shows_the_pause_and_answers_for_resume(cx: &mut Te
         cx.debug_bounds("flow-run-resume").is_some(),
         "a paused waiting run offers Resume"
     );
+    open_run_menu(cx);
     assert!(
         cx.debug_bounds("flow-run-pause").is_none(),
-        "Pause leaves once the run is paused"
+        "Pause leaves the menu once the run is paused"
     );
+    close_run_menu(cx);
     assert!(
         cx.debug_bounds("flow-answer-footer-paused").is_some(),
         "the footer says the answer is recorded while paused"

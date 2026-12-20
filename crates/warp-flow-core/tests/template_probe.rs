@@ -121,6 +121,7 @@ fn the_repositorys_own_template_reads_downwards() {
             "analyze",
             "approve-plan",
             "code",
+            "version",
             "fmt",
             "clippy",
             "test",
@@ -139,7 +140,7 @@ fn the_repositorys_own_template_reads_downwards() {
     let bump = graph.step("bump").expect("bump is in the template");
     assert_eq!(bump.depends_on, None, "the join takes the file's order");
     let waits_for = graph.dependencies(bump);
-    for id in ["fmt", "clippy", "test", "review", "code"] {
+    for id in ["version", "fmt", "clippy", "test", "review", "code"] {
         assert!(
             waits_for.iter().any(|dependency| dependency == id),
             "`bump` waits for `{id}`: {waits_for:?}"
@@ -150,7 +151,12 @@ fn the_repositorys_own_template_reads_downwards() {
     // to be the fork's left sibling under `review`; the chain is the only
     // shape the lane has now.
     let fmt = graph.step("fmt").expect("fmt is in the template");
-    assert_eq!(fmt.depends_on.as_deref(), Some(&["code".to_owned()][..]));
+    assert_eq!(fmt.depends_on.as_deref(), Some(&["version".to_owned()][..]));
+    let version = graph.step("version").expect("version is in the template");
+    assert_eq!(
+        version.depends_on.as_deref(),
+        Some(&["code".to_owned()][..])
+    );
 }
 
 #[test]
@@ -185,7 +191,7 @@ fn the_repositorys_own_template_ships_the_bump_as_a_gate() {
     }
 
     let waits_for = graph.dependencies(bump);
-    for id in ["fmt", "clippy", "test"] {
+    for id in ["version", "fmt", "clippy", "test"] {
         assert!(
             waits_for.iter().any(|dependency| dependency == id),
             "`bump` waits for `{id}`: {waits_for:?}"

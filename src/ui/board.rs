@@ -683,7 +683,7 @@ impl FlowApp {
                     .bg(hue),
             );
         }
-        if column == Column::Running {
+        if column == Column::Running && !run.waiting_for_door {
             let line_selector =
                 format!("flow-card-running-{}-{}", repo_label(&key.repo), run.key.id);
             element = element.child(

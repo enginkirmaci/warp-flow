@@ -463,6 +463,18 @@ fn scan_run(
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
         .map(str::to_owned);
+    // A door that is unavailable before a session exists is a wait on the
+    // environment, not a person's turn and not a failure. The engine writes
+    // `waiting_for: warp-agent`; an older record's stop sentence is the same
+    // fact and keeps the warning visible without rewriting the record.
+    let waiting_for_door = status == RunState::Waiting
+        && (run_doc
+            .as_ref()
+            .and_then(|doc| doc.value("waiting_for"))
+            .is_some_and(|value| value.trim() == "warp-agent")
+            || stop_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("waiting for the warp-agent door")));
     // `running:` names every step in flight, comma separated; a run with one
     // step in flight reads the same as it always did.
     let step = run_doc
@@ -525,9 +537,16 @@ fn scan_run(
         dir: dir.to_path_buf(),
         has_run: dir.join("run.md").is_file(),
         title,
-        column: Column::from_state(status, question.is_some()),
+        // A door wait is not a person's turn: keep it out of the attention
+        // lanes and show it as the warning it is.
+        column: if waiting_for_door {
+            Column::Running
+        } else {
+            Column::from_state(status, question.is_some())
+        },
         status,
         held_result,
+        waiting_for_door,
         step,
         workflow,
         attempts,

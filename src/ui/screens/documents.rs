@@ -416,6 +416,10 @@ impl DocumentsScreen {
         let run = self.run.clone()?;
         let tab = self.tabs.get(self.active)?.clone();
         let key = (run.run.dir.clone(), tab.path.clone());
+        // Every issue-folder document resolves relative links from the issue
+        // root, so `attachments/<name>` works in the spec and in a task file
+        // that carries the same sentence.
+        let base_dir = Some(run.run.dir.clone());
         let engine = engine_owns(&run);
         let can_edit = tab.edit_permission(engine).is_ok();
         let editing = can_edit && self.editing.as_ref() == Some(&tab.path);
@@ -426,7 +430,10 @@ impl DocumentsScreen {
         if self.shown.as_ref() == Some(&key)
             && let Some(editor) = self.editor.clone()
         {
-            editor.update(cx, |state, cx| state.set_read_only(!editing, cx));
+            editor.update(cx, |state, cx| {
+                state.set_read_only(!editing, cx);
+                state.set_base_dir(base_dir, cx);
+            });
             return Some(editor);
         }
         self.commit_editor(cx);
@@ -440,6 +447,7 @@ impl DocumentsScreen {
         let editor = cx.new(|cx| {
             let mut state = LiveEditorState::new(window, cx);
             state.set_read_only(!editing, cx);
+            state.set_base_dir(base_dir, cx);
             state.set_value(SharedString::from(text), window, cx);
             state
         });

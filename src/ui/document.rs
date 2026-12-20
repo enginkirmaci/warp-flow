@@ -25,11 +25,37 @@
 
 use std::path::{Path, PathBuf};
 
+use gpui::{AnyElement, App, IntoElement as _, ParentElement as _, Styled as _, div, px};
 use warp_flow_core::artifact::Document as ArtifactDocument;
+use warpui_kit_markdown::{LiveEditor, LiveEditorState};
 
 use crate::store;
 
 pub(crate) use super::task_read::ReadGeneration;
+
+/// A read-only markdown document with the engine's reading column and side
+/// margins removed. A band that already pads its own surface uses this so the
+/// document starts flush with the band's padding instead of sitting inside a
+/// second, narrower column.
+pub(crate) fn render_flush_document(
+    editor: &gpui::Entity<LiveEditorState>,
+    text_size: f32,
+    cx: &App,
+) -> AnyElement {
+    let height = editor.read(cx).content_height().max(1.);
+    let element = LiveEditor::new(editor)
+        .read_only(true)
+        .fit_content(true)
+        .text_size(px(text_size))
+        .unbounded_column()
+        .margin_x_em(0.0)
+        .top_margin_em(0.0);
+    div()
+        .w_full()
+        .h(px(height))
+        .child(element)
+        .into_any_element()
+}
 
 /// The kind of real issue-folder document, in the approved list order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
