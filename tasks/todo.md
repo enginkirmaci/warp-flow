@@ -14,7 +14,7 @@ Plan: [`plan.md`](plan.md) · Spec: [`../SPEC-step-evidence.md`](../SPEC-step-ev
 ## Phase 2 — Evidence capture
 
 - [x] 03 — Add the core evidence file format and writer
-- [ ] 04 — Scan evidence files into the run
+- [x] 04 — Scan evidence files into the run
 - [ ] 05 — Record timing and gate evidence for dispatched steps
 - [ ] 06 — Record evidence for inline harness and merge steps
 - [ ] 07 — Record question wait and answer evidence

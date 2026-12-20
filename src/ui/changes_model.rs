@@ -1411,6 +1411,7 @@ mod tests {
             tasks: String::new(),
             sessions: Vec::new(),
             repairs: Vec::new(),
+            evidence: Vec::new(),
             note: None,
             updated: None,
             scan_stamp: 0,

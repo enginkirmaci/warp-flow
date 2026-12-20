@@ -22,7 +22,8 @@ mod views;
 
 pub use model::{
     Column, LaneView, LogGroup, Question, Repair, RepoView, Run, RunFilter, RunKey, RunRow,
-    RunState, Session, Snapshot, StepState, StepView, TaskProgress, TaskRow, age_words,
+    RunState, Session, Snapshot, StepEvidence, StepState, StepView, TaskProgress, TaskRow,
+    age_words,
 };
 pub use reads::{is_attempt_row, step_attempts};
 pub use scan::{Scanner, scan};
@@ -461,6 +462,55 @@ mod tests {
             "waiting",
             "an open question outranks a pause"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_reads_its_step_evidence_and_a_bad_file_is_a_note() {
+        let dir = scratch_dir("step-evidence");
+        let git = Command::new("git")
+            .args(["init", "--initial-branch=main", "--quiet"])
+            .current_dir(&dir)
+            .status()
+            .expect("git init runs");
+        assert!(git.success(), "the scan needs a real repository");
+        let issue = dir.join(".scratch/demo");
+        fs::create_dir_all(issue.join("steps")).expect("steps folder");
+        fs::write(issue.join("spec.md"), "# Demo\n").expect("spec");
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: done\n\
+             started: 2026-01-01T00:00:00Z\n---\n\n# Run\n",
+        )
+        .expect("run.md");
+        fs::write(
+            issue.join("steps/test-task-01.md"),
+            "---\nstep: test\ntask: 01\nkind: gate\nattempt: 1\noutcome: passed\n\
+             started: 2026-12-20T22:21:10Z\nfinished: 2026-12-20T22:23:10Z\n\
+             duration_ms: 120000\nexit_code: 0\ncommand: cargo test --locked\n---\n\
+             # Step evidence: test · task 01\n\nAttempt 1 · passed\n\n\
+             ## Output (last 20 lines)\n\nall tests passed\n",
+        )
+        .expect("evidence");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let run = &snapshot.repos[0].runs[0];
+        assert_eq!(run.evidence.len(), 1);
+        assert_eq!(run.evidence[0].step, "test");
+        assert_eq!(run.evidence[0].task, Some(1));
+        assert_eq!(run.evidence[0].outcome, "passed");
+        assert_eq!(run.evidence[0].duration_ms, 120_000);
+        assert_eq!(run.evidence[0].exit_code, Some(0));
+        assert_eq!(run.evidence[0].output.as_deref(), Some("all tests passed"));
+
+        fs::write(issue.join("steps/broken.md"), "---\nstep: test\n---\n").expect("bad evidence");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let run = &snapshot.repos[0].runs[0];
+        assert_eq!(run.evidence.len(), 1, "the good file still reads");
+        let note = run.note.as_deref().expect("the bad file is noted");
+        assert!(note.contains("steps/broken.md"), "{note}");
+        assert!(note.contains("evidence"), "{note}");
+
         let _ = fs::remove_dir_all(dir);
     }
 

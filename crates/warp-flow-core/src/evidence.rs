@@ -152,7 +152,7 @@ impl StepEvidence {
     /// Write the evidence file atomically and return its path.
     ///
     /// The newest attempt replaces the previous file for the same step/task.
-    pub(crate) fn write(&self, issue: &Path) -> Result<PathBuf> {
+    pub fn write(&self, issue: &Path) -> Result<PathBuf> {
         let path = Self::path(issue, &self.step, self.task);
         let mut front = FrontMatter::new();
         front.set("step", self.step.clone());

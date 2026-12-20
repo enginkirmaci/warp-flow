@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 use warp_flow_core::artifact::Status;
+pub use warp_flow_core::evidence::StepEvidence;
 use warp_flow_core::graph::{StepKind, Workflow};
 
 use super::folder_name;
@@ -564,6 +565,10 @@ pub struct Run {
     pub sessions: Vec<Session>,
     /// The repair records the engine wrote, oldest first.
     pub repairs: Vec<Repair>,
+    /// The latest attempt's step evidence read from `steps/*.md`, one per
+    /// step/task. Not on the door wire: this window is its reader.
+    #[serde(skip)]
+    pub evidence: Vec<StepEvidence>,
     /// The first artifact problem found while scanning this folder.
     pub note: Option<String>,
     /// When the folder last changed: the age the run row and the run strip

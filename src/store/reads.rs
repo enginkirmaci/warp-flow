@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use warp_flow_core::artifact::{Document, Issue, Task};
+use warp_flow_core::evidence::StepEvidence;
 use warp_flow_core::graph::Workflow;
 use warp_flow_core::layout;
 
@@ -315,6 +316,42 @@ pub(super) fn read_repairs(dir: &Path, note: &mut Option<String>) -> Vec<Repair>
             .then_with(|| left.attempt.cmp(&right.attempt))
     });
     repairs
+}
+
+/// Every step evidence file under `steps/`, one per step/task.
+///
+/// One bad file is a note, not a failed scan: the rest of the run still shows
+/// what it recorded. Evidence is read-only for the window and never enters the
+/// Documents list, which keeps its own fixed folder set.
+pub(super) fn read_evidence(dir: &Path, note: &mut Option<String>) -> Vec<StepEvidence> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            note.get_or_insert_with(|| format!("{}: {error}", dir.display()));
+            return Vec::new();
+        }
+    };
+    let mut evidence = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            continue;
+        }
+        match StepEvidence::read(&path) {
+            Ok(read) => evidence.push(read),
+            Err(error) => {
+                note.get_or_insert_with(|| format!("{}: {error}", path.display()));
+            }
+        }
+    }
+    evidence.sort_by(|left, right| {
+        left.step
+            .cmp(&right.step)
+            .then_with(|| left.task.cmp(&right.task))
+            .then_with(|| left.attempt.cmp(&right.attempt))
+    });
+    evidence
 }
 
 /// `tasks.md` when the run has one, else a markdown summary of the task files.

@@ -14,8 +14,8 @@ use warp_flow_core::worktree::Repo;
 
 use super::model::{Column, RepoView, Run, RunKey, RunState, Snapshot};
 use super::reads::{
-    first_heading, is_attempt_row, open_questions, read_doc, read_repairs, read_sessions,
-    read_tasks, read_workflow, table_rows, workflow_name,
+    first_heading, is_attempt_row, open_questions, read_doc, read_evidence, read_repairs,
+    read_sessions, read_tasks, read_workflow, table_rows, workflow_name,
 };
 use super::views::{log_steps, step_views, task_levels};
 use super::{absolute, folder_name};
@@ -506,6 +506,7 @@ fn scan_run(
     let task_levels = task_levels(&task_rows);
     let sessions = read_sessions(&dir.join("sessions"), &mut note);
     let repairs = read_repairs(&dir.join("repairs"), &mut note);
+    let evidence = read_evidence(&dir.join("steps"), &mut note);
     // The budget is part of the run record (D5): the engine writes its effective
     // `max_attempts` in `run.md`, so the card reads the budget a resumed run
     // and its next repair will spend even before anything failed. An older
@@ -567,6 +568,7 @@ fn scan_run(
         tasks: tasks_markdown,
         sessions,
         repairs,
+        evidence,
         note,
         // the age a row shows: `run.md`'s own write, else the folder's
         updated: modified_at(&dir.join("run.md")).or_else(|| modified_at(dir)),

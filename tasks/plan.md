@@ -88,7 +88,7 @@ The completed runs-redesign plan is archived at
     `crates/warp-flow-core/src/lib.rs`.
   - Dependencies: none.
 
-- [ ] **Task 04 — Scan evidence files into the run**
+- [x] **Task 04 — Scan evidence files into the run**
   - Acceptance: `Run` carries the scanned `steps/` evidence; bad files are a
     note, not a failed scan; evidence does not enter Documents; fixtures in UI
     unit tests compile.
