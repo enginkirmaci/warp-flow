@@ -1864,3 +1864,66 @@ skill = "analyze"
     let repair = fs::read_to_string(issue.join("repairs/03.md")).expect("the third repair");
     assert!(repair.contains("of: 3"), "{repair}");
 }
+
+#[test]
+fn a_question_step_records_its_wait_and_answer_evidence() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "ask"
+kind = "question"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    let question = issue.join("questions/01.md");
+    let asked = Document::read(&question).expect("the question parses");
+    let asked_at = asked
+        .front
+        .get("asked_at")
+        .expect("the question records when it was asked")
+        .to_owned();
+    let waiting = crate::evidence::StepEvidence::read(&issue.join("steps/ask.md"))
+        .expect("the waiting question wrote evidence");
+    assert_eq!(waiting.outcome, "waiting");
+    assert_eq!(waiting.started, asked_at);
+    assert!(waiting.finished.is_empty());
+    assert_eq!(waiting.waited_ms, None);
+    assert_eq!(waiting.duration_ms, 0);
+
+    // Answer it, with an old ask stamp so the wait is measurable without the
+    // test sleeping through it.
+    let mut answered = Document::read(&question).expect("the question parses");
+    answered.front.set("asked_at", "2020-01-01T00:00:00Z");
+    answered.front.set("state", "answered");
+    answered.front.set("answer", "yes");
+    answered.write_atomic(&question).expect("answer is written");
+    drop(runner);
+
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("resumed run"), RunStatus::Done);
+
+    let done = crate::evidence::StepEvidence::read(&issue.join("steps/ask.md"))
+        .expect("the answered question rewrote its evidence");
+    assert_eq!(done.outcome, "done");
+    assert_eq!(done.started, "2020-01-01T00:00:00Z");
+    assert!(
+        done.waited_ms.expect("the wait is recorded") > 0,
+        "the wait is measured from asked_at"
+    );
+    assert_eq!(
+        done.duration_ms, 0,
+        "human wait is not counted as active duration"
+    );
+}

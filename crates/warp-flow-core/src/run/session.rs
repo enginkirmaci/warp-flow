@@ -75,6 +75,44 @@ pub fn timestamp(now: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Seconds since the Unix epoch from an RFC 3339 UTC timestamp with second
+/// precision, the dialect [`timestamp`] writes. Anything else is `None`.
+pub(crate) fn stamp_seconds(stamp: &str) -> Option<i64> {
+    let (date, rest) = stamp.trim().split_once('T')?;
+    let rest = rest.strip_suffix('Z').unwrap_or(rest);
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut clock = rest.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second: i64 = clock.next()?.parse().ok()?;
+    if clock.next().is_some()
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..61).contains(&second)
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's inverse of
+/// [`civil_from_days`], so a written timestamp reads back to the same day).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let month_prime = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * month_prime + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 /// The civil date for a count of days since 1970-01-01 (Howard Hinnant's
 /// `civil_from_days`).
 ///
@@ -609,6 +647,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             front.set("task", format!("{:02}", task.number));
         }
         front.set("state", "open");
+        front.set("asked_at", timestamp(SystemTime::now()));
 
         let mut body = format!(
             "# Question {number:02}: {}\n\n\

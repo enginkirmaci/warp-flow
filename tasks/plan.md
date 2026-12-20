@@ -118,7 +118,7 @@ The completed runs-redesign plan is archived at
     `crates/warp-flow-core/src/run/merge.rs`.
   - Dependencies: Task 05.
 
-- [ ] **Task 07 — Record question wait and answer evidence**
+- [x] **Task 07 — Record question wait and answer evidence**
   - Acceptance: an asked question records when it was asked; answering writes
     evidence with `waited_ms` separate from active duration; held/answered
     outcomes are recorded; old question files without a start stamp degrade
@@ -130,8 +130,8 @@ The completed runs-redesign plan is archived at
 
 ### Checkpoint: evidence capture
 
-- [ ] Both test packages pass.
-- [ ] A test run's `steps/` folder contains real gate and harness evidence.
+- [x] Both test packages pass.
+- [x] A test run's `steps/` folder contains real gate and harness evidence.
 
 ### Phase 3 — Surfaces
 

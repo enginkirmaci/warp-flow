@@ -1195,6 +1195,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     // step that wrote it (ADR-0023).
                     let answer = self.answer_of(step, task)?;
                     let word = answer.as_deref().map(Self::answer_word);
+                    let answered_outcome = match word {
+                        Some(AnswerWord::Yes) => "done",
+                        Some(AnswerWord::No) => "no",
+                        Some(AnswerWord::Other) | None => "answered",
+                    };
+                    self.record_question_evidence(step, task, &path, answered_outcome, false);
                     let raised = match word {
                         Some(AnswerWord::Yes) => Some(Trigger::AnswerYes),
                         Some(AnswerWord::No) => Some(Trigger::AnswerNo),
@@ -1332,6 +1338,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 }
                 let path = self.write_question(step, task)?;
                 self.record_row(step, task, 1, "waiting")?;
+                self.record_question_evidence(step, task, &path, "waiting", true);
                 self.note = Some(format!("waiting on {}", path.display()));
                 let line = format!(
                     "{label}: question written to {}; waiting for an answer",
@@ -1517,6 +1524,50 @@ impl<H: Harness + Send + 'static> Runner<H> {
             }
         }
         self.write_evidence(step, task, attempt, outcome, evidence);
+    }
+
+    /// Record a question step's evidence: the ask and its waiting state, or,
+    /// once answered, the wait measured from the question's own `asked_at`
+    /// stamp with active duration kept at zero.
+    fn record_question_evidence(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        question: &Path,
+        outcome: &str,
+        waiting: bool,
+    ) {
+        let asked_at = Document::read(question)
+            .ok()
+            .and_then(|document| {
+                document
+                    .front
+                    .get("asked_at")
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let evidence = if waiting {
+            AttemptEvidence {
+                started: asked_at,
+                ..AttemptEvidence::default()
+            }
+        } else {
+            let now = timestamp(SystemTime::now());
+            let waited_ms = crate::run::session::stamp_seconds(&asked_at).and_then(|start| {
+                crate::run::session::stamp_seconds(&now)
+                    .map(|end| (end - start).max(0) as u64 * 1_000)
+            });
+            AttemptEvidence {
+                started: asked_at,
+                finished: now,
+                waited_ms,
+                ..AttemptEvidence::default()
+            }
+        };
+        let task_number = task.map(|task| task.number);
+        self.write_evidence(step, task_number, 1, outcome, &evidence);
     }
 
     pub(crate) fn attempt_harness(
