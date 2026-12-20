@@ -79,7 +79,7 @@ The completed runs-redesign plan is archived at
 
 ### Phase 2 — Evidence capture
 
-- [ ] **Task 03 — Add the core evidence file format and writer**
+- [x] **Task 03 — Add the core evidence file format and writer**
   - Acceptance: `StepEvidence` writes/reads the documented front matter and
     body; one step/task path; gate output round-trips after its heading;
     optional fields omitted when absent; atomic write.

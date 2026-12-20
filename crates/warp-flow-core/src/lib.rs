@@ -20,6 +20,7 @@ pub mod artifact;
 pub mod control;
 pub mod diff;
 pub mod door;
+pub mod evidence;
 pub mod gate;
 pub mod graph;
 pub mod harness;
