@@ -57,9 +57,16 @@ pub struct TaskDiff {
     /// Whether the branch exists in the repository. `false` is a state, not an
     /// error: the code step may not have created it.
     pub exists: bool,
+    /// Whether a diff could be read for this task: from the recorded base to
+    /// the recorded merge commit, or to the branch, or through the legacy
+    /// `main...branch` range. A branch can be gone (after cleanup) while its
+    /// diff is still available from the merge commit.
+    pub diff_available: bool,
     /// Where the branch is checked out, when it still is.
     pub worktree: Option<PathBuf>,
-    /// The branch the task will land on (`main`).
+    /// The base the diff is measured against, as a label: `main`, or
+    /// `main @ <short sha>` when the run recorded (or the legacy recovery
+    /// found) the base commit.
     pub base: String,
     /// Commits the branch carries over the base.
     pub commits: usize,
@@ -67,6 +74,10 @@ pub struct TaskDiff {
     pub files: Vec<FileChange>,
     /// `git diff base...branch`, colourless and capped.
     pub patch: String,
+    /// Why no diff could be shown, in one sentence, when `diff_available` is
+    /// false for a task that did have a branch or merge record. `None` when
+    /// there is nothing to explain (the task has not started yet).
+    pub note: Option<String>,
 }
 
 /// One file in a [`TaskDiff`].
@@ -158,11 +169,13 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
             task: task.number,
             branch: wanted,
             exists: false,
+            diff_available: false,
             worktree: None,
             base: BASE_BRANCH.to_owned(),
             commits: 0,
             files: Vec::new(),
             patch: String::new(),
+            note: None,
         });
     };
     if !crate::artifact::valid_task_branch(task.number, recorded) {
@@ -180,38 +193,166 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
     })?;
     let branches = branches(root)?;
     let branch = resolve_branch(&worktrees, &branches, recorded);
-    let Some(branch) = branch else {
+    let branch_exists = branch.is_some();
+    let branch_name = recorded.to_owned();
+    let worktree = branch.as_ref().and_then(|branch| {
+        worktrees
+            .iter()
+            .find(|entry| {
+                !entry.main && !entry.prunable && entry.branch.as_deref() == Some(branch.as_str())
+            })
+            .map(|entry| entry.path.clone())
+    });
+
+    let recorded_base = task
+        .base
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let recorded_merged = task
+        .merged
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let mut base_ref: Option<String> = None;
+    let mut tip_ref: Option<String> = None;
+    let mut note: Option<String> = None;
+
+    if let Some(base) = recorded_base {
+        if !commit_exists(root, base)? {
+            note = Some(format!(
+                "Task {:02}'s recorded base commit `{}` is not in this repository.",
+                task.number,
+                short_sha(base)
+            ));
+        } else if branch_exists {
+            base_ref = Some(base.to_owned());
+            tip_ref = Some(branch_name.clone());
+        } else if let Some(merged) = recorded_merged
+            && commit_exists(root, merged)?
+            && let Some(tip) = merged_task_tip(root, merged)?
+        {
+            // The branch is gone; the merge commit still carries the task's
+            // tip as its second parent, which is the tree that contains only
+            // this task's changes over the recorded base.
+            base_ref = Some(base.to_owned());
+            tip_ref = Some(tip);
+        } else {
+            note = Some(format!(
+                "Task {:02}'s branch and merge commit are no longer in this repository; its \
+                 diff cannot be shown.",
+                task.number
+            ));
+        }
+    } else if branch_exists {
+        // The legacy path: no base reference was recorded. A recorded merge
+        // commit still gives both ends; otherwise find the merge commit that
+        // landed this branch, and fall back to `main...branch` only while the
+        // branch is not merged.
+        let tip = rev_parse(root, &branch_name)?;
+        if let Some(merged) = recorded_merged
+            && commit_exists(root, merged)?
+            && let Some(base) = merge_first_parent(root, merged)?
+        {
+            base_ref = Some(base);
+            tip_ref = Some(branch_name.clone());
+        }
+        if tip_ref.is_none() {
+            if let Some((base, _merge)) = legacy_merge(root, BASE_BRANCH, &tip)? {
+                base_ref = Some(base);
+                tip_ref = Some(branch_name.clone());
+            } else if is_ancestor(root, &tip, BASE_BRANCH)? {
+                note = Some(format!(
+                    "Task {:02}'s branch is already merged into {BASE_BRANCH} and the run \
+                     recorded no base or merge commit; its diff cannot be reconstructed.",
+                    task.number
+                ));
+            } else {
+                base_ref = Some(BASE_BRANCH.to_owned());
+                tip_ref = Some(branch_name.clone());
+            }
+        }
+    } else if let Some(merged) = recorded_merged {
+        if commit_exists(root, merged)? {
+            if let Some(base) = merge_first_parent(root, merged)? {
+                if let Some(tip) = merged_task_tip(root, merged)? {
+                    base_ref = Some(base);
+                    tip_ref = Some(tip);
+                }
+            }
+            if tip_ref.is_none() {
+                note = Some(format!(
+                    "Task {:02}'s recorded merge commit `{}` is not a merge commit and no base \
+                     commit was recorded; its diff cannot be reconstructed.",
+                    task.number,
+                    short_sha(merged)
+                ));
+            }
+        } else {
+            note = Some(format!(
+                "Task {:02}'s recorded merge commit `{}` is not in this repository.",
+                task.number,
+                short_sha(merged)
+            ));
+        }
+    } else {
+        note = Some(format!(
+            "Task {:02}'s branch is gone and no base or merge commit was recorded; its diff \
+             cannot be shown.",
+            task.number
+        ));
+    }
+
+    let (Some(base_ref), Some(tip_ref)) = (base_ref, tip_ref) else {
         return Ok(TaskDiff {
             task: task.number,
-            branch: wanted,
-            exists: false,
-            worktree: None,
+            branch: branch_name,
+            exists: branch_exists,
+            diff_available: false,
+            worktree,
             base: BASE_BRANCH.to_owned(),
             commits: 0,
             files: Vec::new(),
             patch: String::new(),
+            note,
         });
     };
-    let worktree = worktrees
-        .iter()
-        .find(|entry| {
-            !entry.main && !entry.prunable && entry.branch.as_deref() == Some(branch.as_str())
-        })
-        .map(|entry| entry.path.clone());
-    let range = format!("{BASE_BRANCH}...{branch}");
-    let commits = commit_count(root, &branch)?;
+    let range = format!("{base_ref}...{tip_ref}");
+    let commits = commit_count(root, &base_ref, &tip_ref)?;
     let files = file_changes(root, &range)?;
     let patch = patch(root, &range)?;
     Ok(TaskDiff {
         task: task.number,
-        branch,
-        exists: true,
+        branch: branch_name,
+        exists: branch_exists,
+        diff_available: true,
         worktree,
-        base: BASE_BRANCH.to_owned(),
+        base: base_label(&base_ref),
         commits,
         files,
         patch,
+        note,
     })
+}
+
+/// The short form of a commit SHA, for the base label.
+fn short_sha(sha: &str) -> &str {
+    let bytes = sha.as_bytes();
+    let mut end = bytes.len().min(7);
+    while end > 0 && !sha.is_char_boundary(end) {
+        end -= 1;
+    }
+    &sha[..end]
+}
+
+/// The label the diff screens show for the base: `main` for the legacy branch
+/// range, or `main @ <short sha>` when a commit is the measured base.
+fn base_label(base: &str) -> String {
+    if base == BASE_BRANCH {
+        BASE_BRANCH.to_owned()
+    } else {
+        format!("{BASE_BRANCH} @ {}", short_sha(base))
+    }
 }
 
 /// The branch name the worktree rules create for `task`.
@@ -265,13 +406,126 @@ fn branches(root: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-/// How many commits `branch` carries over `BASE_BRANCH`.
-fn commit_count(root: &Path, branch: &str) -> Result<usize> {
-    let range = format!("{BASE_BRANCH}..{branch}");
+/// Whether `rev` resolves to a commit in the repository.
+fn commit_exists(root: &Path, rev: &str) -> Result<bool> {
+    let run = git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )?;
+    Ok(run.ok)
+}
+
+/// Resolve `rev` to its full commit SHA.
+fn rev_parse(root: &Path, rev: &str) -> Result<String> {
+    let run = git(
+        root,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )?;
+    if !run.ok {
+        return Err(git_failure(
+            format!("resolve `{rev}` to a commit"),
+            root,
+            &run,
+        ));
+    }
+    let sha = run.stdout.trim();
+    if sha.is_empty() {
+        return Err(Error::Run(format!(
+            "diff: git reported no commit for `{rev}` in {}",
+            root.display()
+        )));
+    }
+    Ok(sha.to_owned())
+}
+
+/// The first parent of a merge commit, or `None` when `commit` is missing or
+/// is not a merge (it has fewer than two parents).
+fn merge_first_parent(root: &Path, commit: &str) -> Result<Option<String>> {
+    let run = git(root, &["rev-list", "--parents", "-n", "1", commit])?;
+    if !run.ok {
+        return Ok(None);
+    }
+    let fields: Vec<&str> = run.stdout.split_whitespace().collect();
+    // `<commit> <first parent> <second parent> ...`; fewer than two parents
+    // means this was not a merge.
+    if fields.len() < 3 {
+        return Ok(None);
+    }
+    Ok(Some(fields[1].to_owned()))
+}
+
+/// The task's own tip inside a landed commit: the second parent of a merge
+/// commit, or the commit itself when the branch landed without a merge commit.
+fn merged_task_tip(root: &Path, commit: &str) -> Result<Option<String>> {
+    let run = git(root, &["rev-list", "--parents", "-n", "1", commit])?;
+    if !run.ok {
+        return Ok(None);
+    }
+    let fields: Vec<&str> = run.stdout.split_whitespace().collect();
+    match fields.len() {
+        0 => Ok(None),
+        1 | 2 => Ok(Some(fields[0].to_owned())),
+        _ => Ok(fields.get(2).copied().map(str::to_owned)),
+    }
+}
+
+/// Whether `tip` is reachable from `base` (already merged into it).
+fn is_ancestor(root: &Path, tip: &str, base: &str) -> Result<bool> {
+    let run = git(root, &["merge-base", "--is-ancestor", tip, base])?;
+    Ok(run.ok)
+}
+
+/// The merge commit that landed `tip` into `base`, as `(first parent, merge)`.
+///
+/// Legacy runs recorded no base or merge commit. While the branch ref still
+/// exists, the merge commit that names it as a parent is still on the base
+/// branch: its first parent is the base the task forked from and its second
+/// parent is the task's tip, so the task's changes can be recovered.
+fn legacy_merge(root: &Path, base: &str, tip: &str) -> Result<Option<(String, String)>> {
+    if !is_ancestor(root, tip, base)? {
+        return Ok(None);
+    }
+    let range = format!("{tip}..{base}");
+    let run = git(
+        root,
+        &[
+            "log",
+            "--merges",
+            "--ancestry-path",
+            "--format=%H%x09%P",
+            &range,
+        ],
+    )?;
+    if !run.ok {
+        return Ok(None);
+    }
+    for line in run.stdout.lines() {
+        let Some((merge, parents)) = line.split_once('\t') else {
+            continue;
+        };
+        let mut parents = parents.split_whitespace();
+        let Some(first) = parents.next() else {
+            continue;
+        };
+        if parents.any(|parent| parent == tip) {
+            return Ok(Some((first.to_owned(), merge.to_owned())));
+        }
+    }
+    Ok(None)
+}
+
+/// How many commits `tip` carries over `base`.
+fn commit_count(root: &Path, base: &str, tip: &str) -> Result<usize> {
+    let range = format!("{base}..{tip}");
     let run = git(root, &["rev-list", "--count", &range])?;
     if !run.ok {
         return Err(git_failure(
-            format!("count the commits {branch} carries over {BASE_BRANCH}"),
+            format!("count the commits {tip} carries over {base}"),
             root,
             &run,
         ));
@@ -665,6 +919,126 @@ mod tests {
             diff.patch
         );
         assert!(diff.patch.contains("+fn main() {}"), "{}", diff.patch);
+    }
+
+    #[test]
+    fn a_recorded_base_and_merge_commit_diff_after_the_branch_is_deleted() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let base = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        branch_with_commit(&root, "agent/01-demo-task", "src/lib.rs", "fn main() {}\n");
+        run_git(
+            &root,
+            &[
+                "merge",
+                "--no-ff",
+                "--quiet",
+                "-m",
+                "flow: merge task 01",
+                "agent/01-demo-task",
+            ],
+        );
+        let merged = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        run_git(&root, &["branch", "-d", "agent/01-demo-task"]);
+
+        let mut task = recorded(task(1, "Demo task"));
+        task.base = Some(base.clone());
+        task.merged = Some(merged);
+        let repo = Repo::open(&root).expect("repo opens");
+        let diff = task_diff(&repo, &task).expect("diff");
+
+        assert!(!diff.exists, "the branch ref was deleted");
+        assert!(diff.diff_available, "the recorded merge commit is enough");
+        assert_eq!(diff.worktree, None);
+        assert_eq!(diff.commits, 1);
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "src/lib.rs");
+        assert!(diff.patch.contains("+fn main() {}"), "{}", diff.patch);
+        assert!(
+            diff.base.starts_with(&format!("main @ {}", &base[..7])),
+            "the base names the recorded commit: {}",
+            diff.base
+        );
+    }
+
+    #[test]
+    fn a_legacy_merged_branch_recovers_its_merge_commit_and_base() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let base = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        branch_with_commit(&root, "agent/01-demo-task", "src/lib.rs", "fn main() {}\n");
+        run_git(
+            &root,
+            &[
+                "merge",
+                "--no-ff",
+                "--quiet",
+                "-m",
+                "flow: merge task 01",
+                "agent/01-demo-task",
+            ],
+        );
+        let repo = Repo::open(&root).expect("repo opens");
+
+        let diff = task_diff(&repo, &recorded(task(1, "Demo task"))).expect("diff");
+
+        assert!(diff.exists, "the branch ref still exists");
+        assert!(
+            diff.diff_available,
+            "the merge commit recovers the legacy branch's diff"
+        );
+        assert_eq!(diff.commits, 1);
+        assert_eq!(diff.files.len(), 1);
+        assert!(diff.patch.contains("+fn main() {}"), "{}", diff.patch);
+        assert!(
+            diff.base.starts_with(&format!("main @ {}", &base[..7])),
+            "the recovered base is the merge's first parent: {}",
+            diff.base
+        );
+    }
+
+    #[test]
+    fn a_deleted_legacy_branch_without_references_explains_the_gap() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        branch_with_commit(&root, "agent/01-demo-task", "src/lib.rs", "fn main() {}\n");
+        run_git(&root, &["branch", "-D", "agent/01-demo-task"]);
+        let repo = Repo::open(&root).expect("repo opens");
+
+        let diff = task_diff(&repo, &recorded(task(1, "Demo task"))).expect("diff");
+
+        assert!(!diff.exists);
+        assert!(!diff.diff_available, "there is nothing to diff");
+        assert!(diff.files.is_empty());
+        assert!(diff.patch.is_empty());
+        let note = diff.note.as_deref().expect("the gap is named");
+        assert!(
+            note.contains("no base or merge commit"),
+            "the note says what was not recorded: {note}"
+        );
+    }
+
+    #[test]
+    fn a_recorded_base_diffs_the_branch_before_it_is_merged() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let base = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        branch_with_commit(&root, "agent/01-demo-task", "src/lib.rs", "fn main() {}\n");
+        let mut task = recorded(task(1, "Demo task"));
+        task.base = Some(base.clone());
+        let repo = Repo::open(&root).expect("repo opens");
+
+        let diff = task_diff(&repo, &task).expect("diff");
+
+        assert!(diff.exists);
+        assert!(diff.diff_available);
+        assert_eq!(diff.commits, 1);
+        assert_eq!(diff.files.len(), 1);
+        assert!(
+            diff.base.starts_with(&format!("main @ {}", &base[..7])),
+            "the base names the recorded commit: {}",
+            diff.base
+        );
     }
 
     #[test]

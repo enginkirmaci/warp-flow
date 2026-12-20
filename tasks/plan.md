@@ -61,7 +61,7 @@ The completed runs-redesign plan is archived at
     `crates/warp-flow-core/src/run/merge.rs`.
   - Dependencies: none.
 
-- [ ] **Task 02 — Resolve task diffs from recorded refs and recover legacy merges**
+- [x] **Task 02 — Resolve task diffs from recorded refs and recover legacy merges**
   - Acceptance: base→branch, base→merged after branch deletion, and legacy
     `main...branch` all work; a legacy merged branch recovers its merge commit;
     an unavailable diff carries a note; `exists` still means branch ref exists;
@@ -74,8 +74,8 @@ The completed runs-redesign plan is archived at
 
 ### Checkpoint: references and diffs
 
-- [ ] Both test packages pass; TaskDiff consumers compile.
-- [ ] A merged task diff is non-empty without its branch/worktree.
+- [x] Both test packages pass; TaskDiff consumers compile.
+- [x] A merged task diff is non-empty without its branch/worktree.
 
 ### Phase 2 — Evidence capture
 

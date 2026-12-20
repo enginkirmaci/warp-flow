@@ -1339,6 +1339,7 @@ mod tests {
             task: 1,
             branch: "agent/01-demo".to_owned(),
             exists: true,
+            diff_available: true,
             worktree: None,
             base: "main".to_owned(),
             commits: 2,
@@ -1361,6 +1362,7 @@ mod tests {
                 },
             ],
             patch: String::new(),
+            note: None,
         };
         let stats = TaskStats::from_diff(&diff);
         assert_eq!(
