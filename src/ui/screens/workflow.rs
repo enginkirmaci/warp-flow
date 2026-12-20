@@ -2,10 +2,11 @@
 //!
 //! Two readings of the same file. **Repos › Workflow** edits the graph the
 //! selected repository's runs carry: the 320 step list, the selected step's
-//! fields, and the revisions a save appends. **The run's Workflow tab**
-//! (`read_only`) is the revision that run started on, read without a way to
-//! change it — the template belongs to the repository, so a running run never
-//! reads a file that changes under it.
+//! fields, and the revisions a save appends. The screen's read-only reading
+//! (`read_only`) is the revision a run started on, read without a way to
+//! change it; the Runs section reaches that pinned graph through the Run
+//! tab's Steps/Workflow rail. The template belongs to the repository, so a
+//! running run never reads a file that changes under it.
 //!
 //! ADR-0010 makes a workflow declarative and revisable, but a run reads its
 //! graph **once**: `prepare` reads the file (`prepare.rs`), and `pin_workflow`

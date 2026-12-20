@@ -16,7 +16,7 @@ use warp_flow::app::Launch;
 use warp_flow::host::Host;
 use warp_flow::store::RunFilter;
 use warp_flow::theme;
-use warp_flow::ui::view_state::{RailView, ViewState};
+use warp_flow::ui::view_state::{RailView, RunTab, ViewState};
 use warp_flow::ui::window::{FlowApp, Section};
 
 /// `HOME` is process-global and the settings document resolves from it, so a
@@ -255,10 +255,18 @@ fn the_back_button_is_disabled_fresh_and_alt_left_pops_one_view(cx: &mut TestApp
     );
 
     // Switching Run tabs pushes the view being left, one entry each.
-    click(cx, "flow-nav-workflow");
-    assert!(cx.debug_bounds("flow-screen-workflow").is_some());
+    click(cx, "flow-nav-changes");
+    assert!(
+        cx.debug_bounds("flow-diff-empty-tasks").is_some(),
+        "the Changes tab renders the review desk"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.view_state_for_probe().selected_tab()),
+        RunTab::Changes,
+        "the pure three-tab state follows the strip"
+    );
     assert_eq!(history_len(handle, cx), 2);
-    click(cx, "flow-nav-workflow");
+    click(cx, "flow-nav-changes");
     assert_eq!(
         history_len(handle, cx),
         2,
@@ -268,13 +276,18 @@ fn the_back_button_is_disabled_fresh_and_alt_left_pops_one_view(cx: &mut TestApp
     assert!(cx.debug_bounds("flow-run").is_some());
     assert_eq!(history_len(handle, cx), 3);
 
-    // Alt+← performs the same single pop as Back: Workflow, then Run, then
+    // Alt+← performs the same single pop as Back: Changes, then Run, then
     // the board, after which Back is disabled again.
     cx.simulate_keystrokes("alt-left");
     settle(cx);
     assert!(
-        cx.debug_bounds("flow-screen-workflow").is_some(),
-        "Alt+← restores the Workflow tab"
+        cx.debug_bounds("flow-diff-empty-tasks").is_some(),
+        "Alt+← restores the Changes tab"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.view_state_for_probe().selected_tab()),
+        RunTab::Changes,
+        "Back restores the new tab key"
     );
     assert_eq!(history_len(handle, cx), 2);
     cx.simulate_keystrokes("alt-left");
@@ -282,6 +295,11 @@ fn the_back_button_is_disabled_fresh_and_alt_left_pops_one_view(cx: &mut TestApp
     assert!(
         cx.debug_bounds("flow-run").is_some(),
         "a second Alt+← restores the Run tab"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.view_state_for_probe().selected_tab()),
+        RunTab::Run,
+        "Back restores Run"
     );
     assert_eq!(history_len(handle, cx), 1);
     cx.simulate_keystrokes("alt-left");
@@ -320,8 +338,8 @@ fn closing_a_run_pushes_and_back_reopens_the_exact_tab(cx: &mut TestAppContext) 
     settle(cx);
 
     click(cx, "flow-card-repo-a-run-a");
-    click(cx, "flow-nav-workflow");
-    assert!(cx.debug_bounds("flow-screen-workflow").is_some());
+    click(cx, "flow-nav-documents");
+    assert!(cx.debug_bounds("flow-screen-documents").is_some());
     assert_eq!(history_len(handle, cx), 2);
 
     // Closing the open run pushes the run view it leaves.
@@ -336,8 +354,13 @@ fn closing_a_run_pushes_and_back_reopens_the_exact_tab(cx: &mut TestAppContext) 
     // Back reopens the run on the tab it was closed on.
     click(cx, "flow-back");
     assert!(
-        cx.debug_bounds("flow-screen-workflow").is_some(),
-        "Back reopens the run on its Workflow tab"
+        cx.debug_bounds("flow-screen-documents").is_some(),
+        "Back reopens the run on its Documents tab"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.view_state_for_probe().selected_tab()),
+        RunTab::Documents,
+        "the snapshot stores the new Documents tab key"
     );
     assert_eq!(
         state(handle, cx, |app| app
@@ -667,7 +690,7 @@ fn board_scroll_restores_with_the_view_and_creates_no_entry(cx: &mut TestAppCont
     );
 
     // Switching the tab pushes the run view with board offset B.
-    click(cx, "flow-nav-workflow");
+    click(cx, "flow-nav-documents");
     assert_eq!(history_len(handle, cx), 2);
     click(cx, "flow-back");
     assert!(cx.debug_bounds("flow-run").is_some());
@@ -726,12 +749,12 @@ fn run_scroll_restores_with_the_run_view_and_creates_no_entry(cx: &mut TestAppCo
     );
     let expected = first;
 
-    // Workflow tab: the run view pushed carries the run scroll offset.
-    click(cx, "flow-nav-workflow");
-    assert!(cx.debug_bounds("flow-screen-workflow").is_some());
+    // Documents tab: the run view pushed carries the run scroll offset.
+    click(cx, "flow-nav-documents");
+    assert!(cx.debug_bounds("flow-screen-documents").is_some());
     assert_eq!(history_len(handle, cx), 2);
 
-    // Run tab: the workflow view is pushed and the Run screen is back.
+    // Run tab: the Documents view is pushed and the Run screen is back.
     click(cx, "flow-nav-run");
     assert!(cx.debug_bounds("flow-run").is_some());
     assert_eq!(history_len(handle, cx), 3);
@@ -750,15 +773,15 @@ fn run_scroll_restores_with_the_run_view_and_creates_no_entry(cx: &mut TestAppCo
     );
     assert_eq!(history_len(handle, cx), 3);
 
-    // Back restores the workflow view, which captured the earlier offset.
+    // Back restores the Documents view, which captured the earlier offset.
     click(cx, "flow-back");
-    assert!(cx.debug_bounds("flow-screen-workflow").is_some());
+    assert!(cx.debug_bounds("flow-screen-documents").is_some());
     assert_eq!(history_len(handle, cx), 2);
-    let (workflow_view_offset, _) = state(handle, cx, |app| app.run_scroll_for_probe());
+    let (document_view_offset, _) = state(handle, cx, |app| app.run_scroll_for_probe());
     assert!(
-        (workflow_view_offset.y - expected.y).abs() <= px(1.),
-        "the workflow view's snapshot carries the earlier offset: \
-         {workflow_view_offset:?} vs {expected:?}"
+        (document_view_offset.y - expected.y).abs() <= px(1.),
+        "the Documents view's snapshot carries the earlier offset: \
+         {document_view_offset:?} vs {expected:?}"
     );
 
     // Back restores the Run tab with the same offset.

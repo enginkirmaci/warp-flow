@@ -911,7 +911,7 @@ fn open_brief_shows_real_plan_files_and_closes_through_one_history_step(cx: &mut
         active_document(cx, &page) == Some("spec.md".to_owned())
     });
     assert!(cx.debug_bounds("flow-brief").is_none());
-    assert_eq!(screen(cx, &page), Some(Screen::Artifacts));
+    assert_eq!(screen(cx, &page), Some(Screen::Documents));
     assert_eq!(active_document(cx, &page), Some("spec.md".to_owned()));
     assert_eq!(
         history_len(cx, &page),
@@ -982,7 +982,7 @@ fn the_result_brief_shows_summary_and_changed_files_and_opens_documents(cx: &mut
         active_document(cx, &page) == Some("summary.md".to_owned())
     });
     assert!(cx.debug_bounds("flow-brief").is_none());
-    assert_eq!(screen(cx, &page), Some(Screen::Artifacts));
+    assert_eq!(screen(cx, &page), Some(Screen::Documents));
     assert_eq!(active_document(cx, &page), Some("summary.md".to_owned()));
     assert_eq!(history_len(cx, &page), base + 1);
 

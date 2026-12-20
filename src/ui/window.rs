@@ -39,7 +39,7 @@ use crate::theme;
 use crate::ui::history::History;
 use crate::ui::screens::settings::SettingsGroup;
 use crate::ui::screens::{Screen, ScreenRepo, ScreenRun, Screens};
-use crate::ui::view_state::{self, ViewState};
+use crate::ui::view_state::{RunTab, ViewState};
 use warpui_kit_core::icon;
 
 gpui::actions!(
@@ -128,76 +128,6 @@ fn default_list_width(section: Section) -> f32 {
     })
 }
 
-/// The open run's four tabs. The design's run pane: what the engine is doing,
-/// the files it wrote, the folder itself, and the workflow revision it reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunTab {
-    /// The steps, the tasks, the question and the attempts.
-    Run,
-    /// The task's files and their diffs, with the gates beside them.
-    TaskDiff,
-    /// The issue folder's documents.
-    Artifacts,
-    /// The revision the run reads, read-only.
-    Workflow,
-}
-
-impl RunTab {
-    /// Every tab, in the strip's order.
-    pub const ALL: [Self; 4] = [Self::Run, Self::TaskDiff, Self::Artifacts, Self::Workflow];
-
-    /// A stable key for debug selectors and state.
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Run => "run",
-            Self::TaskDiff => "diff",
-            Self::Artifacts => "documents",
-            Self::Workflow => "workflow",
-        }
-    }
-
-    /// The tab's word.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Run => "Run",
-            Self::TaskDiff => "Task & diff",
-            Self::Artifacts => "Documents",
-            Self::Workflow => "Workflow",
-        }
-    }
-
-    /// The screen this tab renders.
-    pub fn screen(self) -> Screen {
-        match self {
-            Self::Run => Screen::Run,
-            Self::TaskDiff => Screen::Diff,
-            Self::Artifacts => Screen::Artifacts,
-            Self::Workflow => Screen::Workflow,
-        }
-    }
-
-    /// The tab for `screen`, when `screen` is one of the run's four.
-    pub fn from_screen(screen: Screen) -> Option<Self> {
-        Self::ALL.into_iter().find(|tab| tab.screen() == screen)
-    }
-
-    /// This staged tab's counterpart in the pure three-tab contract.
-    ///
-    /// Task 25 replaces the four-tab strip with `view_state::RunTab`'s Run,
-    /// Changes and Documents. Until then `TaskDiff` is the contract's
-    /// `Changes`, `Artifacts` its `Documents`, and the staged `Workflow` tab
-    /// maps to `Run` because the graph the contract keeps lives in the Run
-    /// rail. The snapshot stores the exact staged screen and tab separately, so
-    /// Back still restores a Workflow tab as it was.
-    pub(crate) fn contract_tab(self) -> view_state::RunTab {
-        match self {
-            Self::Run | Self::Workflow => view_state::RunTab::Run,
-            Self::TaskDiff => view_state::RunTab::Changes,
-            Self::Artifacts => view_state::RunTab::Documents,
-        }
-    }
-}
-
 /// The identity of an overlay a view snapshot remembers, by its stable key.
 ///
 /// `None` is a plain page. Later tasks give each overlay that joins the history
@@ -220,9 +150,9 @@ pub(crate) const REVIEW_CONFIRM_OVERLAY: &str = "review-confirm";
 pub(crate) struct ViewSnapshot {
     pub(crate) section: Section,
     pub(crate) selected_run: Option<RunKey>,
-    /// The detail route; for a run it is the staged tab's screen.
+    /// The detail route; for a run it is the tab's screen.
     pub(crate) screen: Option<Screen>,
-    /// The staged four-tab strip's tab while a run is open.
+    /// The run tab while a run is open, in the pure three-tab vocabulary.
     pub(crate) run_tab: Option<RunTab>,
     pub(crate) selected_repo: Option<PathBuf>,
     pub(crate) filter: RunFilter,
@@ -976,22 +906,12 @@ impl FlowApp {
         cx.notify();
     }
 
-    /// The staged Run tab the window is showing, if the Runs section is
-    /// showing one. Repos' workflow editor is not a run tab even though it has
-    /// its own `Screen::Workflow`.
-    fn staged_run_tab(&self) -> Option<RunTab> {
-        if self.section == Section::Runs {
-            self.screen.and_then(RunTab::from_screen)
-        } else {
-            None
-        }
-    }
-
-    /// Keep the pure [`ViewState`]'s session tab in step with the staged strip.
-    /// A repository or Settings screen leaves the last Run tab in place.
+    /// Keep the pure [`ViewState`]'s session tab in step with the strip. A
+    /// repository or Settings screen is not a run tab and leaves the last Run
+    /// tab in place.
     fn sync_selected_tab(&mut self) {
-        if let Some(tab) = self.staged_run_tab() {
-            self.view_state.set_selected_tab(tab.contract_tab());
+        if let Some(tab) = self.run_tab() {
+            self.view_state.set_selected_tab(tab);
         }
     }
 
@@ -1001,7 +921,7 @@ impl FlowApp {
             section: self.section,
             selected_run: self.selected_run.clone(),
             screen: self.screen,
-            run_tab: self.staged_run_tab(),
+            run_tab: self.run_tab(),
             selected_repo: self.selected_repo.clone(),
             filter: self.filter,
             query: self.query.clone(),
@@ -1289,11 +1209,18 @@ impl FlowApp {
             self.settings_group = SettingsGroup::default();
         }
         let screen = match section {
-            Section::Runs => self
-                .screen
-                .and_then(RunTab::from_screen)
-                .or_else(|| self.selected_run.is_some().then_some(RunTab::Run))
-                .map(RunTab::screen),
+            // Returning to Runs with a run still open restores the last Run
+            // tab the session held; the pure ViewState keeps it while another
+            // section's screen is showing.
+            Section::Runs => {
+                if let Some(tab) = self.run_tab() {
+                    Some(tab.screen())
+                } else if self.selected_run.is_some() {
+                    Some(self.view_state.selected_tab().screen())
+                } else {
+                    None
+                }
+            }
             // The repository detail has one screen, so a section opens it
             // directly instead of through a one-variant tab enum.
             other => other.screen(),
@@ -1301,12 +1228,13 @@ impl FlowApp {
         self.open_screen(screen, window, cx);
     }
 
-    /// The run's open tab, when the Runs section is showing one.
+    /// The run's open tab, when the detail is showing one of the three run
+    /// screens.
     pub(crate) fn run_tab(&self) -> Option<RunTab> {
         self.screen.and_then(RunTab::from_screen)
     }
 
-    /// Open one of the run's four tabs, opening the run itself when none is.
+    /// Open one of the run's three tabs, opening the run itself when none is.
     pub(crate) fn open_run_tab(
         &mut self,
         tab: RunTab,
@@ -1354,9 +1282,9 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) {
         let already_documents =
-            self.section == Section::Runs && self.screen == Some(Screen::Artifacts);
+            self.section == Section::Runs && self.screen == Some(Screen::Documents);
         let key = self.selected_run.clone();
-        self.open_run_tab(RunTab::Artifacts, window, cx);
+        self.open_run_tab(RunTab::Documents, window, cx);
         if let Some(key) = key {
             let current = self
                 .view_state
@@ -1375,7 +1303,7 @@ impl FlowApp {
     /// The Documents screen selected a real path by a person's action: push
     /// the view being left and remember the selection for Back and polls.
     pub(crate) fn document_selected(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.section != Section::Runs || self.screen != Some(Screen::Artifacts) {
+        if self.section != Section::Runs || self.screen != Some(Screen::Documents) {
             return;
         }
         let Some(key) = self.selected_run.clone() else {
@@ -1450,7 +1378,7 @@ impl FlowApp {
     /// Whether the list pane is effectively hidden in this frame: the person's
     /// toggle preference or the Runs list's auto-fold. The preference itself is
     /// never changed by the fold.
-    fn list_effectively_hidden(&self, window: &Window) -> bool {
+    pub(crate) fn list_effectively_hidden(&self, window: &Window) -> bool {
         self.list_hidden || self.auto_folds_list(window)
     }
 
@@ -1669,14 +1597,14 @@ impl FlowApp {
             driving,
             read_only: true,
         };
-        let selected_document = (screen == Screen::Artifacts)
+        let selected_document = (screen == Screen::Documents)
             .then(|| {
                 self.view_state
                     .selected_document(&run.key)
                     .map(Path::to_path_buf)
             })
             .flatten();
-        if screen == Screen::Diff {
+        if screen == Screen::Changes {
             let (task, file) = self.selected_run.as_ref().map_or((None, None), |key| {
                 (
                     self.view_state.selected_task(key),
@@ -1684,8 +1612,10 @@ impl FlowApp {
                 )
             });
             self.screens.show_changes(payload, task, file, cx);
-        } else {
-            self.screens.show(screen, payload, selected_document, cx);
+        } else if screen == Screen::Documents {
+            self.screens.show_documents(payload, selected_document, cx);
+        } else if screen == Screen::Settings {
+            self.screens.show_settings_run(payload, cx);
         }
     }
 
@@ -1995,7 +1925,7 @@ impl FlowApp {
     /// then clear it. A scan that loses the run calls [`FlowApp::clear_detail`]
     /// directly so a scan change never invents a history entry.
     pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
-        if self.selected_run.is_some() || self.staged_run_tab().is_some() {
+        if self.selected_run.is_some() || self.run_tab().is_some() {
             self.push_history();
             self.clear_detail();
         }

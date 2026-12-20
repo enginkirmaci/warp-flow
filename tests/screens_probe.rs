@@ -196,36 +196,61 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
         "About is not a rail item: it is the last Settings group"
     );
 
-    // picking a run opens its pane: the list stays, the four tabs appear
+    // picking a run opens its pane on Run: the list stays and exactly three
+    // tabs appear, with no top-level Workflow tab.
     click(cx, "flow-card-repo-a-demo-run");
     assert!(cx.debug_bounds("flow-detail").is_some());
     assert!(
         cx.debug_bounds("flow-runs-all").is_some(),
         "the Runs scope list stays beside the run"
     );
-    for tab in ["run", "diff", "documents", "workflow"] {
+    assert!(
+        cx.debug_bounds("flow-run").is_some(),
+        "opening a run defaults to the Run tab"
+    );
+    for tab in ["run", "changes", "documents"] {
         assert!(
             cx.debug_bounds(selector(&format!("flow-nav-{tab}")))
                 .is_some(),
-            "{tab} is one of the run's tabs"
+            "{tab} is one of the run's three tabs"
         );
     }
+    for old in ["flow-nav-workflow", "flow-nav-diff", "flow-nav-artifacts"] {
+        assert!(
+            cx.debug_bounds(old).is_none(),
+            "the retired {old} route is gone"
+        );
+    }
+    let run_tabs: Vec<String> = page_tab_names(cx)
+        .into_iter()
+        .filter(|label| !["Runs", "Repos", "Settings"].contains(&label.as_str()))
+        .collect();
     assert_eq!(
-        warp_flow::ui::window::RunTab::Artifacts.label(),
-        "Documents",
-        "the issue-folder tab is labelled Documents"
+        run_tabs,
+        ["Run", "Changes", "Documents"],
+        "the run head shows exactly Run, Changes and Documents"
     );
 
-    // a tab swaps the pane's body, never the column
-    click(cx, "flow-nav-workflow");
-    settle(cx);
+    // a tab swaps the pane's body, never the column: Changes maps to the
+    // review desk and Documents to the issue-folder reader.
+    click(cx, "flow-nav-changes");
     assert!(
-        cx.debug_bounds("flow-screen-workflow").is_some(),
-        "the run's workflow tab renders in the pane"
+        cx.debug_bounds("flow-changes-rail").is_some()
+            && cx.debug_bounds("flow-diff-pane").is_some(),
+        "Changes maps to the review desk"
     );
     assert!(
         cx.debug_bounds("flow-runs-all").is_some(),
-        "the Runs list stays beside the tab"
+        "the Runs list stays beside Changes"
+    );
+    click(cx, "flow-nav-documents");
+    assert!(
+        cx.debug_bounds("flow-screen-documents").is_some(),
+        "Documents maps to the issue-folder reader"
+    );
+    assert!(
+        cx.debug_bounds("flow-runs-all").is_some(),
+        "the Runs list stays beside Documents"
     );
     click(cx, "flow-nav-run");
     settle(cx);
@@ -233,11 +258,18 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
         cx.debug_bounds("flow-run").is_some(),
         "the Run tab is the run's own screen"
     );
+    // Leave on Changes so the rail trip below proves the run keeps its tab.
+    click(cx, "flow-nav-changes");
+    assert!(cx.debug_bounds("flow-changes-rail").is_some());
 
     // the repository section shows the repository detail, and Settings is a
     // page, not a run
     click(cx, "flow-rail-repos");
     assert!(cx.debug_bounds("flow-repo-detail").is_some());
+    assert!(
+        cx.debug_bounds("flow-workflow-column").is_some(),
+        "Repos keeps the repository workflow editor"
+    );
     click(cx, "flow-rail-settings");
     assert!(cx.debug_bounds("flow-screen-settings").is_some());
     // the section's list picks one group, and the detail shows only that one
@@ -293,7 +325,7 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
     );
     assert!(cx.debug_bounds("flow-about").is_none());
 
-    // and Runs brings the scope list back with the run still open
+    // and Runs brings the scope list back with the run still open on its tab
     click(cx, "flow-rail-runs");
     assert!(
         cx.debug_bounds("flow-runs-all").is_some(),
@@ -302,6 +334,10 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("flow-detail").is_some(),
         "the run stays open across a trip through the rail"
+    );
+    assert!(
+        cx.debug_bounds("flow-changes-rail").is_some(),
+        "Runs keeps the last run tab open across a trip through the rail"
     );
 
     let _ = std::fs::remove_dir_all(&home);

@@ -451,15 +451,15 @@ fn open_changes(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext) {
         settle(cx);
         cx.simulate_keystrokes("enter");
         settle(cx);
-        if cx.debug_bounds("flow-nav-diff").is_some() {
+        if cx.debug_bounds("flow-nav-changes").is_some() {
             break;
         }
     }
     assert!(
-        cx.debug_bounds("flow-nav-diff").is_some(),
+        cx.debug_bounds("flow-nav-changes").is_some(),
         "the run opened from the board"
     );
-    click(cx, "flow-nav-diff");
+    click(cx, "flow-nav-changes");
     settle(cx);
 }
 
@@ -1272,7 +1272,7 @@ fn clicking_tasks_and_files_pushes_history_and_back_restores_the_exact_selection
 
     click(cx, "flow-card-repo-demo");
     assert_eq!(history_len(handle, cx), 1, "opening the run pushed once");
-    click(cx, "flow-nav-diff");
+    click(cx, "flow-nav-changes");
     assert!(cx.debug_bounds("flow-diff").is_some());
     assert_eq!(history_len(handle, cx), 2, "opening Changes pushed once");
     settle(cx);
@@ -1714,7 +1714,7 @@ fn open_result_gate_approve_answers_the_run_question_once(cx: &mut TestAppContex
         cx.debug_bounds("flow-run-question").is_none(),
         "the Run card stops offering the answered question"
     );
-    click(cx, "flow-nav-diff");
+    click(cx, "flow-nav-changes");
     settle(cx);
     assert!(
         cx.debug_bounds("flow-review-approve").is_none(),

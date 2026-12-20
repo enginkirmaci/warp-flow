@@ -1,7 +1,7 @@
-//! The run's screens: one file each, opened from the rail's screen list.
+//! The run's screens: one file each, opened from the run's three tabs.
 //!
 //! The board and the run screen belong to the window (`ui::window`, `ui::run`)
-//! because they render straight from the scan it holds. These five are their
+//! because they render straight from the scan it holds. These four are their
 //! own entities instead: each loads what it shows on the background executor,
 //! owns its state and focus, and takes the two things this module defines —
 //! [`ScreenRun`], which tells it which run it shows, and [`write_artifact`],
@@ -25,6 +25,7 @@ use gpui::{
 use crate::host::Host;
 use crate::store;
 use crate::theme;
+use crate::ui::view_state::RunTab;
 use crate::ui::window::FlowApp;
 
 pub mod changes;
@@ -41,16 +42,37 @@ pub use workflow::WorkflowScreen;
 /// it is not a variant here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
-    /// The run's own screen: the workflow, the task strip, the question.
+    /// The run's own screen: the workspace and its Steps/Workflow rail.
     Run,
+    /// The Changes desk: its task rail, review bar and selected files' diffs.
+    Changes,
     /// The issue folder's real documents: reader first, owner files editable.
-    Artifacts,
-    /// One task's file and the diff its branch carries.
-    Diff,
-    /// The workflow graph, editable.
+    Documents,
+    /// The repository's workflow template editor.
     Workflow,
     /// This app's settings.
     Settings,
+}
+
+impl RunTab {
+    /// The screen this tab renders in the detail pane.
+    pub fn screen(self) -> Screen {
+        match self {
+            Self::Run => Screen::Run,
+            Self::Changes => Screen::Changes,
+            Self::Documents => Screen::Documents,
+        }
+    }
+
+    /// The run tab for `screen`, when it is one of the run's three.
+    pub fn from_screen(screen: Screen) -> Option<Self> {
+        match screen {
+            Screen::Run => Some(Self::Run),
+            Screen::Changes => Some(Self::Changes),
+            Screen::Documents => Some(Self::Documents),
+            Screen::Workflow | Screen::Settings => None,
+        }
+    }
 }
 
 /// One run, as a screen sees it: the scan's reading of the issue folder plus
@@ -66,10 +88,9 @@ pub struct ScreenRun {
     pub repo: PathBuf,
     /// Whether this window's engine is driving the run.
     pub driving: bool,
-    /// Whether the screen may only read. The run's own Workflow tab is a
-    /// reading of the revision the run uses; the template is edited in
-    /// Repos › Workflow, so a running run never reads a file that changes
-    /// under it.
+    /// Whether the screen may only read. A run's screens read the scan's
+    /// record; the template is edited in Repos › Workflow, so a running run
+    /// never reads a file that changes under it.
     pub read_only: bool,
 }
 
@@ -201,34 +222,6 @@ impl Screens {
         }
     }
 
-    /// Point `screen` at `run`. Only the screen being shown is refreshed; the
-    /// others catch up when they are opened next.
-    pub fn show(
-        &mut self,
-        screen: Screen,
-        run: ScreenRun,
-        selected_document: Option<PathBuf>,
-        cx: &mut App,
-    ) {
-        match screen {
-            Screen::Run => {}
-            Screen::Artifacts => {
-                self.documents.update(cx, |view, cx| {
-                    view.show_selected(run, selected_document, cx);
-                });
-            }
-            Screen::Diff => {
-                self.changes.update(cx, |view, cx| view.show(run, cx));
-            }
-            Screen::Workflow => {
-                self.workflow.update(cx, |view, cx| view.show(run, cx));
-            }
-            Screen::Settings => {
-                self.settings.update(cx, |view, cx| view.show(run, cx));
-            }
-        }
-    }
-
     /// Show Changes with the run's stored task/file selection.
     pub fn show_changes(
         &mut self,
@@ -239,6 +232,25 @@ impl Screens {
     ) {
         self.changes
             .update(cx, |view, cx| view.show_with_selection(run, task, file, cx));
+    }
+
+    /// Point the Documents reader at `run` and the selected document. Only the
+    /// screen being shown is refreshed; the others catch up when they open.
+    pub fn show_documents(
+        &mut self,
+        run: ScreenRun,
+        selected_document: Option<PathBuf>,
+        cx: &mut App,
+    ) {
+        self.documents.update(cx, |view, cx| {
+            view.show_selected(run, selected_document, cx);
+        });
+    }
+
+    /// Point the Settings screen at the open run. Settings are the window's;
+    /// the run only refreshes the door state the screen reads.
+    pub fn show_settings_run(&mut self, run: ScreenRun, cx: &mut App) {
+        self.settings.update(cx, |view, cx| view.show(run, cx));
     }
 
     /// Tell the Changes desk its result-gate answer was sent, so the bar does
@@ -267,8 +279,8 @@ impl Screens {
     pub fn render(&self, screen: Screen) -> AnyElement {
         match screen {
             Screen::Run => placeholder("run"),
-            Screen::Artifacts => self.documents.clone().into_any_element(),
-            Screen::Diff => self.changes.clone().into_any_element(),
+            Screen::Changes => self.changes.clone().into_any_element(),
+            Screen::Documents => self.documents.clone().into_any_element(),
             Screen::Workflow => self.workflow.clone().into_any_element(),
             Screen::Settings => self.settings.clone().into_any_element(),
         }

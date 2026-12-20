@@ -7,8 +7,7 @@
 //! file is not invented, and a file a step wrote that this build does not
 //! recognize is a produced document rather than dropped. The workflow file
 //! (`workflow.toml`) and the inputs under `attachments/` are not documents:
-//! the workflow is shown in the Workflow rail and attachments are inputs. The
-//! legacy Artifacts screen appends its workflow row explicitly.
+//! the workflow is shown in the Workflow rail and attachments are inputs.
 //!
 //! Each [`Document`] carries its whole text, its path relative to the issue
 //! folder, its kind, the label and one-line description, and its editability:

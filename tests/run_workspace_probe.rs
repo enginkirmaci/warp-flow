@@ -590,6 +590,101 @@ fn the_run_tab_is_a_sixty_forty_split_with_a_sticky_full_height_rail(cx: &mut Te
     cleanup(home);
 }
 
+/// The split is a share of the detail actually drawn: when the Runs list
+/// auto-folds below 1180 px the rail must not keep subtracting a width the
+/// window is not laying out, and widening must restore the visible list and
+/// the split together.
+#[gpui_kit::gpui::test]
+fn the_run_split_uses_the_effective_auto_folded_list_width(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("narrow-split");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-narrow",
+        "ready-for-agent",
+        "Narrow split",
+        "Body.",
+    );
+    seed_run(
+        &repo,
+        "run-narrow",
+        "running",
+        "code",
+        &[("code", "01", 1, "running", "2026-11-21T12:05:00Z")],
+    );
+    seed_workflow(
+        &repo,
+        "run-narrow",
+        "[[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n",
+    );
+    seed_task(&repo, "run-narrow", 1, "The task");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-narrow");
+    assert!(cx.debug_bounds("flow-run").is_some());
+    assert!(
+        cx.debug_bounds("flow-list").is_some(),
+        "the Runs list is open"
+    );
+    assert!(
+        (bounded_ratio(cx) - 0.40).abs() <= 0.02,
+        "the visible list leaves the rail at 40% of the detail: {}",
+        bounded_ratio(cx)
+    );
+
+    // Below 1180 px the list folds away, so the detail is wider by the list
+    // width and the rail must be 40% of that wider detail.
+    cx.simulate_resize(size(px(1179.), px(960.)));
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-list").is_none(),
+        "the Runs list auto-folds below 1180 px"
+    );
+    let ratio = bounded_ratio(cx);
+    assert!(
+        (ratio - 0.40).abs() <= 0.02,
+        "the auto-folded detail's rail is 40% of the width actually drawn, not a width \
+         that subtracted the hidden list: {ratio}"
+    );
+    let run = bounds(cx, "flow-run");
+    let main = bounds(cx, "flow-run-scroll");
+    let separator = bounds(cx, "flow-rail-separator");
+    let rail = bounds(cx, "flow-run-rail");
+    let total =
+        f32::from(main.size.width) + f32::from(separator.size.width) + f32::from(rail.size.width);
+    assert!(
+        (total - f32::from(run.size.width)).abs() <= 1.5,
+        "the split fills the auto-folded detail width: {total} vs {}",
+        f32::from(run.size.width)
+    );
+
+    // Widening restores the list and the split is a share of the narrower
+    // detail again; the stored fraction never moved.
+    cx.simulate_resize(size(px(1500.), px(960.)));
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-list").is_some(),
+        "widening past 1180 px restores the Runs list"
+    );
+    let ratio = bounded_ratio(cx);
+    assert!(
+        (ratio - 0.40).abs() <= 0.02,
+        "the visible list is subtracted again after widening: {ratio}"
+    );
+    assert!(
+        (ratio_of(cx, &page) - 0.40).abs() < 0.001,
+        "auto-fold and widening never rewrite the stored rail fraction"
+    );
+
+    cleanup(home);
+}
+
 #[gpui_kit::gpui::test]
 fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
     cx: &mut TestAppContext,
@@ -630,8 +725,8 @@ fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
         "the Template action belongs to the Workflow rail header"
     );
     assert!(
-        cx.debug_bounds("flow-nav-workflow").is_some(),
-        "the top-level Workflow tab stays until Task 25 removes it"
+        cx.debug_bounds("flow-nav-workflow").is_none(),
+        "there is no top-level Workflow tab: the pinned graph is reached from the Run rail"
     );
     assert_eq!(
         cx.update(|window, _| window.find_by_label("Steps view").checked()),
@@ -871,18 +966,8 @@ fn the_workflow_rail_template_opens_the_repository_editor_and_back_restores_the_
     assert_eq!(draft_node.selected(), Some(true));
     assert!(cx.debug_bounds("flow-rail-node-selected-draft").is_some());
     assert!(
-        cx.debug_bounds("flow-nav-workflow").is_some(),
-        "the current top-level Workflow tab still exists"
-    );
-
-    // The top-level Workflow tab still opens the run's read-only reading.
-    click(cx, "flow-nav-workflow");
-    assert!(cx.debug_bounds("flow-screen-workflow").is_some());
-    assert!(cx.debug_bounds("flow-workflow-inspector").is_some());
-    assert!(
-        cx.debug_bounds("flow-workflow-save").is_none()
-            && cx.debug_bounds("flow-workflow-add").is_none(),
-        "the top-level tab stays read-only"
+        cx.debug_bounds("flow-nav-workflow").is_none(),
+        "the top-level Workflow tab is gone; the pinned graph stays in the Run rail"
     );
 
     cleanup(home);
@@ -1096,7 +1181,7 @@ fn the_rail_collapses_to_a_56_px_mini_rail_and_keeps_its_ratio(cx: &mut TestAppC
     assert_eq!(ratio_of(cx, &page), ratio, "collapsing keeps the fraction");
 
     // The collapsed rail and the selected step survive a tab switch.
-    click(cx, "flow-nav-workflow");
+    click(cx, "flow-nav-documents");
     click(cx, "flow-nav-run");
     assert!(cx.debug_bounds("flow-rail-mini").is_some());
     assert_eq!(selected_step(cx, &page).as_deref(), Some("draft"));
@@ -1362,7 +1447,7 @@ fn collapsing_a_group_is_view_state_and_does_not_push_history(cx: &mut TestAppCo
         assert!(!page.view_state_for_probe().group_expanded(key, "Build"));
     });
 
-    click(cx, "flow-nav-workflow");
+    click(cx, "flow-nav-documents");
     click(cx, "flow-nav-run");
     assert!(
         cx.debug_bounds("flow-rail-step-code").is_none(),

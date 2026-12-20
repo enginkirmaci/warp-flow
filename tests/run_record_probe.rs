@@ -974,7 +974,7 @@ fn artifacts_expand_inline_scope_to_the_task_and_open_in_documents(cx: &mut Test
     wait_for(cx, "the Documents tab to reveal the session", |cx| {
         active_document(cx, &page) == Some("sessions/code-task-02.md".to_owned())
     });
-    assert_eq!(screen_of(cx, &page), Some(Screen::Artifacts));
+    assert_eq!(screen_of(cx, &page), Some(Screen::Documents));
     assert_eq!(history_len(cx, &page), base + 1);
 
     click(cx, "flow-back");

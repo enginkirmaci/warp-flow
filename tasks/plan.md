@@ -153,7 +153,7 @@ dependency order.
 - [ ] Human review of the review desk and held-result flow before tab integration
 
 ### Phase 6 — Integration and documentation
-- [ ] [25 — Run tabs and routing integration](../.scratch/runs-redesign/issues/25-tab-and-routing-integration.md)
+- [x] [25 — Run tabs and routing integration](../.scratch/runs-redesign/issues/25-tab-and-routing-integration.md)
 - [x] [26 — Review-actions ADR](../.scratch/runs-redesign/issues/26-review-actions-adr.md)
 - [ ] [27 — README, GLOSSARY and screenshots](../.scratch/runs-redesign/issues/27-readme-glossary-and-screenshots.md)
 

@@ -74,16 +74,16 @@ pub const LANE_HEIGHT: f32 = 32.;
 /// One attempt row in the history.
 pub const ATTEMPT_HEIGHT: f32 = 44.;
 
-/// One gate row in the Task & diff card, and in the gates editor.
+/// One gate row in the gates editor.
 pub const GATE_ROW_HEIGHT: f32 = 38.;
 
-/// The Task & diff tab's file rail: 320, narrowing to 220 under 1500.
+/// The Changes desk's file rail: 320, narrowing to 220 under 1500.
 pub const CHANGES_RAIL_WIDTH: f32 = 320.;
 pub const CHANGES_RAIL_NARROW: f32 = 220.;
 /// Below this window width the changes rail drops the folder suffix.
 pub const NARROW_WINDOW_WIDTH: f32 = 1500.;
 
-/// The artifacts tab's file rail.
+/// The Documents reader's file rail.
 pub const ARTIFACTS_RAIL_WIDTH: f32 = 240.;
 
 /// The task chip's height and the state pill's.

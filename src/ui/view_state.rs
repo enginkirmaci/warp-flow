@@ -39,9 +39,10 @@ pub const RAIL_RATIO_MAX: f32 = 0.60;
 
 /// The Run page's tabs, in the strip's order.
 ///
-/// This is the three-tab contract from the Runs spec: Run, Changes and
-/// Documents. The window's older four-tab enum stays staged in `ui::window`
-/// until the tab strip is switched, so a pure model never depends on a view.
+/// This is the one three-tab vocabulary from the Runs spec: Run, Changes and
+/// Documents. The detail route maps each tab to its screen in
+/// `ui::screens`, so history and the pure view state never keep a second tab
+/// vocabulary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RunTab {
     /// What the engine is doing, the waiting question and the selected record.

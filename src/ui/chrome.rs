@@ -163,7 +163,7 @@ impl FlowApp {
         // the sheet, and the bar keeps its right side for what the window
         // does. The text size and palette live in Settings for the same reason.
         right = right
-            .child(self.list_toggle(cx))
+            .child(self.list_toggle(window, cx))
             .child(shell::bar_separator())
             .child(
                 shell::window_cluster()
@@ -259,17 +259,20 @@ impl FlowApp {
 
     /// The list toggle: the pane the shell folds away, and the one `Ctrl+\`
     /// presses.
-    fn list_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn list_toggle(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         // The label names the shortcut: the title bar is where a person looks
         // for a pane's toggle, and `Ctrl+\` is otherwise only in their head
-        // once they have read the docs.
-        let (icon_path, label) = if self.list_hidden {
+        // once they have read the docs. The glyph and name follow the list's
+        // effective visibility, so the Runs auto-fold below 1180 px says Show
+        // even while the stored preference is visible.
+        let (icon_path, label) = if self.list_effectively_hidden(window) {
             ("icons/icon-panel-left-off.svg", "Show the list (Ctrl+\\)")
         } else {
             ("icons/icon-panel-left-on.svg", "Hide the list (Ctrl+\\)")
         };
         title_icon("flow-list-toggle", label, icon_path)
             .debug_selector(|| "flow-list-toggle".into())
+            .test_support()
             .on_click(cx.listener(|this, _, window, cx| this.toggle_list(window, cx)))
             .into_any_element()
     }

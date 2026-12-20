@@ -11,6 +11,7 @@ use gpui::{
     Bounds, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, WindowHandle,
     px, size,
 };
+use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
 use warp_flow::store::{Column, Settings};
 use warp_flow::theme;
@@ -181,6 +182,11 @@ fn list_width(cx: &mut VisualTestContext) -> f32 {
             .size
             .width,
     )
+}
+
+/// Whether the accessibility tree carries a control with this exact name.
+fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
+    cx.update(|window, _| window.try_find_by_label(label).is_some())
 }
 
 fn resized(cx: &mut VisualTestContext, width: f32) {
@@ -363,12 +369,20 @@ fn the_runs_list_auto_folds_below_1180_and_returns_with_its_width_and_preference
         "a saved manual width opens the Runs list at 400: {:?}",
         list_width(cx)
     );
+    assert!(
+        has_label(cx, "Hide the list (Ctrl+\\)"),
+        "the toggle offers to hide the visible Runs list"
+    );
 
     // Just below the threshold the Runs list is effectively hidden.
     resized(cx, 1179.);
     assert!(
         list_bounds(cx).is_none(),
         "below 1180 px the Runs list folds away"
+    );
+    assert!(
+        has_label(cx, "Show the list (Ctrl+\\)") && !has_label(cx, "Hide the list (Ctrl+\\)"),
+        "the title-bar toggle reflects the effective auto-fold, not the stored preference"
     );
     page.read_with(cx, |page, _| {
         assert_eq!(page.section_for_probe(), Section::Runs);
@@ -395,26 +409,37 @@ fn the_runs_list_auto_folds_below_1180_and_returns_with_its_width_and_preference
         "the saved width returns at the threshold: {:?}",
         list_width(cx)
     );
+    assert!(
+        has_label(cx, "Hide the list (Ctrl+\\)"),
+        "the toggle returns with the visible list at the threshold"
+    );
 
     // The auto-fold is the Runs list's alone: at a narrow window Repos keeps
     // its list and the title-bar toggle still shows and hides it.
     resized(cx, 1000.);
     assert!(list_bounds(cx).is_none());
+    assert!(has_label(cx, "Show the list (Ctrl+\\)"));
     click(cx, "flow-rail-repos");
     assert!(
         list_bounds(cx).is_some(),
         "the Repos list does not auto-fold"
+    );
+    assert!(
+        has_label(cx, "Hide the list (Ctrl+\\)"),
+        "Repos keeps the toggle on the stored visible preference"
     );
     click(cx, "flow-list-toggle");
     assert!(
         list_bounds(cx).is_none(),
         "the list toggle works in Repos at a narrow width"
     );
+    assert!(has_label(cx, "Show the list (Ctrl+\\)"));
     click(cx, "flow-list-toggle");
     assert!(
         list_bounds(cx).is_some(),
         "the toggle brings the Repos list back"
     );
+    assert!(has_label(cx, "Hide the list (Ctrl+\\)"));
 
     // Returning to Runs at 1000 px folds it again even with the visible
     // preference; widening restores that preference and the saved width.
@@ -423,6 +448,10 @@ fn the_runs_list_auto_folds_below_1180_and_returns_with_its_width_and_preference
         list_bounds(cx).is_none(),
         "Runs stays folded at 1000 px with a visible preference"
     );
+    assert!(
+        has_label(cx, "Show the list (Ctrl+\\)"),
+        "the toggle follows Runs back into its auto-fold"
+    );
     resized(cx, 1500.);
     let returned = list_bounds(cx).expect("widening past 1180 restores the list");
     assert!(
@@ -430,15 +459,24 @@ fn the_runs_list_auto_folds_below_1180_and_returns_with_its_width_and_preference
         "widening restores the saved width: {:?}",
         returned.size.width
     );
+    assert!(
+        has_label(cx, "Hide the list (Ctrl+\\)"),
+        "the visible preference and its toggle return with the width"
+    );
 
     // A hidden preference survives an auto-fold cycle too.
     click(cx, "flow-list-toggle");
     assert!(list_bounds(cx).is_none());
+    assert!(has_label(cx, "Show the list (Ctrl+\\)"));
     resized(cx, 1000.);
     resized(cx, 1500.);
     assert!(
         list_bounds(cx).is_none(),
         "a hidden preference stays hidden after widening"
+    );
+    assert!(
+        has_label(cx, "Show the list (Ctrl+\\)"),
+        "a hidden preference keeps its Show toggle after widening"
     );
 
     cleanup(home);

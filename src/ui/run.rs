@@ -402,7 +402,7 @@ impl FlowApp {
                     }
                     let window_width = f32::from(window.bounds().size.width);
                     let rail = theme::scaled(shell::RAIL_WIDTH);
-                    let list = if this.list_hidden {
+                    let list = if this.list_effectively_hidden(window) {
                         0.
                     } else {
                         shell::clamp_list_width(this.list_width)
@@ -478,14 +478,14 @@ impl FlowApp {
     /// The Run tab's actual width: the window less the section rail and the
     /// list pane, as the shell lays it out.
     fn detail_width(&self, window: &Window) -> f32 {
-        let window = f32::from(window.bounds().size.width);
+        let window_width = f32::from(window.bounds().size.width);
         let rail = theme::scaled(shell::RAIL_WIDTH);
-        let list = if self.list_hidden {
+        let list = if self.list_effectively_hidden(window) {
             0.
         } else {
             shell::clamp_list_width(self.list_width)
         };
-        (window - rail - list).max(1.)
+        (window_width - rail - list).max(1.)
     }
 
     /// The state focus: what the run's real lane and record say is happening,
@@ -1959,7 +1959,7 @@ fn phase_moves(phase: Phase) -> bool {
     )
 }
 
-/// The error lines the run body shows above its state card: the window's own
+/// The error lines the run body shows above its state focus: the window's own
 /// refusal first, then the host worker's.
 ///
 /// A worker that never reached the engine — the door is not published, the

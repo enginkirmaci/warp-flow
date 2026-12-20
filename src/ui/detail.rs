@@ -1,14 +1,15 @@
-//! The detail pane: the run's head and its four tabs, and the repository
+//! The detail pane: the run's head and its three tabs, and the repository
 //! detail's head.
 //!
 //! The run's head carries the title at 22/600, the state, the run's own actions
 //! and the ✕ that closes it; the tab strip is the shell's 42 with the 2 px accent
 //! underline. The tab bodies are the screens: the Run tab is
-//! [`crate::ui::run`]'s, and the other three are their own entities.
+//! [`crate::ui::run`]'s, and Changes and Documents are their own entities.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, px, relative};
 
+use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::{A11y as _, controls, icon, shell};
 
 use crate::store::{self, Run, RunState};
@@ -16,7 +17,8 @@ use crate::theme;
 use crate::ui::plural;
 use crate::ui::runs::{state_hue, state_icon};
 use crate::ui::screens::Screen;
-use crate::ui::window::{FlowApp, RunTab};
+use crate::ui::view_state::RunTab;
+use crate::ui::window::FlowApp;
 
 impl FlowApp {
     // ---- the run ----------------------------------------------------------
@@ -74,7 +76,7 @@ impl FlowApp {
     }
 
     /// The run's head: the title, the state, the run's own actions and the ✕,
-    /// then the sub line and the four tabs.
+    /// then the sub line and the three tabs.
     fn render_run_head(&self, run: &Run, tab: RunTab, cx: &mut Context<Self>) -> AnyElement {
         let selected = run.key.clone();
         let mut sub = div()
@@ -125,18 +127,12 @@ impl FlowApp {
                 cx,
             ))
             .child(run_tab(
-                RunTab::TaskDiff,
+                RunTab::Changes,
                 Some(plural(run.tasks_total, "task")),
                 tab,
                 cx,
             ))
-            .child(run_tab(RunTab::Artifacts, None, tab, cx))
-            .child(run_tab(
-                RunTab::Workflow,
-                Some(plural(run.steps.len(), "step")),
-                tab,
-                cx,
-            ));
+            .child(run_tab(RunTab::Documents, None, tab, cx));
 
         div()
             .id("flow-run-head")
@@ -371,6 +367,7 @@ fn run_tab(
         shell::detail_tab(SharedString::from(selector.clone()), tab.label(), selected)
             .debug_selector(move || selector.clone())
             .a11y_tab(tab.label(), selected)
+            .test_support()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_run_tab(tab, window, cx);
             }));
