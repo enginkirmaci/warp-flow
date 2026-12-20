@@ -289,6 +289,10 @@ pub(crate) struct RunScreenState {
     pub abandon_confirm: Option<RunKey>,
     /// The issue folder the run screen is showing, for the host's calls.
     pub issue: Option<PathBuf>,
+    /// The selected step/task record's background read state and markdown
+    /// editor slots. It resets with the pane and is keyed by the selected
+    /// step/task, so another task's files or logs never paint into the record.
+    pub record: crate::ui::run::RecordState,
 }
 
 impl RunScreenState {
@@ -303,6 +307,12 @@ impl DocSlot {
     /// to draw it.
     pub(crate) fn editor(&self) -> &Entity<LiveEditorState> {
         &self.editor
+    }
+
+    /// Whether this slot already holds `source` for `key`, so the record's
+    /// prepare pass does not rebuild an unchanged document every frame.
+    pub(crate) fn shows(&self, key: &RunKey, source: &str) -> bool {
+        &self.key == key && self.source.as_str() == source
     }
 }
 
@@ -471,8 +481,6 @@ pub struct FlowApp {
     pub(crate) run_ui: RunScreenState,
     /// The single-line answer field a `text` (or unknown-kind) question uses.
     pub(crate) answer_field: Entity<InputState>,
-    /// The engine log panel's scrolling content.
-    pub(crate) run_log_scroll: ScrollHandle,
     /// Whether the list pane's Add-repository popover is open, and the path
     /// field it holds. The list pane is the one place a repository is added or
     /// forgotten now that the Gates tab is gone (ADR-0015).
@@ -645,7 +653,6 @@ impl FlowApp {
             run_scroll: ScrollHandle::new(),
             run_ui: RunScreenState::default(),
             answer_field,
-            run_log_scroll: ScrollHandle::new(),
             add_repo_open: false,
             add_repo_field: None,
             add_repo_note: None,
@@ -1011,6 +1018,57 @@ impl FlowApp {
         }
         self.push_history();
         self.view_state.select_step(&key, step);
+        cx.notify();
+    }
+
+    /// Select a task inside a per-task step's record task selector, pushing
+    /// the view being left so Back returns to the previous selection. A task
+    /// that is already the resolved selection for that step is not navigation.
+    pub(crate) fn select_run_record_task(
+        &mut self,
+        step: impl Into<String>,
+        task: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        let step = step.into();
+        let resolved = {
+            let Some(run) = self.snapshot.find(&key) else {
+                return;
+            };
+            let (current_step, current_task) = run.current_step_and_task();
+            let current = (current_step == step).then_some(current_task).flatten();
+            self.view_state.resolve_step_task(
+                &key,
+                &step,
+                run.task_rows.iter().map(|task| task.number),
+                current,
+            )
+        };
+        if resolved == Some(task) {
+            return;
+        }
+        self.push_history();
+        self.view_state.select_task_for_step(&key, step, task);
+        cx.notify();
+    }
+
+    /// Expand or collapse one changed file's inline diff in the selected-step
+    /// record. The expansion lives in the foundation view state, and choosing
+    /// a file is navigation: the view being left is pushed so Back restores
+    /// the expansion the person had before.
+    pub(crate) fn toggle_run_record_file(
+        &mut self,
+        path: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        self.push_history();
+        self.view_state.toggle_file(&key, path);
         cx.notify();
     }
 
@@ -2717,14 +2775,6 @@ pub(crate) fn tag(text: String) -> AnyElement {
         .truncate()
         .child(text)
         .into_any_element()
-}
-
-pub(crate) fn attempt_word(attempts: usize) -> String {
-    match attempts {
-        0 => "no attempts".to_owned(),
-        1 => "1 attempt".to_owned(),
-        other => format!("{other} attempts"),
-    }
 }
 
 pub(crate) fn ensure_document(

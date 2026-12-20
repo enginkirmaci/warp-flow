@@ -98,6 +98,12 @@ fn seed_tall_run(repo: &Path, id: &str, steps: usize) {
         ));
         rows.push_str(&format!("| {step} | - | 1 | done | 2026-11-21 12:00 |\n"));
     }
+    // The Run tab now shows only the selected step's record, so give the last
+    // step enough real log rows for its record to overflow the viewport.
+    let last = format!("step-{steps:02}");
+    for _ in 0..60 {
+        rows.push_str(&format!("| {last} | - | 1 | done | 2026-11-21 12:00 |\n"));
+    }
     std::fs::write(warp_flow_core::layout::pinned_workflow(&dir), workflow).expect("workflow.toml");
     std::fs::write(
         dir.join("run.md"),

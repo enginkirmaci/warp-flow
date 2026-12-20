@@ -60,31 +60,10 @@ impl ReadGeneration {
 pub(crate) struct TaskRead {
     /// The task file's markdown body, or the raw text when its front matter is
     /// malformed; `None` when the file is missing.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the shared reader keeps the task body for the step record and probes; the Changes desk shows diffs, not the task file"
-        )
-    )]
     pub(crate) body: Option<String>,
     /// The task file's path inside the issue folder (`issues/01-demo.md`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the shared reader keeps the task path for the step record and probes; the Changes desk shows diffs, not the task file"
-        )
-    )]
     pub(crate) file: Option<String>,
     /// The task's `**What to build:**` paragraph, from the scanned run.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the shared reader keeps intent for the step record and probes; the Changes task rail reads the scanned task row"
-        )
-    )]
     pub(crate) intent: Option<String>,
     /// The branch's reading against the recorded base, including the
     /// `exists: false` state.
@@ -92,13 +71,6 @@ pub(crate) struct TaskRead {
     /// The run's latest conflict record for this task, plus any unmerged file.
     pub(crate) conflicts: ConflictRead,
     /// The run's gates with this run's last outcome for each.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the gates moved to the Run step record; the shared reader still returns them for probes and later consumers"
-        )
-    )]
     pub(crate) gates: GateRead,
 }
 
@@ -114,22 +86,8 @@ pub(crate) struct ConflictRead {
 /// The run's gates plus what this run last did with each.
 #[derive(Debug, Default)]
 pub(crate) struct GateRead {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the gates moved to the Run step record; the shared reader still returns them for probes and later consumers"
-        )
-    )]
     pub(crate) gates: Vec<GateView>,
     /// Why there are no gates to draw, in one line.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the gates moved to the Run step record; the shared reader still returns them for probes and later consumers"
-        )
-    )]
     pub(crate) note: Option<String>,
 }
 

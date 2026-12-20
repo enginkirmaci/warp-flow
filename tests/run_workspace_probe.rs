@@ -1240,7 +1240,7 @@ fn the_landed_focus_shows_only_real_record_facts(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
-fn the_waiting_question_and_the_record_cards_stay_reachable_in_the_left_column(
+fn the_waiting_question_and_the_selected_step_record_share_the_left_column(
     cx: &mut TestAppContext,
 ) {
     let _guard = hold_home();
@@ -1291,9 +1291,19 @@ fn the_waiting_question_and_the_record_cards_stay_reachable_in_the_left_column(
 
     assert!(cx.debug_bounds("flow-run-question").is_some());
     assert!(cx.debug_bounds("flow-answer-yes").is_some());
-    assert!(cx.debug_bounds("flow-tasks").is_some());
-    assert!(cx.debug_bounds("flow-run-attempts").is_some());
-    assert!(cx.debug_bounds("flow-run-sessions").is_some());
+    assert!(cx.debug_bounds("flow-selected-step").is_some());
+    assert!(cx.debug_bounds("flow-record-what-happened").is_some());
+    for old in [
+        "flow-tasks",
+        "flow-run-attempts",
+        "flow-run-sessions",
+        "flow-run-engine-log",
+    ] {
+        assert!(
+            cx.debug_bounds(old).is_none(),
+            "the old global card {old} is gone from the Run tab"
+        );
+    }
     assert!(cx.debug_bounds("flow-rail-step-code").is_some());
     assert!(
         cx.debug_bounds("flow-run-matrix-head").is_none()

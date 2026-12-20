@@ -1,17 +1,20 @@
 //! The Run tab's workspace: a main column and the sticky Steps rail, split
 //! 60/40 by default and remembered in the session's [`ViewState`]. The main
 //! column carries the state focus (or the persistent Waiting on you card and
-//! its Open brief from [`run_question`]), the selected step, and the existing
-//! tasks, attempts, log and sessions cards until Task 20 replaces them. The
-//! rail itself lives in [`run_rail`]; its split, selection and group state all
-//! come from the foundation state rather than a copy.
+//! its Open brief from [`run_question`]) and the selected step's complete real
+//! record from [`run_record`]. The rail itself lives in [`run_rail`]; its
+//! split, selection and group state all come from the foundation state rather
+//! than a copy.
 
 #[path = "run_question.rs"]
 mod run_question;
 #[path = "run_rail.rs"]
 mod run_rail;
+#[path = "run_record.rs"]
+mod run_record;
 
 pub(crate) use run_question::BriefState;
+pub(crate) use run_record::RecordState;
 
 use std::path::{Path, PathBuf};
 
@@ -28,12 +31,12 @@ use warpui_kit_core::{A11y, icon, motion, shell};
 
 use crate::host::{AnswerOutcome, Phase, RunSnapshot};
 use crate::store::{
-    self, LogGroup, Question, Run, RunRow, RunState, StepState, StepView, TaskRow, outcome_state,
+    self, LogGroup, Question, Run, RunRow, RunState, StepState, StepView, outcome_state,
 };
 use crate::theme;
 use crate::ui::actions::{self, Flag, Primary};
 use crate::ui::view_state::{RAIL_RATIO_MAX, RAIL_RATIO_MIN};
-use crate::ui::window::{FlowApp, attempt_word, ensure_document};
+use crate::ui::window::{FlowApp, ensure_document};
 
 /// The per-run state the Run tab prepares before it draws: the folder the
 /// host's verbs take, the key the document slot compares, and the open
@@ -189,8 +192,6 @@ impl FlowApp {
 
     // ---- rendering ---------------------------------------------------------
 
-    /// The Run tab's body: what the engine is doing, what it waits on, and the
-    /// attempts and sessions it recorded.
     /// Prepare the Run tab for `prep`: the host's key, the pick reset and the
     /// question's rendered document. Everything here mutates this window's
     /// state, so it runs before the frame borrows the run to draw it.
@@ -218,6 +219,9 @@ impl FlowApp {
             self.run_ui.answer_error = None;
             self.answer_field
                 .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        if switched_run {
+            self.run_ui.record = RecordState::default();
         }
         // The note is optional on an approval and is never the whole answer,
         // so its field says what a note is instead of inviting one to answer.
@@ -255,6 +259,7 @@ impl FlowApp {
         }
         self.run_ui.answer_for = question_path;
         self.run_ui.issue = Some(prep.dir);
+        self.prepare_run_record(&prep.key, window, cx);
         // The first time a run opens, its rail groups start expanded so the
         // Steps are readable at once; after that the expanded set is the
         // session's view state and a folded group stays folded.
@@ -283,8 +288,8 @@ impl FlowApp {
     }
 
     /// The Run tab's workspace body, borrowed from the snapshot: the main
-    /// column (state focus or waiting question, selected step, and the existing
-    /// record cards) beside the sticky Steps rail.
+    /// column (state focus or waiting question, then the selected step's real
+    /// record) beside the sticky Steps rail.
     pub(crate) fn render_run_body(
         &self,
         run: &Run,
@@ -305,10 +310,6 @@ impl FlowApp {
             run.steps.iter().map(|step| step.id.clone()),
             Some(current.as_str()),
         );
-        let selected_step = selected
-            .as_deref()
-            .and_then(|id| run.steps.iter().find(|step| step.id == id));
-
         let mut column = div()
             .flex()
             .flex_col()
@@ -340,20 +341,12 @@ impl FlowApp {
             column = column.child(focus);
         }
 
-        if let Some(step) = selected_step {
-            column = column.child(self.render_selected_step_band(run, step));
+        if let Some(record) = self.render_selected_step_record(run, cx) {
+            column = column.child(record);
         }
         if let Some(note) = &run.workflow_note {
             column = column.child(workflow_note_row(note));
         }
-
-        column = column
-            .child(self.render_tasks_card(run))
-            .child(self.render_attempts_card(run, cx));
-        if let Some(log) = self.render_engine_log(run, host.as_ref()) {
-            column = column.child(log);
-        }
-        column = column.child(self.render_sessions_card(run, cx));
 
         let scroll = div()
             .id("flow-run-scroll")
@@ -962,99 +955,6 @@ impl FlowApp {
         band
     }
 
-    /// The selected step in the main column, a temporary band until Task 20
-    /// gives the step its complete record.
-    fn render_selected_step_band(&self, run: &Run, step: &StepView) -> AnyElement {
-        let outcome = run_rail::step_outcome(run, step);
-        let duration = run_rail::step_duration(run, step).unwrap_or_else(|| "—".to_owned());
-        let revision = run
-            .graph
-            .as_ref()
-            .map_or_else(|| "—".to_owned(), |graph| graph.revision.to_string());
-        let id_selector = format!("flow-selected-step-{}", step.id);
-        let state_selector = format!("flow-selected-step-state-{}", step.id);
-        let mut band = div()
-            .id("flow-selected-step")
-            .debug_selector(|| "flow-selected-step".into())
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .w_full()
-            .border_b_1()
-            .border_color(theme::hairline())
-            .pb(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon(
-                        run_rail::step_kind_icon(step),
-                        px(theme::icon_small()),
-                        theme::text_muted(),
-                    ))
-                    .child(
-                        div()
-                            .id(SharedString::from(id_selector.clone()))
-                            .debug_selector(move || id_selector.clone())
-                            .font_family(theme::code_font())
-                            .text_size(px(theme::font_heading()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child(step.id.clone()),
-                    )
-                    .child(head_word(run_rail::step_kind_word(step)))
-                    .child(head_word(if step.per_task {
-                        "per task"
-                    } else {
-                        "once per run"
-                    }))
-                    .child(div().flex_1())
-                    .child(state_pill(state_selector, step.state)),
-            )
-            .child(
-                div()
-                    .id("flow-selected-step-facts")
-                    .debug_selector(|| "flow-selected-step-facts".into())
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child(
-                        div()
-                            .id("flow-selected-step-outcome")
-                            .debug_selector(|| "flow-selected-step-outcome".into())
-                            .role(gpui::Role::Status)
-                            .aria_label(format!("Selected step {}: {}", step.id, outcome))
-                            .test_support()
-                            .child(outcome),
-                    )
-                    .child(div().text_color(theme::line_strong()).child("·"))
-                    .child(format!("pinned revision {revision}"))
-                    .child(div().text_color(theme::line_strong()).child("·"))
-                    .child(format!("duration {duration}")),
-            );
-        if !step.detail.trim().is_empty() {
-            band = band.child(
-                div()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child(step.detail.clone()),
-            );
-        }
-        if let Some(note) = &step.note {
-            band = band.child(
-                div()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child(note.clone()),
-            );
-        }
-        band.into_any_element()
-    }
-
     /// The blocked card: the failing step, why it stopped, the last failing
     /// line and the budget the retry spends. Its controls are the head's
     /// primary (a gate's Retry gate, a harness step's Retry step) and Abandon.
@@ -1225,540 +1125,6 @@ impl FlowApp {
             .into_any_element()
     }
 
-    // ---- the tasks card ----------------------------------------------------
-
-    fn render_tasks_card(&self, run: &Run) -> AnyElement {
-        let card = card()
-            .id("flow-tasks-card")
-            .debug_selector(|| "flow-tasks".into())
-            .child(card_head(
-                "Tasks",
-                vec![head_word(count_word(run.task_rows.len(), "task"))],
-            ));
-
-        if run.task_levels.is_empty() {
-            let any_per_task = run.steps.iter().any(|step| step.per_task);
-            let mut note = div()
-                .px(px(16.))
-                .pt(px(8.))
-                .pb(px(12.))
-                .text_size(px(theme::font_sub()))
-                .line_height(relative(1.43))
-                .text_color(theme::text_muted());
-            if any_per_task {
-                note = note.child(mono_sentence(
-                    "The plan step writes the tasks. Until ",
-                    "tasks.md",
-                    " exists there is nothing to track here.",
-                ));
-            } else {
-                note = note.child(
-                    "This workflow runs each step once, at the start: it has no per-task steps, \
-                     so the run carries no task list.",
-                );
-            }
-            return card.child(note).into_any_element();
-        }
-
-        let has_blockers = run.task_rows.iter().any(|task| !task.blocked_by.is_empty());
-        let mut levels = div()
-            .debug_selector(|| "flow-run-task-strip".into())
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(10.));
-        for (level_index, level) in run.task_levels.iter().enumerate() {
-            if level_index > 0 {
-                let selector = format!("flow-run-arrow-{level_index}");
-                levels = levels.child(
-                    div()
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector.clone())
-                        .flex_shrink_0()
-                        .child(icon(
-                            "icons/icon-arrow-right.svg",
-                            px(theme::icon_small()),
-                            theme::text_muted(),
-                        )),
-                );
-            }
-            let level_selector = format!("flow-run-level-{level_index}");
-            let mut group = div()
-                .id(SharedString::from(level_selector.clone()))
-                .debug_selector(move || level_selector.clone())
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .min_w_0()
-                .gap(px(6.));
-            for (index, number) in level.iter().enumerate() {
-                if index > 0 {
-                    let selector = format!("flow-run-parallel-{level_index}");
-                    group = group.child(
-                        div()
-                            .debug_selector(move || selector.clone())
-                            .text_size(px(theme::font_meta()))
-                            .text_color(theme::line_strong())
-                            .child("∥"),
-                    );
-                }
-                if let Some(task) = run.task_rows.iter().find(|task| task.number == *number) {
-                    group = group.child(task_pair(task));
-                } else {
-                    group = group.child(task_pair_number(*number));
-                }
-            }
-            levels = levels.child(group);
-        }
-
-        let rule = if has_blockers {
-            "A blocked task starts only after its blocker has landed. Each step runs once per \
-             task, so the merge queue never holds two merges."
-        } else {
-            "Every task is independent."
-        };
-        card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .px(px(16.))
-                .pt(px(8.))
-                .pb(px(12.))
-                .child(levels)
-                .child(
-                    div()
-                        .debug_selector(|| "flow-run-task-rule".into())
-                        .text_size(px(theme::font_sub()))
-                        .line_height(relative(1.43))
-                        .text_color(theme::text_muted())
-                        .child(rule),
-                ),
-        )
-        .into_any_element()
-    }
-
-    // ---- attempt history ---------------------------------------------------
-
-    fn render_attempts_card(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
-        let groups = store::group_log(&run.rows);
-        let mut rows = div()
-            .debug_selector(|| "flow-run-log".into())
-            .flex()
-            .flex_col();
-        if groups.is_empty() {
-            rows = rows.child(
-                div()
-                    .px(px(16.))
-                    .py(px(10.))
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_muted())
-                    .child("No attempts recorded yet."),
-            );
-        }
-        let mut first = true;
-        for (group_index, group) in groups.iter().enumerate() {
-            let selector = format!("flow-run-log-group-{group_index}");
-            let mut block = div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .flex()
-                .flex_col();
-            for (row_index, row) in group.rows.iter().enumerate() {
-                block = block.child(self.attempt_row(
-                    run,
-                    group,
-                    row,
-                    group_index,
-                    row_index,
-                    first,
-                    cx,
-                ));
-                first = false;
-            }
-            rows = rows.child(block);
-        }
-
-        card()
-            .id("flow-run-attempts-card")
-            .debug_selector(|| "flow-run-attempts".into())
-            .child(card_head(
-                "Attempt history",
-                vec![head_word(attempt_word(run.attempts))],
-            ))
-            .child(rows)
-            .into_any_element()
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one attempt row needs its group and row index for the selectors, and whether a rule sits above it"
-    )]
-    fn attempt_row(
-        &self,
-        run: &Run,
-        group: &LogGroup,
-        row: &RunRow,
-        group_index: usize,
-        row_index: usize,
-        first: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selector = format!("flow-run-log-row-{group_index}-{row_index}");
-        let chip_selector = format!("flow-run-attempt-chip-{group_index}-{row_index}");
-        // A failed attempt's detail is its repair, not the record's one line;
-        // "View log" opens the file that actually explains the stop.
-        let repair = attempt_repair(run, group, row);
-        let record = repair
-            .map(|repair| repair.path.clone())
-            .unwrap_or_else(|| run.dir.join("run.md"));
-        let view_log_tip = if repair.is_some() {
-            "Open the repair record"
-        } else {
-            "Open the run record"
-        };
-        let chip = group
-            .task
-            .parse::<u32>()
-            .map(|number| format!("{number:02}"))
-            .unwrap_or_else(|_| row.attempt.clone());
-        let title = attempt_title(group);
-        let outcome = outcome_state(&row.outcome);
-        let duration = attempt_duration(run, group, row);
-
-        let mut meta = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .text_size(px(theme::font_meta()))
-            .text_color(theme::text_dim());
-        if outcome == StepState::Running {
-            meta = meta.child(motion::spinner(
-                SharedString::from(format!(
-                    "flow-run-attempt-spinner-{group_index}-{row_index}"
-                )),
-                "icons/icon-spinner.svg",
-                px(theme::icon_tiny()),
-                theme::BEHIND,
-            ));
-        }
-        // The budget is only named when the record records one: an absent
-        // budget never invents a "3 of 3" window.
-        let attempt_word = match run.attempt_budget {
-            Some(budget) => format!("attempt {} of {budget}", row.attempt),
-            None => format!("attempt {}", row.attempt),
-        };
-        meta = meta.child(format!("{attempt_word} · {}", row.outcome));
-
-        let view_log = div()
-            .id(SharedString::from(format!(
-                "flow-run-view-log-{group_index}-{row_index}"
-            )))
-            .debug_selector({
-                let selector = format!("flow-run-view-log-{group_index}-{row_index}");
-                move || selector.clone()
-            })
-            .flex_shrink_0()
-            .cursor_pointer()
-            .text_size(px(theme::font_control()))
-            .text_color(theme::accent_ink())
-            .hover(|style| style.text_color(theme::text()))
-            .tooltip(tooltip_text(view_log_tip))
-            .a11y_button("View log")
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_artifact(record.clone(), window, cx);
-            }))
-            .child("View log");
-
-        div()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector.clone())
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .min_h(px(theme::scaled(theme::ATTEMPT_HEIGHT)))
-            .px(px(16.))
-            .py(px(6.))
-            .when(!first, |row| {
-                row.border_t_1().border_color(theme::border_light())
-            })
-            .child(number_chip(Some(chip_selector), chip, theme::text_dim()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(theme::font_body()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child(title),
-            )
-            .child(meta)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_muted())
-                    .child(clock_word(&row.at).unwrap_or_else(|| row.at.clone())),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_muted())
-                    .child(duration),
-            )
-            .child(view_log)
-            .into_any_element()
-    }
-
-    // ---- the engine log ----------------------------------------------------
-
-    /// The engine's own log while this window has the run, newest last, with
-    /// the phase in a word so the motion is never the only signal.
-    fn render_engine_log(&self, run: &Run, host: Option<&RunSnapshot>) -> Option<AnyElement> {
-        let host_run = host?;
-        let phase = host_run.phase;
-        let color = phase_color(phase);
-        let mut phase_el = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .debug_selector(|| "flow-run-engine-phase".into())
-            .font_family(theme::code_font())
-            .text_size(px(theme::font_mono_meta()))
-            .text_color(color);
-        if phase_moves(phase) {
-            phase_el = phase_el.child(motion::spinner(
-                "flow-run-engine-spinner",
-                "icons/icon-spinner.svg",
-                px(theme::icon_tiny()),
-                color,
-            ));
-        }
-        phase_el = phase_el.child(phase_word(phase));
-
-        let mut lines = div()
-            .id("flow-run-engine-log-scroll")
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .max_h(px(240.))
-            .overflow_y_scroll()
-            .track_scroll(&self.run_log_scroll)
-            .font_family(theme::code_font())
-            .text_size(px(theme::font_mono_meta()))
-            .line_height(relative(1.6))
-            .text_color(theme::text_dim());
-        if host_run.log.is_empty() {
-            lines = lines.child(
-                div()
-                    .text_color(theme::text_muted())
-                    .child("The engine has not written a line yet."),
-            );
-        }
-        for (index, line) in host_run.log.iter().enumerate() {
-            let selector = format!("flow-run-engine-line-{index}");
-            lines = lines.child(
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .whitespace_normal()
-                    .child(line.clone()),
-            );
-        }
-
-        Some(
-            card()
-                .id("flow-run-engine-log-card")
-                .debug_selector(|| "flow-run-engine-log".into())
-                .child(card_head_path(
-                    "Engine log",
-                    head_mono(format!(".scratch/{}/run.md", run.key.id)),
-                    vec![phase_el.into_any_element()],
-                ))
-                .child(div().bg(theme::well()).px(px(16.)).py(px(10.)).child(lines))
-                .into_any_element(),
-        )
-    }
-
-    // ---- the harness sessions ----------------------------------------------
-
-    /// What the harness sessions said, the newest last. Each is one markdown
-    /// file the harness wrote into `sessions/`, shown with the step it belongs
-    /// to, in the order it settled.
-    fn render_sessions_card(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
-        let mut card = card()
-            .id("flow-run-sessions-card")
-            .debug_selector(|| "flow-run-sessions".into())
-            .child(card_head_path(
-                "Sessions",
-                head_mono("sessions/".to_owned()),
-                vec![head_word(count_word(run.sessions.len(), "session"))],
-            ));
-        if run.sessions.is_empty() {
-            return card
-                .child(
-                    div()
-                        .px(px(16.))
-                        .py(px(10.))
-                        .text_size(px(theme::font_sub()))
-                        .text_color(theme::text_muted())
-                        .child(
-                            "No session recorded yet. A harness step writes one when it settles.",
-                        ),
-                )
-                .into_any_element();
-        }
-        for (index, session) in run.sessions.iter().enumerate() {
-            let selector = format!("flow-run-session-{index}");
-            let color = session_color(&session.status);
-            let mut head = div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(16.))
-                .pt(px(8.))
-                .pb(px(6.))
-                .text_size(px(theme::font_row_meta()))
-                .text_color(theme::text_muted());
-            head = head.child(
-                div()
-                    .flex_shrink_0()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child(session.step.clone()),
-            );
-            if let Some(task) = &session.task {
-                head = head.child(head_mono(format!("task {task}")));
-            }
-            head = head
-                .child(head_mono(format!("attempt {}", session.attempt)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(theme::code_font())
-                        .text_color(theme::text_muted())
-                        .child(format!("{} · {}", session.harness, session.session)),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color)
-                        .child(if session.status == "running" {
-                            motion::spinner(
-                                SharedString::from(format!("{selector}-spinner")),
-                                "icons/icon-spinner.svg",
-                                px(theme::icon_tiny()),
-                                color,
-                            )
-                        } else {
-                            icon(
-                                state_icon(outcome_state(&session.status)),
-                                px(theme::icon_tiny()),
-                                color,
-                            )
-                            .into_any_element()
-                        })
-                        .child(session.status.clone()),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{selector}-read")))
-                        .debug_selector({
-                            let selector = format!("{selector}-read");
-                            move || selector.clone()
-                        })
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .a11y_button("Read the session record")
-                        .text_size(px(theme::font_control()))
-                        .text_color(theme::accent_ink())
-                        .hover(|style| style.text_color(theme::text()))
-                        .tooltip(tooltip_text("Open the session in Artifacts"))
-                        .on_click(cx.listener({
-                            let path = session.path.clone();
-                            move |this, _, window, cx| {
-                                this.open_artifact(path.clone(), window, cx);
-                            }
-                        }))
-                        .child("Read"),
-                );
-
-            // The transcript's tail: a session can be long, and the run tab is
-            // a page of cards, not one document. A session that failed speaks
-            // from its head — the reason is the opening line, not the tail.
-            let lines: Vec<&str> = session.text.lines().collect();
-            let failed = matches!(session.status.as_str(), "failed" | "timed-out");
-            let shown: Vec<&str> = if failed {
-                lines.iter().take(SESSION_LINES).copied().collect()
-            } else {
-                lines
-                    .iter()
-                    .rev()
-                    .take(SESSION_LINES)
-                    .rev()
-                    .copied()
-                    .collect()
-            };
-            let mut text = div()
-                .id(SharedString::from(format!("{selector}-text")))
-                .debug_selector({
-                    let selector = format!("{selector}-text");
-                    move || selector.clone()
-                })
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                .mx(px(16.))
-                .mb(px(10.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(6.))
-                .bg(theme::well())
-                .font_family(theme::code_font())
-                .text_size(px(theme::font_mono_meta()))
-                .line_height(relative(1.6))
-                .text_color(theme::text_dim());
-            if lines.len() > shown.len() {
-                text = text.child(div().text_color(theme::text_muted()).child(format!(
-                    "… {} {} lines",
-                    lines.len() - shown.len(),
-                    if failed { "later" } else { "earlier" }
-                )));
-            }
-            for line in shown {
-                text = text.child(div().child(line.to_owned()));
-            }
-
-            card = card.child(
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .flex()
-                    .flex_col()
-                    .when(index > 0, |row| {
-                        row.border_t_1().border_color(theme::border_light())
-                    })
-                    .child(head)
-                    .child(text),
-            );
-        }
-        card.into_any_element()
-    }
-
     // ---- the head's action row ---------------------------------------------
 
     /// The run's head actions: whatever [`crate::ui::actions::plan`] says its
@@ -1912,84 +1278,6 @@ fn focus_fact(fact: String) -> AnyElement {
 /// task; no task writes nothing.
 fn task_suffix(task: Option<u32>) -> String {
     task.map_or_else(String::new, |task| format!(" task {task:02}"))
-}
-
-/// How many lines of a session's transcript the run tab shows: the tail is what
-/// a person reads, and the card must not become the page.
-const SESSION_LINES: usize = 40;
-
-/// A card: the design's base surface, 1 px hairline, 8 px corners.
-fn card() -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(theme::surface())
-        .overflow_hidden()
-}
-
-/// A card's 44-high head: the section word at 16/600, a grow, then what the
-/// caller puts on the right.
-fn card_head(title: &str, trailing: Vec<AnyElement>) -> AnyElement {
-    let mut row = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .min_h(px(theme::scaled(44.)))
-        .px(px(16.))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(theme::font_heading()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(title.to_owned()),
-        )
-        .child(div().flex_1());
-    for element in trailing {
-        row = row.child(element);
-    }
-    row.into_any_element()
-}
-
-/// A card head whose machine word sits right after the title, then the grow,
-/// then the caller's trailing items: the engine log, the sessions and the issue
-/// card all read their mono path as part of the heading, not as a right-aligned
-/// count.
-fn card_head_path(title: &str, path: AnyElement, trailing: Vec<AnyElement>) -> AnyElement {
-    let mut row = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .min_h(px(theme::scaled(44.)))
-        .px(px(16.))
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(theme::font_heading()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(title.to_owned()),
-        )
-        .child(path)
-        .child(div().flex_1());
-    for element in trailing {
-        row = row.child(element);
-    }
-    row.into_any_element()
-}
-
-/// A trailing count or word at the label step, `text_dim`.
-fn head_word(text: impl Into<String>) -> AnyElement {
-    div()
-        .flex_shrink_0()
-        .text_size(px(theme::font_label()))
-        .text_color(theme::text_dim())
-        .child(text.into())
-        .into_any_element()
 }
 
 /// A mono path or id at 13, `text_muted`.
@@ -2222,60 +1510,6 @@ fn number_chip(selector: Option<String>, label: String, color: gpui::Rgba) -> An
     }
 }
 
-/// One task in the Tasks card: its chip, then its title. The pair carries the
-/// old `flow-run-task-NN` selector so the level geometry still reads.
-fn task_pair(task: &TaskRow) -> AnyElement {
-    let number = task.number;
-    let selector = format!("flow-run-task-{number:02}");
-    let chip_selector = format!("flow-task-chip-{number:02}");
-    task_pair_inner(
-        selector,
-        chip_selector,
-        format!("{number:02}"),
-        task.title.clone(),
-        task_status_color(task.status),
-    )
-}
-
-fn task_pair_number(number: u32) -> AnyElement {
-    let selector = format!("flow-run-task-{number:02}");
-    let chip_selector = format!("flow-task-chip-{number:02}");
-    task_pair_inner(
-        selector,
-        chip_selector,
-        format!("{number:02}"),
-        format!("task {number:02}"),
-        theme::text_muted(),
-    )
-}
-
-fn task_pair_inner(
-    selector: String,
-    chip_selector: String,
-    label: String,
-    title: String,
-    color: gpui::Rgba,
-) -> AnyElement {
-    div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .role(gpui::Role::Status)
-        .aria_label(format!("task {label} {title}"))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(number_chip(Some(chip_selector), label, color))
-        .child(
-            div()
-                .max_w(px(theme::scaled(240.)))
-                .truncate()
-                .text_size(px(theme::font_body()))
-                .text_color(theme::text_dim())
-                .child(title),
-        )
-        .into_any_element()
-}
-
 /// One step's outcome: `not run yet` gets no pill, everything else a state pill
 /// whose running word keeps its spinner.
 fn state_pill(selector: String, state: StepState) -> AnyElement {
@@ -2483,29 +1717,12 @@ fn clock_word(stamp: &str) -> Option<String> {
     Some(format!("{hour}:{minute}"))
 }
 
-fn session_color(status: &str) -> gpui::Rgba {
-    match status {
-        "done" => theme::ADD,
-        "running" => theme::BEHIND,
-        "failed" | "timed-out" => theme::DANGER,
-        _ => theme::text_muted(),
-    }
-}
-
 fn task_status_color(status: Status) -> gpui::Rgba {
     match status {
         Status::Resolved => theme::ADD,
         Status::ReadyForAgent | Status::ReadyForHuman => theme::text_dim(),
         Status::NeedsTriage | Status::NeedsInfo => theme::text_muted(),
         Status::Wontfix => theme::DANGER,
-    }
-}
-
-fn attempt_title(group: &LogGroup) -> String {
-    if group.task.trim().is_empty() || group.task == "-" {
-        group.step.clone()
-    } else {
-        format!("{} · task {}", group.step, group.task)
     }
 }
 
@@ -2602,18 +1819,6 @@ fn phase_moves(phase: Phase) -> bool {
         phase,
         Phase::Starting | Phase::Running | Phase::Pausing | Phase::Finishing
     )
-}
-
-/// The phase's colour, from the run tab's state palette.
-fn phase_color(phase: Phase) -> gpui::Rgba {
-    match phase {
-        Phase::Starting | Phase::Running | Phase::Pausing => theme::BEHIND,
-        Phase::Paused => theme::text_dim(),
-        Phase::Waiting => theme::CHANGES,
-        Phase::Finishing => theme::text_muted(),
-        Phase::Done => theme::ADD,
-        Phase::Blocked | Phase::Abandoned | Phase::Failed => theme::DANGER,
-    }
 }
 
 /// The error lines the run body shows above its state card: the window's own

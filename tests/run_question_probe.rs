@@ -485,10 +485,16 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
 
     let card = bounds(cx, "flow-run-question");
     let bottom = card.origin.y + card.size.height;
-    for panel in ["flow-tasks", "flow-run-attempts", "flow-run-sessions"] {
+    for panel in ["flow-record-what-happened", "flow-record-log"] {
         assert!(
             bounds(cx, panel).origin.y >= bottom,
             "{panel} stays below the card, not inside it"
+        );
+    }
+    for old in ["flow-tasks", "flow-run-attempts", "flow-run-sessions"] {
+        assert!(
+            cx.debug_bounds(old).is_none(),
+            "the old global card {old} is gone from the Run tab"
         );
     }
 

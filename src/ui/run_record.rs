@@ -1,0 +1,2057 @@
+//! The selected step/task record of the Run tab.
+//!
+//! The record is a pure projection of the scanned [`Run`], the pinned graph
+//! and the shared readers: the header carries the step id, its real kind, the
+//! per-task flag, the pinned revision and a duration only when real
+//! timestamps support one. A per-task step with more than one task offers the
+//! real tasks as a selector; selecting one scopes every section and pushes
+//! history. [`document::read_folder`] and [`task_read::read_task`] run on the
+//! background executor with a [`ReadGeneration`] token, so a slow read for an
+//! old step/task can never paint into the selected one.
+//!
+//! Sections appear only when real data exists, in the design's order:
+//! What happened, Primary document, Gate, Changed files, Artifacts, Attempts
+//! and Log. Primary documents are rendered unframed through
+//! `warpui-kit-markdown`; a review verdict is read only from front matter; a
+//! declared artifact that is absent is a one-line explanation. Changed files
+//! come from the selected task's [`task_read::TaskRead`] and expand inline as
+//! a unified diff with old/new line numbers and hunk headers (parsed by
+//! `warpui-kit-diff`, never by a second parser). Session and repair documents
+//! expand inline with an Open in Documents action. Attempts and Log are
+//! scoped to the selected task: another task's files, repairs, sessions or
+//! log lines never enter the record.
+//!
+//! Expansion and selection state lives in the foundation [`ViewState`]; the
+//! window pushes history for task/file selection. Nothing here reads a file
+//! or runs git directly; the record state keeps only the shared readers'
+//! answers, and every markdown surface is a slot built from that answer.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, px, relative};
+use gpui_kit::TestSupportExt as _;
+use warp_flow_core::artifact::Document as ArtifactDocument;
+use warp_flow_core::graph::StepKind;
+use warpui_kit_core::{A11y as _, icon};
+
+use crate::store::{
+    self, Repair, Run, RunKey, RunRow, StepState, StepView, TaskRow, outcome_state,
+};
+use crate::theme;
+use crate::ui::document::{self, DocumentKind, FolderRead};
+use crate::ui::task_read::{self, ReadGeneration, TaskRead};
+use crate::ui::view_state::ViewState;
+use crate::ui::window::{DocSlot, FlowApp, ensure_document};
+
+use super::run_rail;
+use super::{
+    attempt_duration, attempt_repair, count_word, duration_words, is_session_placeholder,
+    kind_word, number_chip, stamp_seconds, state_pill, task_status_color,
+};
+
+/// The run/step/task a record read belongs to, with the scan it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordScope {
+    key: RunKey,
+    step: String,
+    task: Option<u32>,
+    per_task: bool,
+    stamp: u64,
+}
+
+impl RecordScope {
+    /// Whether this scope is still the selected run/step/task, regardless of
+    /// whether a newer scan has started another read.
+    fn matches_selection(
+        &self,
+        key: &RunKey,
+        step: &str,
+        task: Option<u32>,
+        per_task: bool,
+    ) -> bool {
+        self.key == *key && self.step == step && self.task == task && self.per_task == per_task
+    }
+}
+
+/// The selected step/task, resolved from the foundation view state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Selection {
+    step: String,
+    task: Option<u32>,
+    per_task: bool,
+}
+
+/// One run's record read state, kept on the open Run screen.
+#[derive(Default)]
+pub(crate) struct RecordState {
+    data: Option<RecordData>,
+    pending: Option<RecordScope>,
+    reads: ReadGeneration,
+    /// The read-only markdown editors for primary documents and expanded
+    /// artifacts. They are created in `prepare_run_record`, before the frame
+    /// borrows the run, so rendering only reads them.
+    slots: BTreeMap<PathBuf, Option<DocSlot>>,
+}
+
+/// A primary document rendered inline: the real body and its front-matter
+/// verdict (only when the artifact has one).
+struct RecordPrimary {
+    path: PathBuf,
+    relative: String,
+    key: String,
+    body: String,
+    verdict: Option<String>,
+}
+
+/// One other real document/session/repair rendered as an expandable artifact.
+struct RecordArtifact {
+    path: PathBuf,
+    relative: String,
+    key: String,
+    label: String,
+    description: String,
+    body: Option<String>,
+    note: Option<String>,
+}
+
+/// A declared artifact the record expects but the issue folder does not have.
+struct RecordMissing {
+    relative: String,
+    key: String,
+}
+
+/// The result of one record read for one scope.
+struct RecordData {
+    scope: RecordScope,
+    folder_error: Option<String>,
+    primary: Vec<RecordPrimary>,
+    primary_missing: Vec<RecordMissing>,
+    artifacts: Vec<RecordArtifact>,
+    task: Option<Result<TaskRead, String>>,
+}
+
+/// One attempt entry: the log row and/or the repair record for that attempt.
+#[derive(Default)]
+struct AttemptEntry<'a> {
+    row: Option<&'a RunRow>,
+    repair: Option<&'a Repair>,
+}
+
+impl FlowApp {
+    // ---- preparation and background reads ----------------------------------
+
+    /// Resolve the selected step/task, start the shared readers' background
+    /// read for it when the selection or scan moved, and prepare the markdown
+    /// editor slots the frame will draw.
+    pub(super) fn prepare_run_record(
+        &mut self,
+        key: &RunKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prepared = {
+            let Some(run) = self.snapshot.find(key) else {
+                return;
+            };
+            let Some(selection) = selected_record(run, &self.view_state) else {
+                return;
+            };
+            let desired = RecordScope {
+                key: key.clone(),
+                step: selection.step.clone(),
+                task: selection.task,
+                per_task: selection.per_task,
+                stamp: run.scan_stamp,
+            };
+            let needs_read = {
+                let record = &self.run_ui.record;
+                let loaded = record
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.scope == desired);
+                !loaded && record.pending.as_ref() != Some(&desired)
+            };
+            let read_run = needs_read.then(|| run.clone());
+            (desired, read_run)
+        };
+        let (desired, read_run) = prepared;
+        if let Some(run) = read_run {
+            self.begin_run_record_read(run, desired.clone(), cx);
+        }
+
+        let mut record = std::mem::take(&mut self.run_ui.record);
+        {
+            let RecordState { data, slots, .. } = &mut record;
+            if let Some(data) = data.as_ref().filter(|data| {
+                data.scope
+                    .matches_selection(key, &desired.step, desired.task, desired.per_task)
+            }) {
+                for document in &data.primary {
+                    ensure_record_slot(slots, key, &document.path, &document.body, window, cx);
+                }
+                for artifact in &data.artifacts {
+                    if let Some(body) = &artifact.body
+                        && self.view_state.artifact_expanded(key, &artifact.path)
+                    {
+                        ensure_record_slot(slots, key, &artifact.path, body, window, cx);
+                    }
+                }
+            }
+        }
+        self.run_ui.record = record;
+    }
+
+    fn begin_run_record_read(&mut self, run: Run, scope: RecordScope, cx: &mut Context<Self>) {
+        let token = self.run_ui.record.reads.begin();
+        self.run_ui.record.pending = Some(scope.clone());
+        let read_scope = scope.clone();
+        cx.spawn(async move |this, cx| {
+            let data = cx
+                .background_executor()
+                .spawn(async move {
+                    let folder = document::read_folder(&run.dir);
+                    let task_read = if read_scope.per_task {
+                        read_scope.task.map(|number| {
+                            task_read::read_task(&run.key.repo, &run.dir, number, &run)
+                        })
+                    } else {
+                        None
+                    };
+                    build_record_data(&read_scope, &run, folder, task_read)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let current = this.run_ui.record.reads.is_current(token)
+                    && this.run_ui.record.pending.as_ref() == Some(&scope);
+                if !current {
+                    return;
+                }
+                this.run_ui.record.data = Some(data);
+                this.run_ui.record.pending = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ---- rendering ---------------------------------------------------------
+
+    /// The selected step's complete real record, or `None` when the run has no
+    /// selected step.
+    pub(super) fn render_selected_step_record(
+        &self,
+        run: &Run,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let selection = selected_record(run, &self.view_state)?;
+        let step = run.steps.iter().find(|step| step.id == selection.step)?;
+        let state = scoped_state(run, step, selection.task);
+        let outcome = scoped_outcome(run, step, selection.task, state);
+        let data = self.run_ui.record.data.as_ref().filter(|data| {
+            data.scope
+                .matches_selection(&run.key, &step.id, selection.task, selection.per_task)
+        });
+
+        let mut root = div()
+            .id("flow-selected-step")
+            .debug_selector(|| "flow-selected-step".into())
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .w_full()
+            .border_b_1()
+            .border_color(theme::hairline())
+            .pb(px(12.))
+            .child(self.render_record_header(run, step, &selection, state, data, cx));
+
+        root = root.child(self.render_record_what_happened(run, step, &selection, &outcome));
+        if let Some(primary) = self.render_record_primary(data, cx) {
+            root = root.child(primary);
+        }
+        if let Some(gate) = self.render_record_gate(run, step, &selection, &outcome, data) {
+            root = root.child(gate);
+        }
+        if let Some(changed) = self.render_record_changed_files(run, step, &selection, data, cx) {
+            root = root.child(changed);
+        }
+        if let Some(artifacts) = self.render_record_artifacts(run, data, cx) {
+            root = root.child(artifacts);
+        }
+        if let Some(attempts) = self.render_record_attempts(run, step, &selection) {
+            root = root.child(attempts);
+        }
+        if let Some(log) = self.render_record_log(run, step, &selection) {
+            root = root.child(log);
+        }
+        Some(root.into_any_element())
+    }
+
+    fn render_record_header(
+        &self,
+        run: &Run,
+        step: &StepView,
+        selection: &Selection,
+        state: StepState,
+        data: Option<&RecordData>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id_selector = format!("flow-selected-step-{}", step.id);
+        let state_selector = format!("flow-selected-step-state-{}", step.id);
+        let word = kind_word(step.kind);
+        let flag = if step.per_task {
+            "per task"
+        } else {
+            "once per run"
+        };
+        let mut header = div()
+            .id("flow-selected-step-header")
+            .debug_selector(|| "flow-selected-step-header".into())
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w_full();
+        header = header.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .child(icon(
+                    run_rail::step_kind_icon(step),
+                    px(theme::icon_small()),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .id(SharedString::from(id_selector.clone()))
+                        .debug_selector(move || id_selector.clone())
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_heading()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(step.id.clone()),
+                )
+                .child(record_status(
+                    "flow-record-kind",
+                    format!("Kind: {word}"),
+                    word.to_owned(),
+                ))
+                .child(record_status(
+                    "flow-record-flag",
+                    format!("Task scope: {flag}"),
+                    flag.to_owned(),
+                ))
+                .child(div().flex_1())
+                .child(state_pill(state_selector, state)),
+        );
+
+        let mut facts = div()
+            .id("flow-selected-step-facts")
+            .debug_selector(|| "flow-selected-step-facts".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .text_size(px(theme::font_sub()))
+            .text_color(theme::text_muted());
+        if let Some(revision) = run.graph.as_ref().map(|graph| graph.revision) {
+            facts = facts.child(record_fact(
+                "flow-record-revision",
+                format!("pinned revision {revision}"),
+            ));
+        }
+        if let Some(duration) = scoped_duration(run, &step.id, selection.task) {
+            facts = facts.child(record_fact(
+                "flow-record-duration",
+                format!("duration {duration}"),
+            ));
+        }
+        header = header.child(facts);
+
+        if step.per_task {
+            let tasks: Vec<&TaskRow> = run.task_rows.iter().collect();
+            if tasks.len() > 1 {
+                let mut selector = div()
+                    .id("flow-record-task-selector")
+                    .debug_selector(|| "flow-record-task-selector".into())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full();
+                for task in &tasks {
+                    let selected = selection.task == Some(task.number);
+                    let row_selector = format!("flow-record-task-{:02}", task.number);
+                    let chip_selector = format!("flow-record-task-chip-{:02}", task.number);
+                    let step_id = step.id.clone();
+                    let number = task.number;
+                    selector = selector.child(
+                        div()
+                            .id(SharedString::from(row_selector.clone()))
+                            .debug_selector(move || row_selector.clone())
+                            .a11y_option(
+                                format!("Task {:02}: {}", task.number, task.title),
+                                selected,
+                            )
+                            .test_support()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if selected {
+                                theme::accent()
+                            } else {
+                                theme::hairline()
+                            })
+                            .when(selected, |chip| chip.bg(theme::accent_soft()))
+                            .hover(|style| style.bg(theme::raised()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_run_record_task(step_id.clone(), number, cx);
+                            }))
+                            .child(number_chip(
+                                Some(chip_selector),
+                                format!("{:02}", task.number),
+                                task_status_color(task.status),
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(theme::font_sub()))
+                                    .text_color(theme::text_dim())
+                                    .child(task.title.clone()),
+                            ),
+                    );
+                }
+                header = header.child(selector);
+            }
+            if let Some(number) = selection.task
+                && let Some(task) = run.task_rows.iter().find(|task| task.number == number)
+            {
+                let title = format!("Task {number:02} · {}", task.title);
+                header = header.child(record_status(
+                    "flow-record-task-title",
+                    title.clone(),
+                    title,
+                ));
+                let intent = data
+                    .and_then(|data| data.task.as_ref())
+                    .and_then(|read| read.as_ref().ok())
+                    .and_then(|read| read.intent.clone())
+                    .or_else(|| task.intent.clone());
+                if let Some(intent) = intent.filter(|intent| !intent.trim().is_empty()) {
+                    header = header.child(
+                        div()
+                            .id("flow-record-task-intent")
+                            .debug_selector(|| "flow-record-task-intent".into())
+                            .role(Role::Status)
+                            .aria_label(intent.clone())
+                            .test_support()
+                            .line_height(relative(1.43))
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_muted())
+                            .child(intent),
+                    );
+                }
+            }
+        }
+        header.into_any_element()
+    }
+
+    fn render_record_what_happened(
+        &self,
+        run: &Run,
+        step: &StepView,
+        selection: &Selection,
+        outcome: &str,
+    ) -> AnyElement {
+        let mut section = record_section("What happened", "flow-record-what-happened", true);
+        section = section.child(
+            div()
+                .id("flow-selected-step-outcome")
+                .debug_selector(|| "flow-selected-step-outcome".into())
+                .role(Role::Status)
+                .aria_label(format!("Selected step {}: {outcome}", step.id))
+                .test_support()
+                .text_size(px(theme::font_body()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child(outcome.to_owned()),
+        );
+        if let Some(row) = latest_row(run, &step.id, selection.task) {
+            let latest = log_row_label(row, selection.task);
+            section = section.child(record_status(
+                "flow-record-latest-attempt",
+                format!("Latest attempt: {latest}"),
+                latest,
+            ));
+        }
+        if let Some(failure) = scoped_failure(run, step, selection.task) {
+            section = section.child(
+                div()
+                    .id("flow-record-failure")
+                    .debug_selector(|| "flow-record-failure".into())
+                    .role(Role::Status)
+                    .aria_label(format!("Repair: {failure}"))
+                    .test_support()
+                    .w_full()
+                    .rounded(px(6.))
+                    .bg(theme::well())
+                    .px(px(10.))
+                    .py(px(8.))
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .line_height(relative(1.6))
+                    .text_color(theme::text_dim())
+                    .child(failure),
+            );
+        }
+        let (current_step, current_task) = run.current_step_and_task();
+        if current_step == step.id
+            && current_task == selection.task
+            && let Some(number) = current_task
+            && let Some(task) = run.task_rows.iter().find(|task| task.number == number)
+        {
+            let label = format!("Current task: task {number:02} · {}", task.title);
+            section = section.child(record_status(
+                "flow-record-current-task",
+                label.clone(),
+                label,
+            ));
+        }
+        section.into_any_element()
+    }
+
+    fn render_record_primary(
+        &self,
+        data: Option<&RecordData>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let data = data?;
+        if data.primary.is_empty() && data.primary_missing.is_empty() && data.folder_error.is_none()
+        {
+            return None;
+        }
+        let mut section = record_section("Primary document", "flow-record-primary", false);
+        if let Some(error) = &data.folder_error {
+            section = section.child(status_text(
+                "flow-record-primary-error".to_owned(),
+                format!("Could not read the issue folder: {error}"),
+            ));
+        }
+        for document in &data.primary {
+            let key = document.key.clone();
+            let block_selector = format!("flow-record-primary-{key}");
+            let title_selector = format!("flow-record-primary-{key}-title");
+            let body_selector = format!("flow-record-primary-{key}-body");
+            let mut block = div()
+                .id(SharedString::from(block_selector.clone()))
+                .debug_selector(move || block_selector.clone())
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .id(SharedString::from(title_selector.clone()))
+                        .debug_selector(move || title_selector.clone())
+                        .role(Role::Heading)
+                        .aria_label(format!("Primary document {}", document.relative))
+                        .test_support()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_dim())
+                        .child(document.relative.clone()),
+                );
+            if let Some(verdict) = &document.verdict {
+                let verdict_selector = format!("flow-record-primary-{key}-verdict");
+                let label = format!("Verdict: {verdict}");
+                block = block.child(
+                    div()
+                        .id(SharedString::from(verdict_selector.clone()))
+                        .debug_selector(move || verdict_selector.clone())
+                        .role(Role::Status)
+                        .aria_label(label.clone())
+                        .test_support()
+                        .flex_shrink_0()
+                        .self_start()
+                        .rounded(px(999.))
+                        .bg(theme::raised())
+                        .px(px(8.))
+                        .py(px(2.))
+                        .text_size(px(theme::font_meta()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_dim())
+                        .child(label),
+                );
+            }
+            let body = match self.record_editor(&document.path) {
+                Some(editor) => warpui_kit_markdown::render_read_only_document(editor, cx),
+                None => div()
+                    .whitespace_normal()
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text_dim())
+                    .child(document.body.clone())
+                    .into_any_element(),
+            };
+            block = block.child(
+                div()
+                    .id(SharedString::from(body_selector.clone()))
+                    .debug_selector(move || body_selector.clone())
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .child(body),
+            );
+            section = section.child(block);
+        }
+        for missing in &data.primary_missing {
+            let selector = format!("flow-record-primary-{}-missing", missing.key);
+            let text = format!(
+                "Declared artifact {} is not in this issue folder.",
+                missing.relative
+            );
+            section = section.child(status_text(selector, text));
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_record_gate(
+        &self,
+        run: &Run,
+        step: &StepView,
+        selection: &Selection,
+        outcome: &str,
+        data: Option<&RecordData>,
+    ) -> Option<AnyElement> {
+        if step.kind != Some(StepKind::Gate) {
+            return None;
+        }
+        let graph_step = run.graph.as_ref().and_then(|graph| graph.step(&step.id));
+        let task_gates = data
+            .and_then(|data| data.task.as_ref())
+            .and_then(|read| read.as_ref().ok());
+        let gate_view =
+            task_gates.and_then(|read| read.gates.gates.iter().find(|gate| gate.name == step.id));
+        let gate_note = task_gates.and_then(|read| read.gates.note.as_deref());
+        let command = gate_view
+            .map(|gate| gate.command.clone())
+            .filter(|command| !command.trim().is_empty())
+            .or_else(|| {
+                graph_step
+                    .and_then(|graph_step| graph_step.command.clone())
+                    .filter(|command| !command.trim().is_empty())
+            });
+        let mut section = record_section("Gate", "flow-record-gate", true);
+        if let Some(command) = command {
+            section = section.child(record_status(
+                "flow-record-gate-command",
+                format!("Command: {command}"),
+                command,
+            ));
+        }
+        let result = if step.per_task {
+            selection
+                .task
+                .map(|number| format!("Task {number:02} · {outcome}"))
+                .unwrap_or_else(|| outcome.to_owned())
+        } else {
+            format!("{} · {outcome}", step.id)
+        };
+        section = section.child(record_status(
+            "flow-record-gate-result",
+            result.clone(),
+            result,
+        ));
+        if let Some(attempt) = latest_attempt_fact(run, step, selection.task) {
+            section = section.child(record_status(
+                "flow-record-gate-attempt",
+                attempt.clone(),
+                attempt,
+            ));
+        }
+        if let Some(failure) = scoped_failure(run, step, selection.task) {
+            section = section.child(record_status(
+                "flow-record-gate-failure",
+                format!("Gate failure: {failure}"),
+                failure,
+            ));
+        }
+        if let Some(note) = gate_note {
+            section = section.child(status_text(
+                "flow-record-gate-note".to_owned(),
+                note.to_owned(),
+            ));
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_record_changed_files(
+        &self,
+        run: &Run,
+        step: &StepView,
+        selection: &Selection,
+        data: Option<&RecordData>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !step.per_task {
+            return None;
+        }
+        let task = selection.task?;
+        let data = data?;
+        let read = data.task.as_ref()?;
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => {
+                let mut section =
+                    record_section("Changed files", "flow-record-changed-files", true);
+                section = section.child(status_text(
+                    "flow-record-changed-error".to_owned(),
+                    format!("Could not read task {task:02}'s changed files: {error}"),
+                ));
+                return Some(section.into_any_element());
+            }
+        };
+        if !read.diff.exists || read.diff.files.is_empty() {
+            return None;
+        }
+        let title = format!(
+            "Changed files · {}",
+            count_word(read.diff.files.len(), "file")
+        );
+        let mut section = record_section_text(title, "flow-record-changed-files", true);
+        let provenance = format!("Task {task:02} · {} → {}", read.diff.branch, read.diff.base);
+        section = section.child(record_status(
+            "flow-record-changed-provenance",
+            provenance.clone(),
+            provenance,
+        ));
+        for file in &read.diff.files {
+            let key = artifact_key(&file.path);
+            let expanded = self.view_state.file_expanded(&run.key, &file.path);
+            let row_selector = format!("flow-record-file-{key}");
+            let body_selector = format!("flow-record-file-{key}-body");
+            let meta_selector = format!("flow-record-file-{key}-meta");
+            let stats = if file.binary {
+                "binary".to_owned()
+            } else {
+                format!("+{} −{}", file.added, file.removed)
+            };
+            let path = file.path.clone();
+            let status_word = file.status.word();
+            let row = div()
+                .id(SharedString::from(row_selector.clone()))
+                .debug_selector(move || row_selector.clone())
+                .a11y_toggle(format!("Changed file {}", file.path), expanded)
+                .test_support()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .hover(|style| style.bg(theme::raised()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_run_record_file(path.clone(), cx);
+                }))
+                .child(icon(
+                    if expanded {
+                        "icons/icon-chevron-down.svg"
+                    } else {
+                        "icons/icon-arrow-right.svg"
+                    },
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text_muted())
+                        .child(file.status.letter().to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text())
+                        .child(file.path.clone()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(meta_selector.clone()))
+                        .debug_selector(move || meta_selector.clone())
+                        .flex_shrink_0()
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_muted())
+                        .child(format!("{status_word} · {stats}")),
+                );
+            section = section.child(row);
+            if expanded {
+                let mut body = div()
+                    .id(SharedString::from(body_selector.clone()))
+                    .debug_selector(move || body_selector.clone())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .w_full()
+                    .min_w_0();
+                body = body.child(render_file_diff(&key, file, &read.diff.patch));
+                section = section.child(body);
+            }
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_record_artifacts(
+        &self,
+        run: &Run,
+        data: Option<&RecordData>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let data = data?;
+        if data.artifacts.is_empty() && data.folder_error.is_none() {
+            return None;
+        }
+        let title = format!(
+            "Artifacts · {}",
+            count_word(data.artifacts.len(), "document")
+        );
+        let mut section = record_section_text(title, "flow-record-artifacts", true);
+        if let Some(error) = &data.folder_error {
+            section = section.child(status_text(
+                "flow-record-artifacts-error".to_owned(),
+                format!("Could not read the issue folder: {error}"),
+            ));
+        }
+        for artifact in &data.artifacts {
+            let key = artifact.key.clone();
+            let expanded = self.view_state.artifact_expanded(&run.key, &artifact.path);
+            let row_selector = format!("flow-record-artifact-{key}");
+            let body_selector = format!("flow-record-artifact-body-{key}");
+            let open_selector = format!("flow-record-artifact-open-{key}");
+            let toggle_path = artifact.path.clone();
+            let toggle_key = run.key.clone();
+            let mut row = div()
+                .id(SharedString::from(row_selector.clone()))
+                .debug_selector(move || row_selector.clone())
+                .a11y_toggle(format!("Artifact {}", artifact.relative), expanded)
+                .test_support()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .hover(|style| style.bg(theme::raised()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_state
+                        .toggle_artifact(&toggle_key, toggle_path.clone());
+                    cx.notify();
+                }))
+                .child(icon(
+                    if expanded {
+                        "icons/icon-chevron-down.svg"
+                    } else {
+                        "icons/icon-arrow-right.svg"
+                    },
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(theme::font_meta()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text())
+                                .child(artifact.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(theme::code_font())
+                                .text_size(px(theme::font_mono_meta()))
+                                .text_color(theme::text_muted())
+                                .child(format!("{} · {}", artifact.relative, artifact.description)),
+                        ),
+                );
+            if artifact.body.is_some() {
+                let open_path = artifact.path.clone();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(open_selector.clone()))
+                        .debug_selector(move || open_selector.clone())
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .a11y_button("Open in Documents")
+                        .test_support()
+                        .text_size(px(theme::font_control()))
+                        .text_color(theme::accent_ink())
+                        .hover(|style| style.text_color(theme::text()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_artifact(open_path.clone(), window, cx);
+                        }))
+                        .child("Open in Documents"),
+                );
+            }
+            section = section.child(row);
+            if expanded {
+                let mut body = div()
+                    .id(SharedString::from(body_selector.clone()))
+                    .debug_selector(move || body_selector.clone())
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(8.))
+                    .pb(px(6.));
+                if let Some(text) = &artifact.body {
+                    let markdown_selector = format!("flow-record-artifact-markdown-{key}");
+                    let rendered = match self.record_editor(&artifact.path) {
+                        Some(editor) => {
+                            warpui_kit_markdown::render_read_only_document_in_card(editor, cx)
+                        }
+                        None => div()
+                            .whitespace_normal()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text_dim())
+                            .child(text.clone())
+                            .into_any_element(),
+                    };
+                    body = body.child(
+                        div()
+                            .id(SharedString::from(markdown_selector.clone()))
+                            .debug_selector(move || markdown_selector.clone())
+                            .w_full()
+                            .min_w_0()
+                            .child(rendered),
+                    );
+                } else if let Some(note) = &artifact.note {
+                    body = body.child(status_text(
+                        format!("flow-record-artifact-note-{key}"),
+                        note.clone(),
+                    ));
+                }
+                section = section.child(body);
+            }
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_record_attempts(
+        &self,
+        run: &Run,
+        step: &StepView,
+        selection: &Selection,
+    ) -> Option<AnyElement> {
+        let mut entries: BTreeMap<u32, AttemptEntry<'_>> = BTreeMap::new();
+        for row in run.rows.iter().filter(|row| {
+            row.step == step.id
+                && row_task_matches(&row.task, selection.task)
+                && store::is_attempt_row(row)
+        }) {
+            let Ok(number) = row.attempt.trim().parse::<u32>() else {
+                continue;
+            };
+            let entry = entries.entry(number).or_default();
+            entry.row = Some(row);
+            let group = store::LogGroup {
+                step: step.id.clone(),
+                task: row.task.clone(),
+                rows: Vec::new(),
+            };
+            if let Some(repair) = attempt_repair(run, &group, row) {
+                entry.repair = Some(repair);
+            }
+        }
+        for repair in run.repairs.iter().filter(|repair| {
+            repair.step == step.id && task_field_matches(repair.task.as_deref(), selection.task)
+        }) {
+            let Ok(number) = repair.attempt.trim().parse::<u32>() else {
+                continue;
+            };
+            let entry = entries.entry(number).or_default();
+            if entry.repair.is_none() {
+                entry.repair = Some(repair);
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let title = format!("Attempts · {}", count_word(entries.len(), "attempt"));
+        let mut section = record_section_text(title, "flow-record-attempts", true);
+        if let Some(budget) = run.attempt_budget {
+            let label = format!("Attempt budget: {budget}");
+            section = section.child(record_status("flow-record-budget", label.clone(), label));
+        }
+        for (index, (attempt, entry)) in entries.into_iter().enumerate() {
+            let row = entry.row;
+            let repair = entry.repair;
+            let outcome = row
+                .map(|row| row.outcome.clone())
+                .or_else(|| repair.map(|repair| repair.outcome.clone()))
+                .unwrap_or_else(|| "attempted".to_owned());
+            let at = row
+                .map(|row| row.at.clone())
+                .or_else(|| repair.map(|repair| repair.at.clone()))
+                .unwrap_or_default();
+            let attempt_word = match run.attempt_budget {
+                Some(budget) => format!("{attempt} of {budget}"),
+                None => attempt.to_string(),
+            };
+            let mut label = format!("Attempt {attempt_word} · {outcome}");
+            if !at.trim().is_empty() {
+                label.push_str(&format!(" · {at}"));
+            }
+            if let Some(row) = row {
+                let duration = attempt_duration(
+                    run,
+                    &store::LogGroup {
+                        step: step.id.clone(),
+                        task: row.task.clone(),
+                        rows: Vec::new(),
+                    },
+                    row,
+                );
+                if duration != "—" {
+                    label.push_str(&format!(" · {duration}"));
+                }
+            }
+            let row_selector = format!("flow-record-attempt-{index}");
+            let mut block = div()
+                .id(SharedString::from(row_selector.clone()))
+                .debug_selector(move || row_selector.clone())
+                .role(Role::Status)
+                .aria_label(label.clone())
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .w_full()
+                .px(px(8.))
+                .py(px(4.))
+                .when(index > 0, |row| {
+                    row.border_t_1().border_color(theme::border_light())
+                })
+                .child(
+                    div()
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_dim())
+                        .child(label),
+                );
+            if let Some(repair) = repair
+                && !repair.summary.trim().is_empty()
+            {
+                let summary = repair.summary.trim().to_owned();
+                let summary_selector = format!("flow-record-attempt-{index}-summary");
+                block = block.child(
+                    div()
+                        .id(SharedString::from(summary_selector.clone()))
+                        .debug_selector(move || summary_selector.clone())
+                        .role(Role::Status)
+                        .aria_label(summary.clone())
+                        .test_support()
+                        .text_size(px(theme::font_meta()))
+                        .line_height(relative(1.43))
+                        .text_color(theme::text_muted())
+                        .child(summary),
+                );
+            }
+            section = section.child(block);
+        }
+        Some(section.into_any_element())
+    }
+
+    fn render_record_log(
+        &self,
+        run: &Run,
+        step: &StepView,
+        selection: &Selection,
+    ) -> Option<AnyElement> {
+        let rows: Vec<&RunRow> = run
+            .rows
+            .iter()
+            .filter(|row| row.step == step.id && row_task_matches(&row.task, selection.task))
+            .collect();
+        let live: Vec<&String> = self
+            .host_snapshot
+            .run(&run.dir)
+            .map(|host| {
+                host.log
+                    .iter()
+                    .filter(|line| {
+                        live_line_in_scope(line, &step.id, selection.task, selection.per_task)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if rows.is_empty() && live.is_empty() {
+            return None;
+        }
+        let mut section = record_section("Log", "flow-record-log", true);
+        for (index, row) in rows.iter().enumerate() {
+            let label = log_row_label(row, selection.task);
+            let selector = format!("flow-record-log-row-{index}");
+            section = section.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .role(Role::Status)
+                    .aria_label(label.clone())
+                    .test_support()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .line_height(relative(1.6))
+                    .text_color(theme::text_dim())
+                    .child(label),
+            );
+        }
+        for (index, line) in live.iter().enumerate() {
+            let selector = format!("flow-record-log-live-{index}");
+            section = section.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .role(Role::Status)
+                    .aria_label((*line).clone())
+                    .test_support()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .line_height(relative(1.6))
+                    .text_color(theme::text_dim())
+                    .child((*line).clone()),
+            );
+        }
+        Some(section.into_any_element())
+    }
+
+    fn record_editor(
+        &self,
+        path: &Path,
+    ) -> Option<&gpui::Entity<warpui_kit_markdown::LiveEditorState>> {
+        self.run_ui
+            .record
+            .slots
+            .get(path)
+            .and_then(|slot| slot.as_ref())
+            .map(DocSlot::editor)
+    }
+}
+
+// ---- pure projections ------------------------------------------------------
+
+/// The selected step/task: the stored step (or current/first) and, for a
+/// per-task step, the step's stored task (or run/current/first task).
+fn selected_record(run: &Run, state: &ViewState) -> Option<Selection> {
+    let (current_step, current_task) = run.current_step_and_task();
+    let step_id = state.resolve_step(
+        &run.key,
+        run.steps.iter().map(|step| step.id.as_str()),
+        Some(current_step.as_str()),
+    )?;
+    let step = run.steps.iter().find(|step| step.id == step_id)?;
+    let task = if step.per_task {
+        let current = (current_step == step.id).then_some(current_task).flatten();
+        state.resolve_step_task(
+            &run.key,
+            &step.id,
+            run.task_rows.iter().map(|task| task.number),
+            current,
+        )
+    } else {
+        None
+    };
+    Some(Selection {
+        step: step.id.clone(),
+        task,
+        per_task: step.per_task,
+    })
+}
+
+fn task_field_matches(field: Option<&str>, task: Option<u32>) -> bool {
+    match task {
+        Some(number) => field.and_then(|value| value.trim().parse::<u32>().ok()) == Some(number),
+        None => field.is_none(),
+    }
+}
+
+fn row_task_matches(cell: &str, task: Option<u32>) -> bool {
+    match task {
+        Some(number) => cell.trim().parse::<u32>().ok() == Some(number),
+        None => cell.trim().parse::<u32>().is_err(),
+    }
+}
+
+fn scoped_state(run: &Run, step: &StepView, task: Option<u32>) -> StepState {
+    if step.per_task
+        && let Some(number) = task
+    {
+        if let Some(lane) = step.lanes.iter().find(|lane| lane.number == number) {
+            return lane.state;
+        }
+        if let Some(row) = latest_row(run, &step.id, task) {
+            return outcome_state(&row.outcome);
+        }
+        return StepState::Idle;
+    }
+    step.state
+}
+
+fn latest_row<'a>(run: &'a Run, step_id: &str, task: Option<u32>) -> Option<&'a RunRow> {
+    run.rows
+        .iter()
+        .rev()
+        .find(|row| row.step == step_id && row_task_matches(&row.task, task))
+}
+
+fn dependency_wait(run: &Run, step_id: &str) -> Option<String> {
+    let workflow = run.graph.as_ref()?;
+    let graph_step = workflow.step(step_id)?;
+    let waiting: Vec<String> = workflow
+        .resolve(graph_step)
+        .into_iter()
+        .filter(|dependency| {
+            run.steps.iter().any(|candidate| {
+                &candidate.id == dependency
+                    && !matches!(candidate.state, StepState::Done | StepState::Skipped)
+            })
+        })
+        .collect();
+    (!waiting.is_empty()).then(|| waiting.join(", "))
+}
+
+fn scoped_outcome(run: &Run, step: &StepView, task: Option<u32>, state: StepState) -> String {
+    if let Some(row) = latest_row(run, &step.id, task) {
+        return row.outcome.clone();
+    }
+    match state {
+        StepState::Skipped => "skipped".to_owned(),
+        StepState::Idle => dependency_wait(run, &step.id)
+            .map(|waiting| format!("waits for {waiting}"))
+            .unwrap_or_else(|| "not run yet".to_owned()),
+        StepState::Waiting => "waiting on you".to_owned(),
+        StepState::Running => "running".to_owned(),
+        StepState::Failed => "failed".to_owned(),
+        StepState::Done => {
+            if step.kind == Some(StepKind::Question) {
+                "answered".to_owned()
+            } else {
+                "done".to_owned()
+            }
+        }
+    }
+}
+
+/// The span between the earliest and latest real timestamp for this step/task.
+fn scoped_duration(run: &Run, step_id: &str, task: Option<u32>) -> Option<String> {
+    let mut stamps: Vec<i64> = Vec::new();
+    for row in run
+        .rows
+        .iter()
+        .filter(|row| row.step == step_id && row_task_matches(&row.task, task))
+    {
+        if let Some(stamp) = stamp_seconds(&row.at) {
+            stamps.push(stamp);
+        }
+    }
+    for session in run.sessions.iter().filter(|session| {
+        session.step == step_id && task_field_matches(session.task.as_deref(), task)
+    }) {
+        if let Some(stamp) = stamp_seconds(&session.updated) {
+            stamps.push(stamp);
+        }
+    }
+    for repair in run
+        .repairs
+        .iter()
+        .filter(|repair| repair.step == step_id && task_field_matches(repair.task.as_deref(), task))
+    {
+        if let Some(stamp) = stamp_seconds(&repair.at) {
+            stamps.push(stamp);
+        }
+    }
+    let earliest = *stamps.iter().min()?;
+    let latest = *stamps.iter().max()?;
+    (latest > earliest).then(|| duration_words(latest - earliest))
+}
+
+/// The newest repair's own sentence, else a failed session's last line, else
+/// the newest failed log row: all scoped to the selected step/task.
+fn scoped_failure(run: &Run, step: &StepView, task: Option<u32>) -> Option<String> {
+    if let Some(repair) =
+        run.repairs.iter().rev().find(|repair| {
+            repair.step == step.id && task_field_matches(repair.task.as_deref(), task)
+        })
+    {
+        let summary = repair.summary.trim();
+        if !summary.is_empty() {
+            return Some(format!(
+                "{} attempt {}: {summary}",
+                repair.step, repair.attempt
+            ));
+        }
+    }
+    let session_line = run
+        .sessions
+        .iter()
+        .rev()
+        .filter(|session| {
+            session.step == step.id
+                && task_field_matches(session.task.as_deref(), task)
+                && matches!(session.status.as_str(), "failed" | "timed-out")
+        })
+        .find_map(|session| {
+            session
+                .text
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty() && !is_session_placeholder(line))
+                .map(|line| line.trim().to_owned())
+        });
+    if session_line.is_some() {
+        return session_line;
+    }
+    latest_row(run, &step.id, task)
+        .filter(|row| outcome_state(&row.outcome) == StepState::Failed)
+        .map(|row| {
+            format!(
+                "{} · task {} · attempt {} · {} · {}",
+                row.step, row.task, row.attempt, row.outcome, row.at
+            )
+        })
+}
+
+fn latest_attempt_fact(run: &Run, step: &StepView, task: Option<u32>) -> Option<String> {
+    if let Some(row) = latest_row(run, &step.id, task) {
+        let attempt_word = match run.attempt_budget {
+            Some(budget) => format!("{} of {budget}", row.attempt),
+            None => row.attempt.clone(),
+        };
+        return Some(format!(
+            "Attempt {attempt_word} · {} · {}",
+            row.outcome, row.at
+        ));
+    }
+    run.repairs
+        .iter()
+        .rev()
+        .find(|repair| repair.step == step.id && task_field_matches(repair.task.as_deref(), task))
+        .map(|repair| {
+            let attempt_word = match run.attempt_budget {
+                Some(budget) => format!("{} of {budget}", repair.attempt),
+                None => repair.attempt.clone(),
+            };
+            format!(
+                "Attempt {attempt_word} · {} · {}",
+                repair.outcome, repair.at
+            )
+        })
+}
+
+fn log_row_label(row: &RunRow, task: Option<u32>) -> String {
+    match task {
+        Some(number) => format!(
+            "task {number:02} · attempt {} · {} · {}",
+            row.attempt, row.outcome, row.at
+        ),
+        None => format!("attempt {} · {} · {}", row.attempt, row.outcome, row.at),
+    }
+}
+
+fn live_line_in_scope(line: &str, step_id: &str, task: Option<u32>, per_task: bool) -> bool {
+    match (per_task, task) {
+        (true, Some(number)) => {
+            let prefix = format!("{step_id}/{number:02}");
+            line.strip_prefix(&prefix)
+                .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with(':'))
+        }
+        (true, None) => false,
+        (false, _) => line
+            .strip_prefix(step_id)
+            .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with(':')),
+    }
+}
+
+// ---- the shared readers' answer --------------------------------------------
+
+fn build_record_data(
+    scope: &RecordScope,
+    run: &Run,
+    folder: FolderRead,
+    task: Option<Result<TaskRead, String>>,
+) -> RecordData {
+    let folder_error = folder.error.clone();
+    let step = run.steps.iter().find(|step| step.id == scope.step);
+    let state = step.map(|step| scoped_state(run, step, scope.task));
+    let active = !matches!(state, Some(StepState::Idle | StepState::Skipped));
+    let mut seen_primary: BTreeSet<String> = BTreeSet::new();
+    let mut primary: Vec<RecordPrimary> = Vec::new();
+    let mut missing: Vec<RecordMissing> = Vec::new();
+
+    let mut declared: Vec<String> = Vec::new();
+    if let Some(step) = step
+        && let Some(graph) = run.graph.as_ref()
+        && let Some(graph_step) = graph.step(&step.id)
+        && let Some(produces) = graph_step
+            .produces
+            .as_deref()
+            .filter(|produces| !produces.trim().is_empty())
+    {
+        if step.per_task {
+            if let Some(number) = scope.task {
+                declared.push(task_variant(produces, number));
+            }
+        } else {
+            declared.push(produces.to_owned());
+        }
+    }
+    for target in &declared {
+        if let Some(document) = folder.files.iter().find(|doc| doc.relative == *target) {
+            add_primary(document, &mut primary, &mut seen_primary);
+        } else if active {
+            missing.push(RecordMissing {
+                relative: target.clone(),
+                key: artifact_key(target),
+            });
+        }
+    }
+
+    // A question step's primary evidence is the plan and its upstream declared
+    // artifacts, plus the real question files the step wrote.
+    if step.is_some_and(|step| step.kind == Some(StepKind::Question)) {
+        if let Some(plan) = folder.files.iter().find(|doc| {
+            doc.kind == DocumentKind::Produced
+                && Path::new(&doc.relative)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    == Some("plan")
+        }) {
+            add_primary(plan, &mut primary, &mut seen_primary);
+        }
+        if let Some(graph) = run.graph.as_ref()
+            && let Some(step) = step
+            && let Some(graph_step) = graph.step(&step.id)
+        {
+            for dependency in graph.dependencies(graph_step) {
+                let Some(dependency_step) = graph.step(&dependency) else {
+                    continue;
+                };
+                let Some(produces) = dependency_step.produces.as_deref() else {
+                    continue;
+                };
+                let target = if dependency_step.per_task {
+                    match scope.task {
+                        Some(number) => task_variant(produces, number),
+                        None => continue,
+                    }
+                } else {
+                    produces.to_owned()
+                };
+                if let Some(document) = folder.files.iter().find(|doc| doc.relative == target) {
+                    add_primary(document, &mut primary, &mut seen_primary);
+                }
+            }
+        }
+        for document in folder
+            .files
+            .iter()
+            .filter(|doc| doc.kind == DocumentKind::Question)
+        {
+            let (front_step, front_task) = front_step_and_task(&document.text);
+            if front_step.as_deref() == Some(scope.step.as_str())
+                && task_field_matches(front_task.as_deref(), scope.task)
+            {
+                add_primary(document, &mut primary, &mut seen_primary);
+            }
+        }
+    }
+
+    // A produced document named for the step (or its task) is also a real
+    // existing artifact, even when the graph did not declare `produces`.
+    let expected_stem = match (scope.per_task, scope.task) {
+        (true, Some(number)) => Some(format!("{}-{number:02}", scope.step)),
+        (false, _) | (true, None) => Some(scope.step.clone()),
+    };
+    if let Some(expected_stem) = expected_stem {
+        for document in folder
+            .files
+            .iter()
+            .filter(|doc| doc.kind == DocumentKind::Produced)
+        {
+            if Path::new(&document.relative)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                == Some(expected_stem.as_str())
+            {
+                add_primary(document, &mut primary, &mut seen_primary);
+            }
+        }
+    }
+
+    let mut artifacts: Vec<RecordArtifact> = Vec::new();
+    let mut seen: BTreeSet<String> = seen_primary.clone();
+
+    // The selected task's file comes from the shared reader's own body/path;
+    // the folder listing supplies its label when it is there.
+    if let Some(Ok(read)) = &task
+        && let Some(relative) = &read.file
+    {
+        let folder_doc = folder.files.iter().find(|doc| doc.relative == *relative);
+        let path = folder_doc
+            .map(|doc| doc.path.clone())
+            .unwrap_or_else(|| run.dir.join(relative));
+        if seen.insert(relative.clone()) {
+            let (label, description) = folder_doc
+                .map(|doc| (doc.label.clone(), doc.description.clone()))
+                .unwrap_or_else(|| {
+                    (
+                        format!("Task {:02}", scope.task.unwrap_or(0)),
+                        "the task, as planned".to_owned(),
+                    )
+                });
+            let body = read.body.as_ref().map(|text| parse_document(text).0);
+            let note = body
+                .is_none()
+                .then(|| format!("The task file {relative} is not in this issue folder."));
+            artifacts.push(RecordArtifact {
+                path,
+                relative: relative.clone(),
+                key: artifact_key(relative),
+                label,
+                description,
+                body,
+                note,
+            });
+        }
+    }
+
+    let session_rels: BTreeSet<String> = run
+        .sessions
+        .iter()
+        .filter(|session| {
+            session.step == scope.step && task_field_matches(session.task.as_deref(), scope.task)
+        })
+        .filter_map(|session| relative_path(&run.dir, &session.path))
+        .collect();
+    let repair_rels: BTreeSet<String> = run
+        .repairs
+        .iter()
+        .filter(|repair| {
+            repair.step == scope.step && task_field_matches(repair.task.as_deref(), scope.task)
+        })
+        .filter_map(|repair| relative_path(&run.dir, &repair.path))
+        .collect();
+
+    for document in &folder.files {
+        if seen.contains(&document.relative) {
+            continue;
+        }
+        let include = match document.kind {
+            DocumentKind::Task => {
+                scope.task.is_some() && task_number_from_relative(&document.relative) == scope.task
+            }
+            DocumentKind::Session => session_rels.contains(&document.relative),
+            DocumentKind::Repair => repair_rels.contains(&document.relative),
+            DocumentKind::Question | DocumentKind::Produced => {
+                let (front_step, front_task) = front_step_and_task(&document.text);
+                front_step.as_deref() == Some(scope.step.as_str())
+                    && task_field_matches(front_task.as_deref(), scope.task)
+            }
+            DocumentKind::Spec
+            | DocumentKind::Tasks
+            | DocumentKind::Run
+            | DocumentKind::Workflow => false,
+        };
+        if include {
+            add_artifact_doc(document, &mut artifacts, &mut seen);
+        }
+    }
+
+    // A session or repair named by the scanned run but gone from the folder is
+    // explained in one line, never dropped silently.
+    for session in run.sessions.iter().filter(|session| {
+        session.step == scope.step && task_field_matches(session.task.as_deref(), scope.task)
+    }) {
+        let Some(relative) = relative_path(&run.dir, &session.path) else {
+            continue;
+        };
+        if seen.insert(relative.clone()) {
+            artifacts.push(RecordArtifact {
+                path: session.path.clone(),
+                key: artifact_key(&relative),
+                relative: relative.clone(),
+                label: format!(
+                    "Session {}{}",
+                    session.step,
+                    session
+                        .task
+                        .as_deref()
+                        .map(|task| format!(" · task {task}"))
+                        .unwrap_or_default()
+                ),
+                description: format!("attempt {} · {}", session.attempt, session.status),
+                body: None,
+                note: Some(format!(
+                    "The session file {relative} is not in this issue folder."
+                )),
+            });
+        }
+    }
+    for repair in run.repairs.iter().filter(|repair| {
+        repair.step == scope.step && task_field_matches(repair.task.as_deref(), scope.task)
+    }) {
+        let Some(relative) = relative_path(&run.dir, &repair.path) else {
+            continue;
+        };
+        if seen.insert(relative.clone()) {
+            artifacts.push(RecordArtifact {
+                path: repair.path.clone(),
+                key: artifact_key(&relative),
+                relative: relative.clone(),
+                label: format!("Repair {}", file_stem(&repair.path)),
+                description: format!(
+                    "{} attempt {} · {}",
+                    repair.step, repair.attempt, repair.outcome
+                ),
+                body: None,
+                note: Some(format!(
+                    "The repair file {relative} is not in this issue folder."
+                )),
+            });
+        }
+    }
+
+    RecordData {
+        scope: scope.clone(),
+        folder_error,
+        primary,
+        primary_missing: missing,
+        artifacts,
+        task,
+    }
+}
+
+fn add_artifact_doc(
+    document: &document::Document,
+    artifacts: &mut Vec<RecordArtifact>,
+    seen: &mut BTreeSet<String>,
+) {
+    if !seen.insert(document.relative.clone()) {
+        return;
+    }
+    let (body, _) = parse_document(&document.text);
+    artifacts.push(RecordArtifact {
+        path: document.path.clone(),
+        relative: document.relative.clone(),
+        key: artifact_key(&document.relative),
+        label: document.label.clone(),
+        description: document.description.clone(),
+        body: Some(body),
+        note: None,
+    });
+}
+
+fn add_primary(
+    document: &document::Document,
+    primary: &mut Vec<RecordPrimary>,
+    seen: &mut BTreeSet<String>,
+) {
+    if !seen.insert(document.relative.clone()) {
+        return;
+    }
+    let (body, verdict) = parse_document(&document.text);
+    primary.push(RecordPrimary {
+        path: document.path.clone(),
+        relative: document.relative.clone(),
+        key: artifact_key(&document.relative),
+        body,
+        verdict,
+    });
+}
+
+fn parse_document(text: &str) -> (String, Option<String>) {
+    match ArtifactDocument::parse(text) {
+        Ok(document) => {
+            let verdict = document
+                .front
+                .get("verdict")
+                .map(str::trim)
+                .filter(|verdict| !verdict.is_empty())
+                .map(str::to_owned);
+            (document.body, verdict)
+        }
+        Err(_) => (text.to_owned(), None),
+    }
+}
+
+fn front_step_and_task(text: &str) -> (Option<String>, Option<String>) {
+    let Ok(document) = ArtifactDocument::parse(text) else {
+        return (None, None);
+    };
+    let step = document
+        .front
+        .get("step")
+        .or_else(|| document.front.get("asked_by"))
+        .map(str::to_owned);
+    let task = document.front.get("task").map(str::to_owned);
+    (step, task)
+}
+
+fn task_variant(produces: &str, number: u32) -> String {
+    let path = Path::new(produces);
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return produces.to_owned();
+    };
+    let named = match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) => format!("{stem}-{number:02}.{extension}"),
+        None => format!("{stem}-{number:02}"),
+    };
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => parent.join(named).to_string_lossy().into_owned(),
+        None => named,
+    }
+}
+
+fn task_number_from_relative(relative: &str) -> Option<u32> {
+    let name = Path::new(relative).file_name()?.to_str()?;
+    name.split('-').next()?.parse().ok()
+}
+
+fn relative_path(issue: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(issue)
+        .ok()
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// A stable selector fragment for a real relative path.
+fn artifact_key(relative: &str) -> String {
+    relative
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+// ---- rendering helpers -----------------------------------------------------
+
+fn record_section(title: &str, selector: &'static str, framed: bool) -> gpui::Div {
+    record_section_text(title.to_owned(), selector, framed)
+}
+
+fn record_section_text(title: String, selector: &'static str, framed: bool) -> gpui::Div {
+    let section = div()
+        .debug_selector(move || selector.into())
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .w_full();
+    let section = if framed {
+        section
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::surface())
+            .px(px(12.))
+            .py(px(10.))
+    } else {
+        section
+    };
+    section.child(
+        div()
+            .id(SharedString::from(format!("{selector}-heading")))
+            .role(Role::Heading)
+            .aria_label(title.clone())
+            .text_size(px(theme::font_label()))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text())
+            .child(title),
+    )
+}
+
+fn record_status(selector: &'static str, text: String, visible: String) -> AnyElement {
+    div()
+        .id(SharedString::from(selector))
+        .debug_selector(move || selector.into())
+        .role(Role::Status)
+        .aria_label(text)
+        .test_support()
+        .flex_shrink_0()
+        .text_size(px(theme::font_sub()))
+        .line_height(relative(1.43))
+        .text_color(theme::text_dim())
+        .child(visible)
+        .into_any_element()
+}
+
+fn record_fact(selector: &'static str, text: String) -> AnyElement {
+    record_status(selector, text.clone(), text)
+}
+
+fn status_text(selector: String, text: String) -> AnyElement {
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .role(Role::Status)
+        .aria_label(text.clone())
+        .test_support()
+        .text_size(px(theme::font_sub()))
+        .line_height(relative(1.43))
+        .text_color(theme::text_dim())
+        .child(text)
+        .into_any_element()
+}
+
+/// One changed file's inline unified diff. `warpui-kit-diff` parses the patch
+/// into its own hunks and rows (the family's diff model carries both line
+/// numbers); its unified view hides hunk headers and old numbers, which the
+/// record's design asks for, so the rows are drawn from that parsed model.
+fn render_file_diff(key: &str, file: &warp_flow_core::diff::FileChange, patch: &str) -> AnyElement {
+    if file.binary {
+        return status_text(
+            format!("flow-record-file-{key}-note"),
+            format!("Binary file — no line diff is recorded for {}.", file.path),
+        );
+    }
+    let Some(section) = task_read::patch_section(patch, &file.path) else {
+        return status_text(
+            format!("flow-record-file-{key}-note"),
+            format!("No unified diff was recorded for {}.", file.path),
+        );
+    };
+    let document = warpui_kit_diff::DiffDocument::parse(&section);
+    let hunks: Vec<&warpui_kit_diff::DiffHunk> = document
+        .files
+        .iter()
+        .flat_map(|diff_file| diff_file.hunks.iter())
+        .collect();
+    if hunks.is_empty() {
+        return status_text(
+            format!("flow-record-file-{key}-note"),
+            format!("{} changes no line.", file.path),
+        );
+    }
+    let mut body = div()
+        .debug_selector({
+            let selector = format!("flow-record-file-{key}-diff");
+            move || selector.clone()
+        })
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .rounded(px(6.))
+        .bg(theme::well())
+        .py(px(4.));
+    for (hunk_index, hunk) in hunks.iter().enumerate() {
+        let header_selector = format!("flow-record-file-{key}-hunk-{hunk_index}-header");
+        body = body.child(
+            div()
+                .id(SharedString::from(header_selector.clone()))
+                .debug_selector(move || header_selector.clone())
+                .role(Role::Status)
+                .aria_label(hunk.header.clone())
+                .test_support()
+                .w_full()
+                .px(px(8.))
+                .py(px(2.))
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_mono_meta()))
+                .text_color(theme::text_muted())
+                .child(hunk.header.clone()),
+        );
+        for (row_index, row) in hunk.rows.iter().enumerate() {
+            let row_selector = format!("flow-record-file-{key}-hunk-{hunk_index}-row-{row_index}");
+            let old = row
+                .old
+                .map(|number| number.to_string())
+                .unwrap_or_else(|| "—".to_owned());
+            let new = row
+                .new
+                .map(|number| number.to_string())
+                .unwrap_or_else(|| "—".to_owned());
+            let marker = match row.kind {
+                warpui_kit_diff::RowKind::Add => "+",
+                warpui_kit_diff::RowKind::Del => "−",
+                warpui_kit_diff::RowKind::Context => " ",
+            };
+            let label = match row.kind {
+                warpui_kit_diff::RowKind::Context => {
+                    format!("old {old} · new {new} · {}", row.text)
+                }
+                warpui_kit_diff::RowKind::Add | warpui_kit_diff::RowKind::Del => {
+                    format!("old {old} · new {new} · {marker} {}", row.text)
+                }
+            };
+            let color = match row.kind {
+                warpui_kit_diff::RowKind::Add => theme::ADD,
+                warpui_kit_diff::RowKind::Del => theme::DANGER,
+                warpui_kit_diff::RowKind::Context => theme::text_dim(),
+            };
+            body = body.child(
+                div()
+                    .id(SharedString::from(row_selector.clone()))
+                    .debug_selector(move || row_selector.clone())
+                    .role(Role::Status)
+                    .aria_label(label)
+                    .test_support()
+                    .flex()
+                    .items_start()
+                    .w_full()
+                    .px(px(8.))
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .line_height(relative(1.6))
+                    .text_color(color)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(36.))
+                            .text_color(theme::text_muted())
+                            .child(old),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(36.))
+                            .text_color(theme::text_muted())
+                            .child(new),
+                    )
+                    .child(div().flex_shrink_0().w(px(14.)).child(marker))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(row.text.clone()),
+                    ),
+            );
+        }
+    }
+    body.into_any_element()
+}
+
+fn ensure_record_slot(
+    slots: &mut BTreeMap<PathBuf, Option<DocSlot>>,
+    key: &RunKey,
+    path: &Path,
+    body: &str,
+    window: &mut Window,
+    cx: &mut Context<FlowApp>,
+) {
+    let current = slots
+        .get(path)
+        .and_then(|slot| slot.as_ref())
+        .is_some_and(|slot| slot.shows(key, body));
+    if current {
+        return;
+    }
+    let slot = slots.entry(path.to_path_buf()).or_insert(None);
+    ensure_document(slot, key, body.to_owned(), window, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_lines_are_scoped_by_step_and_task_prefix() {
+        assert!(live_line_in_scope(
+            "code/01 attempt 1: running",
+            "code",
+            Some(1),
+            true
+        ));
+        assert!(!live_line_in_scope(
+            "code/02 attempt 1: running",
+            "code",
+            Some(1),
+            true
+        ));
+        assert!(!live_line_in_scope(
+            "code attempt 1: running",
+            "code",
+            Some(1),
+            true
+        ));
+        assert!(!live_line_in_scope("run blocked", "code", Some(1), true));
+        assert!(live_line_in_scope(
+            "work attempt 1: done",
+            "work",
+            None,
+            false
+        ));
+        assert!(!live_line_in_scope(
+            "worker attempt 1: done",
+            "work",
+            None,
+            false
+        ));
+        assert!(live_line_in_scope(
+            "work: waiting for the door",
+            "work",
+            None,
+            false
+        ));
+        assert!(!live_line_in_scope(
+            "work/01 attempt 1: done",
+            "work",
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn the_task_variant_matches_the_engines_artifact_naming() {
+        assert_eq!(task_variant("review.md", 1), "review-01.md");
+        assert_eq!(task_variant("notes/review.md", 12), "notes/review-12.md");
+        assert_eq!(task_variant("report", 3), "report-03");
+    }
+
+    #[test]
+    fn selector_keys_are_stable_for_real_paths() {
+        assert_eq!(
+            artifact_key("sessions/code-task-02.md"),
+            "sessions-code-task-02-md"
+        );
+        assert_eq!(artifact_key("src/lib.rs"), "src-lib-rs");
+        assert_eq!(artifact_key("issues/01-task.md"), "issues-01-task-md");
+    }
+}

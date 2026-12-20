@@ -1,6 +1,6 @@
 # 20: Selected-step record
 
-**Status:** needs-triage
+**Status:** resolved
 **Category:** enhancement
 **Blocked by:** 03, 18, 19
 **Source:** [`SPEC-run-workspace.md`](../../../spec/SPEC-run-workspace.md)
@@ -34,25 +34,25 @@ global record cards:
 
 ## Acceptance criteria
 
-- [ ] The selected step record shows its real header/task selector and all
+- [x] The selected step record shows its real header/task selector and all
       applicable sections scoped to the selected task; another task's files or
       logs never appear.
-- [ ] Inline file diffs and artifact/session readers expand by content and use
+- [x] Inline file diffs and artifact/session readers expand by content and use
       the shared readers and family renderers; missing data is omitted or
       explained.
-- [ ] Outcomes, verdicts, gate results, attempts, durations and logs come from
+- [x] Outcomes, verdicts, gate results, attempts, durations and logs come from
       real records/front matter only; no fixture narrative or fixed 14-step copy.
-- [ ] Task/file selection pushes history and survives restoration; old global
+- [x] Task/file selection pushes history and survives restoration; old global
       cards are removed; custom step ids render generically.
-- [ ] Record/workspace probes and updated `run_probe` pass; no old drawer/modal
+- [x] Record/workspace probes and updated `run_probe` pass; no old drawer/modal
       path remains for Run records.
 
 ## Verification
 
-- [ ] `cargo test --locked -p warp-flow --test run_probe`
-- [ ] `cargo test --locked -p warp-flow --test run_record_probe` (new)
-- [ ] `cargo test --locked -p warp-flow --test run_workspace_probe`
-- [ ] `cargo build --locked`
+- [x] `cargo test --locked -p warp-flow --test run_probe`
+- [x] `cargo test --locked -p warp-flow --test run_record_probe` (new)
+- [x] `cargo test --locked -p warp-flow --test run_workspace_probe`
+- [x] `cargo build --locked`
 
 ## Where it lives
 
@@ -71,3 +71,57 @@ global record cards:
 ## Estimated scope
 
 Large-ish — 5 files, record rendering/data scoping + probes.
+
+## Comments
+
+- 2026-12-20: replaced the temporary selected-step band and the global Tasks,
+  Attempts, Log and Sessions cards on the Run tab with the complete selected
+  step/task record in `src/ui/run_record.rs` (wired from `src/ui/run.rs`). The
+  header carries the real step id, kind, per-task flag, pinned revision and a
+  duration only from real timestamps; a per-task step with more than one task
+  renders a real task selector showing the selected task's title and intent.
+  Selecting a task scopes every section and pushes history through
+  `select_run_record_task`; file expansion toggles through
+  `toggle_run_record_file` and pushes history too, with both selections
+  surviving Back through `ViewState`. Sections render only for real data, in
+  the design's order: What happened (scoped state/outcome, latest attempt and
+  scoped repair/session/failed-row line, current task), Primary document
+  (declared `produces` with the engine's per-task `-NN` variant, real
+  `plan.md`/upstream/question artifacts for question steps, front-matter-only
+  verdict, unframed markdown via `warpui-kit-markdown`, one-line fallback for
+  a missing declared artifact), Gate (pinned command from the graph/shared
+  gate read, scoped per-task result, attempt fact and real failure), Changed
+  files (selected task only via `task_read`; inline unified diff parsed by
+  `warpui-kit-diff` with hunk headers and old/new numbers, no height cap),
+  Artifacts (other scoped documents/sessions/repairs/task file expanding inline
+  through the shared markdown renderer, with Open in Documents), Attempts
+  (scoped real attempts/repairs, budget only when recorded, duration only when
+  a session backs it) and Log (scoped durable `run.md` rows plus live host
+  lines only when their `step`/`step/NN` prefix matches the selected step/task;
+  run-global lines are not attributed to a step). All reads use
+  `document::read_folder`/`task_read::read_task` off the UI thread with a
+  stale-read token; no view reads files or git directly.
+  `window.rs` adds only the record state slot on `RunScreenState`, the two
+  selection/history methods, `DocSlot::shows`, and removes the now-unused
+  engine-log scroll field and `attempt_word`; `task_read.rs` removes the
+  dead-code expectations on `body`/`file`/`intent`/`gates` now consumed by the
+  record. Updated `run_probe` (session/task-selector cases), the waiting-card
+  and workspace probe expectations, the brief probes' artifact/session
+  selector, actions_probe's scoped live-log lines, documents_probe's session
+  hand-off, and history_probe's tall-run fixture (the selected-step record
+  replaced the global 40-attempt card as the tall content). Added
+  `tests/run_record_probe.rs` (7 scenarios over real scratch git repositories:
+  header/task selector/history and section order, primary documents/verdicts/
+  missing fallback, inline unified diff with task scoping and file-selection
+  history, artifact/session expansion and Open in Documents, gate/attempts/log
+  with real budget and task scoping, custom step ids with empty sections
+  omitted and old cards gone, and scoped live-log lines). Verification
+  (run with a task-local `CARGO_TARGET_DIR` reflinked from the shared cache
+  because the shared target concurrently held another worktree's test
+  binaries): `cargo test --locked -p warp-flow --test run_record_probe` (7),
+  `--test run_probe` (14), `--test run_workspace_probe` (14),
+  `cargo test --locked -p warp-flow` (all probes green),
+  `cargo test --locked -p warp-flow-core` (323 + probes green),
+  `cargo build --locked`, `cargo fmt --all --check` and
+  `cargo clippy --locked --all-targets -- -D warnings` pass (only the
+  pre-existing path-override manifest warnings from the local kits override).

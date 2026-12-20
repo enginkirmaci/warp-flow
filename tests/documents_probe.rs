@@ -967,12 +967,22 @@ fn selecting_and_revealing_documents_follow_history_and_restore_scroll(cx: &mut 
     // path and pushes one history step; Back returns to the Run view.
     click(cx, "flow-nav-run");
     assert!(cx.debug_bounds("flow-run").is_some());
+    for _ in 0..30 {
+        settle(cx);
+        if cx
+            .debug_bounds(selector("flow-record-artifact-open-sessions-analyze-md"))
+            .is_some()
+        {
+            break;
+        }
+    }
     assert!(
-        cx.debug_bounds("flow-run-session-0-read").is_some(),
-        "the session record offers its Open in Documents control"
+        cx.debug_bounds("flow-record-artifact-open-sessions-analyze-md")
+            .is_some(),
+        "the selected step's artifact offers its Open in Documents control"
     );
     let before_reveal = history_len(handle, cx);
-    click(cx, "flow-run-session-0-read");
+    click(cx, "flow-record-artifact-open-sessions-analyze-md");
     assert!(cx.debug_bounds("flow-screen-documents").is_some());
     assert_eq!(
         flow_active_document(handle, cx).as_deref(),

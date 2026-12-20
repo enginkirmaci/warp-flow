@@ -121,7 +121,9 @@ impl UiDriver {
 impl Driver for UiDriver {
     fn run(&mut self) -> warp_flow_core::Result<RunStatus> {
         self.record("running");
-        self.context.log.push("ui probe: the engine is driving");
+        self.context
+            .log
+            .push("work attempt 1: ui probe: the engine is driving");
         let budget = if self.context.mode.is_resume() {
             Duration::from_millis(20)
         } else {
@@ -132,19 +134,23 @@ impl Driver for UiDriver {
             match self.context.control.check() {
                 Signal::Pause => {
                     self.record("paused");
-                    self.context.log.push("ui probe: paused at a boundary");
+                    self.context
+                        .log
+                        .push("work attempt 1: ui probe: paused at a boundary");
                     return Ok(RunStatus::Paused);
                 }
                 Signal::Abandon => {
                     self.record("abandoned");
-                    self.context.log.push("ui probe: abandoned at a boundary");
+                    self.context
+                        .log
+                        .push("work attempt 1: ui probe: abandoned at a boundary");
                     return Ok(RunStatus::Abandoned);
                 }
                 Signal::Continue => {}
             }
             if Instant::now() >= deadline {
                 self.record("done");
-                self.context.log.push("ui probe: done");
+                self.context.log.push("work attempt 1: ui probe: done");
                 return Ok(RunStatus::Done);
             }
             thread::sleep(Duration::from_millis(5));
@@ -184,7 +190,9 @@ impl Driver for WaitingDriver {
                 &run,
                 "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: done\n---\n\n# Run\n",
             );
-            self.context.log.push("ui probe: resumed to done");
+            self.context
+                .log
+                .push("work attempt 1: ui probe: resumed to done");
             return Ok(RunStatus::Done);
         }
         // The engine writes the question it is waiting on before it stops:
@@ -200,7 +208,9 @@ impl Driver for WaitingDriver {
             &run,
             "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: waiting\n---\n\n# Run\n",
         );
-        self.context.log.push("ui probe: waiting on a question");
+        self.context
+            .log
+            .push("work attempt 1: ui probe: waiting on a question");
         Ok(RunStatus::Waiting)
     }
 }
@@ -334,8 +344,8 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
     assert!(cx.debug_bounds("flow-run-pause").is_none());
     assert!(cx.debug_bounds("flow-run-resume").is_none());
     assert!(
-        cx.debug_bounds("flow-run-engine-log").is_none(),
-        "nothing is driving it, so there is no engine log"
+        cx.debug_bounds("flow-record-log").is_none(),
+        "nothing is driving it, so its selected step has no log"
     );
 
     click(cx, "flow-run-start");
@@ -352,11 +362,15 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
         cx.debug_bounds("flow-run-start").is_none(),
         "Start leaves while the run is driven"
     );
-    assert!(
-        cx.debug_bounds("flow-run-engine-log").is_some(),
-        "the live engine log appears with the host"
+    pump_until_selector(
+        cx,
+        "flow-record-log-live-0",
+        "the engine's first scoped line",
     );
-    pump_until_selector(cx, "flow-run-engine-line-0", "the engine's first line");
+    assert!(
+        cx.debug_bounds("flow-record-log").is_some(),
+        "the selected step's scoped live log appears with the host"
+    );
     assert!(
         cx.debug_bounds("flow-activity").is_some(),
         "the title bar says a run is moving"

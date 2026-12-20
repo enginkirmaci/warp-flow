@@ -1,8 +1,8 @@
-//! Headless probes for the run screen: the step bands and task lanes, the task
-//! dependency strip's levels, answering the generic question controls through
-//! the file protocol (a select writes its label, a multi joins its ticks, an
-//! unknown kind reads the field, and an approval chooses a side then presses
-//! Answer), and Back returning to the board with the run still selected.
+//! Headless probes for the run screen: the selected-step record's task
+//! selector, real sessions, the question controls through the file protocol (a
+//! select writes its label, a multi joins its ticks, an unknown kind reads the
+//! field, and an approval chooses a side then presses Answer), and Back
+//! returning to the board with the run still selected.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -173,6 +173,17 @@ fn click(cx: &mut VisualTestContext, name: &str) {
     settle(cx);
 }
 
+/// Let a background record read land, then paint the frame it changed.
+fn wait_for_bounds(cx: &mut VisualTestContext, name: &str) {
+    for _ in 0..30 {
+        settle(cx);
+        if cx.debug_bounds(selector(name)).is_some() {
+            return;
+        }
+    }
+    panic!("{name} did not arrive");
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "a probe seeds a file field by field; one call per session reads better than a builder"
@@ -202,7 +213,7 @@ fn seed_session(
 }
 
 #[gpui_kit::gpui::test]
-fn the_run_screen_shows_the_harness_sessions_newest_last(cx: &mut TestAppContext) {
+fn the_selected_step_record_shows_only_its_own_sessions_and_expands_them(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("sessions");
     cx.update(gpui_kit::init);
@@ -267,16 +278,36 @@ fn the_run_screen_shows_the_harness_sessions_newest_last(cx: &mut TestAppContext
     settle(cx);
 
     click(cx, "flow-card-repo-a-run-sessions");
-    assert!(cx.debug_bounds("flow-run-sessions").is_some());
-
-    // a session per step, in the order they settled: analyze first, code last
-    assert!(cx.debug_bounds("flow-run-session-0").is_some());
-    assert!(cx.debug_bounds("flow-run-session-1").is_some());
-    // every session can be read whole, in the tab that lists the folder
+    assert!(cx.debug_bounds("flow-run").is_some());
+    assert!(cx.debug_bounds("flow-run-sessions").is_none());
+    wait_for_bounds(cx, "flow-record-artifact-sessions-code-task-01-md");
     assert!(
-        cx.debug_bounds("flow-run-session-0-read").is_some(),
-        "the session card offers its record"
+        cx.debug_bounds("flow-record-artifact-sessions-analyze-md")
+            .is_none(),
+        "another step's session never appears in the code task's record"
     );
+
+    // The session expands inline through the shared markdown reader.
+    click(cx, "flow-record-artifact-sessions-code-task-01-md");
+    assert!(
+        cx.debug_bounds("flow-record-artifact-body-sessions-code-task-01-md")
+            .is_some(),
+        "the session expands inline"
+    );
+    assert!(
+        cx.debug_bounds("flow-record-artifact-markdown-sessions-code-task-01-md")
+            .is_some(),
+        "the session renders its real markdown"
+    );
+
+    // Selecting the analyze step brings only its own session.
+    click(cx, "flow-rail-step-analyze");
+    wait_for_bounds(cx, "flow-record-artifact-sessions-analyze-md");
+    assert!(
+        cx.debug_bounds("flow-record-artifact-sessions-code-task-01-md")
+            .is_none()
+    );
+
     let sessions = {
         let snapshot = warp_flow::store::scan(std::slice::from_ref(&repo));
         snapshot
@@ -539,8 +570,24 @@ fn a_per_task_step_with_no_task_files_still_lists_its_rail_step(cx: &mut TestApp
         "no matrix column, note or cell is drawn without task files"
     );
     assert!(
-        cx.debug_bounds("flow-tasks").is_some(),
-        "the task card is still reachable inside the left column"
+        cx.debug_bounds("flow-selected-step-plan").is_some()
+            && cx.debug_bounds("flow-record-what-happened").is_some(),
+        "the selected plan step still has its real record"
+    );
+    for old in [
+        "flow-tasks",
+        "flow-run-attempts",
+        "flow-run-engine-log",
+        "flow-run-sessions",
+    ] {
+        assert!(
+            cx.debug_bounds(old).is_none(),
+            "the old global card {old} is gone from the Run tab"
+        );
+    }
+    assert!(
+        cx.debug_bounds("flow-record-task-selector").is_none(),
+        "a step with no task files has no task selector"
     );
     assert!(
         cx.update(
@@ -603,10 +650,14 @@ fn a_many_task_run_keeps_its_rail_beside_the_tasks(cx: &mut TestAppContext) {
             && cx.debug_bounds("flow-rail-step-code").is_some(),
         "every pinned step stays listed with ten tasks"
     );
+    click(cx, "flow-rail-step-code");
     assert!(
-        cx.debug_bounds("flow-tasks").is_some(),
-        "the task card still carries the ten tasks"
+        cx.debug_bounds("flow-record-task-selector").is_some()
+            && cx.debug_bounds("flow-record-task-01").is_some()
+            && cx.debug_bounds("flow-record-task-10").is_some(),
+        "the selected-step task selector carries the ten real tasks"
     );
+    assert!(cx.debug_bounds("flow-tasks").is_none());
     assert!(
         cx.debug_bounds("flow-run-lane-code-01").is_none()
             && cx.debug_bounds("flow-run-matrix-task-10").is_none(),
@@ -718,7 +769,7 @@ fn the_shipped_template_lists_every_pinned_step_once_in_its_phases(cx: &mut Test
     cleanup(home);
 }
 #[gpui_kit::gpui::test]
-fn the_task_strip_orders_tasks_by_blocker_level(cx: &mut TestAppContext) {
+fn the_record_task_selector_lists_real_tasks_and_selecting_scopes_history(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("levels");
     cx.update(gpui_kit::init);
@@ -742,7 +793,7 @@ fn the_task_strip_orders_tasks_by_blocker_level(cx: &mut TestAppContext) {
     seed_task(&repo, "run-levels", 2, "Two", "ready-for-agent", "None");
     seed_task(&repo, "run-levels", 3, "Three", "ready-for-agent", "02");
 
-    let (handle, _page) = open_app(cx, vec![repo]);
+    let (handle, page) = open_app(cx, vec![repo]);
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     cx.update(|window, _| window.activate_window());
     settle(cx);
@@ -761,36 +812,36 @@ fn the_task_strip_orders_tasks_by_blocker_level(cx: &mut TestAppContext) {
         "Enter while the pane is open opens the run screen"
     );
 
-    let level0 = bounds(cx, "flow-run-level-0");
-    let level1 = bounds(cx, "flow-run-level-1");
-    let task1 = bounds(cx, "flow-run-task-01");
-    let task2 = bounds(cx, "flow-run-task-02");
-    let task3 = bounds(cx, "flow-run-task-03");
+    // The task selector lists the real tasks in number order and the selected
+    // task's title and intent are shown below it.
+    assert!(cx.debug_bounds("flow-record-task-selector").is_some());
+    let task1 = bounds(cx, "flow-record-task-01");
+    let task2 = bounds(cx, "flow-record-task-02");
+    let task3 = bounds(cx, "flow-record-task-03");
     assert!(
-        level1.origin.x > level0.origin.x + level0.size.width - px(1.),
-        "the blocked class starts after the independent class"
+        task1.origin.x < task2.origin.x && task2.origin.x < task3.origin.x,
+        "the real tasks are listed in number order"
     );
     assert!(
-        task1.origin.x < task2.origin.x,
-        "independent tasks keep task order inside their level"
+        cx.update(|window, _| window.try_find_by_label("Task 03: Three").is_some()),
+        "each selector entry names its real task"
     );
-    assert!(
-        task3.origin.x >= level1.origin.x
-            && task3.origin.x + task3.size.width <= level1.origin.x + level1.size.width + px(1.),
-        "task 03 sits inside the second level"
+    let before = page.read_with(cx, |page, _| page.history_len_for_probe());
+    click(cx, "flow-record-task-03");
+    assert_eq!(
+        page.read_with(cx, |page, _| page.history_len_for_probe()),
+        before + 1,
+        "selecting a task pushes history"
     );
-    assert!(
-        cx.debug_bounds("flow-run-parallel-0").is_some(),
-        "two independent tasks are joined by ∥"
-    );
-    assert!(
-        cx.debug_bounds("flow-run-arrow-1").is_some(),
-        "the second level is introduced by →"
-    );
-    assert!(
-        cx.debug_bounds("flow-run-task-rule").is_some(),
-        "the strip states the blocker rule in words"
-    );
+    page.read_with(cx, |page, _| {
+        let key = page.selected_run_for_probe().expect("a run is open");
+        assert_eq!(
+            page.view_state_for_probe()
+                .selected_task_for_step(key, "code"),
+            Some(3)
+        );
+    });
+    assert!(cx.update(|window, _| window.try_find_by_label("Task 03 · Three").is_some()));
 
     cleanup(home);
 }
