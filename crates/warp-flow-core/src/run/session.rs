@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
+use crate::evidence::StepEvidence;
 
 /// What a person's answer to an approval question means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,6 +650,43 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
     }
 
+    /// Write one attempt's durable step evidence, best effort.
+    ///
+    /// The scheduler is the only writer; a failure is logged rather than
+    /// turning a finished step into a failed one, as with a session write.
+    pub(crate) fn write_evidence(
+        &mut self,
+        step: &Step,
+        task: Option<u32>,
+        attempt: u32,
+        outcome: &str,
+        evidence: &AttemptEvidence,
+    ) {
+        let record = StepEvidence {
+            step: step.id.clone(),
+            task,
+            kind: step_kind_word(step.kind).to_owned(),
+            attempt,
+            outcome: outcome.to_owned(),
+            started: evidence.started.clone(),
+            finished: evidence.finished.clone(),
+            duration_ms: evidence.duration_ms,
+            waited_ms: evidence.waited_ms,
+            command: evidence.command.clone(),
+            exit_code: evidence.exit_code,
+            session: evidence.session.clone(),
+            commit: evidence.commit.clone(),
+            output: evidence.output.clone(),
+        };
+        if let Err(error) = record.write(&self.issue) {
+            let line = format!(
+                "step evidence for `{}` could not be written: {error}",
+                step.id
+            );
+            self.log_line(&line);
+        }
+    }
+
     /// Write one repair record and return its path.
     ///
     /// A repair is the bounded reaction to a failed attempt: the step, the
@@ -807,6 +845,17 @@ impl<H: Harness + Send + 'static> Runner<H> {
             || self.issue.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         )
+    }
+}
+
+/// The protocol word for a step kind, for an evidence file's `kind:` field.
+pub(crate) fn step_kind_word(kind: StepKind) -> &'static str {
+    match kind {
+        StepKind::Harness => "harness",
+        StepKind::Gate => "gate",
+        StepKind::Merge => "merge",
+        StepKind::Question => "question",
+        StepKind::Cleanup => "cleanup",
     }
 }
 

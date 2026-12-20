@@ -345,6 +345,142 @@ per_task = true
 }
 
 #[test]
+fn a_passed_gate_writes_its_output_duration_and_exit_code() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "sleep 0.02; for i in $(seq 1 25); do echo \"ok $i\"; done"
+timeout_secs = 5
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let evidence = crate::evidence::StepEvidence::read(&issue.join("steps/check.md"))
+        .expect("the passing gate wrote evidence");
+    assert_eq!(evidence.step, "check");
+    assert_eq!(evidence.kind, "gate");
+    assert_eq!(evidence.outcome, "passed");
+    assert_eq!(evidence.exit_code, Some(0));
+    assert!(
+        evidence.duration_ms >= 20,
+        "the real duration is kept: {}",
+        evidence.duration_ms
+    );
+    let output = evidence.output.expect("the output is kept");
+    assert_eq!(output.lines().count(), 20, "{output}");
+    assert!(output.starts_with("ok 6"), "{output}");
+    assert!(output.ends_with("ok 25"), "{output}");
+}
+
+#[test]
+fn a_failed_gate_writes_its_exit_code_and_tail() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "echo oops >&2; exit 3"
+timeout_secs = 5
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+
+    let evidence = crate::evidence::StepEvidence::read(&issue.join("steps/check.md"))
+        .expect("the failing gate wrote evidence");
+    assert_eq!(evidence.outcome, "failed");
+    assert_eq!(evidence.exit_code, Some(3));
+    assert_eq!(evidence.output.as_deref(), Some("oops"));
+    assert_eq!(evidence.command.as_deref(), Some("echo oops >&2; exit 3"));
+}
+
+#[test]
+fn a_dispatched_harness_attempt_records_its_session_and_duration() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    #[derive(Clone)]
+    struct SessionHarness;
+    impl Harness for SessionHarness {
+        fn run(&mut self, request: &StepRequest) -> Result<StepOutcome> {
+            *request
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(crate::harness::SessionRecord {
+                    harness: "fake".to_owned(),
+                    session: "ses-evidence".to_owned(),
+                    status: "done".to_owned(),
+                    text: "finished".to_owned(),
+                });
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(StepOutcome::Done {
+                wrote: Vec::new(),
+                text: "finished".to_owned(),
+            })
+        }
+    }
+    let mut config = RunnerConfig::new(&issue, workflow, SessionHarness);
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let evidence = crate::evidence::StepEvidence::read(&issue.join("steps/code.md"))
+        .expect("the harness attempt wrote evidence");
+    assert_eq!(evidence.kind, "harness");
+    assert_eq!(evidence.outcome, "done");
+    assert_eq!(evidence.session.as_deref(), Some("ses-evidence"));
+    assert!(
+        evidence.duration_ms >= 10,
+        "the measured duration is kept: {}",
+        evidence.duration_ms
+    );
+    assert_eq!(
+        evidence.output, None,
+        "a harness has no gate output section"
+    );
+}
+
+#[test]
 fn a_per_task_prompt_names_its_numbered_artifact_in_both_paragraphs() {
     let dir = TempDir::new();
     let issue = issue(&dir);
@@ -651,6 +787,10 @@ skill = "code"
     assert!(
         !issue.join("repairs").exists(),
         "an unavailable door writes no repair"
+    );
+    assert!(
+        !issue.join("steps/code.md").exists(),
+        "an unavailable door spends no attempt, so it writes no evidence"
     );
     drop(runner);
 

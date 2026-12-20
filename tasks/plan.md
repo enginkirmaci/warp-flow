@@ -97,7 +97,7 @@ The completed runs-redesign plan is archived at
     `src/store.rs`, and existing `Run` test constructors.
   - Dependencies: Task 03.
 
-- [ ] **Task 05 — Record timing and gate evidence for dispatched steps**
+- [x] **Task 05 — Record timing and gate evidence for dispatched steps**
   - Acceptance: passing and failing gates write an evidence file with exit
     code, real duration and 20-line tail; dispatched harness attempts write
     measured duration and session id; door waits write no attempt evidence;

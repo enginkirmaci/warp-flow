@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
 
 use super::*;
 
@@ -73,6 +74,33 @@ pub(crate) struct StepReport {
     /// A harness step only asked when a question appears or changes during its
     /// attempt; a file left open by another run is not this attempt's ask.
     pub(crate) questions_before: Option<std::collections::BTreeMap<PathBuf, Vec<u8>>>,
+    /// The attempt's durable evidence facts: timing, gate command/exit/tail,
+    /// session id. Written by the scheduler, never by the worker.
+    pub(crate) evidence: AttemptEvidence,
+}
+
+/// The evidence one attempt returns to the scheduler, before the scheduler
+/// adds the step identity and the run-row outcome.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AttemptEvidence {
+    /// When the attempt started, RFC 3339 UTC.
+    pub(crate) started: String,
+    /// When the attempt finished, RFC 3339 UTC.
+    pub(crate) finished: String,
+    /// How long the attempt actively ran, in milliseconds.
+    pub(crate) duration_ms: u64,
+    /// Human wait time for a question, in milliseconds.
+    pub(crate) waited_ms: Option<u64>,
+    /// The gate's command.
+    pub(crate) command: Option<String>,
+    /// The gate's exit code.
+    pub(crate) exit_code: Option<i32>,
+    /// The gate's last 20 output lines.
+    pub(crate) output: Option<String>,
+    /// The harness session id.
+    pub(crate) session: Option<String>,
+    /// The merge commit a merge landed.
+    pub(crate) commit: Option<String>,
 }
 
 /// A step's attempt loop outcome.
@@ -591,30 +619,49 @@ impl<H: Harness + Send + 'static> Runner<H> {
             let spawned = std::thread::Builder::new()
                 .name(format!("warp-flow-step-{}", job.step.id))
                 .spawn(move || {
+                    let started = timestamp(SystemTime::now());
+                    let clock = Instant::now();
+                    let mut evidence = AttemptEvidence {
+                        started,
+                        ..AttemptEvidence::default()
+                    };
+                    let mut gate_duration = None;
                     let failure_outcome = job.work.failure_outcome();
                     let (result, session, questions_before) = match job.work {
-                        StepWork::Gate { gate } => (
-                            gate.run().map(|outcome| match outcome {
-                                GateOutcome::Passed { .. } => StepOutcome::Done {
-                                    wrote: Vec::new(),
-                                    text: "passed".to_owned(),
-                                },
-                                GateOutcome::Failed { code, tail, .. } => StepOutcome::Blocked {
-                                    reason: format!(
+                        StepWork::Gate { gate } => {
+                            evidence.command = Some(gate.command.clone());
+                            let result = gate.run().map(|outcome| match outcome {
+                                GateOutcome::Passed { took, tail } => {
+                                    evidence.exit_code = Some(0);
+                                    evidence.output = Some(tail);
+                                    gate_duration = Some(took.as_millis() as u64);
+                                    StepOutcome::Done {
+                                        wrote: Vec::new(),
+                                        text: "passed".to_owned(),
+                                    }
+                                }
+                                GateOutcome::Failed { code, tail, took } => {
+                                    let reason = format!(
                                         "gate `{}` exited with code {code}\n{tail}",
                                         gate.name
-                                    ),
-                                },
-                                GateOutcome::TimedOut { took } => StepOutcome::Blocked {
-                                    reason: format!(
-                                        "gate `{}` timed out after {took:?}",
-                                        gate.name
-                                    ),
-                                },
-                            }),
-                            None,
-                            None,
-                        ),
+                                    );
+                                    evidence.exit_code = Some(code);
+                                    evidence.output = Some(tail);
+                                    gate_duration = Some(took.as_millis() as u64);
+                                    StepOutcome::Blocked { reason }
+                                }
+                                GateOutcome::TimedOut { took } => {
+                                    gate_duration = Some(took.as_millis() as u64);
+                                    StepOutcome::Blocked {
+                                        reason: format!(
+                                            "gate `{}` timed out after {took:?}",
+                                            gate.name
+                                        ),
+                                    }
+                                }
+                            });
+                            (result, None, None)
+                        }
                         StepWork::Harness { prompt } => {
                             // The harness leaves its session here; the scheduler
                             // writes the file, because it is the issue folder's
@@ -643,6 +690,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
                             (run_cleanup(&repo, &tasks), None, None)
                         }
                     };
+                    evidence.finished = timestamp(SystemTime::now());
+                    evidence.duration_ms =
+                        gate_duration.unwrap_or_else(|| clock.elapsed().as_millis() as u64);
+                    if let Some(record) = &session {
+                        let id = record.session.trim();
+                        if !id.is_empty() {
+                            evidence.session = Some(id.to_owned());
+                        }
+                    }
                     // The scheduler thread is the only writer, so a worker
                     // hands its report over rather than recording it. A closed
                     // channel means the scheduler has already stopped
@@ -655,6 +711,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         result,
                         session,
                         questions_before,
+                        evidence,
                     });
                 });
             match spawned {
@@ -783,6 +840,25 @@ impl<H: Harness + Send + 'static> Runner<H> {
             ));
             return Ok(Some(RunStatus::Waiting));
         }
+        // The attempt's evidence is written before the record moves: it
+        // belongs to the attempt the worker just finished, whether the edge
+        // below sends the work back or the step stays done. A step that asked
+        // a question rewrites it as `waiting` once the ask is confirmed.
+        let evidence_outcome = match (&report.result, step.kind) {
+            (Ok(StepOutcome::Done { .. }), StepKind::Gate) => "passed",
+            (Ok(StepOutcome::Done { .. }), _) => "done",
+            (Ok(StepOutcome::Blocked { .. }), StepKind::Harness) => "blocked",
+            (Ok(StepOutcome::Blocked { .. }), _) => "failed",
+            (Err(_), StepKind::Harness) => "blocked",
+            (Err(_), _) => "failed",
+        };
+        self.write_evidence(
+            &step,
+            report.task,
+            report.attempt,
+            evidence_outcome,
+            &report.evidence,
+        );
         // A per-task report that names no task, or names one whose file has
         // gone, cannot be applied to the graph: marking the step done without
         // a task would open every join above it. The report blocks instead.
@@ -833,6 +909,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
             match self.open_question_from(&step, task.as_ref(), report.questions_before.as_ref()) {
                 Ok(Some(path)) => {
                     self.record_row(&step, task.as_ref(), report.attempt, "waiting")?;
+                    self.write_evidence(
+                        &step,
+                        report.task,
+                        report.attempt,
+                        "waiting",
+                        &report.evidence,
+                    );
                     self.note = Some(format!("waiting on {}", path.display()));
                     self.status = RunStatus::Waiting;
                     self.write_run()?;

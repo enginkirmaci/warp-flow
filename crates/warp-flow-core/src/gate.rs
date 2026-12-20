@@ -61,6 +61,8 @@ pub enum GateOutcome {
     Passed {
         /// How long the command took.
         took: Duration,
+        /// The last 20 lines of combined stdout and stderr.
+        tail: String,
     },
     /// The command exited non-zero.
     Failed {
@@ -97,17 +99,19 @@ impl Gate {
             });
         }
         let executed = execute(self, &self.cwd)?;
+        let tail = tail_lines(&executed.output, TAIL_LINES);
         Ok(match executed.status {
             None => GateOutcome::TimedOut {
                 took: executed.took,
             },
             Some(status) if status.success() => GateOutcome::Passed {
                 took: executed.took,
+                tail,
             },
             Some(status) => GateOutcome::Failed {
                 code: status.code().unwrap_or(-1),
                 took: executed.took,
-                tail: tail_lines(&executed.output, TAIL_LINES),
+                tail,
             },
         })
     }
@@ -431,7 +435,22 @@ mod tests {
         let dir = TempDir::new();
         let outcome = gate("true", dir.path(), 5_000).run().expect("run");
         match outcome {
-            GateOutcome::Passed { took } => assert!(took < Duration::from_secs(5)),
+            GateOutcome::Passed { took, .. } => assert!(took < Duration::from_secs(5)),
+            other => panic!("expected a pass, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_passing_command_keeps_the_last_twenty_lines() {
+        let dir = TempDir::new();
+        let command = "for i in $(seq 1 25); do echo \"ok $i\"; done";
+        let outcome = gate(command, dir.path(), 5_000).run().expect("run");
+        match outcome {
+            GateOutcome::Passed { tail, .. } => {
+                assert_eq!(tail.lines().count(), 20);
+                assert!(tail.starts_with("ok 6"), "{tail}");
+                assert!(tail.ends_with("ok 25"), "{tail}");
+            }
             other => panic!("expected a pass, got {other:?}"),
         }
     }
