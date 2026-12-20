@@ -222,6 +222,14 @@ impl FlowApp {
         }
         if switched_run {
             self.run_ui.record = RecordState::default();
+            self.run_ui.held_approval_pending = false;
+        }
+        // The held approval's pending flag lasts only until the scan shows the
+        // marker gone (or the record no longer held); it must never track a
+        // later run, gate or question.
+        let still_held = self.snapshot.find(&prep.key).is_some_and(is_held);
+        if !still_held {
+            self.run_ui.held_approval_pending = false;
         }
         // The note is optional on an approval and is never the whole answer,
         // so its field says what a note is instead of inviting one to answer.
@@ -498,6 +506,9 @@ impl FlowApp {
             });
         }
         if is_blocked(run, phase) {
+            if is_held(run) {
+                return Some(self.render_held_focus(run, cx));
+            }
             return Some(self.render_blocked_card(run, host, cx));
         }
         if is_paused(run, phase) {
@@ -1125,6 +1136,121 @@ impl FlowApp {
             .into_any_element()
     }
 
+    /// A held result: the durable `approve-result` `no`, the engine's real
+    /// reason and the one action that can move it on. Approve result opens the
+    /// shared review confirmation; it is neither a new question nor an answer
+    /// path. The pending line keeps a second approval off the card until the
+    /// next scan clears the durable marker.
+    fn render_held_focus(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
+        let reason = run
+            .stop_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                "The engine recorded the result on hold; approving it continues to cleanup."
+                    .to_owned()
+            });
+        let pending = self.run_ui.held_approval_pending;
+        let mut card = div()
+            .id("flow-run-held-card")
+            .debug_selector(|| "flow-run-held".into())
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::CHANGES)
+            .bg(theme::surface())
+            .px(px(14.))
+            .py(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon(
+                        "icons/icon-shield.svg",
+                        px(theme::icon_small()),
+                        theme::CHANGES,
+                    ))
+                    .child(
+                        div()
+                            .id("flow-run-held-title")
+                            .role(gpui::Role::Status)
+                            .aria_label("The result is on hold")
+                            .test_support()
+                            .text_size(px(theme::font_body()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::CHANGES)
+                            .child("The result is on hold"),
+                    )
+                    .child(div().flex_1())
+                    .child(head_mono(run.step.clone())),
+            )
+            .child(
+                div()
+                    .id("flow-run-held-reason")
+                    .debug_selector(|| "flow-run-held-reason".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(reason.clone())
+                    .test_support()
+                    .mt(px(8.))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.43))
+                    .text_color(theme::text_dim())
+                    .child(reason),
+            );
+        if pending {
+            card = card.child(
+                div()
+                    .id("flow-run-held-pending")
+                    .debug_selector(|| "flow-run-held-pending".into())
+                    .role(gpui::Role::Status)
+                    .aria_label("Approval sent; waiting for the next scan.")
+                    .test_support()
+                    .mt(px(10.))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child("Approval sent; waiting for the next scan."),
+            );
+        } else {
+            let key = run.key.clone();
+            let issue = run.dir.clone();
+            card = card.child(div().mt(px(10.)).flex().items_center().gap(px(8.)).child(
+                action_button(
+                    "flow-run-approve-result",
+                    "Approve result",
+                    true,
+                    Some("icons/icon-check.svg"),
+                    true,
+                    None,
+                    cx.listener(move |this, _, window, cx| {
+                        // The engine's own verdict names the result gate and
+                        // reports an in-flight worker; the confirm dispatch is
+                        // still the authority.
+                        let held = this.host.held_result_eligibility(&issue).ok();
+                        this.open_held_result_modal(key.clone(), held, window, cx);
+                    }),
+                ),
+            ));
+        }
+        card.child(
+            div()
+                .id("flow-run-held-helper")
+                .role(gpui::Role::Status)
+                .aria_label("Approving starts cleanup; nothing has been removed yet.")
+                .test_support()
+                .mt(px(8.))
+                .text_size(px(theme::font_meta()))
+                .line_height(relative(1.43))
+                .text_color(theme::text_muted())
+                .child("Approving starts cleanup; nothing has been removed yet."),
+        )
+        .into_any_element()
+    }
+
     // ---- the head's action row ---------------------------------------------
 
     /// The run's head actions: whatever [`crate::ui::actions::plan`] says its
@@ -1145,7 +1271,11 @@ impl FlowApp {
             .justify_end()
             .gap(px(6.));
 
-        if let Some(primary) = plan.primary {
+        // A held result's primary is Approve result on the state focus, never
+        // the blocked state's Resume/Retry the head would otherwise duplicate.
+        if let Some(primary) = plan.primary
+            && !is_held(run)
+        {
             let click_issue = issue.clone();
             row = row.child(action_button(
                 primary.id(),
@@ -1606,6 +1736,14 @@ fn is_blocked(run: &Run, phase: Option<Phase>) -> bool {
     let terminal =
         run.status.is_terminal() || matches!(phase, Some(Phase::Done) | Some(Phase::Abandoned));
     !terminal && (phase == Some(Phase::Blocked) || run.status.is_blocked())
+}
+
+/// Whether the scanned record is the durable held-result state: a blocked,
+/// still-open run carrying the engine's `held_result` marker and no open
+/// question. The marker is what separates it from an ordinary block or a
+/// failed gate; a closed record and an open question keep their own focuses.
+fn is_held(run: &Run) -> bool {
+    run.held_result && run.status.is_blocked() && run.question.is_none()
 }
 
 fn is_paused(run: &Run, phase: Option<Phase>) -> bool {

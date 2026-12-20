@@ -3,13 +3,17 @@
 //! the state-focus cards that read the real record.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use gpui::{
     Modifiers, MouseButton, Point, Role, TestAppContext, VisualTestContext, WindowHandle, px, size,
 };
 use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
+use warp_flow::host::{Driver, Host};
+use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::window::FlowApp;
 
@@ -170,6 +174,150 @@ fn seed_repair(
     .expect("repair file");
 }
 
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The shipped result shape: a closing report, the result gate and cleanup.
+const RESULT_WORKFLOW: &str = "[[step]]\nid = \"summary\"\nkind = \"harness\"\nskill = \"summary\"\n\
+     produces = \"summary.md\"\n\n\
+     [[step]]\nid = \"approve-result\"\nkind = \"question\"\ndepends_on = [\"summary\"]\n\n\
+     [[step]]\nid = \"cleanup\"\nkind = \"cleanup\"\ndepends_on = [\"approve-result\"]\n";
+
+/// One run record whose result is durably on hold, with the engine's stop note.
+fn seed_held_run(
+    repo: &Path,
+    id: &str,
+    status: &str,
+    step: &str,
+    rows: &[(&str, &str, u32, &str, &str)],
+) {
+    let dir = issue_dir(repo, id);
+    let mut body = format!(
+        "# Run: implement\n\n**Issue:** `{id}`\n\n**Workflow:** `implement` revision 7\n\n\
+         ## Log\n\n| Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n"
+    );
+    for (row_step, task, attempt, outcome, at) in rows {
+        body.push_str(&format!(
+            "| {row_step} | {task} | {attempt} | {outcome} | {at} |\n"
+        ));
+    }
+    body.push_str(
+        "\n**Run stopped:** result held at `approve-result`; approve the held result to continue to cleanup\n",
+    );
+    std::fs::write(
+        dir.join("run.md"),
+        format!(
+            "---\nissue: {id}\nworkflow: implement\nrevision: 7\nstep: {step}\n\
+             status: {status}\nheld_result: true\nmax_attempts: 4\n\
+             started: 2026-11-21T11:00:00Z\nupdated: 2026-11-21T12:00:00Z\n---\n{body}"
+        ),
+    )
+    .expect("run.md");
+}
+
+/// A committed repository whose result is durably held: the approve-result
+/// `no` was consumed, `held_result: true` is recorded, cleanup has not started
+/// and the merged task's branch still exists.
+fn seed_held_repo(home: &Path) -> PathBuf {
+    let repo = home.join("repo-held");
+    std::fs::create_dir_all(repo.join("src")).expect("repository folder");
+    run_git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+    run_git(&repo, &["config", "user.email", "probe@example.com"]);
+    run_git(&repo, &["config", "user.name", "UI Probe"]);
+    run_git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("src/lib.rs"), "alpha\n").expect("main's file");
+
+    let issue = repo.join(".scratch/demo");
+    std::fs::create_dir_all(issue.join("questions")).expect("questions folder");
+    std::fs::create_dir_all(issue.join("issues")).expect("issues folder");
+    std::fs::write(
+        issue.join("spec.md"),
+        "---\nstatus: ready-for-agent\n---\n\n# Held run\n\nBody.\n",
+    )
+    .expect("spec.md");
+    std::fs::write(issue.join("summary.md"), "# Summary\n\nOne landed task.\n")
+        .expect("summary.md");
+    std::fs::write(
+        warp_flow_core::layout::pinned_workflow(&issue),
+        format!("schema = 3\nname = \"implement\"\nrevision = 7\n\n{RESULT_WORKFLOW}"),
+    )
+    .expect("workflow.toml");
+    std::fs::write(
+        issue.join("issues/01-demo.md"),
+        "# 01: Demo\n\n**What to build:** the first task.\n**Blocked by:** None\n\
+         **Status:** resolved\n**Category:** feature\n**Branch:** agent/01-demo\n\n\
+         - [x] Acceptance criterion\n",
+    )
+    .expect("task file");
+    std::fs::write(
+        issue.join("questions/01.md"),
+        "---\nkind: approve\noptions: yes, no\nasked_by: approve-result\n\
+         state: consumed\nanswer: no\n---\n\n# Question 01: Approve the result?\n",
+    )
+    .expect("consumed question");
+    seed_held_run(
+        &repo,
+        "demo",
+        "blocked",
+        "approve-result",
+        &[
+            ("summary", "-", 1, "done", "2026-11-21T12:00:00Z"),
+            ("approve-result", "-", 1, "waiting", "2026-11-21T12:02:00Z"),
+            ("approve-result", "-", 1, "held", "2026-11-21T12:03:00Z"),
+        ],
+    );
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "the held fixture"]);
+
+    run_git(&repo, &["checkout", "-b", "agent/01-demo"]);
+    std::fs::write(repo.join("src/lib.rs"), "alpha\nbeta\n").expect("branch file");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "the task's work"]);
+    run_git(&repo, &["checkout", "main"]);
+    repo
+}
+
+/// A driver that stops immediately: a review action is applied by the real
+/// engine before the continuation driver runs, so the UI probe never reaches
+/// warp-agent's door.
+struct ProbeDriver;
+
+impl Driver for ProbeDriver {
+    fn run(&mut self) -> warp_flow_core::Result<warp_flow_core::run::RunStatus> {
+        Ok(warp_flow_core::run::RunStatus::Blocked)
+    }
+}
+
+fn probe_host() -> Arc<Host> {
+    Arc::new(Host::with_factory(|_| Ok(Box::new(ProbeDriver))))
+}
+
+fn open_probe_app(
+    cx: &mut TestAppContext,
+    repos: Vec<PathBuf>,
+) -> (WindowHandle<FlowApp>, gpui::Entity<FlowApp>) {
+    let mut page = None;
+    let handle = cx.open_window(size(px(1500.), px(1000.)), |window, cx| {
+        let app = FlowApp::with_host(Launch { repos }, probe_host(), window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    (handle, page.expect("the window entity exists"))
+}
+
 fn open_app(
     cx: &mut TestAppContext,
     repos: Vec<PathBuf>,
@@ -272,6 +420,28 @@ fn labels(cx: &mut VisualTestContext) -> Vec<String> {
             .filter_map(|element| element.label().map(str::to_owned))
             .collect()
     })
+}
+
+fn has_label_containing(cx: &mut VisualTestContext, needle: &str) -> bool {
+    labels(cx).iter().any(|label| label.contains(needle))
+}
+
+fn advance_scan(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+    settle(cx);
+}
+
+/// Advance the host poll and paint until `name` is in the frame.
+fn pump_until_bounds(cx: &mut VisualTestContext, name: &str, what: &str) {
+    let selector = selector(name);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cx.debug_bounds(selector).is_none() {
+        cx.executor().advance_clock(warp_flow::host::POLL_INTERVAL);
+        settle(cx);
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The standard structural workflow: a Plan question, a per-task Build, a
@@ -1100,6 +1270,19 @@ fn the_blocked_focus_quotes_the_real_repair_and_offers_retry(cx: &mut TestAppCon
 
     assert!(cx.debug_bounds("flow-run-blocked").is_some());
     assert!(
+        cx.debug_bounds("flow-run-held").is_none(),
+        "an ordinary failed gate is not the held result"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-approve-result").is_none(),
+        "the held approval is never offered for a failed gate"
+    );
+    assert!(
+        !has_label_containing(cx, "The result is on hold"),
+        "the held wording never appears for an ordinary block: {:?}",
+        labels(cx)
+    );
+    assert!(
         cx.debug_bounds("flow-run-focus-retry").is_some(),
         "the blocked focus offers the existing Retry gate action"
     );
@@ -1214,6 +1397,8 @@ fn the_landed_focus_shows_only_real_record_facts(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("flow-run-focus-start").is_none());
     assert!(cx.debug_bounds("flow-run-focus-resume").is_none());
     assert!(cx.debug_bounds("flow-run-focus-retry").is_none());
+    assert!(cx.debug_bounds("flow-run-held").is_none());
+    assert!(cx.debug_bounds("flow-run-approve-result").is_none());
     let state = cx.update(|window, _| window.find_by_label("Run state: merged"));
     assert_eq!(state.role(), Some(Role::Status));
     assert!(
@@ -1291,6 +1476,11 @@ fn the_waiting_question_and_the_selected_step_record_share_the_left_column(
 
     assert!(cx.debug_bounds("flow-run-question").is_some());
     assert!(cx.debug_bounds("flow-answer-yes").is_some());
+    assert!(
+        cx.debug_bounds("flow-run-held").is_none()
+            && cx.debug_bounds("flow-run-approve-result").is_none(),
+        "an open question never shows the held-result focus"
+    );
     assert!(cx.debug_bounds("flow-selected-step").is_some());
     assert!(cx.debug_bounds("flow-record-what-happened").is_some());
     for old in [
@@ -1309,6 +1499,355 @@ fn the_waiting_question_and_the_selected_step_record_share_the_left_column(
         cx.debug_bounds("flow-run-matrix-head").is_none()
             && cx.debug_bounds("flow-run-lane-code-01").is_none(),
         "the old matrix is gone while the question card stays"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_held_result_focus_offers_the_shared_approval_and_waits_for_the_scan(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("held");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_held_repo(&home);
+    let issue = repo.join(".scratch/demo");
+    let run_path = issue.join("run.md");
+    let question_path = issue.join("questions/01.md");
+    let reason = "result held at `approve-result`; approve the held result to continue to cleanup";
+
+    let (handle, page) = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 2);
+
+    assert!(
+        cx.debug_bounds("flow-run-held").is_some(),
+        "the scanned held marker is its own state focus"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-blocked").is_none(),
+        "a held result never renders as an ordinary block"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-focus-retry").is_none()
+            && cx.debug_bounds("flow-run-resume").is_none(),
+        "held state offers neither Retry nor Resume"
+    );
+    let title = cx.update(|window, _| window.find_by_label("The result is on hold"));
+    assert_eq!(title.role(), Some(Role::Status));
+    let shown_reason = cx.update(|window, _| window.find_by_label(reason));
+    assert_eq!(shown_reason.role(), Some(Role::Status));
+    assert!(
+        has_label_containing(cx, "Approving starts cleanup"),
+        "the card says what approving starts: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-run-approve-result").is_some(),
+        "the held focus offers Approve result"
+    );
+
+    let base = history_len(cx, &page);
+    click(cx, "flow-run-approve-result");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_some(),
+        "Approve result opens the shared confirmation"
+    );
+    assert_eq!(
+        history_len(cx, &page),
+        base + 1,
+        "opening the shared modal pushes one history step"
+    );
+    let content = page
+        .read_with(cx, |page, _| page.review_modal_content_for_probe())
+        .expect("the shared confirmation is open");
+    assert_eq!(content.title, "Approve result");
+    assert_eq!(content.confirm_label, "Approve result");
+    assert!(
+        has_label_containing(cx, "task 01"),
+        "the modal shows the real result scope: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "agent/01-demo"),
+        "the modal names the real merged branch: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "summary.md is published"),
+        "the modal reads the summary from the record: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "The earlier hold stays in the record"),
+        "the modal says the earlier no is untouched: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "nothing merged is touched"),
+        "the held approval leaves merged work alone: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "budget 4"),
+        "the modal reads the record's budget, not a fixed 3: {:?}",
+        labels(cx)
+    );
+
+    click(cx, "flow-review-confirm");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "confirm closes the shared modal"
+    );
+    assert_eq!(
+        history_len(cx, &page),
+        base,
+        "confirm consumes the confirmation's history step"
+    );
+    assert!(
+        page.read_with(cx, |page, _| page.held_approval_pending_for_probe()),
+        "the approval is waiting for the scan"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-approve-result").is_none(),
+        "the held approval is not offered twice before the scan"
+    );
+
+    let approved = std::fs::read_to_string(&run_path).expect("run.md after approval");
+    assert_eq!(
+        approved.matches("held result approved").count(),
+        1,
+        "one host call records exactly one durable approval:\n{approved}"
+    );
+    assert!(
+        approved.contains("| approve-result | - | 1 | done |"),
+        "the result gate is satisfied:\n{approved}"
+    );
+    assert!(
+        !approved.contains("held_result: true"),
+        "the durable held marker is cleared:\n{approved}"
+    );
+    assert!(
+        !approved.contains("| cleanup |"),
+        "cleanup waits for the continuation:\n{approved}"
+    );
+    let question = std::fs::read_to_string(&question_path).expect("question file");
+    assert!(
+        question.contains("state: consumed") && question.contains("answer: no"),
+        "the earlier no stays consumed and is never rewritten as a yes:\n{question}"
+    );
+    assert_eq!(
+        std::fs::read_dir(issue.join("questions"))
+            .expect("questions folder")
+            .count(),
+        1,
+        "the held approval writes no new question"
+    );
+
+    assert!(
+        page.read_with(cx, |page, _| {
+            page.snapshot_for_probe()
+                .runs()
+                .any(|run| run.held_result && run.key.id == "demo")
+        }),
+        "until the next scan the frame still renders the scanned held state"
+    );
+    advance_scan(cx);
+    pump_until_bounds(cx, "flow-run-blocked", "the approved run's ordinary block");
+    assert!(
+        cx.debug_bounds("flow-run-held").is_none(),
+        "the scan clears the held focus"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-approve-result").is_none(),
+        "the held approval leaves after the scan"
+    );
+    assert!(
+        !page.read_with(cx, |page, _| page.held_approval_pending_for_probe()),
+        "the pending flag clears on the scan"
+    );
+    assert!(
+        !has_label_containing(cx, "The result is on hold"),
+        "the held wording leaves after the scan: {:?}",
+        labels(cx)
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_held_result_approval_surfaces_a_host_refusal_in_the_shared_modal(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("held-refused");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_held_repo(&home);
+    let issue = repo.join(".scratch/demo");
+    let run_path = issue.join("run.md");
+    let before = std::fs::read_to_string(&run_path).expect("run.md before approval");
+
+    let (handle, page) = open_probe_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 2);
+    assert!(cx.debug_bounds("flow-run-held").is_some());
+    let base = history_len(cx, &page);
+    click(cx, "flow-run-approve-result");
+    assert!(cx.debug_bounds("flow-review-modal").is_some());
+
+    // The modal was opened on the held scan; a question appearing before the
+    // confirm makes the host refuse with the engine's own sentence.
+    seed_question(
+        &repo,
+        "demo",
+        2,
+        "approve",
+        "approve-result",
+        "A question opened before the approval",
+    );
+    click(cx, "flow-review-confirm");
+
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_some(),
+        "a refused approval keeps the shared confirmation open"
+    );
+    assert!(
+        !page.read_with(cx, |page, _| page.review_modal_pending_for_probe()),
+        "the in-flight state clears after the refusal"
+    );
+    let error = page
+        .read_with(cx, |page, _| page.review_modal_error_for_probe())
+        .expect("the host refusal is shown in the modal");
+    assert!(
+        error.contains("still open"),
+        "the engine's own refusal sentence is shown: {error}"
+    );
+    assert_eq!(
+        history_len(cx, &page),
+        base + 1,
+        "the refused confirmation stays open as one history step"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&run_path).expect("run.md after refusal"),
+        before,
+        "a refused held approval mutates nothing"
+    );
+
+    click(cx, "flow-review-cancel");
+    assert!(cx.debug_bounds("flow-review-modal").is_none());
+    assert_eq!(history_len(cx, &page), base);
+    assert!(
+        cx.debug_bounds("flow-run-held").is_some()
+            && cx.debug_bounds("flow-run-approve-result").is_some(),
+        "the scanned held state is still offered after a no-op close"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn an_open_question_keeps_a_stale_held_marker_from_offering_the_held_approval(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("held-question");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-question",
+        "ready-for-agent",
+        "Held question",
+        "Body.",
+    );
+    seed_workflow(&repo, "run-question", RESULT_WORKFLOW);
+    seed_held_run(
+        &repo,
+        "run-question",
+        "blocked",
+        "approve-result",
+        &[
+            ("summary", "-", 1, "done", "2026-11-21T12:00:00Z"),
+            ("approve-result", "-", 1, "held", "2026-11-21T12:03:00Z"),
+        ],
+    );
+    seed_question(
+        &repo,
+        "run-question",
+        1,
+        "approve",
+        "approve-result",
+        "Approve the result?",
+    );
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-question");
+
+    assert!(
+        cx.debug_bounds("flow-run-question").is_some(),
+        "the open question is the focus"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-held").is_none()
+            && cx.debug_bounds("flow-run-approve-result").is_none(),
+        "a stale held marker never outranks the open question"
+    );
+    assert!(
+        !has_label_containing(cx, "The result is on hold"),
+        "the held wording never appears for an open question: {:?}",
+        labels(cx)
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_cleaned_up_run_with_a_stale_held_marker_never_offers_the_held_approval(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("held-cleaned");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-cleaned", "ready-for-agent", "Cleaned", "Body.");
+    seed_workflow(&repo, "run-cleaned", RESULT_WORKFLOW);
+    seed_held_run(
+        &repo,
+        "run-cleaned",
+        "done",
+        "cleanup",
+        &[
+            ("summary", "-", 1, "done", "2026-11-21T12:00:00Z"),
+            ("approve-result", "-", 1, "held", "2026-11-21T12:03:00Z"),
+            ("cleanup", "-", 1, "done", "2026-11-21T12:05:00Z"),
+        ],
+    );
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 0);
+
+    assert!(
+        cx.debug_bounds("flow-run-focus-landed").is_some(),
+        "a cleaned-up record is landed"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-held").is_none()
+            && cx.debug_bounds("flow-run-approve-result").is_none(),
+        "a closed record never offers the held approval"
+    );
+    assert!(
+        !has_label_containing(cx, "The result is on hold"),
+        "the held wording never appears for a closed record: {:?}",
+        labels(cx)
     );
 
     cleanup(home);

@@ -1,7 +1,7 @@
 //! The shared review confirmation modal.
 //!
-//! One centred confirmation table is used by the Changes review bar and (in
-//! Task 24) by the Run tab's held-result card. The rows are built by the pure
+//! One centred confirmation table is used by the Changes review bar and by the
+//! Run tab's held-result card. The rows are built by the pure
 //! [`crate::ui::changes_model::confirmation`] from the pinned graph, the run
 //! record, the host's eligibility verdict and the real task branches; this
 //! module owns the dialog chrome, the Request changes note, the single host
@@ -55,10 +55,6 @@ pub(crate) struct ReviewModalRequest {
 impl ReviewModalRequest {
     /// The Run held-result card's request: the run-scoped held approval, with
     /// the task facts the modal reads for the real result/cleanup scope.
-    #[allow(
-        dead_code,
-        reason = "Task 24's Run held-result card opens the shared confirmation through this request"
-    )]
     pub(crate) fn approve_held(
         key: RunKey,
         held_eligibility: Option<ApproveHeldResultEligibility>,
@@ -232,10 +228,6 @@ impl FlowApp {
     ///
     /// The Run state focus passes the host's run-scoped held verdict; the same
     /// modal, confirm path, error handling and scan wait serve Changes and Run.
-    #[allow(
-        dead_code,
-        reason = "Task 24's Run held-result card opens the shared confirmation through this seam"
-    )]
     pub(crate) fn open_held_result_modal(
         &mut self,
         key: RunKey,
