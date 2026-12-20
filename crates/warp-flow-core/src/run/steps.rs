@@ -1745,10 +1745,35 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let repo = self.repo.as_ref().ok_or_else(|| {
             Error::Run("no repository is configured for task worktrees".to_owned())
         })?;
+        // A task with no branch record is getting its worktree for the first
+        // time here, so the worktree's HEAD is the commit it forked from.
+        // Record it before the branch line: a merged task's diff is later
+        // read against this reference after the branch is gone. A task that
+        // already records its branch is a resume or a pre-created worktree;
+        // its current HEAD may already carry commits, so it is not a base.
+        let fresh = task.branch.is_none();
         let worktree = TaskWorktree::create(repo, task)?;
+        if fresh && task.base.is_none() {
+            let base = worktree.head_commit()?;
+            self.record_base(task, &base)?;
+        }
         self.record_branch(task, &worktree.branch)?;
         self.worktrees.insert(task.number, worktree.clone());
         Ok(worktree)
+    }
+
+    /// Record the commit a task's freshly created worktree forked from,
+    /// before the branch line is written.
+    ///
+    /// The scheduler thread is the only writer of the issue folder, and this
+    /// runs on it; a write that fails fails the step rather than leaving the
+    /// task's diff without its base.
+    pub(crate) fn record_base(&mut self, task: &Task, base: &str) -> Result<()> {
+        if task.base.as_deref() == Some(base) {
+            return Ok(());
+        }
+        let mut issue = Issue::open(&self.issue)?;
+        issue.set_base(task.number, base)
     }
 
     /// Record the branch the worktree lives on, before a session can use it.

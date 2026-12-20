@@ -397,6 +397,25 @@ impl TaskWorktree {
         lookup(repo, task.number, branch)
     }
 
+    /// The commit the worktree currently has checked out.
+    ///
+    /// `Runner::worktree` calls this immediately after a fresh worktree is
+    /// created, before any session can commit to its branch, so the value is
+    /// the commit the task forked from. It is the `**Base:**` reference a
+    /// merged task's diff is later read against.
+    pub(crate) fn head_commit(&self) -> Result<String> {
+        let output = git(&self.path, &["rev-parse", "HEAD"])?;
+        require_git(&output, "read the worktree HEAD", &self.path)?;
+        let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if sha.is_empty() {
+            return Err(Error::Run(format!(
+                "git reported no HEAD commit in {}",
+                self.path.display()
+            )));
+        }
+        Ok(sha)
+    }
+
     /// Remove the worktree's folder and its registration.
     ///
     /// The branch always survives, so the task's commits stay reachable for a
@@ -596,6 +615,8 @@ mod tests {
             category: "feature".to_owned(),
             blocked_by: Vec::new(),
             branch: None,
+            base: None,
+            merged: None,
         }
     }
 

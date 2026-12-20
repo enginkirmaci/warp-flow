@@ -170,7 +170,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     // without the row (or both), never a `merged` row whose
                     // task is still ready for the merge's named repair steps
                     // to receive as ordinary work.
-                    if let Err(error) = self.resolve_task(task.number) {
+                    if let Err(error) = self.resolve_task(task.number, &commit) {
                         return self.block_merge_engine_failure(step, task, attempt, &error);
                     }
                     if let Err(error) = self.record_row(step, Some(task), attempt, "merged") {
@@ -191,7 +191,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     // the record is reconciled instead of merging it twice.
                     // The same order as a fresh merge keeps the record from
                     // ever saying merged while the task still waits for work.
-                    if let Err(error) = self.resolve_task(task.number) {
+                    if let Err(error) = self.resolve_task(task.number, &commit) {
                         return self.block_merge_engine_failure(step, task, attempt, &error);
                     }
                     if let Err(error) = self.record_row(step, Some(task), attempt, "merged") {
@@ -541,8 +541,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
     }
 
     /// Write `resolved` on a task; the merge step is the only caller.
-    pub(crate) fn resolve_task(&self, number: u32) -> Result<()> {
+    pub(crate) fn resolve_task(&self, number: u32, merged: &str) -> Result<()> {
         let mut issue = Issue::open(&self.issue)?;
+        // Record the landed commit before the task is closed: a crash between
+        // the two leaves a merged reference on an open task (the next merge
+        // attempt reconciles it as already merged) rather than a closed task
+        // whose changes can no longer be resolved after cleanup.
+        issue.set_merged(number, merged)?;
         issue.set_status(number, Status::Resolved)
     }
 

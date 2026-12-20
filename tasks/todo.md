@@ -4,7 +4,7 @@ Plan: [`plan.md`](plan.md) · Spec: [`../SPEC-step-evidence.md`](../SPEC-step-ev
 
 ## Phase 1 — Durable references and diffs
 
-- [ ] 01 — Record base and merge commit references on the task file
+- [x] 01 — Record base and merge commit references on the task file
 - [ ] 02 — Resolve task diffs from recorded refs and recover legacy merges
 
 ### Checkpoint: references and diffs

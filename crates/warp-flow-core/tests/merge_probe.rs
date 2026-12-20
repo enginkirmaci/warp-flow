@@ -130,6 +130,8 @@ fn task(number: u32, title: &str) -> Task {
         category: "feature".to_owned(),
         blocked_by: Vec::new(),
         branch: None,
+        base: None,
+        merged: None,
     }
 }
 

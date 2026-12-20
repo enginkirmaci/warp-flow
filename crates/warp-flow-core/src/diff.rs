@@ -895,6 +895,8 @@ mod tests {
             category: "feature".to_owned(),
             blocked_by: Vec::new(),
             branch: None,
+            base: None,
+            merged: None,
         }
     }
 

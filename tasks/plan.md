@@ -48,7 +48,7 @@ The completed runs-redesign plan is archived at
 
 ### Phase 1 — Durable references and diffs
 
-- [ ] **Task 01 — Record base and merge commit references on the task file**
+- [x] **Task 01 — Record base and merge commit references on the task file**
   - Acceptance: optional `**Base:**`/`**Merged:**` parse as validated SHAs and
     malformed values fail; worktree creation records `Base` before `Branch`;
     merge and `already merged` record `Merged`; existing task-file bytes are

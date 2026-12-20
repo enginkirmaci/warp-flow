@@ -180,6 +180,16 @@ fn a_merge_step_marks_the_task_resolved_and_the_run_is_done() {
         Status::Resolved,
         "the merge step is the only writer of resolved"
     );
+    let merge_commit = run_git(&root, &["log", "--merges", "--format=%H", "main"])
+        .lines()
+        .next()
+        .map(str::to_owned)
+        .expect("the merge commit is on main");
+    assert_eq!(
+        issue.task(1).expect("task 1").merged.as_deref(),
+        Some(merge_commit.as_str()),
+        "the task file records the merge commit that landed it"
+    );
     assert!(root.join("feature.txt").is_file(), "the branch landed");
     let merges = run_git(&root, &["log", "--merges", "--format=%s", "main"]);
     assert!(merges.contains("flow: merge task 01"), "{merges}");
@@ -202,6 +212,66 @@ fn a_merge_step_marks_the_task_resolved_and_the_run_is_done() {
     assert_eq!(calls.len(), 2, "analyze then code");
     assert_eq!(calls[1].step.id, "code");
     assert_eq!(calls[1].workdir, worktree.path);
+}
+
+#[test]
+fn a_fresh_worktree_records_the_base_commit_it_forked_from() {
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    let repo = Repo::open(&root).expect("repo opens");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+"#,
+    );
+    #[derive(Clone)]
+    struct CommittingHarness;
+    impl crate::harness::Harness for CommittingHarness {
+        fn run(
+            &mut self,
+            request: &crate::harness::StepRequest,
+        ) -> Result<crate::harness::StepOutcome> {
+            fs::write(request.workdir.join("task.txt"), "work\n").expect("task file");
+            run_git(&request.workdir, &["add", "task.txt"]);
+            run_git(&request.workdir, &["commit", "--quiet", "-m", "task work"]);
+            Ok(crate::harness::StepOutcome::Done {
+                wrote: Vec::new(),
+                text: "coded".to_owned(),
+            })
+        }
+    }
+    let harness = CommittingHarness;
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.max_attempts = 2;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let opened = Issue::open(&issue).expect("issue reopens");
+    let task = opened.task(1).expect("task 1");
+    let branch = task.branch.as_deref().expect("the branch is recorded");
+    let tip = run_git(&root, &["rev-parse", branch]).trim().to_owned();
+    let parent = run_git(&root, &["rev-parse", &format!("{branch}^")])
+        .trim()
+        .to_owned();
+    assert_eq!(
+        task.base.as_deref(),
+        Some(parent.as_str()),
+        "a fresh worktree records the commit its first task commit sits on"
+    );
+    assert_ne!(task.base.as_deref(), Some(tip.as_str()));
 }
 
 #[test]

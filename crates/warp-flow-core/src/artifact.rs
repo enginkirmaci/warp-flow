@@ -28,6 +28,12 @@ use crate::{Error, Result};
 /// The field a task's worktree branch is recorded on.
 const BRANCH_KEY: &str = "Branch";
 
+/// The field a task's worktree base commit is recorded on.
+const BASE_KEY: &str = "Base";
+
+/// The field the merge commit that landed a task is recorded on.
+const MERGED_KEY: &str = "Merged";
+
 /// The names a `Status:` line may carry, for error messages.
 const STATUS_NAMES: &str =
     "needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix, resolved";
@@ -119,6 +125,16 @@ pub struct Task {
     /// and reads it from every later attempt, so the branch is decided once
     /// instead of being re-derived from a title that may have changed.
     pub branch: Option<String>,
+    /// The commit the task's worktree forked from, from the `**Base:**` line.
+    ///
+    /// Recorded when the engine first creates the worktree, before any session
+    /// can commit to the branch; it is what lets a merged task's diff outlive
+    /// the branch and the merge. `None` for runs recorded before this field.
+    pub base: Option<String>,
+    /// The merge commit that landed the task's work on the base branch, from
+    /// the `**Merged:**` line. `None` until a merge lands (or for runs from
+    /// before this field).
+    pub merged: Option<String>,
 }
 
 impl Task {
@@ -211,6 +227,21 @@ impl Task {
                 }
             })
             .transpose()?;
+        let reference = |name: &str| -> Result<Option<String>> {
+            let Some(value) = field(name).map(str::trim).filter(|value| !value.is_empty()) else {
+                return Ok(None);
+            };
+            if valid_sha(value) {
+                Ok(Some(value.to_owned()))
+            } else {
+                Err(malformed_task(
+                    path,
+                    format!("the `**{name}:**` line `{value}` is not a commit SHA"),
+                ))
+            }
+        };
+        let base = reference(BASE_KEY)?;
+        let merged = reference(MERGED_KEY)?;
 
         Ok(Self {
             number,
@@ -220,8 +251,17 @@ impl Task {
             category: category.to_owned(),
             blocked_by,
             branch,
+            base,
+            merged,
         })
     }
+}
+
+/// Whether `value` is a commit SHA a task record may carry: 7 to 64 ASCII hex
+/// digits. Full SHA-1 is 40 characters; the shorter bound accepts git's
+/// abbreviated output while still refusing a name or a ref.
+pub(crate) fn valid_sha(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Whether `branch` is a branch record this task may own.
@@ -767,6 +807,67 @@ impl Issue {
         task.branch = Some(branch.to_owned());
         Ok(())
     }
+
+    /// Record the commit a task's worktree forked from, in place.
+    ///
+    /// The first `**Base:**` line is rewritten; when the task has none, one is
+    /// inserted after the last `**…:**` field of the header block. Every other
+    /// byte of the task file is preserved, as at [`Issue::set_branch`].
+    pub fn set_base(&mut self, number: u32, base: &str) -> Result<()> {
+        self.set_sha(number, BASE_KEY, base)?;
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.number == number) {
+            task.base = Some(base.trim().to_owned());
+        }
+        Ok(())
+    }
+
+    /// Record the merge commit that landed a task's work, in place.
+    ///
+    /// The first `**Merged:**` line is rewritten; when the task has none, one
+    /// is inserted after the last `**…:**` field of the header block. Every
+    /// other byte of the task file is preserved.
+    pub fn set_merged(&mut self, number: u32, merged: &str) -> Result<()> {
+        self.set_sha(number, MERGED_KEY, merged)?;
+        if let Some(task) = self.tasks.iter_mut().find(|task| task.number == number) {
+            task.merged = Some(merged.trim().to_owned());
+        }
+        Ok(())
+    }
+
+    /// Rewrite or insert one engine-owned commit reference on a task file.
+    fn set_sha(&mut self, number: u32, key: &str, value: &str) -> Result<()> {
+        let value = value.trim();
+        if !valid_sha(value) {
+            return Err(Error::malformed(
+                "task",
+                format!(
+                    "`{value}` is not a commit SHA for task {number:02}; expected 7 to 64 hex \
+                     digits"
+                ),
+            ));
+        }
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|task| task.number == number)
+            .ok_or_else(|| {
+                Error::malformed("issue folder", format!("task {number:02} does not exist"))
+            })?;
+        let path = task.path.clone();
+        let text = fs::read_to_string(&path).map_err(|error| Error::io(&path, error))?;
+        let updated = match replace_field(&text, key, value) {
+            Some(updated) => updated,
+            None => insert_field(&text, key, value).ok_or_else(|| {
+                Error::malformed_file(
+                    "task",
+                    &path,
+                    format!("no `**…:**` field block to add a `**{key}:**` line to"),
+                )
+            })?,
+        };
+        write_atomic(&path, &updated)?;
+        Ok(())
+    }
 }
 
 /// Replace the first `**Status:**` line's value, keeping everything else.
@@ -1158,6 +1259,117 @@ mod tests {
         .expect("parses");
 
         assert_eq!(task.branch, None);
+    }
+
+    #[test]
+    fn base_and_merged_lines_are_read_into_the_task() {
+        let base = "0123456789abcdef0123456789abcdef01234567";
+        let merged = "fedcba9876543210fedcba9876543210fedcba98";
+        let text = task_text(1, "ready-for-agent", "None").replace(
+            "**Category:** feature\n",
+            &format!("**Category:** feature\n**Base:** {base}\n**Merged:** {merged}\n"),
+        );
+
+        let task = Task::parse(Path::new("issues/01-a-task.md"), &text).expect("parses");
+
+        assert_eq!(task.base.as_deref(), Some(base));
+        assert_eq!(task.merged.as_deref(), Some(merged));
+    }
+
+    #[test]
+    fn a_malformed_base_or_merged_record_is_refused() {
+        for (field, value) in [
+            ("Base", "not-a-sha"),
+            ("Base", "abc12"),
+            ("Merged", "zzzzzzzz"),
+            (
+                "Merged",
+                "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef123",
+            ),
+        ] {
+            let text = task_text(1, "ready-for-agent", "None").replace(
+                "**Category:** feature\n",
+                &format!("**Category:** feature\n**{field}:** {value}\n"),
+            );
+            let error = Task::parse(Path::new("issues/01-a-task.md"), &text)
+                .expect_err("a malformed commit reference is refused");
+            assert!(
+                error.to_string().contains("commit SHA"),
+                "{field} `{value}`: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_base_and_merged_insert_and_rewrite_only_their_lines() {
+        let (_dir, path) = issue_with(&[(1, "ready-for-agent", "None")]);
+        let file = path.join("issues/01-task.md");
+        let before = fs::read_to_string(&file).expect("read before");
+        let mut issue = Issue::open(&path).expect("open");
+
+        issue
+            .set_base(1, "0123456789abcdef")
+            .expect("the base is recorded");
+        issue
+            .set_merged(1, "fedcba9876543210")
+            .expect("the merge commit is recorded");
+        let after = fs::read_to_string(&file).expect("read after");
+
+        assert!(
+            after.contains(
+                "**Category:** feature\n**Base:** 0123456789abcdef\n**Merged:** fedcba9876543210\n"
+            ),
+            "the lines land after the header block: {after}"
+        );
+        assert!(
+            !before.contains("**Base:**") && !before.contains("**Merged:**"),
+            "the fixture starts without references"
+        );
+        assert_eq!(
+            issue.task(1).expect("task").base.as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(
+            issue.task(1).expect("task").merged.as_deref(),
+            Some("fedcba9876543210")
+        );
+
+        issue
+            .set_merged(1, "0011223344556677")
+            .expect("the merge commit is rewritten");
+        let rewritten = fs::read_to_string(&file).expect("read rewritten");
+        assert_eq!(
+            rewritten,
+            after.replace(
+                "**Merged:** fedcba9876543210",
+                "**Merged:** 0011223344556677"
+            ),
+            "only the merged line changes"
+        );
+    }
+
+    #[test]
+    fn set_base_and_merged_refuse_a_malformed_sha() {
+        let (_dir, path) = issue_with(&[(1, "ready-for-agent", "None")]);
+        let file = path.join("issues/01-task.md");
+        let before = fs::read_to_string(&file).expect("read before");
+        let mut issue = Issue::open(&path).expect("open");
+
+        assert!(
+            issue
+                .set_base(1, "not-a-sha")
+                .expect_err("a malformed base is refused")
+                .to_string()
+                .contains("commit SHA")
+        );
+        assert!(
+            issue
+                .set_merged(1, "")
+                .expect_err("an empty merge commit is refused")
+                .to_string()
+                .contains("commit SHA")
+        );
+        assert_eq!(fs::read_to_string(&file).expect("read after"), before);
     }
 
     #[test]
