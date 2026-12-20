@@ -82,9 +82,11 @@ use gpui::{
     px,
 };
 
+mod diagram;
 mod layout;
 mod route;
 
+pub use diagram::Diagram;
 pub use layout::{
     DIAGRAM_PADDING, GAP_X, GAP_Y, LOOP_ROOM, Layout, Link, Metrics, NODE_H, NODE_PADDING, NODE_W,
     Node, kind_word, layout, layout_at, live_layout,

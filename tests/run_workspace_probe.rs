@@ -15,7 +15,8 @@ use warp_flow::app::Launch;
 use warp_flow::host::{Driver, Host};
 use warp_flow::store;
 use warp_flow::theme;
-use warp_flow::ui::window::FlowApp;
+use warp_flow::ui::screens::Screen;
+use warp_flow::ui::window::{FlowApp, Section};
 
 /// `HOME` is process-global and the settings document resolves from it, so the
 /// scenarios take turns on one lock.
@@ -466,6 +467,16 @@ const PHASED_WORKFLOW: &str = "[[step]]\nid = \"draft\"\nkind = \"harness\"\nski
      [[step]]\nid = \"confirm\"\nkind = \"question\"\ndepends_on = [\"report\"]\n\n\
      [[step]]\nid = \"tidy\"\nkind = \"cleanup\"\ndepends_on = [\"confirm\"]\n";
 
+/// The graph rail's pinned workflow: a chain with a done step, a running
+/// per-task step, a gate not run yet, an open question and a disabled gate.
+const GRAPH_RAIL_WORKFLOW: &str = "[[step]]\nid = \"draft\"\nkind = \"harness\"\nskill = \"analyze\"\n\n\
+     [[step]]\nid = \"build\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n\n\
+     [[step]]\nid = \"check\"\nkind = \"gate\"\ncommand = \"cargo test\"\n\
+     depends_on = [\"build\"]\n\n\
+     [[step]]\nid = \"sign-off\"\nkind = \"question\"\ndepends_on = [\"check\"]\n\n\
+     [[step]]\nid = \"off\"\nkind = \"gate\"\nenabled = false\ncommand = \"true\"\n\
+     depends_on = [\"sign-off\"]\n";
+
 #[gpui_kit::gpui::test]
 fn the_run_tab_is_a_sixty_forty_split_with_a_sticky_full_height_rail(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -504,6 +515,12 @@ fn the_run_tab_is_a_sixty_forty_split_with_a_sticky_full_height_rail(cx: &mut Te
     assert!(
         cx.debug_bounds("flow-run-workflow").is_some(),
         "the rail owns the Run screen's workflow selector"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-mode").is_some()
+            && cx.debug_bounds("flow-rail-mode-steps").is_some()
+            && cx.debug_bounds("flow-rail-mode-workflow").is_some(),
+        "the rail header carries the Steps/Workflow mode toggle"
     );
     assert!(cx.debug_bounds("flow-run-workflow-note").is_none());
     for old in [
@@ -569,6 +586,304 @@ fn the_run_tab_is_a_sixty_forty_split_with_a_sticky_full_height_rail(cx: &mut Te
         separator.numeric_value()
     );
     assert_eq!(separator.value(), Some("40%"));
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("graph-rail");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-graph", "ready-for-agent", "Graph rail", "Body.");
+    seed_run(
+        &repo,
+        "run-graph",
+        "running",
+        "build@01",
+        &[
+            ("draft", "-", 1, "done", "2026-11-21T12:00:00Z"),
+            ("build", "01", 1, "running", "2026-11-21T12:05:00Z"),
+        ],
+    );
+    seed_workflow(&repo, "run-graph", GRAPH_RAIL_WORKFLOW);
+    seed_task(&repo, "run-graph", 1, "The task");
+    seed_question(&repo, "run-graph", 1, "approve", "sign-off", "Sign off?");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-graph");
+    assert_eq!(history_len(cx, &page), 1);
+
+    // Steps is the default view and the toggle lives in the rail header.
+    assert!(cx.debug_bounds("flow-rail-mode").is_some());
+    assert!(cx.debug_bounds("flow-rail-list").is_some());
+    assert!(cx.debug_bounds("flow-rail-graph").is_none());
+    assert!(
+        cx.debug_bounds("flow-rail-template").is_none(),
+        "the Template action belongs to the Workflow rail header"
+    );
+    assert!(
+        cx.debug_bounds("flow-nav-workflow").is_some(),
+        "the top-level Workflow tab stays until Task 25 removes it"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("Steps view").checked()),
+        Some(true),
+        "the Steps segment is on"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("Workflow view").checked()),
+        Some(false),
+        "the Workflow segment is off"
+    );
+
+    // Workflow draws the pinned graph with the shared ui::graph layout.
+    click(cx, "flow-rail-mode-workflow");
+    assert_eq!(
+        history_len(cx, &page),
+        1,
+        "the mode toggle is view state, not navigation"
+    );
+    assert!(cx.debug_bounds("flow-rail-graph-scroll").is_some());
+    assert!(cx.debug_bounds("flow-rail-graph").is_some());
+    assert!(cx.debug_bounds("flow-rail-list").is_none());
+    assert!(
+        cx.debug_bounds("flow-rail-step-draft").is_none(),
+        "the graph replaces the step rows"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-template").is_some(),
+        "the Workflow rail header carries Template"
+    );
+    for id in ["draft", "build", "check", "sign-off", "off"] {
+        let name = format!("flow-rail-node-{id}");
+        assert!(
+            cx.debug_bounds(selector(&name)).is_some(),
+            "pinned graph step {id} is a node in the rail"
+        );
+    }
+
+    // The node states are the run's real states, labelled like the rows.
+    for (id, word) in [
+        ("draft", "done"),
+        ("build", "running"),
+        ("check", "idle"),
+        ("sign-off", "waiting on you"),
+        ("off", "skipped"),
+    ] {
+        let state = cx.update(|window, _| window.find_by_label(&format!("{id}: {word}")));
+        assert_eq!(
+            state.role(),
+            Some(Role::Status),
+            "node {id} reports its real state {word}"
+        );
+        let name = format!("flow-rail-node-{id}-state");
+        assert!(
+            cx.debug_bounds(selector(&name)).is_some(),
+            "node {id} draws its state"
+        );
+    }
+
+    // The nodes sit at the shared ui::graph layout's size and spacing.
+    let draft = bounds(cx, "flow-rail-node-draft");
+    let build = bounds(cx, "flow-rail-node-build");
+    assert!(
+        (f32::from(draft.size.width) - warp_flow::ui::graph::NODE_W).abs() < 1.0,
+        "the node is the shared layout's width"
+    );
+    let rank_step = f32::from(build.origin.y) - f32::from(draft.origin.y);
+    assert!(
+        (rank_step - (warp_flow::ui::graph::NODE_H + warp_flow::ui::graph::GAP_Y)).abs() < 1.0,
+        "the node rows follow the shared layout's rank spacing: {rank_step}"
+    );
+
+    // The current step starts selected, and selecting a node selects the same
+    // step in the main panel and pushes history like a row does.
+    let build_node = cx.update(|window, _| window.find_by_label("Step build"));
+    assert_eq!(build_node.role(), Some(Role::ListBoxOption));
+    assert_eq!(build_node.selected(), Some(true));
+    assert!(cx.debug_bounds("flow-rail-node-selected-build").is_some());
+    click(cx, "flow-rail-node-draft");
+    assert_eq!(history_len(cx, &page), 2);
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("draft"));
+    assert!(cx.debug_bounds("flow-selected-step-draft").is_some());
+    assert!(cx.debug_bounds("flow-selected-step-build").is_none());
+    let draft_node = cx.update(|window, _| window.find_by_label("Step draft"));
+    assert_eq!(draft_node.selected(), Some(true));
+    assert!(cx.debug_bounds("flow-rail-node-selected-draft").is_some());
+    assert!(cx.debug_bounds("flow-rail-node-selected-build").is_none());
+
+    // Switching back to Steps preserves the selection.
+    click(cx, "flow-rail-mode-steps");
+    assert_eq!(history_len(cx, &page), 2);
+    assert!(cx.debug_bounds("flow-rail-list").is_some());
+    assert!(cx.debug_bounds("flow-rail-graph").is_none());
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("draft"));
+    assert!(cx.debug_bounds("flow-selected-step-draft").is_some());
+    let row = cx.update(|window, _| window.find_by_label("Step draft"));
+    assert_eq!(row.selected(), Some(true));
+    assert!(cx.debug_bounds("flow-rail-step-draft").is_some());
+
+    // A row selection survives the switch back to Workflow too.
+    click(cx, "flow-rail-step-check");
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("check"));
+    let row_history = history_len(cx, &page);
+    click(cx, "flow-rail-mode-workflow");
+    assert_eq!(history_len(cx, &page), row_history);
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("check"));
+    assert!(cx.debug_bounds("flow-selected-step-check").is_some());
+    let check_node = cx.update(|window, _| window.find_by_label("Step check"));
+    assert_eq!(check_node.selected(), Some(true));
+    assert!(cx.debug_bounds("flow-rail-node-selected-check").is_some());
+
+    // The mini rail keeps showing Steps even while Workflow is the stored view.
+    click(cx, "flow-rail-collapse");
+    assert!(cx.debug_bounds("flow-rail-mini").is_some());
+    assert!(cx.debug_bounds("flow-rail-mini-step-draft").is_some());
+    assert!(cx.debug_bounds("flow-rail-graph").is_none());
+    click(cx, "flow-rail-expand");
+    assert!(cx.debug_bounds("flow-rail-graph").is_some());
+    assert!(
+        cx.debug_bounds("flow-rail-graph-scroll").is_some(),
+        "restoring the rail restores the stored Workflow view"
+    );
+    let check_node = cx.update(|window, _| window.find_by_label("Step check"));
+    assert_eq!(
+        check_node.selected(),
+        Some(true),
+        "the selection survives collapse and restore"
+    );
+
+    // The rail is read-only: no editor controls or graph mutations exist.
+    for control in [
+        "flow-workflow-add",
+        "flow-workflow-save",
+        "flow-workflow-save-button",
+    ] {
+        assert!(
+            cx.debug_bounds(control).is_none(),
+            "the rail graph offers no editor control {control}"
+        );
+    }
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_workflow_rail_template_opens_the_repository_editor_and_back_restores_the_graph(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("graph-template");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-graph-template",
+        "ready-for-agent",
+        "Graph template",
+        "Body.",
+    );
+    seed_run(
+        &repo,
+        "run-graph-template",
+        "running",
+        "build@01",
+        &[
+            ("draft", "-", 1, "done", "2026-11-21T12:00:00Z"),
+            ("build", "01", 1, "running", "2026-11-21T12:05:00Z"),
+        ],
+    );
+    seed_workflow(&repo, "run-graph-template", GRAPH_RAIL_WORKFLOW);
+    seed_task(&repo, "run-graph-template", 1, "The task");
+    // The repository's own template is distinct from the pinned graph so the
+    // probe proves Template opens the repository's workflow editor.
+    std::fs::create_dir_all(warp_flow_core::layout::dir(&repo)).expect("flow folder");
+    std::fs::write(
+        warp_flow_core::layout::workflow_file(&repo),
+        "schema = 3\nname = \"implement\"\nrevision = 9\n\n\
+         [[step]]\nid = \"repo-only\"\nkind = \"harness\"\nskill = \"code\"\n",
+    )
+    .expect("repository template");
+
+    let (handle, page) = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-graph-template");
+    assert_eq!(history_len(cx, &page), 1);
+
+    click(cx, "flow-rail-mode-workflow");
+    click(cx, "flow-rail-node-draft");
+    assert_eq!(history_len(cx, &page), 2);
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("draft"));
+    let template = cx.update(|window, _| window.find_by_label("Template"));
+    assert_eq!(template.role(), Some(Role::Button));
+
+    click(cx, "flow-rail-template");
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.section_for_probe(), Section::Repos);
+        assert_eq!(
+            page.screen_for_probe(),
+            Some(Screen::Workflow),
+            "Template opens the repository's existing Workflow editor"
+        );
+        assert_eq!(
+            page.selected_repo_for_probe(),
+            Some(repo.as_path()),
+            "the editor is on the open run's repository"
+        );
+        assert_eq!(
+            page.history_len_for_probe(),
+            3,
+            "opening the template pushes one history entry"
+        );
+    });
+    assert!(cx.debug_bounds("flow-repo-detail").is_some());
+    assert!(cx.debug_bounds("flow-workflow-column").is_some());
+    assert!(
+        cx.update(
+            |window, _| window.find_by_label("Step repo-only, harness").role()
+                == Some(Role::ListBoxOption)
+        ),
+        "the editor opened the repository's template, not the run's pinned copy"
+    );
+
+    // Back restores the run, its Workflow rail and the selected node.
+    click(cx, "flow-back");
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.section_for_probe(), Section::Runs);
+        assert_eq!(page.screen_for_probe(), Some(Screen::Run));
+        assert_eq!(page.history_len_for_probe(), 2);
+    });
+    assert!(cx.debug_bounds("flow-run").is_some());
+    assert!(cx.debug_bounds("flow-rail-graph").is_some());
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("draft"));
+    let draft_node = cx.update(|window, _| window.find_by_label("Step draft"));
+    assert_eq!(draft_node.selected(), Some(true));
+    assert!(cx.debug_bounds("flow-rail-node-selected-draft").is_some());
+    assert!(
+        cx.debug_bounds("flow-nav-workflow").is_some(),
+        "the current top-level Workflow tab still exists"
+    );
+
+    // The top-level Workflow tab still opens the run's read-only reading.
+    click(cx, "flow-nav-workflow");
+    assert!(cx.debug_bounds("flow-screen-workflow").is_some());
+    assert!(cx.debug_bounds("flow-workflow-inspector").is_some());
+    assert!(
+        cx.debug_bounds("flow-workflow-save").is_none()
+            && cx.debug_bounds("flow-workflow-add").is_none(),
+        "the top-level tab stays read-only"
+    );
 
     cleanup(home);
 }

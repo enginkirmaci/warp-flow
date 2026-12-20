@@ -1323,6 +1323,24 @@ impl FlowApp {
         self.open_screen(Some(tab.screen()), window, cx);
     }
 
+    /// Open the open run's repository in Repos' existing Workflow editor.
+    ///
+    /// The Run rail's Template action is the one caller: it leaves the run and
+    /// opens the repository's template, so the view being left — the run, its
+    /// rail view and its selected step — is pushed for Back.
+    pub(crate) fn open_run_template(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_run = None;
+        self.push_history();
+        self.section = Section::Repos;
+        self.adopt_repo(Some(repo), cx);
+        self.open_screen(Some(Screen::Workflow), window, cx);
+    }
+
     /// Open one document of the run's issue folder in the Documents tab.
     ///
     /// A control that names a file — an attempt's "View log", a session's

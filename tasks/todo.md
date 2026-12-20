@@ -63,7 +63,7 @@ each completed task is marked `resolved`.
 - [x] [18 — Run workspace frame, state focus and Steps rail](../.scratch/runs-redesign/issues/18-run-workspace-frame.md)
 - [x] [19 — Persistent waiting question and Open brief](../.scratch/runs-redesign/issues/19-waiting-question-card.md)
 - [x] [20 — Selected-step record](../.scratch/runs-redesign/issues/20-selected-step-record.md)
-- [ ] [21 — Workflow graph rail and Template link](../.scratch/runs-redesign/issues/21-workflow-graph-rail.md)
+- [x] [21 — Workflow graph rail and Template link](../.scratch/runs-redesign/issues/21-workflow-graph-rail.md)
 
 ### Checkpoint: Run workspace
 - [ ] Run workspace probes pass; `run_probe` rewritten where needed

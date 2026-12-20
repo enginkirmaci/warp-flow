@@ -12,10 +12,12 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, Role, SharedString, div, px};
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::graph::{Step, StepKind, Workflow};
+use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, icon};
 
 use crate::store::{Run, RunState, StepState, StepView, outcome_state};
 use crate::theme;
+use crate::ui::view_state::RailView;
 use crate::ui::window::FlowApp;
 
 use super::{duration_words, kind_icon, kind_word, stamp_seconds, state_color, state_icon};
@@ -436,7 +438,7 @@ impl FlowApp {
             return self.render_mini_rail(run, selected, cx);
         }
         let (done, total) = progress(run);
-        let groups = groups(run);
+        let view = self.view_state.rail_view(&run.key);
         let mut root = div()
             .id("flow-run-rail")
             .debug_selector(|| "flow-run-rail".into())
@@ -461,20 +463,14 @@ impl FlowApp {
 
         let mut header = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(8.))
             .px(px(12.))
             .py(px(10.))
             .border_b_1()
             .border_color(theme::hairline())
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_label()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child("Steps"),
-            )
+            .child(self.render_rail_mode_toggle(run, view, cx))
             .child(
                 div()
                     .id("flow-rail-progress")
@@ -503,6 +499,9 @@ impl FlowApp {
                     .text_color(theme::text_dim())
                     .child("paused"),
             );
+        }
+        if view == RailView::Workflow {
+            header = header.child(self.render_rail_template(run, cx));
         }
         header = header.child(
             div()
@@ -558,96 +557,256 @@ impl FlowApp {
         }
         content = content.child(segments);
 
-        let mut list = div()
-            .id("flow-rail-list")
-            .debug_selector(|| "flow-rail-list".into())
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .py(px(4.));
-        if groups.is_empty() {
-            list = list.child(
-                div()
-                    .id("flow-rail-empty")
-                    .debug_selector(|| "flow-rail-empty".into())
-                    .px(px(12.))
-                    .py(px(10.))
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child("No steps recorded yet."),
-            );
-        }
-        for group in groups {
-            let group_name = group.name.clone();
-            let group_key = group_name.to_ascii_lowercase();
-            let selector = format!("flow-rail-group-{group_key}");
-            let expanded = self.view_state.group_expanded(&run.key, &group_name);
-            let group_done = group
-                .step_ids
-                .iter()
-                .filter(|id| {
-                    run.steps
-                        .iter()
-                        .any(|step| &step.id == *id && step.state == StepState::Done)
-                })
-                .count();
-            let toggle_name = group_name.clone();
-            let key = run.key.clone();
-            let header = div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .cursor_pointer()
-                .a11y_toggle(format!("{group_name} group"), expanded)
-                .test_support()
+        if view == RailView::Workflow {
+            content = content.child(self.render_rail_graph(run, selected, cx));
+        } else {
+            let groups = groups(run);
+            let mut list = div()
+                .id("flow-rail-list")
+                .debug_selector(|| "flow-rail-list".into())
                 .flex()
-                .items_center()
-                .gap(px(6.))
-                .w_full()
-                .px(px(12.))
-                .py(px(6.))
-                .hover(|style| style.bg(theme::raised()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.view_state.toggle_group(&key, toggle_name.clone());
-                    cx.notify();
-                }))
-                .child(icon(
-                    if expanded {
-                        "icons/icon-chevron-up.svg"
-                    } else {
-                        "icons/icon-arrow-right.svg"
-                    },
-                    px(theme::icon_tiny()),
-                    theme::text_muted(),
-                ))
-                .child(
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .py(px(4.));
+            if groups.is_empty() {
+                list = list.child(
                     div()
-                        .text_size(px(theme::font_meta()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_dim())
-                        .child(group_name.clone()),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .font_family(theme::code_font())
-                        .text_size(px(theme::font_mono_meta()))
+                        .id("flow-rail-empty")
+                        .debug_selector(|| "flow-rail-empty".into())
+                        .px(px(12.))
+                        .py(px(10.))
+                        .text_size(px(theme::font_sub()))
                         .text_color(theme::text_muted())
-                        .child(format!("{group_done}/{}", group.step_ids.len())),
+                        .child("No steps recorded yet."),
                 );
-            list = list.child(header);
-            if expanded {
-                for id in &group.step_ids {
-                    if let Some(step) = run.steps.iter().find(|step| &step.id == id) {
-                        list = list.child(self.render_rail_row(run, step, selected, cx));
+            }
+            for group in groups {
+                let group_name = group.name.clone();
+                let group_key = group_name.to_ascii_lowercase();
+                let selector = format!("flow-rail-group-{group_key}");
+                let expanded = self.view_state.group_expanded(&run.key, &group_name);
+                let group_done = group
+                    .step_ids
+                    .iter()
+                    .filter(|id| {
+                        run.steps
+                            .iter()
+                            .any(|step| &step.id == *id && step.state == StepState::Done)
+                    })
+                    .count();
+                let toggle_name = group_name.clone();
+                let key = run.key.clone();
+                let header = div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .cursor_pointer()
+                    .a11y_toggle(format!("{group_name} group"), expanded)
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .hover(|style| style.bg(theme::raised()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.view_state.toggle_group(&key, toggle_name.clone());
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if expanded {
+                            "icons/icon-chevron-up.svg"
+                        } else {
+                            "icons/icon-arrow-right.svg"
+                        },
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(theme::font_meta()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_dim())
+                            .child(group_name.clone()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_mono_meta()))
+                            .text_color(theme::text_muted())
+                            .child(format!("{group_done}/{}", group.step_ids.len())),
+                    );
+                list = list.child(header);
+                if expanded {
+                    for id in &group.step_ids {
+                        if let Some(step) = run.steps.iter().find(|step| &step.id == id) {
+                            list = list.child(self.render_rail_row(run, step, selected, cx));
+                        }
                     }
                 }
             }
+            content = content.child(list);
         }
-        content = content.child(list);
         root = root.child(content);
         root.into_any_element()
+    }
+
+    /// The header's Steps/Workflow toggle: view state for the open run, not
+    /// navigation. The selection lives on its own, so switching the picture
+    /// never moves it.
+    fn render_rail_mode_toggle(
+        &self,
+        run: &Run,
+        view: RailView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = run.key.clone();
+        let mut group = div()
+            .id("flow-rail-mode")
+            .debug_selector(|| "flow-rail-mode".into())
+            .flex_shrink_0()
+            .h(px(theme::scaled(26.)))
+            .p(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded(px(6.))
+            .bg(theme::well());
+        for candidate in RailView::ALL {
+            let selected = candidate == view;
+            let selector = format!("flow-rail-mode-{}", candidate.key());
+            let word = candidate.label();
+            let click_key = key.clone();
+            group = group.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .a11y_toggle(format!("{word} view"), selected)
+                    .test_support()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .h(px(theme::scaled(22.)))
+                    .px(px(8.))
+                    .rounded(px(4.))
+                    .text_size(px(theme::font_control()))
+                    .when(selected, |segment| {
+                        segment
+                            .bg(theme::raised())
+                            .text_color(theme::text())
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |segment| {
+                        segment
+                            .text_color(theme::text_dim())
+                            .hover(|style| style.text_color(theme::text()))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.view_state.rail_view(&click_key) != candidate {
+                            this.view_state.set_rail_view(&click_key, candidate);
+                            cx.notify();
+                        }
+                    }))
+                    .child(word),
+            );
+        }
+        group.into_any_element()
+    }
+
+    /// The Workflow header's Template action: the repository's existing
+    /// Workflow editor in Repos, with the view being left pushed for Back.
+    fn render_rail_template(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
+        let repo = run.key.repo.clone();
+        div()
+            .id("flow-rail-template")
+            .debug_selector(|| "flow-rail-template".into())
+            .a11y_button("Template")
+            .test_support()
+            .cursor_pointer()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .h(px(theme::scaled(24.)))
+            .px(px(6.))
+            .rounded(px(6.))
+            .text_size(px(theme::font_control()))
+            .text_color(theme::accent_ink())
+            .hover(|style| style.bg(theme::raised()))
+            .tooltip(tooltip_text(
+                "Open this repository's workflow editor in Repos.",
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_run_template(repo.clone(), window, cx);
+            }))
+            .child("Template")
+            .into_any_element()
+    }
+
+    /// The read-only Workflow rail: the run's pinned graph drawn by the shared
+    /// [`crate::ui::graph`] layout and routing, with the run's real node
+    /// states and the selected step marked. A node press selects that step in
+    /// the main column; nothing here can change the workflow.
+    fn render_rail_graph(
+        &self,
+        run: &Run,
+        selected: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(workflow) = run.graph.as_ref().filter(|graph| !graph.steps.is_empty()) else {
+            return div()
+                .id("flow-rail-graph-empty")
+                .debug_selector(|| "flow-rail-graph-empty".into())
+                .flex_1()
+                .px(px(12.))
+                .py(px(10.))
+                .text_size(px(theme::font_sub()))
+                .text_color(theme::text_muted())
+                .child("No pinned workflow to show.")
+                .into_any_element();
+        };
+        let layout = crate::ui::graph::live_layout(workflow);
+        let states = |id: &str| {
+            run.steps
+                .iter()
+                .find(|step| step.id == id)
+                .map(|step| step.state)
+        };
+        let diagram = crate::ui::graph::Diagram {
+            layout: &layout,
+            selected,
+            debug_selector: "flow-rail-graph",
+            node_selector: &|node| format!("flow-rail-node-{}", node.id),
+            mark_selector: &|node| format!("flow-rail-node-selected-{}", node.id),
+            node_label: &|node| format!("Step {}", node.id),
+            node_state: &states,
+        }
+        .render(
+            |this, id, _window, cx| {
+                this.select_run_step(id.to_owned(), cx);
+            },
+            cx,
+        );
+        div()
+            .id("flow-rail-graph-scroll")
+            .debug_selector(|| "flow-rail-graph-scroll".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_x_scroll()
+            .overflow_y_scroll()
+            .px(px(theme::scaled(crate::ui::graph::DIAGRAM_PADDING)))
+            .py(px(theme::scaled(crate::ui::graph::DIAGRAM_PADDING)))
+            .child(diagram)
+            .into_any_element()
     }
 
     fn render_rail_row(

@@ -14,7 +14,7 @@ use gpui_kit::component::input::InputState;
 use warp_flow_core::graph::{StepKind, Workflow};
 use warpui_kit_core::settings as kit;
 use warpui_kit_core::shell;
-use warpui_kit_core::{A11y, icon, tooltip::tooltip_text};
+use warpui_kit_core::{icon, tooltip::tooltip_text};
 
 use crate::store;
 use crate::theme;
@@ -169,128 +169,47 @@ impl WorkflowScreen {
         layout: &crate::ui::graph::Layout,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let metrics = layout.metrics();
-        let mut stage = div()
-            .debug_selector(|| "flow-workflow-diagram".into())
-            .relative()
-            .w(px(layout.width))
-            .h(px(layout.height))
-            .child(crate::ui::graph::paint(layout.clone(), (0., 0.), |link| {
-                if link.back {
-                    theme::accent().into()
-                } else {
-                    theme::line_strong().into()
-                }
-            }));
-        for node in &layout.nodes {
-            let index = node.index;
-            let selected = index == self.selected;
-            let enabled = node.enabled;
-            let state = self
-                .run
-                .as_ref()
-                .and_then(|run| run.run.steps.iter().find(|step| step.id == node.id))
-                .map(|step| step.state);
-            let selector = format!("flow-workflow-step-{index}");
-            let label = format!(
-                "Step {}, {}{}",
-                node.id,
-                kind_word(node.kind),
-                if enabled { "" } else { ", disabled" }
-            );
-            let mut card = div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .a11y_option(label, selected)
-                .absolute()
-                .left(px(node.x))
-                .top(px(node.y))
-                .w(px(metrics.node_w))
-                .h(px(metrics.node_h))
-                .px(px(metrics.node_padding))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(if selected {
-                    theme::accent()
-                } else {
-                    theme::hairline()
-                })
-                .bg(if selected {
-                    theme::raised()
-                } else {
-                    theme::surface()
-                })
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(2.))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.selected = index;
-                    this.error = None;
-                    this.refill_fields(window, cx);
-                    cx.notify();
-                }));
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(icon(
-                        kind_glyph(node.kind),
-                        px(theme::icon_tiny()),
-                        theme::text_muted(),
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(theme::font_label()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if enabled {
-                                theme::text()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .child(node.id.clone()),
-                    ),
-            );
-            if let Some(state) = state {
-                card = card.child(
-                    div()
-                        .text_size(px(theme::font_micro()))
-                        .text_color(crate::ui::run::state_color_public(state))
-                        .child(state.label()),
-                );
-            } else {
-                // The compact vocabulary the box fits: one word of kind, and at
-                // most one marker. The long sentence the list rows use is
-                // truncated at this width, and an ellipsis is not a label.
-                card = card.child(
-                    div()
-                        .text_size(px(theme::font_micro()))
-                        .text_color(theme::text_muted())
-                        .child(node.meta()),
-                );
-            }
-            // The selection mark is the last child, so it paints over the
-            // canvas, over the node's border and over its text.
-            if selected {
-                card = card.child(
-                    div()
-                        .debug_selector(move || format!("flow-workflow-selected-{index}"))
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .w(px(theme::ROW_MARK))
-                        .rounded_l(px(8.))
-                        .bg(theme::accent()),
-                );
-            }
-            stage = stage.child(card);
+        let run = self.run.as_ref();
+        let selected = self
+            .graph
+            .as_ref()
+            .and_then(|graph| graph.steps.get(self.selected))
+            .map(|step| step.id.as_str());
+        crate::ui::graph::Diagram {
+            layout,
+            selected,
+            debug_selector: "flow-workflow-diagram",
+            node_selector: &|node| format!("flow-workflow-step-{}", node.index),
+            mark_selector: &|node| format!("flow-workflow-selected-{}", node.index),
+            node_label: &|node| {
+                format!(
+                    "Step {}, {}{}",
+                    node.id,
+                    kind_word(node.kind),
+                    if node.enabled { "" } else { ", disabled" }
+                )
+            },
+            node_state: &|id| {
+                run.and_then(|run| run.run.steps.iter().find(|step| step.id == id))
+                    .map(|step| step.state)
+            },
         }
-        stage.into_any_element()
+        .render(
+            |this, id, window, cx| {
+                let Some(index) = this
+                    .graph
+                    .as_ref()
+                    .and_then(|graph| graph.steps.iter().position(|step| step.id == id))
+                else {
+                    return;
+                };
+                this.selected = index;
+                this.error = None;
+                this.refill_fields(window, cx);
+                cx.notify();
+            },
+            cx,
+        )
     }
 
     /// The editable editor: the selected step's fields and the Revisions card.

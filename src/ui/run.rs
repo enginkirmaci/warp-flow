@@ -1702,7 +1702,7 @@ fn state_icon(state: StepState) -> &'static str {
     }
 }
 
-fn kind_icon(kind: Option<StepKind>) -> &'static str {
+pub(crate) fn kind_icon(kind: Option<StepKind>) -> &'static str {
     match kind {
         Some(StepKind::Harness) => "icons/icon-terminal.svg",
         Some(StepKind::Gate) => "icons/icon-gate.svg",
