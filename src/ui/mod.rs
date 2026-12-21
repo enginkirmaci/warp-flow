@@ -15,6 +15,7 @@ pub mod new_run;
 pub mod repos;
 pub mod review_modal;
 pub mod run;
+pub mod run_explain;
 pub mod runs;
 pub mod screens;
 pub mod search;

@@ -4,6 +4,7 @@
 pub mod app;
 pub mod assets;
 pub mod door;
+pub mod explain;
 pub mod host;
 pub mod instance;
 pub mod logging;

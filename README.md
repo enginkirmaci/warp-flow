@@ -135,6 +135,30 @@ instead of an error or a question card. Resume starts the registered
 `warp-agent-cli` companion on demand; when it is missing or old, the warning
 names `warp-agent-cli start` and the update/reinstall path.
 
+When a run is blocked, or the host's worker failed (`Phase::Failed`), Warp Flow
+offers **Explain this failure**: the blocked card and the run-error band show
+the **Explain with Agent** button, and the run's action menu carries an
+**Explain this failure** row. It sends one bounded, redacted snapshot of the
+run's own record — failure step, repair, attempt evidence, log rows and host
+error, never session transcripts or note content — through Warp Agent's
+protocol-4 runtime and shows the answer read-only in a band under the run head
+on any Run-tab screen (Run, Changes and Documents), with **Copy** and
+**Dismiss**. It never edits `.scratch`, the run record, a session, a gate, an
+answer or a retry; a closed, held, questioned, waiting-for-door, paused or
+driving run does not offer it. A missing companion disables the trigger with
+its reason. Redaction is a best-effort heuristic, not a guarantee: it labels
+the home, repository and issue paths, scrubs recognized absolute Unix and
+Windows paths (including spaced quoted paths and absolute paths in URL query
+values), removes URL credentials, and masks secret query values and common
+token/password/key patterns — including JSON-quoted keys such as
+`"token": "…"` and JSON-escaped values — plus private-key blocks; step ids and
+relative paths are kept. When the 24 KiB context cap drops an optional section
+(`rows`, `artifact_paths`, `session`, `repair`, `evidence`, `host_log` or
+`failed_step`), the remaining JSON carries an `omitted` list naming it. The
+prompt and result are persisted in Agent's durable run record under
+`~/.warp/agent/runs/`, and Flow's own logs never carry the prompt or the
+answer.
+
 The rail is `Runs`, `Repos`, then `Settings` at its foot. Opening a run puts its
 three tabs in the run's head:
 
@@ -412,8 +436,11 @@ client is separate: the engine connects to Warp Agent's protocol-4 door at
 for run dispatch (resolved from the registered `warp-agent` executable; no
 `PATH`, neighbour or GUI fallback). Flow creates its sessions with `harness
 create` and prompts them with `harness send_prompt`, so they stay
-external/client-owned; it never calls `run-prompt`, `open-workspace`,
-`new-chat` or the runtime's durable-run and adoption verbs. Missing companion,
+external/client-owned; the engine, host driver and CLI never call `run-prompt`,
+`open-workspace`, `new-chat` or the runtime's durable-run and adoption verbs.
+The app's explicit **Explain this failure** action is the one read-only
+exception: it uses the shared kit inline runner with `run-prompt` into
+`general`, not a Flow session, and changes nothing. Missing companion,
 spawn failure, an old door, timeout or a persistent auth failure before a
 session exists remains `waiting_for: warp-agent`; a transport loss after a
 session exists stays Flow's ordinary failed attempt. The titlebar's **Open

@@ -51,7 +51,7 @@ impl FlowApp {
             RunTab::Run => self.render_run_body(run, window, cx),
             other => self.screens.render(other.screen()),
         };
-        div()
+        let mut pane = div()
             .id("flow-detail")
             .debug_selector(|| "flow-detail".into())
             .flex()
@@ -61,17 +61,23 @@ impl FlowApp {
             .h_full()
             .min_h_0()
             .bg(theme::panel())
-            .child(self.render_run_head(run, tab, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .bg(theme::surface())
-                    .child(body),
-            )
-            .into_any_element()
+            .child(self.render_run_head(run, tab, cx));
+        // The one read-only explanation band lives under the run head, not in
+        // the Run tab's body, so a request or result stays visible while the
+        // person checks Changes or Documents.
+        if let Some(band) = self.render_explain_band(run, cx) {
+            pane = pane.child(band);
+        }
+        pane.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .bg(theme::surface())
+                .child(body),
+        )
+        .into_any_element()
     }
 
     /// The run's head: the title, the state, the run's own actions and the ✕,

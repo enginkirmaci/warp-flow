@@ -444,6 +444,939 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
     cleanup(home);
 }
 
+#[cfg(unix)]
+mod explain_probe {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::SystemTime;
+    use warpui_kit_platform::ai_action::{Availability, NO_TOOLS_SUFFIX};
+
+    const EXPLAIN_RESULT: &str =
+        "The **work** step failed.\n\n- The run stopped before the step could finish.";
+
+    fn executable(path: &Path) {
+        fs::write(path, "").expect("write fake executable");
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("chmod fake executable");
+    }
+
+    fn install_fake_agent(home: &Path) {
+        let warp = home.join(".warp");
+        let bin = home.join("bin");
+        fs::create_dir_all(&warp).expect("warp dir");
+        fs::create_dir_all(&bin).expect("bin dir");
+        let gui = bin.join("warp-agent");
+        executable(&gui);
+        executable(&bin.join("warp-agent-cli"));
+        let registry = json!({
+            "schema_version": 1,
+            "apps": { "warp-agent": gui.to_string_lossy() },
+        });
+        fs::write(
+            warp.join("apps.json"),
+            serde_json::to_vec(&registry).expect("registry json"),
+        )
+        .expect("write registry");
+    }
+
+    #[derive(Clone, Copy)]
+    enum FakeReply {
+        Complete(&'static str),
+        Failed(&'static str),
+        Refused(&'static str),
+        Empty,
+    }
+
+    struct FakeAgentDoor {
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+        prompts: Arc<Mutex<Vec<String>>>,
+        frames: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl FakeAgentDoor {
+        fn start(home: &Path) -> Self {
+            Self::start_with(home, FakeReply::Complete(EXPLAIN_RESULT))
+        }
+
+        fn start_with(home: &Path, reply: FakeReply) -> Self {
+            let dir = home.join(".warp/agent");
+            fs::create_dir_all(&dir).expect("agent dir");
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake agent");
+            let port = listener.local_addr().expect("fake agent addr").port();
+            let token = "flow-explain-token".to_owned();
+            fs::write(dir.join("ipc.port"), port.to_string()).expect("write port");
+            fs::write(dir.join("ipc.token"), &token).expect("write token");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let prompts = Arc::new(Mutex::new(Vec::new()));
+            let prompts_thread = Arc::clone(&prompts);
+            let frames = Arc::new(Mutex::new(Vec::new()));
+            let frames_thread = Arc::clone(&frames);
+            let handle = thread::spawn(move || {
+                listener
+                    .set_nonblocking(true)
+                    .expect("nonblocking fake agent");
+                while !stop_thread.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let token = token.clone();
+                            let prompts = Arc::clone(&prompts_thread);
+                            let frames = Arc::clone(&frames_thread);
+                            thread::spawn(move || serve(stream, &token, reply, prompts, frames));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                stop,
+                handle: Some(handle),
+                prompts,
+                frames,
+            }
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().expect("prompts").clone()
+        }
+
+        fn run_prompt_frames(&self) -> Vec<Value> {
+            self.frames
+                .lock()
+                .expect("frames")
+                .iter()
+                .filter(|frame| frame.get("cmd").and_then(Value::as_str) == Some("run-prompt"))
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl Drop for FakeAgentDoor {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve(
+        stream: TcpStream,
+        token: &str,
+        reply: FakeReply,
+        prompts: Arc<Mutex<Vec<String>>>,
+        frames: Arc<Mutex<Vec<Value>>>,
+    ) {
+        let _ = stream.set_nonblocking(false);
+        let mut reader = BufReader::new(stream);
+        let mut write = reader.get_ref().try_clone().expect("clone fake stream");
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let Ok(auth) = serde_json::from_str::<Value>(line.trim()) else {
+            return;
+        };
+        if auth.get("auth").and_then(Value::as_str) != Some(token) {
+            let _ = writeln!(write, "{}", json!({"ok": false}));
+            return;
+        }
+        let _ = writeln!(write, "{}", json!({"ok": true}));
+        let mut next_run = 0u64;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                return;
+            };
+            frames.lock().expect("frames").push(frame.clone());
+            let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
+            let reply = match frame.get("cmd").and_then(Value::as_str) {
+                Some("ping") => json!({
+                    "id": id, "ok": true, "version": 4, "app": "warp-agent"
+                }),
+                Some("run-prompt") => match reply {
+                    FakeReply::Refused(error) => json!({
+                        "id": id, "ok": false, "error": error
+                    }),
+                    _ => {
+                        next_run += 1;
+                        if let Some(prompt) = frame.get("prompt").and_then(Value::as_str) {
+                            prompts.lock().expect("prompts").push(prompt.to_owned());
+                        }
+                        json!({
+                            "id": id, "ok": true, "run": format!("run-{next_run}"), "state": "queued"
+                        })
+                    }
+                },
+                Some("run") => {
+                    let run = frame.get("run").cloned().unwrap_or(Value::Null);
+                    match reply {
+                        FakeReply::Complete(text) => json!({
+                            "id": id, "ok": true, "run": run, "state": "completed", "result": text
+                        }),
+                        FakeReply::Empty => json!({
+                            "id": id, "ok": true, "run": run, "state": "completed", "result": ""
+                        }),
+                        FakeReply::Failed(error) => json!({
+                            "id": id, "ok": true, "run": run, "state": "failed", "error": error
+                        }),
+                        FakeReply::Refused(error) => json!({
+                            "id": id, "ok": false, "error": error
+                        }),
+                    }
+                }
+                Some("cancel") => json!({
+                    "id": id,
+                    "ok": true,
+                    "run": frame.get("run").cloned().unwrap_or(Value::Null),
+                    "state": "cancelled"
+                }),
+                _ => json!({"id": id, "ok": false, "error": "unknown: command"}),
+            };
+            if writeln!(write, "{}", reply).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn write_blocked_run(repo: &Path, id: &str, stop: &str) {
+        let issue = repo.join(".scratch").join(id);
+        fs::create_dir_all(&issue).expect("issue folder");
+        if !issue.join("spec.md").exists() {
+            fs::write(
+                issue.join("spec.md"),
+                format!("---\nstatus: blocked\n---\n\n# {id}\n\nBody.\n"),
+            )
+            .expect("spec.md");
+        }
+        fs::write(
+            issue.join("run.md"),
+            format!(
+                "---\nissue: {id}\nworkflow: probe\nrevision: 1\nstep: work\n\
+                 status: blocked\n---\n\n# Run\n\n**Run stopped:** {stop}\n"
+            ),
+        )
+        .expect("run.md");
+    }
+
+    fn files_under(root: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let bytes = fs::read(&path).unwrap_or_default();
+                    let modified = fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    out.push((path, bytes, modified));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn wait_until(
+        cx: &mut VisualTestContext,
+        mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            settle(cx);
+            if ready(cx) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_availability(cx: &mut VisualTestContext, page: &gpui::Entity<FlowApp>) {
+        let ready = wait_until(cx, |cx| {
+            page.read_with(cx, |page, _| {
+                page.explain_availability_for_probe() == Some(Availability::Ready)
+            })
+        });
+        assert!(ready, "the fake Agent install becomes available");
+    }
+
+    fn wait_availability_state(
+        cx: &mut VisualTestContext,
+        page: &gpui::Entity<FlowApp>,
+        ready: impl Fn(Option<Availability>) -> bool,
+        what: &str,
+    ) {
+        let reached = wait_until(cx, |cx| {
+            page.read_with(cx, |page, _| ready(page.explain_availability_for_probe()))
+        });
+        assert!(reached, "{what}");
+    }
+
+    /// The names (labels) and descriptions of the menu items whose label
+    /// contains `needle`, from the last painted frame's accessibility tree.
+    fn explain_menu_labels(
+        cx: &mut VisualTestContext,
+        needle: &str,
+    ) -> Vec<(String, Option<String>)> {
+        use gpui_kit::test::TestQueryExt as _;
+        cx.update(|window, _| {
+            window
+                .find_all_by_role(gpui::Role::MenuItem)
+                .into_iter()
+                .filter_map(|element| {
+                    let label = element.label()?.to_owned();
+                    label
+                        .contains(needle)
+                        .then(|| (label, element.description().map(str::to_owned)))
+                })
+                .collect()
+        })
+    }
+
+    #[gpui_kit::gpui::test]
+    fn a_blocked_run_explains_from_the_card_and_leaves_scratch_untouched(cx: &mut TestAppContext) {
+        let _guard = hold_home();
+        let home = scratch_home("explain-blocked");
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+
+        let (repo, issue) = seed_repo(&home, "repo-a", true);
+        write_blocked_run(&repo, "demo", "The work step failed for the probe.");
+        install_fake_agent(&home);
+        let _door = FakeAgentDoor::start(&home);
+        let before = files_under(&issue);
+
+        let (handle, page) = open_app(cx, vec![repo], fake_host());
+        let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+        settle(cx);
+        open_run_screen(cx);
+        wait_availability(cx, &page);
+        assert!(
+            cx.debug_bounds("flow-run-blocked").is_some(),
+            "the blocked card is showing"
+        );
+        click(cx, "flow-run-explain");
+        let showed = wait_until(cx, |cx| cx.debug_bounds("flow-explain-result").is_some());
+        assert!(showed, "the read-only result band arrives");
+        assert!(cx.debug_bounds("flow-explain-preview").is_some());
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_result_for_probe()),
+            Some(EXPLAIN_RESULT.to_owned())
+        );
+        // The one band lives under the run head, so it stays visible on the
+        // run's other tabs too (the overflow menu is shared by all of them).
+        click(cx, "flow-nav-changes");
+        assert!(
+            cx.debug_bounds("flow-explain-result").is_some(),
+            "the result band is visible on the Changes tab"
+        );
+        click(cx, "flow-nav-documents");
+        assert!(
+            cx.debug_bounds("flow-explain-result").is_some(),
+            "the result band is visible on the Documents tab"
+        );
+        click(cx, "flow-nav-run");
+        assert!(
+            cx.debug_bounds("flow-explain-result").is_some(),
+            "the result band returns to the Run tab"
+        );
+        let prompts = _door.prompts();
+        assert_eq!(prompts.len(), 1, "one explicit explanation request");
+        let prompt = &prompts[0];
+        assert!(prompt.contains("The work step failed for the probe."));
+        assert!(prompt.contains("untrusted DATA"));
+        assert!(!prompt.contains(&home.to_string_lossy().into_owned()));
+        let frames = _door.run_prompt_frames();
+        assert_eq!(frames.len(), 1, "one run-prompt request frame");
+        let frame = &frames[0];
+        assert_eq!(frame["workspace"], "general");
+        assert_eq!(frame["background"], true);
+        let fields: Vec<&str> = frame
+            .as_object()
+            .expect("request frame object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            fields.iter().all(|field| [
+                "id",
+                "cmd",
+                "workspace",
+                "prompt",
+                "background",
+                "idempotency"
+            ]
+            .contains(field)),
+            "the request sets no harness/model/variant/session override: {fields:?}"
+        );
+        let sent = frame["prompt"].as_str().expect("request prompt");
+        assert!(
+            sent.ends_with(NO_TOOLS_SUFFIX),
+            "the runner appends the no-tools suffix"
+        );
+        assert_eq!(
+            sent.matches(NO_TOOLS_SUFFIX).count(),
+            1,
+            "the no-tools suffix is appended once"
+        );
+        assert!(before == files_under(&issue), ".scratch is unchanged");
+        click(cx, "flow-explain-dismiss");
+        assert!(cx.debug_bounds("flow-explain-result").is_none());
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_result_for_probe()),
+            None
+        );
+
+        stop_host(cx, &page);
+        cleanup(home);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn a_failed_phase_explains_from_the_run_menu(cx: &mut TestAppContext) {
+        let _guard = hold_home();
+        let home = scratch_home("explain-failed");
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+
+        let (repo, issue) = seed_repo(&home, "repo-a", true);
+        install_fake_agent(&home);
+        let _door = FakeAgentDoor::start(&home);
+        let host = Arc::new(Host::with_factory(|_| {
+            Err(warp_flow_core::Error::Harness(
+                "the door is not published: probe".to_owned(),
+            ))
+        }));
+        let (handle, page) = open_app(cx, vec![repo], host);
+        let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+        settle(cx);
+        open_run_screen(cx);
+        wait_availability(cx, &page);
+        open_run_menu(cx);
+        assert!(
+            cx.debug_bounds("flow-run-explain-menu").is_none(),
+            "a ready run has no explanation row"
+        );
+        close_run_menu(cx);
+        click(cx, "flow-run-start");
+        pump_until_phase(cx, &page, &issue, "the worker to fail", |phase| {
+            phase == Phase::Failed
+        });
+        assert!(
+            cx.debug_bounds("flow-run-explain").is_some(),
+            "the failed run's error band carries the trigger"
+        );
+        open_run_menu(cx);
+        assert!(
+            cx.debug_bounds("flow-run-explain-menu").is_some(),
+            "a host-failed run offers the explanation"
+        );
+        let host_before = page.read_with(cx, |page, _| page.host_snapshot_for_probe().clone());
+        click(cx, "flow-run-explain-menu");
+        let showed = wait_until(cx, |cx| cx.debug_bounds("flow-explain-result").is_some());
+        assert!(showed, "the explanation shows above the run body");
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_result_for_probe()),
+            Some(EXPLAIN_RESULT.to_owned())
+        );
+        let host_after = page.read_with(cx, |page, _| page.host_snapshot_for_probe().clone());
+        assert_eq!(host_before, host_after, "the host snapshot is unchanged");
+        let prompts = _door.prompts();
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("the door is not published: probe"),
+            "the host's own error is in the context"
+        );
+
+        stop_host(cx, &page);
+        cleanup(home);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn switching_runs_cancels_an_in_flight_explanation(cx: &mut TestAppContext) {
+        let _guard = hold_home();
+        let home = scratch_home("explain-switch");
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+
+        let (repo, _issue) = seed_repo(&home, "repo-a", true);
+        write_blocked_run(&repo, "demo", "The work step failed for the probe.");
+        write_blocked_run(&repo, "other", "The other run stopped.");
+        install_fake_agent(&home);
+        let (handle, page) = open_app(cx, vec![repo], fake_host());
+        let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+        settle(cx);
+        open_run_screen(cx);
+        wait_availability(cx, &page);
+        let key = page
+            .read_with(cx, |page, _| page.run_screen_for_probe().cloned())
+            .expect("the demo run is open");
+        assert!(
+            page.update(cx, |page, _| page.start_explain_for_probe(&key)),
+            "the probe starts a request"
+        );
+        let token = page
+            .read_with(cx, |page, _| page.explain_cancel_token_for_probe())
+            .expect("the request has a cancel token");
+        assert!(!token.is_cancelled());
+        let id_a = page
+            .read_with(cx, |page, _| page.explain_pending_request_for_probe())
+            .expect("the first request id");
+        let other = page
+            .read_with(cx, |page, _| {
+                page.snapshot_for_probe()
+                    .runs()
+                    .find(|run| run.key.id == "other")
+                    .map(|run| run.key.clone())
+            })
+            .expect("the other run is scanned");
+        cx.update(|window, cx| {
+            page.update(cx, |page, cx| {
+                page.open_run_for_probe(other, window, cx);
+            });
+        });
+        let canceled = wait_until(cx, |cx| {
+            token.is_cancelled()
+                && page.read_with(cx, |page, _| !page.explain_in_flight_for_probe())
+        });
+        assert!(canceled, "switching runs cancels the previous request");
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_result_for_probe()),
+            None
+        );
+        // The counter is not reset with the run screen: a new request on the
+        // other run gets a fresh id, and the first run's late result can no
+        // longer consume it.
+        wait_availability(cx, &page);
+        let key_b = page
+            .read_with(cx, |page, _| page.run_screen_for_probe().cloned())
+            .expect("the other run is open");
+        assert!(
+            page.update(cx, |page, _| page.start_explain_for_probe(&key_b)),
+            "the second run starts its own request"
+        );
+        let id_b = page
+            .read_with(cx, |page, _| page.explain_pending_request_for_probe())
+            .expect("the second request id");
+        assert_ne!(id_a, id_b, "request ids survive a run-state reset");
+        cx.update(|window, cx| {
+            page.update(cx, |page, cx| {
+                page.deliver_explain_for_probe(id_a, "STALE FIRST ANSWER", window, cx);
+            });
+        });
+        settle(cx);
+        assert!(
+            page.read_with(cx, |page, _| page.explain_in_flight_for_probe()),
+            "a late result does not consume the newer request"
+        );
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_result_for_probe()),
+            None
+        );
+        cx.update(|window, cx| {
+            page.update(cx, |page, cx| {
+                page.complete_explain_for_probe("SECOND ANSWER", window, cx);
+            });
+        });
+        settle(cx);
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_result_for_probe()),
+            Some("SECOND ANSWER".to_owned())
+        );
+
+        stop_host(cx, &page);
+        cleanup(home);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn a_disabled_explain_trigger_names_its_reason_and_never_starts(cx: &mut TestAppContext) {
+        let _guard = hold_home();
+        let home = scratch_home("explain-unavailable");
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+
+        let (repo, _issue) = seed_repo(&home, "repo-a", true);
+        write_blocked_run(&repo, "demo", "The work step failed for the probe.");
+        // No fake Agent install: the passive check reports it unavailable.
+        let (handle, page) = open_app(cx, vec![repo], fake_host());
+        let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+        settle(cx);
+        open_run_screen(cx);
+        wait_availability_state(
+            cx,
+            &page,
+            |availability| matches!(availability, Some(Availability::Unavailable(_))),
+            "the missing Agent install is reported unavailable",
+        );
+        open_run_menu(cx);
+        assert!(
+            cx.debug_bounds("flow-run-explain-menu").is_some(),
+            "the explanation row is present but disabled"
+        );
+        let labels = explain_menu_labels(cx, "Explain this failure");
+        assert!(
+            labels.iter().any(|(label, description)| {
+                label.contains("unavailable")
+                    && label.contains("Warp Agent is not installed")
+                    && description.as_deref() == Some("Warp Agent is not installed")
+            }),
+            "the disabled row announces its reason: {labels:?}"
+        );
+        click(cx, "flow-run-explain-menu");
+        assert!(
+            cx.debug_bounds("flow-run-menu").is_some(),
+            "clicking the disabled row does not act or close the menu"
+        );
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_pending_request_for_probe()),
+            None,
+            "the disabled menu row never starts a request"
+        );
+        close_run_menu(cx);
+        click(cx, "flow-run-explain");
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_pending_request_for_probe()),
+            None,
+            "the disabled card trigger never starts a request"
+        );
+
+        stop_host(cx, &page);
+        cleanup(home);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn a_pending_explanation_disables_the_triggers_and_keeps_the_busy_band(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = hold_home();
+        let home = scratch_home("explain-pending");
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+
+        let (repo, _issue) = seed_repo(&home, "repo-a", true);
+        write_blocked_run(&repo, "demo", "The work step failed for the probe.");
+        install_fake_agent(&home);
+        let (handle, page) = open_app(cx, vec![repo], fake_host());
+        let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+        settle(cx);
+        open_run_screen(cx);
+        wait_availability(cx, &page);
+        let key = page
+            .read_with(cx, |page, _| page.run_screen_for_probe().cloned())
+            .expect("the demo run is open");
+        assert!(
+            page.update(cx, |page, _| page.start_explain_for_probe(&key)),
+            "the probe starts one request"
+        );
+        settle(cx);
+        let id = page
+            .read_with(cx, |page, _| page.explain_pending_request_for_probe())
+            .expect("the pending request id");
+        assert!(
+            cx.debug_bounds("flow-explain-busy").is_some(),
+            "the busy band is under the run head"
+        );
+        assert!(
+            cx.debug_bounds("flow-explain-spinner").is_some(),
+            "the busy band carries the shared animated spinner"
+        );
+        open_run_menu(cx);
+        let labels = explain_menu_labels(cx, "Explaining");
+        assert!(
+            labels.iter().any(|(label, description)| {
+                label.contains("Explaining")
+                    && label.contains("Agent is already explaining this run")
+                    && description.as_deref() == Some("Agent is already explaining this run")
+            }),
+            "the pending row names its reason: {labels:?}"
+        );
+        click(cx, "flow-run-explain-menu");
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_pending_request_for_probe()),
+            Some(id),
+            "clicking the pending row does not start a second request"
+        );
+        assert!(
+            cx.debug_bounds("flow-run-menu").is_some(),
+            "clicking the disabled pending row does not close the menu"
+        );
+        close_run_menu(cx);
+        click(cx, "flow-nav-changes");
+        assert!(
+            cx.debug_bounds("flow-explain-busy").is_some(),
+            "the busy band is visible on the Changes tab too"
+        );
+
+        stop_host(cx, &page);
+        cleanup(home);
+    }
+
+    fn explain_error_case(
+        cx: &mut TestAppContext,
+        name: &str,
+        reply: FakeReply,
+        host_text: &str,
+        expected: &str,
+    ) {
+        let _guard = hold_home();
+        let home = scratch_home(name);
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+
+        let (repo, _issue) = seed_repo(&home, "repo-a", true);
+        write_blocked_run(&repo, "demo", "The work step failed for the probe.");
+        install_fake_agent(&home);
+        let _door = FakeAgentDoor::start_with(&home, reply);
+        let (handle, page) = open_app(cx, vec![repo], fake_host());
+        let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+        settle(cx);
+        open_run_screen(cx);
+        wait_availability(cx, &page);
+        click(cx, "flow-run-explain");
+        let showed = wait_until(cx, |cx| cx.debug_bounds("flow-explain-error").is_some());
+        assert!(showed, "{name}: the error band arrives");
+        assert!(
+            cx.debug_bounds("flow-explain-busy").is_none(),
+            "{name}: the busy band is replaced by the error"
+        );
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_error_for_probe()),
+            Some(expected.to_owned()),
+            "{name}: the stored error is the bounded user message"
+        );
+        use gpui_kit::test::TestQueryExt as _;
+        let labels: Vec<String> = cx.update(|window, _| {
+            window
+                .find_all_by_role(gpui::Role::Status)
+                .into_iter()
+                .filter_map(|element| element.label().map(str::to_owned))
+                .collect()
+        });
+        assert!(
+            labels.iter().any(|label| label == expected),
+            "{name}: the error band shows the bounded message: {labels:?}"
+        );
+        assert!(
+            labels.iter().all(|label| !label.contains(host_text)),
+            "{name}: host text never reaches the band: {labels:?}"
+        );
+        click(cx, "flow-explain-error-dismiss");
+        assert!(
+            cx.debug_bounds("flow-explain-error").is_none(),
+            "{name}: Dismiss closes the error band"
+        );
+        stop_host(cx, &page);
+        cleanup(home);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn a_failed_door_run_shows_the_bounded_error_not_host_text(cx: &mut TestAppContext) {
+        explain_error_case(
+            cx,
+            "explain-door-failed",
+            FakeReply::Failed("SENTINEL_HOST_FAILURE_DETAIL"),
+            "SENTINEL_HOST_FAILURE_DETAIL",
+            "Warp Agent could not finish the request.",
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn a_refused_door_request_shows_the_bounded_error_not_host_text(cx: &mut TestAppContext) {
+        explain_error_case(
+            cx,
+            "explain-door-refused",
+            FakeReply::Refused("disabled: SENTINEL_HOST_REFUSAL_DETAIL"),
+            "SENTINEL_HOST_REFUSAL_DETAIL",
+            "Warp Agent has no enabled harness for this request.",
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn an_empty_answer_shows_the_bounded_error_not_host_text(cx: &mut TestAppContext) {
+        explain_error_case(
+            cx,
+            "explain-door-empty",
+            FakeReply::Empty,
+            "SENTINEL_HOST_EMPTY_DETAIL",
+            "The model returned no text.",
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn a_stale_availability_check_cannot_overwrite_the_current_run(cx: &mut TestAppContext) {
+        let _guard = hold_home();
+        let home = scratch_home("explain-generation");
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+
+        let (repo, _issue) = seed_repo(&home, "repo-a", true);
+        write_blocked_run(&repo, "demo", "The work step failed for the probe.");
+        write_blocked_run(&repo, "other", "The other run stopped.");
+        install_fake_agent(&home);
+        let (handle, page) = open_app(cx, vec![repo], fake_host());
+        let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+        settle(cx);
+        open_run_screen(cx);
+        wait_availability(cx, &page);
+        let first_generation = page.read_with(cx, |page, _| {
+            page.explain_availability_generation_for_probe()
+        });
+        let other = page
+            .read_with(cx, |page, _| {
+                page.snapshot_for_probe()
+                    .runs()
+                    .find(|run| run.key.id == "other")
+                    .map(|run| run.key.clone())
+            })
+            .expect("the other run is scanned");
+        cx.update(|window, cx| {
+            page.update(cx, |page, cx| {
+                page.open_run_for_probe(other, window, cx);
+            });
+        });
+        wait_availability(cx, &page);
+        let second_generation = page.read_with(cx, |page, _| {
+            page.explain_availability_generation_for_probe()
+        });
+        assert_ne!(
+            first_generation, second_generation,
+            "a run switch starts a fresh availability generation"
+        );
+        page.update(cx, |page, cx| {
+            page.apply_explain_availability_for_probe(
+                first_generation,
+                Availability::Unavailable("stale check from the previous run"),
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_availability_for_probe()),
+            Some(Availability::Ready),
+            "the earlier generation cannot overwrite the current availability"
+        );
+        page.update(cx, |page, cx| {
+            let generation = page.explain_availability_generation_for_probe();
+            page.apply_explain_availability_for_probe(
+                generation,
+                Availability::Unavailable("fresh check"),
+                cx,
+            );
+        });
+        settle(cx);
+        assert_eq!(
+            page.read_with(cx, |page, _| page.explain_availability_for_probe()),
+            Some(Availability::Unavailable("fresh check")),
+            "the current generation still applies"
+        );
+
+        stop_host(cx, &page);
+        cleanup(home);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn closing_the_run_pane_cancels_an_in_flight_explanation(cx: &mut TestAppContext) {
+        let _guard = hold_home();
+        let home = scratch_home("explain-pane-close");
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+
+        let (repo, _issue) = seed_repo(&home, "repo-a", true);
+        write_blocked_run(&repo, "demo", "The work step failed for the probe.");
+        let (handle, page) = open_app(cx, vec![repo], fake_host());
+        let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+        settle(cx);
+        open_run_screen(cx);
+        let key = page
+            .read_with(cx, |page, _| page.run_screen_for_probe().cloned())
+            .expect("the demo run is open");
+        assert!(
+            page.update(cx, |page, _| {
+                page.set_explain_availability_for_probe(Availability::Ready);
+                page.start_explain_for_probe(&key)
+            }),
+            "the probe starts a request"
+        );
+        let token = page
+            .read_with(cx, |page, _| page.explain_cancel_token_for_probe())
+            .expect("the pending request has a cancel token");
+        assert!(!token.is_cancelled());
+        click(cx, "flow-run-back");
+        assert!(
+            token.is_cancelled(),
+            "closing the run pane cancels the request"
+        );
+        settle(cx);
+        assert!(
+            !page.read_with(cx, |page, _| page.explain_in_flight_for_probe()),
+            "the closed pane drops the pending request"
+        );
+
+        stop_host(cx, &page);
+        cleanup(home);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn closing_the_window_cancels_an_in_flight_explanation(cx: &mut TestAppContext) {
+        let _guard = hold_home();
+        let home = scratch_home("explain-window-quit");
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+
+        let (repo, _issue) = seed_repo(&home, "repo-a", true);
+        write_blocked_run(&repo, "demo", "The work step failed for the probe.");
+        let (handle, page) = open_app(cx, vec![repo], fake_host());
+        let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+        settle(cx);
+        open_run_screen(cx);
+        let key = page
+            .read_with(cx, |page, _| page.run_screen_for_probe().cloned())
+            .expect("the demo run is open");
+        assert!(
+            page.update(cx, |page, _| {
+                page.set_explain_availability_for_probe(Availability::Ready);
+                page.start_explain_for_probe(&key)
+            }),
+            "the probe starts a request"
+        );
+        let token = page
+            .read_with(cx, |page, _| page.explain_cancel_token_for_probe())
+            .expect("the pending request has a cancel token");
+        assert!(!token.is_cancelled());
+        drop(page);
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("the window is open");
+        cx.run_until_parked();
+        assert!(
+            token.is_cancelled(),
+            "closing the window cancels an in-flight explanation"
+        );
+        cleanup(home);
+    }
+}
+
 #[gpui_kit::gpui::test]
 fn a_worker_that_cannot_reach_the_door_says_so(cx: &mut TestAppContext) {
     let _guard = hold_home();

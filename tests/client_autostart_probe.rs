@@ -475,6 +475,9 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
+/// The app host driver and the CLI are run paths: they must never send a
+/// durable prompt. The explicit read-only Explain action is the one app-level
+/// exception and lives outside these paths (covered by `explain_probe`).
 fn assert_no_forbidden_commands(fake: &FakeDoor) {
     let records = fake.records();
     assert!(
@@ -501,7 +504,7 @@ fn assert_no_forbidden_commands(fake: &FakeDoor) {
             !records.iter().any(|record| {
                 record.cmd == forbidden || record.method.as_deref() == Some(forbidden)
             }),
-            "Flow must never send `{forbidden}`: {records:?}"
+            "Flow's run path must never send `{forbidden}`: {records:?}"
         );
     }
 }

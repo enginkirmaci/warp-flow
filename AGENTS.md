@@ -35,10 +35,38 @@ spawning every installed member with `--version` at a two-second deadline.
   under Flow's existing retry policy.
 - Flow owns its sessions: subscribe before `harness create`, learn the id from
   the push, and prompt with `harness send_prompt`. Sessions stay
-  external/client-owned; Flow never calls `run-prompt`, `open-workspace`,
-  `new-chat` or durable-run/adoption verbs, and never adds auto-approval or
-  auto-allow to its workflow gates. The runtime must not adopt, auto-continue
-  or auto-answer Flow's sessions.
+  external/client-owned; the engine, workflow client, host driver, CLI and
+  Flow's door never call `run-prompt`, `open-workspace`, `new-chat` or
+  durable-run/adoption verbs, and never add auto-approval or auto-allow to its
+  workflow gates. The runtime must not adopt, auto-continue or auto-answer
+  Flow's sessions. The one exception to `run-prompt` is the app-level
+  read-only **Explain this failure** action below; it is not a run path.
+- **Explain this failure is the only read-only AI action.** `src/explain.rs`
+  is pure: it builds the bounded context and prompt from the run record and
+  the host snapshot, never reads `.scratch`, and never includes a session
+  transcript. `src/ui/run_explain.rs` owns the UI and the shared
+  `warpui_kit_platform::ai_action` call: protocol-4 `run-prompt`, workspace
+  `general`, `background: true`, no tools, no GUI. Triggers are the blocked
+  card and run-error band (the **Explain with Agent** button), and the run
+  overflow menu (the **Explain this failure** row); not closed, held,
+  question, waiting-for-door, paused or driving runs. The context is capped at
+  24 KiB, redacted, and carries no transcripts. Redaction is a heuristic, not
+  a guarantee: it labels the home/repo/issue paths, scrubs recognized absolute
+  Unix/Windows paths (spaced quoted paths and absolute paths in URL query
+  values included), strips URL credentials, and masks secret query values,
+  common token/password/key patterns (including JSON-quoted keys such as
+  `"token": "…"` and JSON-escaped values) and private-key blocks; step ids and
+  relative paths stay. When budget trimming drops an optional section (`rows`,
+  `artifact_paths`, `session`, `repair`, `evidence`, `host_log`,
+  `failed_step`), the JSON carries an `omitted` list naming it, kept through
+  the minimal fallback. The result band appears read-only under the run head
+  on any Run-tab screen (Run, Changes and Documents), with Copy/Dismiss. It
+  never edits `.scratch`, the run record, sessions, gates, answers or retries,
+  and writes no prompt or answer to Flow's logs; each terminal outcome writes
+  one contentless tracing line (action id, outcome, duration). A run switch,
+  pane close or window quit cancels the in-flight request. Agent's durable run
+  record persists the prompt and result under `~/.warp/agent/runs/`, so the
+  README discloses it.
 - No run or client path launches the GUI. The titlebar **Open Warp Agent**
   action — like the About page's generic Open buttons — only opens it for a
   person and is not required for a run; it and Flow's own protocol-1 door are

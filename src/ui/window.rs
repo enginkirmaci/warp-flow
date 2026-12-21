@@ -252,6 +252,9 @@ pub(crate) struct RunScreenState {
     /// editor slots. It resets with the pane and is keyed by the selected
     /// step/task, so another task's files or logs never paint into the record.
     pub record: crate::ui::run::RecordState,
+    /// The explicit read-only "Explain this failure" action: passive Agent
+    /// availability, at most one request, and its result or named error.
+    pub explain: crate::ui::run_explain::ExplainState,
 }
 
 impl RunScreenState {
@@ -447,6 +450,14 @@ pub struct FlowApp {
     /// the last error. One value, reset once, so opening a second run cannot
     /// inherit the first one's card.
     pub(crate) run_ui: RunScreenState,
+    /// Monotonic request ids for the run-level Explain action. It lives
+    /// outside `run_ui` so a result from a previous run can never match a new
+    /// request after the run state resets.
+    pub(crate) next_explain_request: u64,
+    /// Monotonic generation for the passive Agent availability check. It lives
+    /// outside `run_ui` so a check started before a run switch cannot
+    /// overwrite the new run's availability after the state resets.
+    pub(crate) explain_availability_generation: u32,
     /// The single-line answer field a `text` (or unknown-kind) question uses.
     pub(crate) answer_field: Entity<InputState>,
     /// Whether the list pane's Add-repository popover is open, and the path
@@ -628,6 +639,8 @@ impl FlowApp {
             detail_focus,
             run_scroll: ScrollHandle::new(),
             run_ui: RunScreenState::default(),
+            next_explain_request: 0,
+            explain_availability_generation: 0,
             answer_field,
             add_repo_open: false,
             add_repo_field: None,
@@ -732,7 +745,12 @@ impl FlowApp {
         // finished while they were away must. Recomputed on every poll, not
         // only on a change, so the answer is not stale on the frame that needs
         // it.
+        let was_focused = self.window_focused;
         self.window_focused = Some(Self::any_window_active(cx));
+        let became_focused = was_focused == Some(false) && self.window_focused == Some(true);
+        if became_focused {
+            self.refresh_explain_availability(cx);
+        }
         if !changed {
             // The snapshot is the only data compared, so an unchanged poll
             // keeps the frame — but the first reading still has to drop the

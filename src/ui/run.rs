@@ -30,6 +30,7 @@ use warpui_kit_core::controls::{self, BtnKind};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y, icon, motion, shell};
 
+use crate::explain;
 use crate::host::{AnswerOutcome, Phase, RunSnapshot};
 use crate::store::{
     self, LogGroup, Question, Run, RunRow, RunState, StepState, StepView, outcome_state,
@@ -257,6 +258,8 @@ impl FlowApp {
         if switched_run {
             self.run_ui.record = RecordState::default();
             self.run_ui.held_approval_pending = false;
+            self.run_ui.explain = crate::ui::run_explain::ExplainState::default();
+            self.refresh_explain_availability(cx);
         }
         // The question title takes focus once when a question arrives, so a
         // screen reader announces what the run is waiting for; its handles are
@@ -403,7 +406,18 @@ impl FlowApp {
                     .child(action_error_line(&error)),
             );
         }
-
+        if phase == Some(Phase::Failed)
+            && !is_blocked(run, phase)
+            && explain::state_eligible(run, host.as_ref()).is_ok()
+        {
+            column = column.child(
+                div()
+                    .w_full()
+                    .px(px(theme::scaled(20.)))
+                    .pb(px(theme::scaled(8.)))
+                    .child(self.render_explain_blocked_button(run, host.as_ref(), cx)),
+            );
+        }
         let paused = is_paused(run, phase);
         if question.is_some() && !run.status.is_terminal() {
             if let Some(question) = question {
@@ -1307,6 +1321,7 @@ impl FlowApp {
                     .child(format!("Read repairs/{name}")),
             );
         }
+        card = card.child(self.render_explain_blocked_button(run, host, cx));
 
         // The footer names the same verb the head shows: a harness block must
         // not read "Retry gate", and a run with no failing step continues.
@@ -1487,6 +1502,7 @@ impl FlowApp {
                         if open {
                             this.close_run_menu(cx);
                         } else {
+                            this.refresh_explain_availability(cx);
                             this.run_ui.run_menu_open = true;
                             cx.notify();
                         }
@@ -1517,7 +1533,7 @@ impl FlowApp {
 
     /// Close the overflow menu and disarm any Abandon confirmation that was
     /// armed inside it. The waiting card's own Abandon is a separate control.
-    fn close_run_menu(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_run_menu(&mut self, cx: &mut Context<Self>) {
         self.run_ui.run_menu_open = false;
         self.run_ui.abandon_confirm = None;
         cx.notify();
@@ -1532,6 +1548,7 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let anchor = std::rc::Rc::clone(&self.run_ui.run_menu_anchor);
+        let host = self.host_snapshot.run(&run.dir);
         let mut menu = controls::popover_card()
             .id("flow-run-menu")
             .debug_selector(|| "flow-run-menu".into())
@@ -1632,6 +1649,9 @@ impl FlowApp {
                 this.open_run_folder(dir.clone(), cx);
             }),
         ));
+        if let Some(row) = self.render_explain_menu_row(run, host, cx) {
+            menu = menu.child(row);
+        }
 
         if let Some(abandon) = plan.abandon {
             let armed = self.run_ui.abandon_confirm.as_ref() == Some(&run.key);
