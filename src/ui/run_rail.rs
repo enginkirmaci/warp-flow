@@ -4,7 +4,7 @@
 //! references, never from step ids: a graph that does not fit at least two
 //! phases falls back to one `Steps` group. Every step appears once, in the
 //! workflow's own order. Rows show the real outcome, attention and a duration
-//! only when two real timestamps support one; nothing here is persisted.
+//! only when step evidence recorded one; nothing here is persisted.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +20,7 @@ use crate::theme;
 use crate::ui::view_state::RailView;
 use crate::ui::window::FlowApp;
 
-use super::{count_word, duration_words, kind_word, stamp_seconds, state_color, state_icon};
+use super::{count_word, duration_ms_words, kind_word, state_color, state_icon};
 
 /// The width the collapsed rail keeps: enough for one glyph and its progress.
 pub(crate) const MINI_RAIL_WIDTH: f32 = 56.;
@@ -535,33 +535,16 @@ fn done_outcome(
     }
 }
 
-/// A step's duration from its own real timestamps: the span between its
-/// earliest and latest recorded row, session or repair. One timestamp, or a
-/// zero span, is no duration.
+/// A step's recorded duration from its evidence files. For a per-task step the
+/// longest task attempt is shown; a step with no recorded evidence draws no
+/// duration, never a span between unrelated timestamps.
 pub(crate) fn step_duration(run: &Run, step: &StepView) -> Option<String> {
-    let mut stamps: Vec<i64> = Vec::new();
-    for row in run.rows.iter().filter(|row| row.step == step.id) {
-        if let Some(stamp) = stamp_seconds(&row.at) {
-            stamps.push(stamp);
-        }
-    }
-    for session in run
-        .sessions
+    run.evidence
         .iter()
-        .filter(|session| session.step == step.id)
-    {
-        if let Some(stamp) = stamp_seconds(&session.updated) {
-            stamps.push(stamp);
-        }
-    }
-    for repair in run.repairs.iter().filter(|repair| repair.step == step.id) {
-        if let Some(stamp) = stamp_seconds(&repair.at) {
-            stamps.push(stamp);
-        }
-    }
-    let earliest = *stamps.iter().min()?;
-    let latest = *stamps.iter().max()?;
-    (latest > earliest).then(|| duration_words(latest - earliest))
+        .filter(|evidence| evidence.step == step.id && evidence.kind != "question")
+        .map(|evidence| evidence.duration_ms)
+        .max()
+        .map(duration_ms_words)
 }
 
 /// What the pinned graph says runs next: the first not-run step whose
@@ -1255,7 +1238,7 @@ pub(crate) fn step_kind_word(step: &StepView) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Column, RunKey, RunRow, RunState, StepView};
+    use crate::store::{Column, RunKey, RunRow, RunState, StepEvidence, StepView};
     use std::path::PathBuf;
     use warp_flow_core::graph::Workflow;
 
@@ -1396,23 +1379,44 @@ mod tests {
     }
 
     #[test]
-    fn a_step_duration_needs_two_real_timestamps() {
+    fn a_step_duration_comes_from_recorded_evidence() {
         let graph = workflow(
             "schema = 3\nname = \"implement\"\nrevision = 7\n\n\
              [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n",
         );
         let step = step_view("code", StepState::Running, StepKind::Harness, true);
         let mut run = run_with(Some(graph), vec![step]);
-        run.rows = vec![row("code", "01", "running", "2026-11-21T12:00:00Z")];
+        run.rows = vec![
+            row("code", "01", "running", "2026-11-21T12:00:00Z"),
+            row("code", "01", "running", "2026-11-21T12:05:00Z"),
+        ];
         let step = &run.steps[0];
-        assert_eq!(step_duration(&run, step), None, "one stamp is no duration");
+        assert_eq!(
+            step_duration(&run, step),
+            None,
+            "log timestamps alone are not a recorded duration"
+        );
 
-        run.rows
-            .push(row("code", "01", "running", "2026-11-21T12:05:00Z"));
+        run.evidence = vec![
+            StepEvidence {
+                step: "code".to_owned(),
+                task: Some(1),
+                kind: "harness".to_owned(),
+                duration_ms: 120_000,
+                ..StepEvidence::default()
+            },
+            StepEvidence {
+                step: "code".to_owned(),
+                task: Some(2),
+                kind: "harness".to_owned(),
+                duration_ms: 300_000,
+                ..StepEvidence::default()
+            },
+        ];
         assert_eq!(
             step_duration(&run, step).as_deref(),
             Some("5m 00s"),
-            "the real span between the two log rows"
+            "the longest task attempt's recorded duration"
         );
     }
 

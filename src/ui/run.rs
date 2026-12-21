@@ -2166,37 +2166,6 @@ fn duration_words(seconds: i64) -> String {
     }
 }
 
-/// Seconds since the epoch from `run.md`'s and the harness's `YYYY-MM-DDTHH:MM:SSZ`
-/// stamps. Anything else is `None`, which the duration shows as `—`.
-fn stamp_seconds(stamp: &str) -> Option<i64> {
-    let (date, rest) = stamp.trim().split_once('T')?;
-    let rest = rest.strip_suffix('Z').unwrap_or(rest);
-    let mut date = date.split('-');
-    let year: i64 = date.next()?.parse().ok()?;
-    let month: i64 = date.next()?.parse().ok()?;
-    let day: i64 = date.next()?.parse().ok()?;
-    let mut clock = rest.split(':');
-    let hour: i64 = clock.next()?.parse().ok()?;
-    let minute: i64 = clock.next()?.parse().ok()?;
-    let second: i64 = clock
-        .next()
-        .and_then(|second| second.get(..2))
-        .and_then(|second| second.parse().ok())
-        .unwrap_or(0);
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
-}
-
-/// Days since 1970-01-01 for a civil date (Howard Hinnant's `days_from_civil`).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let shifted = (month + 9) % 12;
-    let day_of_year = (153 * shifted + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
 fn count_word(count: usize, word: &str) -> String {
     format!("{count} {word}{}", if count == 1 { "" } else { "s" })
 }

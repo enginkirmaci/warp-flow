@@ -17,6 +17,7 @@ use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::screens::Screen;
 use warp_flow::ui::window::{FlowApp, Section};
+use warp_flow_core::evidence::StepEvidence;
 
 /// `HOME` is process-global and the settings document resolves from it, so the
 /// scenarios take turns on one lock.
@@ -1252,6 +1253,24 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
         1,
         "I read the request.",
     );
+    StepEvidence {
+        step: "build-all".to_owned(),
+        task: Some(2),
+        kind: "harness".to_owned(),
+        attempt: 1,
+        outcome: "running".to_owned(),
+        started: "2026-11-21T12:02:00Z".to_owned(),
+        finished: "2026-11-21T12:07:00Z".to_owned(),
+        duration_ms: 300_000,
+        waited_ms: None,
+        command: None,
+        exit_code: None,
+        session: None,
+        commit: None,
+        output: None,
+    }
+    .write(&issue_dir(&repo, "run-groups"))
+    .expect("step evidence");
 
     let (handle, _page) = open_app(cx, vec![repo]);
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
@@ -1342,9 +1361,8 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
     let attention = cx.update(|window, _| window.find_by_label("build-all attention: running"));
     assert_eq!(attention.role(), Some(Role::Status));
 
-    // The two log rows for build-all are 12:02 and 12:07: a real five-minute
-    // span. A step with no timestamps omits the duration instead of drawing a
-    // dash the design does not use.
+    // build-all's recorded evidence says it ran for five minutes. A step
+    // with no evidence omits the duration instead of drawing a dash.
     let duration = cx.update(|window, _| window.find_by_label("build-all duration: 5m 00s"));
     assert_eq!(duration.role(), Some(Role::Status));
     assert!(

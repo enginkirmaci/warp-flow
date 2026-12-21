@@ -145,7 +145,7 @@ The completed runs-redesign plan is archived at
     `tests/run_record_probe.rs`.
   - Dependencies: Tasks 04, 05, 07.
 
-- [ ] **Task 09 — Rail duration comes from recorded evidence**
+- [x] **Task 09 — Rail duration comes from recorded evidence**
   - Acceptance: rail rows show the latest recorded duration per step/task;
     no evidence draws no fabricated span; existing rail probes updated.
   - Verify: `run_workspace_probe` and both packages.
