@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   release:
-    uses: enginkirmaci/warp-suite/.github/workflows/app-release.yml@023ad6cafc79479c69dd5165f97987ff45cc8ef6
+    uses: enginkirmaci/warp-suite/.github/workflows/app-release.yml@main
     with:
       app: warp-flow
       release_body: |
