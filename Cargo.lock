@@ -7928,7 +7928,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow"
-version = "0.1.168"
+version = "0.1.169"
 dependencies = [
  "anyhow",
  "gpui",
@@ -7950,7 +7950,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow-core"
-version = "0.1.168"
+version = "0.1.169"
 dependencies = [
  "serde",
  "serde_json",
@@ -7962,16 +7962,16 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-build"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.222"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "warpui-kit-core"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.222"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -7986,8 +7986,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-diff"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.222"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
 dependencies = [
  "gpui",
  "gpui-kit",
@@ -7999,8 +7999,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.222"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8014,8 +8014,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-picker"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.222"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
 dependencies = [
  "gpui",
  "gpui-kit",
@@ -8024,8 +8024,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.222"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
 dependencies = [
  "anyhow",
  "gpui",
@@ -8043,8 +8043,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-worktree"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.222"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.222#46f134efe02aba9ade3cbffffc88e7eebee037d7"
 dependencies = [
  "anyhow",
 ]
