@@ -38,7 +38,7 @@ use warp_flow_core::graph::StepKind;
 use warpui_kit_core::{A11y as _, icon};
 
 use crate::store::{
-    self, Repair, Run, RunKey, RunRow, StepState, StepView, TaskRow, outcome_state,
+    self, Repair, Run, RunKey, RunRow, StepEvidence, StepState, StepView, TaskRow, outcome_state,
 };
 use crate::theme;
 use crate::ui::document::{self, DocumentKind, FolderRead};
@@ -48,8 +48,8 @@ use crate::ui::window::{DocSlot, FlowApp, ensure_document};
 
 use super::run_rail;
 use super::{
-    attempt_duration, attempt_repair, count_word, duration_words, is_session_placeholder,
-    kind_word, stamp_seconds, state_color, state_icon,
+    attempt_duration, attempt_repair, count_word, duration_ms_words, is_session_placeholder,
+    kind_word, state_color, state_icon,
 };
 
 /// The run/step/task a record read belongs to, with the scan it came from.
@@ -355,11 +355,31 @@ impl FlowApp {
                 format!("revision {revision}"),
             ));
         }
-        if let Some(duration) = scoped_duration(run, &step.id, selection.task) {
+        if let Some(evidence) = evidence_for(run, &step.id, selection.task) {
+            if evidence.kind == "question" {
+                if let Some(waited) = evidence.waited_ms.filter(|waited| *waited > 0) {
+                    let words = duration_ms_words(waited);
+                    meta = meta.child(meta_dot()).child(record_meta(
+                        "flow-record-waited",
+                        format!("waited {words}"),
+                        format!("waited {words}"),
+                    ));
+                }
+            } else {
+                let duration = duration_ms_words(evidence.duration_ms);
+                meta = meta.child(meta_dot()).child(record_meta(
+                    "flow-record-duration",
+                    format!("duration {duration}"),
+                    duration,
+                ));
+            }
+        } else if !matches!(state, StepState::Idle | StepState::Skipped)
+            && step.kind != Some(StepKind::Question)
+        {
             meta = meta.child(meta_dot()).child(record_meta(
                 "flow-record-duration",
-                format!("duration {duration}"),
-                duration,
+                "duration not recorded".to_owned(),
+                "duration not recorded".to_owned(),
             ));
         }
 
@@ -930,6 +950,79 @@ impl FlowApp {
                 note.to_owned(),
             ));
         }
+        if let Some(evidence) = evidence_for(run, &step.id, selection.task) {
+            if let Some(output) = evidence.output.as_deref() {
+                let heading = match evidence.exit_code {
+                    Some(code) => format!("OUTPUT · last 20 lines · exit code {code}"),
+                    None => "OUTPUT · last 20 lines".to_owned(),
+                };
+                let text = if output.trim().is_empty() {
+                    "The gate printed nothing.".to_owned()
+                } else {
+                    output.to_owned()
+                };
+                section = section.child(
+                    div()
+                        .id("flow-record-gate-output")
+                        .debug_selector(|| "flow-record-gate-output".into())
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .mb(px(theme::scaled(8.)))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::hairline())
+                        .bg(theme::window_chrome())
+                        .child(
+                            div()
+                                .id("flow-record-gate-output-heading")
+                                .debug_selector(|| "flow-record-gate-output-heading".into())
+                                .px(px(theme::scaled(10.)))
+                                .pt(px(theme::scaled(8.)))
+                                .pb(px(theme::scaled(4.)))
+                                .text_size(px(theme::font_micro()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_muted())
+                                .role(Role::Status)
+                                .aria_label(heading.clone())
+                                .test_support()
+                                .child(heading),
+                        )
+                        .child(
+                            div()
+                                .id("flow-record-gate-output-text")
+                                .debug_selector(|| "flow-record-gate-output-text".into())
+                                .role(Role::Status)
+                                .aria_label(format!("Gate output: {text}"))
+                                .test_support()
+                                .px(px(theme::scaled(10.)))
+                                .pb(px(theme::scaled(8.)))
+                                .font_family(theme::code_font())
+                                .text_size(px(theme::font_mono_meta()))
+                                .line_height(relative(1.55))
+                                .text_color(theme::text_dim())
+                                .child(text),
+                        ),
+                );
+            } else if evidence.outcome != "waiting" {
+                section = section.child(status_text(
+                    "flow-record-gate-no-output".to_owned(),
+                    "No gate output was recorded for this attempt.".to_owned(),
+                ));
+            }
+        } else if !matches!(step.state, StepState::Idle | StepState::Skipped) {
+            let message = if step.state == StepState::Running {
+                "Gate output is recorded when this step finishes."
+            } else {
+                "No gate output was recorded for this run (step evidence was not saved before this \
+                 change)."
+            };
+            section = section.child(status_text(
+                "flow-record-gate-no-output".to_owned(),
+                message.to_owned(),
+            ));
+        }
         section = section
             .child(
                 div()
@@ -1352,15 +1445,8 @@ impl FlowApp {
                 label.push_str(&format!(" · {at}"));
             }
             if let Some(row) = row {
-                let duration = attempt_duration(
-                    run,
-                    &store::LogGroup {
-                        step: step.id.clone(),
-                        task: row.task.clone(),
-                        rows: Vec::new(),
-                    },
-                    row,
-                );
+                let row_task = row.task.trim().parse::<u32>().ok();
+                let duration = attempt_duration(run, &step.id, row_task, &row.attempt);
                 if duration != "—" {
                     label.push_str(&format!(" · {duration}"));
                 }
@@ -1580,37 +1666,17 @@ fn task_tab_word(state: StepState) -> &'static str {
     }
 }
 
-/// The span between the earliest and latest real timestamp for this step/task.
-fn scoped_duration(run: &Run, step_id: &str, task: Option<u32>) -> Option<String> {
-    let mut stamps: Vec<i64> = Vec::new();
-    for row in run
-        .rows
+/// The latest recorded evidence for one step/task, if the run has any.
+fn evidence_for<'a>(run: &'a Run, step_id: &str, task: Option<u32>) -> Option<&'a StepEvidence> {
+    run.evidence
         .iter()
-        .filter(|row| row.step == step_id && row_task_matches(&row.task, task))
-    {
-        if let Some(stamp) = stamp_seconds(&row.at) {
-            stamps.push(stamp);
-        }
-    }
-    for session in run.sessions.iter().filter(|session| {
-        session.step == step_id && task_field_matches(session.task.as_deref(), task)
-    }) {
-        if let Some(stamp) = stamp_seconds(&session.updated) {
-            stamps.push(stamp);
-        }
-    }
-    for repair in run
-        .repairs
-        .iter()
-        .filter(|repair| repair.step == step_id && task_field_matches(repair.task.as_deref(), task))
-    {
-        if let Some(stamp) = stamp_seconds(&repair.at) {
-            stamps.push(stamp);
-        }
-    }
-    let earliest = *stamps.iter().min()?;
-    let latest = *stamps.iter().max()?;
-    (latest > earliest).then(|| duration_words(latest - earliest))
+        .filter(|evidence| evidence.step == step_id && evidence.task == task)
+        .max_by(|left, right| {
+            left.attempt
+                .cmp(&right.attempt)
+                .then_with(|| left.started.cmp(&right.started))
+                .then_with(|| left.finished.cmp(&right.finished))
+        })
 }
 
 /// The newest repair's own sentence, else a failed session's last line, else

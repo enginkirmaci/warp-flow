@@ -19,6 +19,7 @@ use warp_flow::theme;
 use warp_flow::ui::screens::Screen;
 use warp_flow::ui::window::FlowApp;
 use warp_flow_core::control::{Control, Signal};
+use warp_flow_core::evidence::StepEvidence;
 use warp_flow_core::run::RunStatus;
 
 /// `HOME` is process-global and the settings document resolves from it, so the
@@ -482,6 +483,43 @@ fn seed_two_task_repo(home: &Path) -> PathBuf {
         "2026-11-21T12:08:00Z",
         "Task two code session transcript.",
     );
+    let issue = issue_dir(&repo, "run-record");
+    for evidence in [
+        StepEvidence {
+            step: "code".to_owned(),
+            task: Some(1),
+            kind: "harness".to_owned(),
+            attempt: 1,
+            outcome: "done".to_owned(),
+            started: "2026-11-21T12:02:00Z".to_owned(),
+            finished: "2026-11-21T12:04:00Z".to_owned(),
+            duration_ms: 120_000,
+            waited_ms: None,
+            command: None,
+            exit_code: None,
+            session: Some("ses_code".to_owned()),
+            commit: None,
+            output: None,
+        },
+        StepEvidence {
+            step: "code".to_owned(),
+            task: Some(2),
+            kind: "harness".to_owned(),
+            attempt: 1,
+            outcome: "done".to_owned(),
+            started: "2026-11-21T12:05:00Z".to_owned(),
+            finished: "2026-11-21T12:08:00Z".to_owned(),
+            duration_ms: 180_000,
+            waited_ms: None,
+            command: None,
+            exit_code: None,
+            session: Some("ses_code".to_owned()),
+            commit: None,
+            output: None,
+        },
+    ] {
+        evidence.write(&issue).expect("step evidence");
+    }
     write(&repo.join("src/lib.rs"), "alpha\ngamma\n");
     commit_all(&repo, "seed the record run");
 
@@ -1099,6 +1137,24 @@ fn gate_attempts_and_log_show_only_the_selected_task_and_the_real_budget(cx: &mu
         "2026-11-21T12:06:00Z",
         "the gate exited 101: still failing on task two",
     );
+    StepEvidence {
+        step: "test".to_owned(),
+        task: Some(2),
+        kind: "gate".to_owned(),
+        attempt: 2,
+        outcome: "failed".to_owned(),
+        started: "2026-11-21T12:04:00Z".to_owned(),
+        finished: "2026-11-21T12:06:00Z".to_owned(),
+        duration_ms: 120_000,
+        waited_ms: None,
+        command: Some("cargo test --locked".to_owned()),
+        exit_code: Some(101),
+        session: None,
+        commit: None,
+        output: Some("test failed on task two\nsecond line".to_owned()),
+    }
+    .write(&issue_dir(&repo, "run-gate"))
+    .expect("gate evidence");
     commit_all(&repo, "seed the gate run");
 
     let (handle, page) = open_app(cx, vec![repo]);
@@ -1108,6 +1164,17 @@ fn gate_attempts_and_log_show_only_the_selected_task_and_the_real_budget(cx: &mu
     click(cx, "flow-rail-step-test");
 
     assert!(cx.debug_bounds("flow-record-gate").is_some());
+    assert!(cx.debug_bounds("flow-record-gate-output").is_some());
+    assert!(
+        any_label_contains(cx, "OUTPUT · last 20 lines · exit code 101"),
+        "the recorded output names the exit code: {:?}",
+        labels(cx)
+    );
+    assert!(
+        any_label_contains(cx, "Gate output: test failed on task two"),
+        "the recorded 20-line tail is shown: {:?}",
+        labels(cx)
+    );
     assert!(cx.debug_bounds("flow-record-attempts").is_some());
     assert!(cx.debug_bounds("flow-record-log").is_some());
     assert_cx_label(cx, "Command: cargo test --locked");
@@ -1183,6 +1250,15 @@ fn gate_attempts_and_log_show_only_the_selected_task_and_the_real_budget(cx: &mu
     // Task 01 shows only its own passing attempt and log.
     click(cx, "flow-record-task-01");
     assert_cx_label(cx, "Task 01 · passed");
+    assert!(
+        cx.debug_bounds("flow-record-gate-no-output").is_some(),
+        "a gate without evidence says so instead of showing generic prose"
+    );
+    assert!(
+        has_label(cx, "duration not recorded"),
+        "a step without recorded evidence names the missing duration: {:?}",
+        labels(cx)
+    );
     assert!(has_label(
         cx,
         "task 01 · attempt 1 · passed · 2026-11-21T12:02:00Z"

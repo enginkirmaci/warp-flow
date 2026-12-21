@@ -2126,29 +2126,34 @@ fn clock_word(stamp: &str) -> Option<String> {
     Some(format!("{hour}:{minute}"))
 }
 
-/// The duration of one attempt, when a harness session recorded when it
-/// settled. `run.md`'s table records the start only, so a gate attempt reads
-/// `—` rather than a number the app cannot know.
-fn attempt_duration(run: &Run, group: &LogGroup, row: &RunRow) -> String {
-    let Some(start) = stamp_seconds(&row.at) else {
-        return "—".to_owned();
-    };
-    let task = (!group.task.trim().is_empty() && group.task != "-").then_some(group.task.as_str());
-    run.sessions
+/// The recorded duration of one attempt, from its evidence file. `—` when the
+/// attempt predates the evidence record (or was not the latest attempt kept
+/// for its step/task); the old timestamp span is never shown as a duration.
+fn attempt_duration(run: &Run, step: &str, task: Option<u32>, attempt: &str) -> String {
+    run.evidence
         .iter()
-        .find(|session| {
-            session.step == group.step
-                && session.attempt == row.attempt
-                && match (task, session.task.as_deref()) {
-                    (Some(task), Some(session_task)) => task == session_task,
-                    (None, None) => true,
-                    _ => false,
-                }
+        .filter(|evidence| {
+            evidence.step == step
+                && evidence.task == task
+                && evidence.attempt.to_string() == attempt
         })
-        .and_then(|session| stamp_seconds(&session.updated).map(|end| end - start))
-        .filter(|seconds| *seconds >= 0)
-        .map(duration_words)
+        .max_by(|left, right| {
+            left.started
+                .cmp(&right.started)
+                .then_with(|| left.finished.cmp(&right.finished))
+        })
+        .map(|evidence| duration_ms_words(evidence.duration_ms))
         .unwrap_or_else(|| "—".to_owned())
+}
+
+/// A recorded duration in the header's short form: milliseconds below a
+/// second, otherwise the same minutes/seconds shape as [`duration_words`].
+pub(crate) fn duration_ms_words(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else {
+        duration_words((ms / 1_000) as i64)
+    }
 }
 
 fn duration_words(seconds: i64) -> String {

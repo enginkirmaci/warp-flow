@@ -135,7 +135,7 @@ The completed runs-redesign plan is archived at
 
 ### Phase 3 — Surfaces
 
-- [ ] **Task 08 — Show gate output, real durations and honest gaps in the Run record**
+- [x] **Task 08 — Show gate output, real durations and honest gaps in the Run record**
   - Acceptance: gate section shows exit code/duration and the 20-line output
     for pass and fail; header duration comes from evidence; missing evidence
     names the gap; question wait is shown separately; attempt list no longer
