@@ -35,6 +35,7 @@ use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, px,
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::artifact::Document as ArtifactDocument;
 use warp_flow_core::graph::StepKind;
+use warpui_kit_core::controls::{self, BtnKind};
 use warpui_kit_core::{A11y as _, icon};
 
 use crate::store::{
@@ -1076,8 +1077,21 @@ impl FlowApp {
                 return Some(section.into_any_element());
             }
         };
-        if !read.diff.exists || read.diff.files.is_empty() {
-            return None;
+        if read.diff.files.is_empty() {
+            let Some(note) = read.diff.note.as_deref() else {
+                return None;
+            };
+            let mut section = record_section("Changed files", "flow-record-changed-files", true);
+            section = section.child(
+                div()
+                    .px(px(theme::scaled(20.)))
+                    .pb(px(theme::scaled(10.)))
+                    .child(status_text(
+                        "flow-record-changed-note".to_owned(),
+                        note.to_owned(),
+                    )),
+            );
+            return Some(section.into_any_element());
         }
         let title = format!(
             "Changed files · {}",
@@ -1085,15 +1099,33 @@ impl FlowApp {
         );
         let mut section = record_section_text(title, "flow-record-changed-files", true);
         let provenance = format!("Task {task:02} · {} → {}", read.diff.branch, read.diff.base);
+        let open_section = div()
+            .debug_selector(|| "flow-record-open-changes".into())
+            .flex_shrink_0()
+            .child(controls::button(
+                SharedString::from("flow-record-open-changes-button"),
+                "Open in Changes",
+                BtnKind::Chip,
+                theme::accent(),
+                theme::font_control(),
+                true,
+                cx.listener(move |this, _, window, cx| {
+                    this.open_run_changes(task, None, window, cx);
+                }),
+            ));
         section = section.child(
             div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
                 .px(px(theme::scaled(20.)))
                 .pb(px(theme::scaled(6.)))
-                .child(record_status(
+                .child(div().flex_1().min_w_0().child(record_status(
                     "flow-record-changed-provenance",
                     provenance.clone(),
                     provenance,
-                )),
+                )))
+                .child(open_section),
         );
         for file in &read.diff.files {
             let key = artifact_key(&file.path);
@@ -1101,29 +1133,30 @@ impl FlowApp {
             let row_selector = format!("flow-record-file-{key}");
             let body_selector = format!("flow-record-file-{key}-body");
             let meta_selector = format!("flow-record-file-{key}-meta");
+            let open_selector = format!("flow-record-file-open-{key}");
             let stats = if file.binary {
                 "binary".to_owned()
             } else {
                 format!("+{} −{}", file.added, file.removed)
             };
-            let path = file.path.clone();
-            let row = div()
+            let toggle_path = file.path.clone();
+            let open_path = file.path.clone();
+            let row_body = div()
                 .id(SharedString::from(row_selector.clone()))
                 .debug_selector(move || row_selector.clone())
                 .a11y_toggle(format!("Changed file {}", file.path), expanded)
                 .test_support()
                 .cursor_pointer()
                 .flex()
+                .flex_1()
+                .min_w_0()
                 .items_center()
                 .gap(px(8.))
-                .w_full()
                 .px(px(theme::scaled(20.)))
                 .py(px(theme::scaled(8.)))
-                .border_t_1()
-                .border_color(theme::border_light())
                 .hover(|style| style.bg(theme::raised()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_run_record_file(path.clone(), cx);
+                    this.toggle_run_record_file(toggle_path.clone(), cx);
                 }))
                 .child(
                     div()
@@ -1178,6 +1211,31 @@ impl FlowApp {
                     px(theme::icon_tiny()),
                     theme::text_muted(),
                 ));
+            let open_selector_for_debug = open_selector.clone();
+            let open_file = div()
+                .id(SharedString::from(open_selector.clone()))
+                .debug_selector(move || open_selector_for_debug.clone())
+                .flex_shrink_0()
+                .pr(px(theme::scaled(12.)))
+                .child(controls::button(
+                    SharedString::from(format!("{open_selector}-button")),
+                    "Open in Changes",
+                    BtnKind::Chip,
+                    theme::accent(),
+                    theme::font_control(),
+                    true,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_run_changes(task, Some(open_path.clone()), window, cx);
+                    }),
+                ));
+            let row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .border_t_1()
+                .border_color(theme::border_light())
+                .child(row_body)
+                .child(open_file);
             section = section.child(row);
             if expanded {
                 let mut body = div()

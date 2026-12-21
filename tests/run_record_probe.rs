@@ -857,6 +857,41 @@ fn changed_files_expand_their_real_unified_diff_and_never_show_another_task(
         "the context line carries both numbers: {labels:?}"
     );
 
+    // A changed file's Open in Changes selects the task and file in Changes
+    // as one history step; Back returns to the expanded Run record.
+    let before_open = history_len(cx, &page);
+    click(cx, "flow-record-file-open-src-lib-rs");
+    assert_eq!(
+        history_len(cx, &page),
+        before_open + 1,
+        "Run → Changes is one history step"
+    );
+    wait_for_bounds(cx, "flow-diff-patch");
+    assert_eq!(screen_of(cx, &page), Some(Screen::Changes));
+    let key = page.read_with(cx, |page, _| {
+        page.selected_run_for_probe()
+            .cloned()
+            .expect("a run is open")
+    });
+    assert_eq!(
+        page.read_with(cx, |page, _| {
+            page.view_state_for_probe().selected_task(&key)
+        }),
+        Some(1),
+        "the file's task is selected in Changes"
+    );
+    let changes = page.read_with(cx, |page, _| page.screens_for_probe().changes_for_probe());
+    assert_eq!(
+        changes.read_with(cx, |screen, _| {
+            screen.selected_file_for_probe().map(str::to_owned)
+        }),
+        Some("src/lib.rs".to_owned()),
+        "the clicked file is selected in Changes"
+    );
+    click(cx, "flow-back");
+    wait_for_bounds(cx, "flow-record-file-src-lib-rs-body");
+    assert_eq!(history_len(cx, &page), before_open);
+
     // Selecting task 02 swaps in only task 02's files.
     click(cx, "flow-record-task-02");
     wait_for_bounds(cx, "flow-record-file-src-other-rs");

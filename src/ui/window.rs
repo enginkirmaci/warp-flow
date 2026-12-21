@@ -1089,6 +1089,40 @@ impl FlowApp {
         cx.notify();
     }
 
+    /// Open the Changes tab with one task and (when given) one file selected,
+    /// as the Run record's changed-file controls do. The whole move is one
+    /// history step: Back returns to the Run record where it was.
+    pub(crate) fn open_run_changes(
+        &mut self,
+        task: u32,
+        file: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        let same = self.section == Section::Runs
+            && self.screen == Some(Screen::Changes)
+            && self.view_state.selected_task(&key) == Some(task)
+            && file
+                .as_deref()
+                .is_none_or(|file| self.view_state.selected_file(&key) == Some(file));
+        if same {
+            return;
+        }
+        self.push_history();
+        self.view_state.select_task(&key, task);
+        if let Some(file) = file {
+            self.view_state.select_file(&key, file);
+        }
+        if self.section != Section::Runs {
+            self.section = Section::Runs;
+        }
+        self.open_screen(Some(Screen::Changes), window, cx);
+        cx.notify();
+    }
+
     /// Return to the newest pushed view, consuming exactly one entry, or do
     /// nothing when the stack is empty (Back is then disabled). An overlay's
     /// close path calls this same pop/consume seam.

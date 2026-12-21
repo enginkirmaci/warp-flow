@@ -160,7 +160,7 @@ The completed runs-redesign plan is archived at
   - Files: `src/ui/screens/changes.rs`, `tests/changes_probe.rs`.
   - Dependencies: Tasks 02, 04.
 
-- [ ] **Task 11 — Run changed files use the resolved diff and open Changes**
+- [x] **Task 11 — Run changed files use the resolved diff and open Changes**
   - Acceptance: merged code step lists changed files; section and expanded
     file offer Open in Changes; clicking selects task/file and opens the
     Changes tab as one history step; unavailable diff shows its note.
