@@ -27,7 +27,7 @@ Plan: [`plan.md`](plan.md) · Spec: [`../SPEC-step-evidence.md`](../SPEC-step-ev
 
 - [x] 08 — Show gate output, real durations and honest gaps in the Run record
 - [x] 09 — Rail duration comes from recorded evidence
-- [ ] 10 — Changes uses the resolved diff and explains unavailable ones
+- [x] 10 — Changes uses the resolved diff and explains unavailable ones
 - [ ] 11 — Run changed files use the resolved diff and open Changes
 
 ## Phase 4 — Verification

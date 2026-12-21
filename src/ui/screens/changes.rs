@@ -423,11 +423,16 @@ impl ChangesScreen {
         }
         let diff = self.diff.as_ref()?;
         let selected = self.selected_task()?;
+        if diff.note.is_some() {
+            // The note is drawn in the diff body instead of a generic
+            // "nothing to review" state.
+            return None;
+        }
         if !diff.exists && selected.status == Status::Resolved {
             // A cleaned-up landed task has its own "This task landed" state.
             return None;
         }
-        if !diff.exists || diff.files.is_empty() {
+        if !diff.diff_available || diff.files.is_empty() {
             let cards = self.cards();
             return Some(EmptyState::no_files(changes_model::planned_task_count(
                 &cards,
@@ -1915,7 +1920,10 @@ impl ChangesScreen {
                 quiet_center("No task selected.")
             };
         };
-        if !diff.exists {
+        if !diff.diff_available {
+            if let Some(note) = diff.note.as_deref() {
+                return state_line(note, "flow-diff-unavailable");
+            }
             // A merged task's branch does not outlive the run: the cleanup
             // removes the worktree and deletes the branch (ADR-0021), so a done
             // task reads as landed-and-cleaned rather than as never having had
@@ -1941,6 +1949,9 @@ impl ChangesScreen {
             );
         }
         if diff.files.is_empty() {
+            if let Some(note) = diff.note.as_deref() {
+                return state_line(note, "flow-diff-unavailable");
+            }
             let empty = EmptyState::no_files(changes_model::planned_task_count(&self.cards()));
             return empty_block(
                 "icons/icon-file.svg",

@@ -152,7 +152,7 @@ The completed runs-redesign plan is archived at
   - Files: `src/ui/run_rail.rs`, `tests/run_workspace_probe.rs`.
   - Dependencies: Tasks 04, 05.
 
-- [ ] **Task 10 — Changes uses the resolved diff and explains unavailable ones**
+- [x] **Task 10 — Changes uses the resolved diff and explains unavailable ones**
   - Acceptance: merged/cleaned tasks show their diff; base provenance names
     the recorded base; a `note` is rendered instead of "nothing to review";
     branch-existence checks still drive review scope.

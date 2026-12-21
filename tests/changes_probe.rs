@@ -24,6 +24,7 @@ use warp_flow::theme;
 use warp_flow::ui::changes_model::{EmptyState, TaskStats};
 use warp_flow::ui::screens::{ChangesScreen, ScreenRun};
 use warp_flow::ui::window::FlowApp;
+use warp_flow_core::artifact::{Issue, Status};
 
 /// `HOME` is process-global and `gpui_kit::init` resolves the shared settings
 /// from it, so the scenarios take turns on one lock.
@@ -2265,6 +2266,114 @@ fn a_merged_run_with_no_eligible_action_shows_the_engine_reason_instead_of_butto
         has_label_containing(cx, "merge has already landed"),
         "the bar shows the engine's reason: {:?}",
         labels(cx)
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_merged_cleaned_task_keeps_its_diff_from_recorded_references(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("merged-diff");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home);
+    let issue = repo.join(".scratch/demo");
+    let base = git_stdout(&repo, &["rev-parse", "main"]).trim().to_owned();
+    run_git(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "--quiet",
+            "-m",
+            "flow: merge task 01 (agent/01-demo)",
+            "agent/01-demo",
+        ],
+    );
+    let merged = git_stdout(&repo, &["rev-parse", "main"]).trim().to_owned();
+    run_git(&repo, &["branch", "-d", "agent/01-demo"]);
+    let mut opened = Issue::open(&issue).expect("issue opens");
+    opened.set_base(1, &base).expect("base is recorded");
+    opened.set_merged(1, &merged).expect("merge is recorded");
+    opened
+        .set_status(1, Status::Resolved)
+        .expect("task is resolved");
+
+    let (screen, cx) = open_screen(cx, screen_run(&repo));
+
+    let diff = screen
+        .read_with(cx, |screen, _| screen.diff_for_probe().cloned())
+        .expect("the task's diff loaded");
+    assert!(!diff.exists, "cleanup removed the branch ref");
+    assert!(
+        diff.diff_available,
+        "the recorded base and merge commit still resolve the diff"
+    );
+    assert_eq!(diff.files.len(), 1);
+    assert_eq!(diff.files[0].path, "src/lib.rs");
+    assert!(
+        diff.base.starts_with(&format!("main @ {}", &base[..7])),
+        "the base names the recorded commit: {}",
+        diff.base
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-patch").is_some(),
+        "the merged task's diff draws after cleanup"
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-branch-cleaned").is_none(),
+        "a resolvable diff is not replaced by the landed placeholder"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_deleted_branch_without_references_explains_the_missing_diff(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("missing-diff");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home);
+    let issue = repo.join(".scratch/demo");
+    run_git(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "--quiet",
+            "-m",
+            "flow: merge task 01 (agent/01-demo)",
+            "agent/01-demo",
+        ],
+    );
+    run_git(&repo, &["branch", "-d", "agent/01-demo"]);
+    let mut opened = Issue::open(&issue).expect("issue opens");
+    opened
+        .set_status(1, Status::Resolved)
+        .expect("task is resolved");
+
+    let (screen, cx) = open_screen(cx, screen_run(&repo));
+
+    let diff = screen
+        .read_with(cx, |screen, _| screen.diff_for_probe().cloned())
+        .expect("the task's diff read landed");
+    assert!(!diff.diff_available);
+    let note = diff.note.as_deref().expect("the gap is named");
+    assert!(
+        note.contains("no base or merge commit"),
+        "the note says what was not recorded: {note}"
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-unavailable").is_some(),
+        "Changes names the missing reference instead of claiming no changes"
+    );
+    assert!(
+        screen
+            .read_with(cx, |screen, _| screen.empty_state_for_probe())
+            .is_none(),
+        "the generic empty state is not drawn over the explanation"
     );
 
     cleanup(home);
