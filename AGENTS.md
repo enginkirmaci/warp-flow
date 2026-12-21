@@ -7,11 +7,42 @@ the app-specific facts.
 ## Shape
 
 `crates/warp-flow-core/` is the engine — no UI, no model client, no network of
-its own: it talks to warp-agent through the door. `src/` is the desktop app,
-`src/bin/warp-flow-cli.rs` the headless driver over the same `core::prepare`.
-`--version`/`-V` is answered before logging or a window, because the family's
-About list fills itself by spawning every installed member with `--version` at
-a two-second deadline.
+its own: it talks to Warp Agent's headless runtime through the protocol-4
+door. `src/` is the desktop app, `src/bin/warp-flow-cli.rs` the headless
+driver over the same `core::prepare`. Flow's own board door (`src/door.rs`) is
+a separate protocol-1 server and is unchanged. `--version`/`-V` is answered
+before logging or a window, because the family's About list fills itself by
+spawning every installed member with `--version` at a two-second deadline.
+
+## The Warp Agent client
+
+- The client requires protocol 4 from `app: "warp-agent"`: it authenticates,
+  pings, and rejects an old v3 or unknown owner with a named
+  `Error::DoorUnavailable`; it never silently uses or kills an old GUI.
+- Run dispatch — the app host driver and `warp-flow-cli`'s real `run` —
+  resolves `warp-agent-cli` beside the registered `warp-agent` executable and
+  ensures it through the shared `warpui-kit-platform` helper
+  (`ensure_started`): detached `warp-agent-cli serve` with null stdio and no
+  Windows console, bounded wait, fresh endpoint/token reads and auth-race
+  retry. There is no `PATH`, arbitrary-neighbour or GUI fallback.
+- Passive paths — the workflow catalog/model read, status/metadata lookups,
+  watchers and `--dry-run` — never start a host. Do not put `ensure_started`
+  in a render, catalog or watcher path.
+- Before a session exists, missing companion, spawn failure, an old v3/unknown
+  owner, timeout or persistent auth failure stay `Error::DoorUnavailable` and
+  the engine keeps `waiting_for: warp-agent` (no attempt, repair or session).
+  A transport loss after `harness create` succeeded stays a failed attempt
+  under Flow's existing retry policy.
+- Flow owns its sessions: subscribe before `harness create`, learn the id from
+  the push, and prompt with `harness send_prompt`. Sessions stay
+  external/client-owned; Flow never calls `run-prompt`, `open-workspace`,
+  `new-chat` or durable-run/adoption verbs, and never adds auto-approval or
+  auto-allow to its workflow gates. The runtime must not adopt, auto-continue
+  or auto-answer Flow's sessions.
+- No run or client path launches the GUI. The titlebar **Open Warp Agent**
+  action — like the About page's generic Open buttons — only opens it for a
+  person and is not required for a run; it and Flow's own protocol-1 door are
+  independent of this client.
 
 ## Invariants
 

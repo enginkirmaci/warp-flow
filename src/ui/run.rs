@@ -833,10 +833,11 @@ impl FlowApp {
             .into_any_element()
     }
 
-    /// Waiting for warp-agent: the door was unavailable before a session
-    /// existed, so the run waits on the environment rather than on a person
-    /// or a failing step. This is a warning with the engine's own reason and
-    /// the Resume action that continues once warp-agent is running.
+    /// Waiting for the headless Warp Agent runtime: the door was unavailable
+    /// before a session existed, so the run waits on the environment rather
+    /// than on a person or a failing step. This is a warning with the engine's
+    /// own reason and the Resume action that starts the registered companion
+    /// on demand and continues.
     fn render_warning_focus(
         &self,
         run: &Run,
@@ -849,6 +850,10 @@ impl FlowApp {
             .clone()
             .filter(|reason| !reason.trim().is_empty())
             .unwrap_or_else(|| "waiting for the warp-agent door".to_owned());
+        let guidance = "The run waits for the headless Warp Agent runtime. Resume starts the \
+                        registered `warp-agent-cli` on demand; if the runtime is stopped, run \
+                        `warp-agent-cli start`, or update/reinstall Warp Agent if the companion \
+                        is missing or old, then Resume.";
         let mut card = div()
             .debug_selector(|| "flow-run-warning".into())
             .flex()
@@ -875,12 +880,12 @@ impl FlowApp {
                         div()
                             .id("flow-run-warning-title")
                             .role(gpui::Role::Status)
-                            .aria_label("Warp Agent is not running".to_owned())
+                            .aria_label("Warp Agent headless runtime is unavailable".to_owned())
                             .test_support()
                             .text_size(px(theme::font_body()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
-                            .child("Warp Agent is not running"),
+                            .child("Warp Agent headless runtime is unavailable"),
                     )
                     .child(
                         div()
@@ -907,9 +912,13 @@ impl FlowApp {
             )
             .child(
                 div()
+                    .id("flow-run-warning-guidance")
+                    .role(gpui::Role::Status)
+                    .aria_label(guidance.to_owned())
+                    .test_support()
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::text_dim())
-                    .child("The run waits for warp-agent's door; start Warp Agent, then Resume."),
+                    .child(guidance),
             );
         let (step, task) = run.current_step_and_task();
         if step != "—" && !step.is_empty() {

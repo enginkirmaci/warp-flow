@@ -10,6 +10,7 @@ use gpui::{
     Entity, IntoElement, Modifiers, Point, Render, ScrollDelta, ScrollEvent, ScrollSource,
     TestAppContext, TouchPhase, VisualTestContext, Window, div, point, px, size,
 };
+use gpui_kit::test::TestQueryExt as _;
 use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::screens::{ScreenRun, WorkflowScreen};
@@ -2037,6 +2038,16 @@ fn a_field_with_no_catalog_says_so(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("flow-step-harness-note").is_some(),
         "an empty catalog is a sentence, not a blank list"
+    );
+    assert!(
+        cx.update(|window, _| window
+            .try_find_by_label(
+                "The headless Warp Agent runtime has published no catalog yet. Run \
+                 `warp-agent-cli start`, or update/reinstall Warp Agent if the companion is \
+                 missing, then reopen this tab."
+            )
+            .is_some()),
+        "the no-catalog copy names the headless runtime, the CLI start and the repair path"
     );
     assert!(
         cx.debug_bounds("flow-step-harness-clear").is_some(),

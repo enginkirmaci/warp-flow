@@ -101,9 +101,11 @@ const CATALOG_FIELDS: [CatalogField; 3] = [
     CatalogField::Effort,
 ];
 
-/// What a field says when the door has never answered: the lists are empty, and
-/// inventing a harness name would be a value the engine refuses at dispatch.
-const NO_CATALOG: &str = "warp-agent has published no catalog yet. Start it and reopen this tab.";
+/// What a field says when the headless runtime has never answered a catalog
+/// read: the lists are empty, and inventing a harness name would be a value the
+/// engine refuses at dispatch.
+const NO_CATALOG: &str = "The headless Warp Agent runtime has published no catalog yet. Run `warp-agent-cli start`, \
+     or update/reinstall Warp Agent if the companion is missing, then reopen this tab.";
 
 /// The schema every workflow file this editor writes carries.
 const SCHEMA: u32 = 3;
@@ -273,8 +275,9 @@ impl WorkflowScreen {
     ///
     /// The editor offers the harnesses, models and efforts the door publishes,
     /// so a step's choice is picked from what exists rather than typed from
-    /// memory. A door that is not running leaves the cached list in place: a
-    /// stale choice is better than an empty one, and the fields stay free text.
+    /// memory. A headless runtime that is not reachable leaves the cached list
+    /// in place: a stale choice is better than an empty one, and the fields
+    /// stay free text. The read is passive; only run dispatch starts the CLI.
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let catalog = cx

@@ -7,8 +7,12 @@ and write the report a person reads afterwards.
 
 Every step that needs judgement is a coding-agent session on
 [Warp Agent](https://github.com/enginkirmaci/warp-agent)'s door; the engine
-itself never calls a model. The record lives in the target repository as
-markdown under `.scratch/<feature-slug>/`.
+itself never calls a model. Flow's client speaks protocol 4 to Warp Agent's
+headless runtime: a run dispatch resolves and starts the registered
+`warp-agent-cli` companion on demand, while catalog and status reads stay
+passive (watchers never start it either). The record lives in the target
+repository as markdown under
+`.scratch/<feature-slug>/`.
 
 Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Rust and
 GPUI.
@@ -27,6 +31,12 @@ cargo test -p warp-flow-core   # the engine
 cargo test -p warp-flow        # the desktop app's headless probes
 cargo run --bin warp-flow-cli -- run <issue-dir>   # drive a run from a terminal
 ```
+
+A real run from the app or `warp-flow-cli` starts the registered
+`warp-agent-cli serve` headlessly when no protocol-4 host answers; the Warp
+Agent GUI is not required. `--dry-run`, catalog reads and other read-only
+paths never start it. The titlebar's **Open Warp Agent** link opens the GUI
+when a person wants its window.
 
 The first build compiles the pinned crates.io GPUI stack (gpui 0.3.0) and takes
 a while. It needs the usual Wayland/Vulkan development packages.
@@ -84,10 +94,11 @@ opens that repository in `Repos`, and a card opens its run with the Runs list
 retained. A search or filter that hides every card says which it was (`No run
 matches this search.`, `No runs match this filter.`, `No runs yet. A new run
 starts in Triage.`), and the board's keyboard cursor skips empty cells.
-A run whose engine stopped because warp-agent's door was unavailable carries
-`waiting_for: warp-agent` in `run.md`: it is a warning about the environment,
-not a person's turn, so it stays in the Running lane without a progress line
-and its run head shows an amber warning instead of Waiting on you.
+A run whose engine stopped because the headless Warp Agent runtime was
+unavailable carries `waiting_for: warp-agent` in `run.md`: it is a warning
+about the environment, not a person's turn, so it stays in the Running lane
+without a progress line and its run head shows an amber warning instead of
+Waiting on you.
 
 The runs list's **New run** is the one screen action that creates an issue
 folder, and it is a page in the detail pane with the Runs list kept beside it.
@@ -118,10 +129,11 @@ question's card owns its **Answer**, and a held result moves its one verb,
 never shows the running spinner; a record left `running` with no worker behind
 it offers **Resume** instead. `Ctrl+/` opens the keyboard reference, which lists
 every key the window answers to, the title-bar Back and search included.
-When the engine stopped because warp-agent's door was missing, the Run tab
-shows an amber warning naming the door and the step's Resume action instead of
-an error or a question card; resuming retries the step once Warp Agent is
-running.
+When the engine stopped because the headless runtime was unavailable, the Run
+tab shows an amber warning naming the runtime and the step's Resume action
+instead of an error or a question card. Resume starts the registered
+`warp-agent-cli` companion on demand; when it is missing or old, the warning
+names `warp-agent-cli start` and the update/reinstall path.
 
 The rail is `Runs`, `Repos`, then `Settings` at its foot. Opening a run puts its
 three tabs in the run's head:
@@ -238,14 +250,16 @@ waits for; a step can be disabled, and its dependents then inherit its own
 dependencies so the pipeline closes over it. An edge's exhaustion policy is
 edited with the edge — `block` or `continue` — so `on_exhausted` is authored in
 the same form as its trigger and budget. A
-harness step picks its harness, model and effort from the door's catalog —
-three selects beside the text fields, each cascading to the next, with an empty
-choice meaning the engine's own — and the engine
-runs exactly what the step names: a harness it does not publish is a step that
-stops at its own boundary with a repair naming it, never a silent substitution
-(ADR-0017). A harness the door publishes but reports stopped is asked to start
-through the door before the step is refused; one that still does not become
-available blocks with the same repair. `Settings` is a list of groups —
+harness step picks its harness, model and effort from the headless runtime's
+catalog — three selects beside the text fields, each cascading to the next,
+with an empty choice meaning the engine's own — and the engine runs exactly
+what the step names: a harness it does not publish is a step that stops at its
+own boundary with a repair naming it, never a silent substitution (ADR-0017).
+The catalog read is passive and never starts the runtime; its empty state names
+`warp-agent-cli start` and the companion repair path. A harness the runtime
+publishes but reports stopped is asked to start through the door before the
+step is refused; one that still does not become available blocks with the same
+repair. `Settings` is a list of groups —
 Appearance, Notifications, Engine,
 Files and About: they hold the reduce-motion switch, which run events the
 window announces (a question, a block, a finished run) and whether the desktop
@@ -329,7 +343,10 @@ next run.
 
 `warp-flow-cli` drives the same engine from a terminal (`run`, `status`,
 `answer`, `--dry-run`); it is a second binary of this package, not a separate
-package, and it is the way to run a flow on a machine with no window. The run's
+package, and it is the way to run a flow on a machine with no window. A real
+`run` uses the same run-dispatch autostart as the app: it resolves
+`warp-agent-cli` beside the registered `warp-agent` and starts it headlessly
+when needed; `--dry-run`, `status` and `answer` never start a host. The run's
 attempt budget defaults to 3, is written to `run.md` as `max_attempts`, and is
 read back on resume; `run --max-attempts N` sets a fresh record's budget, and a
 flag that disagrees with an existing record is refused. `answer` addresses the
@@ -386,6 +403,23 @@ There is no start verb: starting a run is the app's own action. The contract is
 in `warp-suite`'s
 [cross-app contracts](https://github.com/enginkirmaci/warp-suite#cross-app-contracts),
 and Warp Agent's Flow surface is its first client.
+
+That is warp-flow's own board/takeover door and stays protocol 1. The outbound
+client is separate: the engine connects to Warp Agent's protocol-4 door at
+`~/.warp/agent/ipc.{port,token}`, requires `ping` to report protocol 4 from
+`app: "warp-agent"`, rejects an old v3 or unknown owner with a named
+`DoorUnavailable`, and starts the registered `warp-agent-cli` companion only
+for run dispatch (resolved from the registered `warp-agent` executable; no
+`PATH`, neighbour or GUI fallback). Flow creates its sessions with `harness
+create` and prompts them with `harness send_prompt`, so they stay
+external/client-owned; it never calls `run-prompt`, `open-workspace`,
+`new-chat` or the runtime's durable-run and adoption verbs. Missing companion,
+spawn failure, an old door, timeout or a persistent auth failure before a
+session exists remains `waiting_for: warp-agent`; a transport loss after a
+session exists stays Flow's ordinary failed attempt. The titlebar's **Open
+Warp Agent** link — like the About page's generic Open button — is an optional
+person-facing GUI launcher; no run or client path launches the GUI, and the
+link is independent of both doors.
 
 ## Where it keeps its files
 

@@ -1436,13 +1436,30 @@ fn a_door_wait_shows_a_warning_with_the_engine_reason(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("flow-run-focus-waiting").is_none());
     assert!(
         cx.debug_bounds("flow-run-focus-resume").is_some(),
-        "Resume continues the run once Warp Agent is running"
+        "Resume starts the headless companion on demand and continues the run"
+    );
+    assert!(
+        cx.update(|window, _| window
+            .try_find_by_label("Warp Agent headless runtime is unavailable")
+            .is_some()),
+        "the warning names the headless runtime"
+    );
+    assert!(
+        cx.update(|window, _| window
+            .try_find_by_label(
+                "The run waits for the headless Warp Agent runtime. Resume starts the \
+                 registered `warp-agent-cli` on demand; if the runtime is stopped, run \
+                 `warp-agent-cli start`, or update/reinstall Warp Agent if the companion \
+                 is missing or old, then Resume."
+            )
+            .is_some()),
+        "the guidance names the companion autostart and the CLI repair path"
     );
     assert!(
         cx.update(|window, _| window
             .try_find_by_label("Warp Agent is not running")
-            .is_some()),
-        "the warning names the missing program"
+            .is_none()),
+        "the warning no longer says the GUI must be running"
     );
 
     cleanup(home);

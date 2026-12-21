@@ -7,6 +7,8 @@ scalable_svg = "packaging/linux/icons/warpflow.svg"
 notes = """
 Workflow engine for the suite. Takes a request, distils it into an issue,
 splits it into tasks and drives code, review, gates and merge through harness
-sessions on warp-agent's door. Its record is the issue folder under .scratch/
-in the target repository; its live state is published on a door of its own.
+sessions on Warp Agent's headless runtime (protocol 4). Runs start the
+registered warp-agent-cli companion on demand; the Warp Agent GUI is not
+required. Its record is the issue folder under .scratch/ in the target
+repository; its live state is published on a protocol-1 door of its own.
 """

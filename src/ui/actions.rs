@@ -223,7 +223,11 @@ pub fn plan(run: &Run, phase: Option<Phase>) -> Plan {
     if run.waiting_for_door {
         return Plan {
             primary: Some(Primary::Resume),
-            primary_reason: Some("Warp Agent is not running; start it, then resume the run."),
+            primary_reason: Some(
+                "The headless Warp Agent runtime is unavailable; Resume starts the registered \
+                 `warp-agent-cli` on demand; if the runtime is stopped, run `warp-agent-cli \
+                 start`, or update/reinstall Warp Agent if the companion is missing or old.",
+            ),
             abandon,
             ..Plan::default()
         };
@@ -435,10 +439,25 @@ mod tests {
         let plan = plan(&run, Some(Phase::Waiting));
         assert_eq!(plan.primary, Some(Primary::Resume));
         let reason = plan.primary_reason.expect("the reason is shown");
-        assert!(reason.contains("Warp Agent"), "{reason}");
         assert!(
-            reason.contains("start it"),
-            "the warning names what to do before resuming: {reason}"
+            reason.contains("headless Warp Agent runtime"),
+            "the warning names the headless runtime, not a GUI: {reason}"
+        );
+        assert!(
+            reason.contains("warp-agent-cli start"),
+            "the warning names the headless CLI command: {reason}"
+        );
+        assert!(
+            reason.contains("update") || reason.contains("reinstall"),
+            "the warning names the companion repair path: {reason}"
+        );
+        assert!(
+            reason.contains("Resume") && reason.contains("on demand"),
+            "the warning keeps Flow's auto-start on Resume clear: {reason}"
+        );
+        assert!(
+            !reason.contains("Warp Agent is not running"),
+            "a run no longer waits for the Warp Agent GUI: {reason}"
         );
         assert!(
             !reason.contains("question"),

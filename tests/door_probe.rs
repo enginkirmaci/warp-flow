@@ -711,6 +711,32 @@ fn ping_reports_the_app_its_own_protocol_and_the_schema() {
     server.unpublish();
 }
 
+/// The headless Warp Agent client work does not change Flow's own door or the
+/// titlebar's optional GUI launcher.
+#[test]
+fn the_titlebar_gui_link_and_flows_own_protocol_1_door_are_unchanged() {
+    let chrome = include_str!("../src/ui/chrome.rs");
+    assert!(
+        chrome.contains("shell::app_link(\"launch-agent\", AppId::Agent, \"Open Warp Agent\")"),
+        "the titlebar still carries the independent Open Warp Agent link"
+    );
+    assert!(
+        chrome.contains("warpui_kit_platform::sibling::open(\"warp-agent\")"),
+        "the link still opens the GUI on demand; it is not required for a run"
+    );
+    assert_eq!(
+        warp_flow::door::PROTOCOL,
+        1,
+        "warp-flow's own server door stays protocol 1"
+    );
+    let own_door = include_str!("../src/door.rs");
+    assert!(own_door.contains("pub const PROTOCOL: u32 = 1;"));
+    assert!(
+        !own_door.contains("ensure_started"),
+        "Flow's own server never starts the Warp Agent companion"
+    );
+}
+
 #[test]
 fn runs_answers_the_published_board_plus_the_hosts_live_runs() {
     let fixture = Fixture::new("runs", WORKFLOW);

@@ -25,6 +25,7 @@ use gpui::{
     AnyElement, App, Bounds, ClickEvent, FocusHandle, KeyDownEvent, Pixels, SharedString, Window,
     anchored, div, point, px,
 };
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::ElementExt as _;
 use warpui_kit_core::A11y as _;
 use warpui_kit_core::{icon, shell};
@@ -259,12 +260,15 @@ pub fn panel(
         .flex_col()
         .gap(px(2.));
     if let Some(note) = &select.note {
+        let note_id = format!("{}-note", select.id);
+        let debug_note = note_id.clone();
         rows = rows.child(
             div()
-                .debug_selector({
-                    let selector = format!("{}-note", select.id);
-                    move || selector.clone()
-                })
+                .id(SharedString::from(note_id))
+                .debug_selector(move || debug_note.clone())
+                .role(gpui::Role::Status)
+                .aria_label(note.clone())
+                .test_support()
                 .px(px(8.))
                 .py(px(6.))
                 .text_size(px(theme::font_sub()))
