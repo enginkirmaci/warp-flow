@@ -171,7 +171,7 @@ The completed runs-redesign plan is archived at
 
 ### Phase 4 — Verification
 
-- [ ] **Task 12 — End-to-end merged-run probe and spec close-out**
+- [x] **Task 12 — End-to-end merged-run probe and spec close-out**
   - Acceptance: one probe seeds recorded base/merge, evidence with gate output
     and a duration, opens the Run record, opens Changes from a changed file,
     and asserts the diff; spec status updated; all documented checks pass.
@@ -183,9 +183,9 @@ The completed runs-redesign plan is archived at
 
 ### Checkpoint: Complete
 
-- [ ] Both full test suites pass.
-- [ ] Both format checks and both clippy commands pass.
-- [ ] Every task box in `tasks/todo.md` is checked; the spec is marked
+- [x] Both full test suites pass.
+- [x] Both format checks and both clippy commands pass.
+- [x] Every task box in `tasks/todo.md` is checked; the spec is marked
       implemented.
 
 ## Risks and Mitigations

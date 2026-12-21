@@ -1,6 +1,6 @@
 # Spec Delta: Step evidence and durable changes — V1
 
-Status: proposed  
+Status: implemented  
 Date: 2026-12-21  
 Source idea: [`docs/ideas/step-evidence-and-durable-changes.md`](docs/ideas/step-evidence-and-durable-changes.md)  
 Inherits: [`SPEC.md`](SPEC.md), [`spec/SPEC-run-workspace.md`](spec/SPEC-run-workspace.md),

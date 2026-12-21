@@ -1078,9 +1078,7 @@ impl FlowApp {
             }
         };
         if read.diff.files.is_empty() {
-            let Some(note) = read.diff.note.as_deref() else {
-                return None;
-            };
+            let note = read.diff.note.as_deref()?;
             let mut section = record_section("Changed files", "flow-record-changed-files", true);
             section = section.child(
                 div()

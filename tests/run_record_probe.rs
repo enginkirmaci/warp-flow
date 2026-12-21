@@ -18,6 +18,7 @@ use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::screens::Screen;
 use warp_flow::ui::window::FlowApp;
+use warp_flow_core::artifact::{Issue, Status};
 use warp_flow_core::control::{Control, Signal};
 use warp_flow_core::evidence::StepEvidence;
 use warp_flow_core::run::RunStatus;
@@ -68,6 +69,22 @@ fn run_git(dir: &Path, args: &[&str]) {
         dir.display(),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn commit_all(repo: &Path, message: &str) {
@@ -1676,5 +1693,171 @@ fn live_log_lines_are_scoped_to_the_selected_step_and_task(cx: &mut TestAppConte
     ));
 
     stop_host(cx, &page);
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_merged_run_shows_gate_output_evidence_and_opens_the_diff_in_changes(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("end-to-end");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = init_repo(&home, "repo-a");
+    seed_spec(&repo, "run-evidence", "Merged evidence run", "Body.");
+    seed_workflow(
+        &repo,
+        "run-evidence",
+        "[[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n\n\
+         [[step]]\nid = \"test\"\nkind = \"gate\"\ncommand = \"cargo test --locked\"\n\
+         per_task = true\ndepends_on = [\"code\"]\n",
+    );
+    seed_task(
+        &repo,
+        "run-evidence",
+        1,
+        "First task",
+        "Build the first thing.",
+        "ready-for-agent",
+        Some("agent/01-first"),
+    );
+    seed_run(
+        &repo,
+        "run-evidence",
+        "done",
+        "test@01",
+        None,
+        &[
+            ("code", "01", 1, "done", "2026-11-21T12:02:00Z"),
+            ("test", "01", 1, "passed", "2026-11-21T12:04:00Z"),
+        ],
+    );
+    write(&repo.join("src/lib.rs"), "alpha\ngamma\n");
+    commit_all(&repo, "seed the evidence run");
+    let base = git_output(&repo, &["rev-parse", "main"]).trim().to_owned();
+    run_git(&repo, &["checkout", "-b", "agent/01-first"]);
+    write(&repo.join("src/lib.rs"), "alpha\nbeta\n");
+    commit_all(&repo, "task 01 work");
+    run_git(&repo, &["checkout", "main"]);
+    run_git(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "--quiet",
+            "-m",
+            "flow: merge task 01 (agent/01-first)",
+            "agent/01-first",
+        ],
+    );
+    let merged = git_output(&repo, &["rev-parse", "main"]).trim().to_owned();
+    run_git(&repo, &["branch", "-d", "agent/01-first"]);
+    let issue = repo.join(".scratch/run-evidence");
+    let mut opened = Issue::open(&issue).expect("issue opens");
+    opened.set_base(1, &base).expect("base recorded");
+    opened.set_merged(1, &merged).expect("merge recorded");
+    opened
+        .set_status(1, Status::Resolved)
+        .expect("task resolved");
+    for evidence in [
+        StepEvidence {
+            step: "code".to_owned(),
+            task: Some(1),
+            kind: "harness".to_owned(),
+            attempt: 1,
+            outcome: "done".to_owned(),
+            started: "2026-11-21T12:02:00Z".to_owned(),
+            finished: "2026-11-21T12:04:10Z".to_owned(),
+            duration_ms: 120_000,
+            waited_ms: None,
+            command: None,
+            exit_code: None,
+            session: Some("ses_code".to_owned()),
+            commit: None,
+            output: None,
+        },
+        StepEvidence {
+            step: "test".to_owned(),
+            task: Some(1),
+            kind: "gate".to_owned(),
+            attempt: 1,
+            outcome: "passed".to_owned(),
+            started: "2026-11-21T12:04:10Z".to_owned(),
+            finished: "2026-11-21T12:04:40Z".to_owned(),
+            duration_ms: 30_000,
+            waited_ms: None,
+            command: Some("cargo test --locked".to_owned()),
+            exit_code: Some(0),
+            session: None,
+            commit: None,
+            output: Some("all tests passed".to_owned()),
+        },
+    ] {
+        evidence.write(&issue).expect("step evidence");
+    }
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 0);
+    reveal_rail_step(cx, "build", "code");
+    click(cx, "flow-rail-step-code");
+    wait_for_bounds(cx, "flow-record-changed-files");
+    assert!(
+        cx.debug_bounds("flow-record-file-src-lib-rs").is_some(),
+        "the merged task's file list survives cleanup"
+    );
+    assert!(
+        has_label(cx, "duration 2m 00s"),
+        "the code step's recorded duration is in its header: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label(cx, "code duration: 2m 00s"),
+        "the rail reads the same recorded evidence: {:?}",
+        labels(cx)
+    );
+
+    click(cx, "flow-record-file-open-src-lib-rs");
+    wait_for_bounds(cx, "flow-diff-patch");
+    assert_eq!(screen_of(cx, &page), Some(Screen::Changes));
+    let changes = page.read_with(cx, |page, _| page.screens_for_probe().changes_for_probe());
+    let diff = changes
+        .read_with(cx, |screen, _| screen.diff_for_probe().cloned())
+        .expect("the merged task's diff loaded");
+    assert!(
+        diff.diff_available,
+        "the recorded references resolve the diff"
+    );
+    assert!(!diff.exists, "the cleanup deleted the branch ref");
+    assert_eq!(diff.files.len(), 1);
+    assert_eq!(diff.files[0].path, "src/lib.rs");
+    assert!(diff.patch.contains("+beta"), "{}", diff.patch);
+
+    click(cx, "flow-back");
+    wait_for_bounds(cx, "flow-record-changed-files");
+    reveal_rail_step(cx, "verify", "test");
+    click(cx, "flow-rail-step-test");
+    wait_for_bounds(cx, "flow-record-gate-output");
+    assert!(
+        has_label(cx, "Gate output: all tests passed"),
+        "the passing gate's recorded output is visible: {:?}",
+        labels(cx)
+    );
+    assert!(
+        any_label_contains(cx, "OUTPUT · last 20 lines · exit code 0"),
+        "the output block names the exit code: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label(cx, "duration 30s"),
+        "the gate step's recorded duration is in its header: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label(cx, "test duration: 30s"),
+        "the rail names the gate's recorded duration: {:?}",
+        labels(cx)
+    );
+
     cleanup(home);
 }

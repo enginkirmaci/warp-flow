@@ -32,9 +32,9 @@ Plan: [`plan.md`](plan.md) · Spec: [`../SPEC-step-evidence.md`](../SPEC-step-ev
 
 ## Phase 4 — Verification
 
-- [ ] 12 — End-to-end merged-run probe and spec close-out
+- [x] 12 — End-to-end merged-run probe and spec close-out
 
 ### Checkpoint: Complete
-- [ ] Both full test suites pass
-- [ ] Both format checks and both clippy commands pass
-- [ ] Every task is checked and the spec is marked implemented
+- [x] Both full test suites pass
+- [x] Both format checks and both clippy commands pass
+- [x] Every task is checked and the spec is marked implemented
