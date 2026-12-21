@@ -225,7 +225,7 @@ impl Driver for EngineDriver {
         // one door connection per dispatched step: a run may have several
         // steps in flight, and one client's event stream cannot serve two
         // sessions
-        let factory = DoorHarnessFactory::local();
+        let factory = DoorHarnessFactory::ensure_started();
         let config = self.context.prepared.config_with_factory(
             factory,
             Box::new(self.context.log.clone()),

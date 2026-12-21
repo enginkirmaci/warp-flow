@@ -24,7 +24,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+#[cfg(unix)]
+use warp_flow_core::door::read_catalog_in;
 use warp_flow_core::door::{DoorClient, DoorHarness, DoorHarnessFactory, DoorTimeouts};
+#[cfg(unix)]
+use warp_flow_core::graph::Workflow;
 use warp_flow_core::graph::{Step, StepKind};
 use warp_flow_core::harness::{Harness, StepOutcome, StepRequest};
 use warp_flow_core::{Document, Error, RunStatus, Runner, RunnerConfig};
@@ -53,7 +57,7 @@ enum Mode {
     /// Keep streaming part snapshots for longer than the cap, then `idle`:
     /// a working session, not a stuck one.
     Streaming,
-    /// Close the connection right after the welcome.
+    /// Close the connection right after the protocol-4 ping answer.
     CloseAfterAuth,
     /// Push a title-less frame for the new session before its titled push.
     TitlelessFirst,
@@ -77,6 +81,31 @@ enum Mode {
     DshStopped,
     /// Publish dsh enabled but stopped even after `harness start` answers ok.
     DshStillStopped,
+}
+
+/// How the fake door identifies itself on `ping`.
+#[derive(Debug, Clone, Copy)]
+enum FakeIdentity {
+    /// A valid protocol-4 `warp-agent` door.
+    Protocol4,
+    /// An old protocol-3 GUI door.
+    Protocol3,
+    /// A protocol-4 listener that is not `warp-agent`.
+    ForeignApp,
+    /// A listener that answers `ping` without naming a version.
+    MissingVersion,
+    /// A protocol-4 answer that omits the `app` field.
+    MissingApp,
+    /// An authenticated listener that refuses the protocol ping.
+    PingRefused,
+}
+
+/// One token rotation the fake door performs during an ensure start.
+#[derive(Clone)]
+struct FakeRotation {
+    second_token: String,
+    token_file: PathBuf,
+    connections: Arc<AtomicUsize>,
 }
 
 /// One request the fake received, in order.
@@ -105,6 +134,34 @@ struct FakeDoor {
 
 impl FakeDoor {
     fn start(mode: Mode) -> Self {
+        Self::start_with_identity(mode, FakeIdentity::Protocol4)
+    }
+
+    fn start_with_identity(mode: Mode, identity: FakeIdentity) -> Self {
+        Self::start_configured(mode, identity, None)
+    }
+
+    /// A door whose first probe authenticates, its second (the client's
+    /// connect) is refused and publishes `second_token`, and later connections
+    /// authenticate with that rotated token.
+    #[cfg(unix)]
+    fn start_rotating(mode: Mode, second_token: &str, token_file: PathBuf) -> Self {
+        Self::start_configured(
+            mode,
+            FakeIdentity::Protocol4,
+            Some(FakeRotation {
+                second_token: second_token.to_owned(),
+                token_file,
+                connections: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+    }
+
+    fn start_configured(
+        mode: Mode,
+        identity: FakeIdentity,
+        rotation: Option<FakeRotation>,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind the fake door");
         let port = listener
             .local_addr()
@@ -118,6 +175,7 @@ impl FakeDoor {
         let thread_records = Arc::clone(&records);
         let thread_duplicates = Arc::clone(&duplicates);
         let thread_stop = Arc::clone(&stop);
+        let thread_rotation = rotation.clone();
         let handle = thread::Builder::new()
             .name("fake-door".to_owned())
             .spawn(move || {
@@ -125,9 +183,13 @@ impl FakeDoor {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             if stream.set_nonblocking(false).is_ok() {
-                                serve(stream, &thread_records, &thread_duplicates, mode);
+                                let records = Arc::clone(&thread_records);
+                                let duplicates = Arc::clone(&thread_duplicates);
+                                let rotation = thread_rotation.clone();
+                                thread::spawn(move || {
+                                    serve(stream, &records, &duplicates, mode, identity, rotation);
+                                });
                             }
-                            return;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
@@ -175,6 +237,8 @@ fn serve(
     records: &Arc<Mutex<Vec<Recorded>>>,
     duplicates: &Arc<AtomicUsize>,
     mode: Mode,
+    identity: FakeIdentity,
+    rotation: Option<FakeRotation>,
 ) {
     let Ok(read_half) = stream.try_clone() else {
         return;
@@ -185,14 +249,29 @@ fn serve(
     if reader.read_line(&mut line).unwrap_or(0) == 0 {
         return;
     }
-    let authenticated = serde_json::from_str::<Value>(line.trim())
-        .map(|frame| frame.get("auth").and_then(Value::as_str) == Some(TOKEN))
-        .unwrap_or(false);
-    if send(&mut writer, &json!({"ok": authenticated})).is_err() || !authenticated {
+    let provided = serde_json::from_str::<Value>(line.trim())
+        .ok()
+        .and_then(|frame| frame.get("auth").and_then(Value::as_str).map(str::to_owned));
+    let connection = rotation
+        .as_ref()
+        .map(|rotation| rotation.connections.fetch_add(1, Ordering::SeqCst));
+    if let (Some(rotation), Some(1)) = (&rotation, connection) {
+        // The ensure probe authenticated with the first token; the client's
+        // connect races a rotation and is refused with the fresh token
+        // published.
+        if let Some(parent) = rotation.token_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&rotation.token_file, format!("{}\n", rotation.second_token));
+        let _ = send(&mut writer, &json!({"ok": false}));
         return;
     }
-    if matches!(mode, Mode::CloseAfterAuth) {
-        let _ = writer.shutdown(Shutdown::Both);
+    let expected = match (&rotation, connection) {
+        (Some(rotation), Some(index)) if index >= 2 => rotation.second_token.as_str(),
+        _ => TOKEN,
+    };
+    let authenticated = provided.as_deref() == Some(expected);
+    if send(&mut writer, &json!({"ok": authenticated})).is_err() || !authenticated {
         return;
     }
 
@@ -227,10 +306,32 @@ fn serve(
         });
 
         let result = match (cmd.as_str(), method.as_deref()) {
-            ("ping", _) => send(
-                &mut writer,
-                &json!({"id": id, "ok": true, "version": 3, "app": "warp-agent"}),
-            ),
+            ("ping", _) => {
+                let answer = match identity {
+                    FakeIdentity::Protocol4 => {
+                        json!({"id": id, "ok": true, "version": 4, "app": "warp-agent"})
+                    }
+                    FakeIdentity::Protocol3 => {
+                        json!({"id": id, "ok": true, "version": 3, "app": "warp-agent"})
+                    }
+                    FakeIdentity::ForeignApp => {
+                        json!({"id": id, "ok": true, "version": 4, "app": "warp-someone-else"})
+                    }
+                    FakeIdentity::MissingVersion => {
+                        json!({"id": id, "ok": true, "app": "warp-agent"})
+                    }
+                    FakeIdentity::MissingApp => json!({"id": id, "ok": true, "version": 4}),
+                    FakeIdentity::PingRefused => {
+                        json!({"id": id, "ok": false, "error": "the probe refuses ping"})
+                    }
+                };
+                let sent = send(&mut writer, &answer);
+                if matches!(mode, Mode::CloseAfterAuth) {
+                    let _ = writer.shutdown(Shutdown::Both);
+                    return;
+                }
+                sent
+            }
             ("harness", Some("metadata")) => send(
                 &mut writer,
                 &json!({"id": id, "ok": true, "harnesses": harness_metadata(dsh_ready)}),
@@ -1100,6 +1201,163 @@ fn issue_dir(scratch: &Scratch) -> PathBuf {
     issue
 }
 
+#[cfg(unix)]
+const TWO_HARNESS_WORKFLOW: &str = r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+"#;
+
+#[cfg(unix)]
+const GATE_WORKFLOW: &str = r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+cwd = "."
+timeout_secs = 30
+"#;
+
+/// Write the endpoint files a door publishes, without starting a CLI.
+#[cfg(unix)]
+fn publish_endpoint(agent_dir: &Path, port: u16, token: &str) {
+    fs::create_dir_all(agent_dir).expect("agent directory");
+    fs::write(agent_dir.join("ipc.token"), format!("{token}\n")).expect("token file");
+    fs::write(agent_dir.join("ipc.port"), format!("{port}\n")).expect("port file");
+}
+
+#[cfg(unix)]
+fn runner_with_workflow(
+    workflow_text: &str,
+    issue: &Path,
+    factory: DoorHarnessFactory,
+) -> Runner<DoorHarness> {
+    let workflow = Workflow::parse(workflow_text).expect("workflow parses");
+    workflow.validate().expect("workflow validates");
+    let mut config: RunnerConfig<DoorHarness> =
+        RunnerConfig::with_factory(issue, workflow, factory);
+    config.max_attempts = 1;
+    config.log = Box::new(warp_flow_core::MemoryLog::new());
+    Runner::with_factory(config).expect("runner")
+}
+
+#[cfg(unix)]
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, content).expect("write fake executable");
+    let mut permissions = fs::metadata(path).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).expect("chmod");
+}
+
+/// A scratch home with a registered fake GUI, a companion CLI slot and the
+/// endpoint directory the kit helper resolves.
+#[cfg(unix)]
+struct HomeInstall {
+    agent_dir: PathBuf,
+    registry: PathBuf,
+    companion: PathBuf,
+    gui_marker: PathBuf,
+    spawn_marker: PathBuf,
+}
+
+#[cfg(unix)]
+impl HomeInstall {
+    fn new(scratch: &Scratch, with_companion: bool) -> Self {
+        let home = scratch.path.join("home");
+        let agent_dir = home.join(".warp").join("agent");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("bin directory");
+        let gui_marker = bin.join("gui-launched");
+        let spawn_marker = bin.join("cli-spawned");
+        let gui = bin.join(warpui_kit_platform::sibling::exe_name("warp-agent"));
+        write_executable(
+            &gui,
+            &format!(
+                "#!/bin/sh\nprintf 'gui\\n' >> {}\nexit 0\n",
+                sh_quote(&gui_marker)
+            ),
+        );
+        let companion = bin.join(warpui_kit_platform::sibling::exe_name("warp-agent-cli"));
+        let registry = home.join(".warp").join("apps.json");
+        fs::create_dir_all(registry.parent().expect("registry parent"))
+            .expect("registry parent directory");
+        let mut apps = warpui_kit_platform::registry::AppsFile::default();
+        apps.set("warp-agent", &gui);
+        warpui_kit_platform::registry::write_at(&registry, &apps).expect("registry");
+        let install = Self {
+            agent_dir,
+            registry,
+            companion,
+            gui_marker,
+            spawn_marker,
+        };
+        if with_companion {
+            install.set_companion("#!/bin/sh\nexit 0\n");
+        }
+        install
+    }
+
+    /// Replace the companion executable with a complete script.
+    fn set_companion(&self, script: &str) {
+        write_executable(&self.companion, script);
+    }
+
+    /// A companion that records its `serve` invocation and publishes `port`
+    /// and `token`, as the real headless host would.
+    fn publish_on_serve(&self, port: u16, token: &str) -> String {
+        format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = serve ] || {{ printf 'bad-args:%s\\n' \"$*\" >> {marker}; exit 9; }}\n\
+             printf 'spawned\\n' >> {marker}\n\
+             mkdir -p {agent_dir}\n\
+             printf '%s\\n' '{token}' > {token_file}\n\
+             printf '%s\\n' '{port}' > {port_file}\n\
+             exit 0\n",
+            marker = sh_quote(&self.spawn_marker),
+            agent_dir = sh_quote(&self.agent_dir),
+            token = token,
+            token_file = sh_quote(&self.agent_dir.join("ipc.token")),
+            port_file = sh_quote(&self.agent_dir.join("ipc.port")),
+        )
+    }
+
+    fn spawns(&self) -> usize {
+        fs::read_to_string(&self.spawn_marker)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn assert_gui_never_launched(&self) {
+        assert!(
+            !self.gui_marker.exists(),
+            "the Flow run dispatch must never launch the GUI"
+        );
+    }
+}
+
 /// A runner over one harness step, its sessions arriving through `fake`.
 fn door_runner(fake: &FakeDoor, issue: &Path) -> Runner<DoorHarness> {
     let workflow =
@@ -1393,5 +1651,609 @@ fn a_refused_connection_is_a_typed_door_unavailable() {
             "the unavailable error names the door: {reason}"
         ),
         other => panic!("a refused connection is typed unavailable: {other:?}"),
+    }
+}
+
+#[test]
+fn a_protocol_4_warp_agent_door_is_accepted_after_a_ping() {
+    let fake = FakeDoor::start(Mode::RoundTrip);
+    let mut harness = DoorHarness::connect(fake.port(), TOKEN).expect("connect to the fake door");
+
+    let outcome = harness
+        .run(&step_request(PROMPT))
+        .expect("a protocol-4 door completes the step");
+    assert!(
+        matches!(outcome, StepOutcome::Done { ref text, .. } if text == "ok"),
+        "expected Done, got {outcome:?}"
+    );
+
+    let records = fake.records();
+    let ping = records
+        .iter()
+        .find(|record| record.cmd == "ping")
+        .expect("the client authenticates and then pings before any command");
+    assert_eq!(ping.frame.get("id"), Some(&json!(1)));
+    assert!(
+        records[0].cmd == "ping",
+        "the ping must precede the catalog read: {records:#?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record.cmd == "harness" && record.method.as_deref() == Some("create")),
+        "the accepted door still drives Flow's harness create path"
+    );
+}
+
+#[test]
+fn an_old_v3_door_is_rejected_with_a_restart_or_update_message() {
+    let fake = FakeDoor::start_with_identity(Mode::RoundTrip, FakeIdentity::Protocol3);
+    let error = DoorClient::connect(fake.port(), TOKEN)
+        .err()
+        .expect("a protocol-3 door must be rejected");
+    match error {
+        Error::DoorUnavailable(reason) => {
+            assert!(
+                reason.contains("protocol 3")
+                    && (reason.contains("update") || reason.contains("restart")),
+                "the refusal names the old protocol and the repair: {reason}"
+            );
+        }
+        other => panic!("an old v3 door is typed DoorUnavailable: {other:?}"),
+    }
+    assert!(
+        !fake
+            .records()
+            .iter()
+            .any(|record| record.cmd == "harness" || record.cmd == "models"),
+        "a rejected door is never used for a catalog read or a session"
+    );
+}
+
+#[test]
+fn an_unknown_door_owner_is_rejected_without_using_it() {
+    for identity in [
+        FakeIdentity::ForeignApp,
+        FakeIdentity::MissingVersion,
+        FakeIdentity::MissingApp,
+        FakeIdentity::PingRefused,
+    ] {
+        let fake = FakeDoor::start_with_identity(Mode::RoundTrip, identity);
+        let error = DoorClient::connect(fake.port(), TOKEN)
+            .err()
+            .expect("an unknown owner must be rejected");
+        match error {
+            Error::DoorUnavailable(reason) => {
+                assert!(
+                    reason.contains("unknown process")
+                        && (reason.contains("update") || reason.contains("restart")),
+                    "the refusal names the unknown owner and the repair: {reason}"
+                );
+            }
+            other => panic!("an unknown owner is typed DoorUnavailable: {other:?}"),
+        }
+        assert!(
+            !fake.records().iter().any(|record| record.cmd == "harness"),
+            "an unknown owner is never used for a session"
+        );
+    }
+}
+
+#[test]
+fn an_auth_refusal_before_a_session_is_a_typed_door_unavailable() {
+    let fake = FakeDoor::start(Mode::RoundTrip);
+    let error = DoorClient::connect(fake.port(), "not-the-token")
+        .err()
+        .expect("a refused token must fail the handshake");
+    match error {
+        Error::DoorUnavailable(reason) => assert!(
+            reason.contains("refused authentication"),
+            "the refusal is typed unavailable and names the auth failure: {reason}"
+        ),
+        other => panic!("a refused token is typed DoorUnavailable: {other:?}"),
+    }
+    assert!(
+        !fake.records().iter().any(|record| record.cmd == "harness"),
+        "a refused connection is never used for a session"
+    );
+}
+
+/// One run-dispatch start through the ensure factory.
+#[cfg(unix)]
+fn ensure_runner(
+    install: &HomeInstall,
+    issue: &Path,
+    workflow: &str,
+    timeout: Duration,
+) -> Runner<DoorHarness> {
+    let factory =
+        DoorHarnessFactory::ensure_started_within(&install.agent_dir, &install.registry, timeout);
+    runner_with_workflow(workflow, issue, factory)
+}
+
+#[cfg(unix)]
+#[test]
+fn run_dispatch_starts_the_fake_cli_once_and_never_the_gui() {
+    let scratch = Scratch::new();
+    let install = HomeInstall::new(&scratch, true);
+    let fake = FakeDoor::start(Mode::RoundTrip);
+    install.set_companion(&install.publish_on_serve(fake.port(), TOKEN));
+    let issue = issue_dir(&scratch);
+    let mut runner = ensure_runner(
+        &install,
+        &issue,
+        TWO_HARNESS_WORKFLOW,
+        Duration::from_secs(3),
+    );
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    assert_eq!(
+        install.spawns(),
+        1,
+        "two dispatched harness steps share one companion start"
+    );
+    install.assert_gui_never_launched();
+
+    let records = fake.records();
+    assert!(
+        records.iter().any(|record| record.cmd == "ping"),
+        "the spawned door was verified as protocol 4"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| {
+                record.cmd == "harness" && record.method.as_deref() == Some("create")
+            })
+            .count(),
+        2,
+        "one create per dispatched step"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| {
+                record.cmd == "harness" && record.method.as_deref() == Some("send_prompt")
+            })
+            .count(),
+        2,
+        "one send_prompt per dispatched step"
+    );
+    for forbidden in [
+        "run-prompt",
+        "open-workspace",
+        "new-chat",
+        "cancel",
+        "run",
+        "runs",
+    ] {
+        assert!(
+            !records.iter().any(|record| {
+                record.cmd == forbidden || record.method.as_deref() == Some(forbidden)
+            }),
+            "Flow must never send `{forbidden}`: {records:#?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gate_only_run_never_starts_the_companion() {
+    let scratch = Scratch::new();
+    let install = HomeInstall::new(&scratch, true);
+    let fake = FakeDoor::start(Mode::RoundTrip);
+    install.set_companion(&install.publish_on_serve(fake.port(), TOKEN));
+    let issue = issue_dir(&scratch);
+    let mut runner = ensure_runner(&install, &issue, GATE_WORKFLOW, Duration::from_millis(500));
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    assert_eq!(
+        install.spawns(),
+        0,
+        "a run that dispatches no harness step touches no door and starts no CLI"
+    );
+    install.assert_gui_never_launched();
+    assert!(fake.records().is_empty(), "no door connection was made");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_catalog_read_is_passive_and_never_starts_the_companion() {
+    let scratch = Scratch::new();
+    let install = HomeInstall::new(&scratch, true);
+    let fake = FakeDoor::start(Mode::RoundTrip);
+    install.set_companion(&install.publish_on_serve(fake.port(), TOKEN));
+    publish_endpoint(&install.agent_dir, fake.port(), TOKEN);
+
+    let catalog = read_catalog_in(&install.agent_dir).expect("read the live catalog");
+    assert!(
+        catalog
+            .iter()
+            .any(|harness| harness.id == HARNESS && harness.available),
+        "the catalog lists the enabled available harness"
+    );
+    assert_eq!(
+        install.spawns(),
+        0,
+        "a catalog read never starts the headless CLI"
+    );
+    install.assert_gui_never_launched();
+    let records = fake.records();
+    assert!(records.iter().any(|record| record.cmd == "ping"));
+    assert!(
+        records.iter().any(|record| {
+            record.cmd == "harness" && record.method.as_deref() == Some("metadata")
+        })
+    );
+    assert!(records.iter().any(|record| record.cmd == "models"));
+    assert!(
+        !records.iter().any(|record| {
+            record.cmd == "harness" && record.method.as_deref() == Some("create")
+        }),
+        "a catalog read creates no session"
+    );
+
+    // With no endpoint at all the read stays passive too: it reports the named
+    // unavailable state instead of starting anything.
+    let _ = fs::remove_file(install.agent_dir.join("ipc.token"));
+    let _ = fs::remove_file(install.agent_dir.join("ipc.port"));
+    let error = read_catalog_in(&install.agent_dir).err().expect("no door");
+    assert!(
+        matches!(error, Error::DoorUnavailable(_)),
+        "an absent door is typed unavailable: {error:?}"
+    );
+    assert_eq!(
+        install.spawns(),
+        0,
+        "a missing door never makes a catalog read start it"
+    );
+    install.assert_gui_never_launched();
+}
+
+#[cfg(unix)]
+fn assert_waiting_without_a_session(issue: &Path, expected: &str) {
+    let record = run_record(issue);
+    assert_eq!(record.front.get("status"), Some("waiting"));
+    assert_eq!(
+        record.front.get("waiting_for"),
+        Some("warp-agent"),
+        "a pre-session startup failure keeps the waiting gate"
+    );
+    assert!(
+        record.body.contains(expected),
+        "the wait names the reason `{expected}`: {}",
+        record.body
+    );
+    assert!(
+        !record.body.contains("| code |"),
+        "no attempt was spent: {}",
+        record.body
+    );
+    assert!(
+        !issue.join("sessions/code.md").exists(),
+        "no session was created when the runtime was unavailable"
+    );
+    assert!(
+        !issue.join("repairs").exists(),
+        "a pre-session start failure writes no repair"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_session_startup_failures_wait_without_creating_a_session() {
+    // Missing companion: the registry names a GUI but no warp-agent-cli.
+    {
+        let scratch = Scratch::new();
+        let install = HomeInstall::new(&scratch, false);
+        let issue = issue_dir(&scratch);
+        let mut runner = ensure_runner(
+            &install,
+            &issue,
+            HARNESS_WORKFLOW,
+            Duration::from_millis(500),
+        );
+        assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+        assert_waiting_without_a_session(&issue, "warp-agent-cli is missing");
+        install.assert_gui_never_launched();
+    }
+    // Spawn failure: the companion exists but cannot be executed.
+    {
+        let scratch = Scratch::new();
+        let install = HomeInstall::new(&scratch, true);
+        install.set_companion("#!/nonexistent/warp-agent-cli\n");
+        let issue = issue_dir(&scratch);
+        let mut runner = ensure_runner(&install, &issue, HARNESS_WORKFLOW, Duration::from_secs(1));
+        assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+        assert_waiting_without_a_session(&issue, "could not start");
+        install.assert_gui_never_launched();
+    }
+    // Timeout: the spawned CLI records its start and exits without publishing.
+    {
+        let scratch = Scratch::new();
+        let install = HomeInstall::new(&scratch, true);
+        install.set_companion(&format!(
+            "#!/bin/sh\nprintf 'spawned\\n' >> {}\nexit 0\n",
+            sh_quote(&install.spawn_marker)
+        ));
+        let issue = issue_dir(&scratch);
+        let mut runner = ensure_runner(
+            &install,
+            &issue,
+            HARNESS_WORKFLOW,
+            Duration::from_millis(400),
+        );
+        assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+        assert_waiting_without_a_session(&issue, "answered within");
+        assert_eq!(install.spawns(), 1);
+        install.assert_gui_never_launched();
+    }
+    // An old v3 owner: never spawned against, never used for a session.
+    {
+        let scratch = Scratch::new();
+        let install = HomeInstall::new(&scratch, true);
+        let fake = FakeDoor::start_with_identity(Mode::RoundTrip, FakeIdentity::Protocol3);
+        install.set_companion(&install.publish_on_serve(fake.port(), TOKEN));
+        publish_endpoint(&install.agent_dir, fake.port(), TOKEN);
+        let issue = issue_dir(&scratch);
+        let mut runner = ensure_runner(
+            &install,
+            &issue,
+            HARNESS_WORKFLOW,
+            Duration::from_millis(500),
+        );
+        assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+        assert_waiting_without_a_session(&issue, "protocol 3");
+        assert_eq!(
+            install.spawns(),
+            0,
+            "an old GUI door is reported, never replaced or killed"
+        );
+        install.assert_gui_never_launched();
+        assert!(
+            !fake
+                .records()
+                .iter()
+                .any(|record| { record.cmd == "harness" || record.cmd == "models" }),
+            "the old door was not used for a catalog read or a session"
+        );
+    }
+    // An unknown owner is rejected the same way.
+    {
+        let scratch = Scratch::new();
+        let install = HomeInstall::new(&scratch, true);
+        let fake = FakeDoor::start_with_identity(Mode::RoundTrip, FakeIdentity::ForeignApp);
+        install.set_companion(&install.publish_on_serve(fake.port(), TOKEN));
+        publish_endpoint(&install.agent_dir, fake.port(), TOKEN);
+        let issue = issue_dir(&scratch);
+        let mut runner = ensure_runner(
+            &install,
+            &issue,
+            HARNESS_WORKFLOW,
+            Duration::from_millis(500),
+        );
+        assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+        assert_waiting_without_a_session(&issue, "unknown process");
+        assert_eq!(install.spawns(), 0);
+        install.assert_gui_never_launched();
+    }
+    // A token that keeps being refused is unavailable too, not a failed
+    // attempt, and the live listener is never raced by a spawned CLI.
+    {
+        let scratch = Scratch::new();
+        let install = HomeInstall::new(&scratch, true);
+        let fake = FakeDoor::start(Mode::RoundTrip);
+        install.set_companion(&install.publish_on_serve(fake.port(), "another-token"));
+        publish_endpoint(&install.agent_dir, fake.port(), "wrong-token");
+        let issue = issue_dir(&scratch);
+        let mut runner = ensure_runner(
+            &install,
+            &issue,
+            HARNESS_WORKFLOW,
+            Duration::from_millis(400),
+        );
+        assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+        assert_waiting_without_a_session(&issue, "refused the token");
+        assert_eq!(
+            install.spawns(),
+            0,
+            "a live listener refusing the token is not spawned against"
+        );
+        install.assert_gui_never_launched();
+        assert!(
+            !fake.records().iter().any(|record| record.cmd == "harness"),
+            "the refused token never opened a session"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_token_rotation_while_starting_is_retried_with_fresh_endpoint_reads() {
+    let scratch = Scratch::new();
+    let install = HomeInstall::new(&scratch, true);
+    let fake = FakeDoor::start_rotating(
+        Mode::RoundTrip,
+        "rotated-token",
+        install.agent_dir.join("ipc.token"),
+    );
+    install.set_companion(&install.publish_on_serve(fake.port(), TOKEN));
+    let issue = issue_dir(&scratch);
+    let mut runner = ensure_runner(&install, &issue, HARNESS_WORKFLOW, Duration::from_secs(3));
+
+    assert_eq!(
+        runner.run().expect("run"),
+        RunStatus::Done,
+        "a token rotation between ensure and connect is retried, not a failed run"
+    );
+    assert_eq!(
+        install.spawns(),
+        1,
+        "the rotation does not spawn a second CLI"
+    );
+    install.assert_gui_never_launched();
+    assert_eq!(
+        fs::read_to_string(install.agent_dir.join("ipc.token"))
+            .expect("rotated token")
+            .trim(),
+        "rotated-token"
+    );
+    let records = fake.records();
+    assert!(
+        records.iter().filter(|record| record.cmd == "ping").count() >= 3,
+        "the probe, the ensure retry and the final connect each verify protocol 4: {records:#?}"
+    );
+    assert!(
+        records.iter().any(|record| {
+            record.cmd == "harness" && record.method.as_deref() == Some("create")
+        })
+    );
+    assert!(records.iter().any(|record| {
+        record.cmd == "harness" && record.method.as_deref() == Some("send_prompt")
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_post_session_transport_loss_through_ensure_stays_a_failed_attempt() {
+    let scratch = Scratch::new();
+    let install = HomeInstall::new(&scratch, true);
+    let fake = FakeDoor::start(Mode::CloseOnPrompt);
+    install.set_companion(&install.publish_on_serve(fake.port(), TOKEN));
+    let issue = issue_dir(&scratch);
+    let mut runner = ensure_runner(&install, &issue, HARNESS_WORKFLOW, Duration::from_secs(3));
+
+    assert_eq!(
+        runner.run().expect("run"),
+        RunStatus::Blocked,
+        "a transport loss after the session exists is a failed attempt, not unavailable"
+    );
+    let record = run_record(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert_eq!(
+        record.front.get("waiting_for"),
+        None,
+        "the post-session loss is not converted into the waiting gate"
+    );
+    assert!(
+        issue.join("sessions/code.md").is_file(),
+        "the existing failed-session record path still runs"
+    );
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(
+        repair.contains("connection") && repair.contains("closed"),
+        "the repair names the transport loss: {repair}"
+    );
+    assert_eq!(install.spawns(), 1);
+    install.assert_gui_never_launched();
+}
+
+/// The code lines of a source file, without line comments or doc comments.
+fn code_text(source: &str) -> String {
+    source
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("//") && !trimmed.starts_with('*')
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn flow_only_uses_its_owned_harness_path_and_never_forbidden_door_verbs() {
+    let door = code_text(include_str!("../src/door.rs"));
+    let harness = code_text(include_str!("../src/harness.rs"));
+    assert!(
+        door.contains("\"create\""),
+        "Flow still creates its own session"
+    );
+    assert!(
+        door.contains("\"send_prompt\""),
+        "Flow still sends its own prompt"
+    );
+    for (name, code) in [("door.rs", door), ("harness.rs", harness)] {
+        for forbidden in [
+            "run-prompt",
+            "open-workspace",
+            "new-chat",
+            "\"cancel\"",
+            "\"run\"",
+            "\"runs\"",
+            "adopt",
+            "recover",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "{name} must not use `{forbidden}`; Flow owns its sessions through harness \
+                 create/send_prompt only"
+            );
+        }
+        assert!(
+            !code.contains("Command::new") && !code.contains("process::Command"),
+            "{name} must not spawn a process directly; the shared kit helper owns companion starts"
+        );
+    }
+}
+
+#[test]
+fn run_dispatch_uses_the_shared_ensure_and_passive_paths_stay_passive() {
+    let host = code_text(include_str!("../../../src/host.rs"));
+    assert!(
+        host.contains("DoorHarnessFactory::ensure_started()"),
+        "the app host driver ensures the headless runtime on run dispatch"
+    );
+    assert!(
+        !host.contains("DoorHarnessFactory::local()"),
+        "the app host driver must not use the passive factory"
+    );
+
+    let cli = code_text(include_str!("../../../src/bin/warp-flow-cli.rs"));
+    assert!(
+        cli.contains("DoorHarnessFactory::ensure_started()"),
+        "warp-flow-cli run dispatch ensures the headless runtime"
+    );
+    assert!(
+        !cli.contains("DoorHarnessFactory::local()"),
+        "warp-flow-cli must not use the passive factory for run dispatch"
+    );
+    let dry_run = cli.find("if dry_run").expect("the CLI's dry-run branch");
+    let ensure = cli
+        .find("DoorHarnessFactory::ensure_started()")
+        .expect("the CLI's ensure factory");
+    assert!(
+        dry_run < ensure,
+        "the dry-run return must precede any ensure factory"
+    );
+
+    let workflow = code_text(include_str!("../../../src/ui/screens/workflow.rs"));
+    assert!(
+        workflow.contains("read_catalog()"),
+        "the workflow editor reads the catalog passively"
+    );
+    assert!(
+        !workflow.contains("ensure_started"),
+        "the workflow editor must not start the headless runtime from a render/catalog path"
+    );
+
+    // No UI source path may trigger a start at all.
+    let ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/ui");
+    let mut pending = vec![ui_dir];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("the UI source directory") {
+            let path = entry.expect("UI directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+                let source = fs::read_to_string(&path).expect("UI source");
+                let code = code_text(&source);
+                assert!(
+                    !code.contains("ensure_started")
+                        && !code.contains("DoorHarnessFactory::ensure"),
+                    "{} must not start the runtime from a UI/render path",
+                    path.display()
+                );
+            }
+        }
     }
 }

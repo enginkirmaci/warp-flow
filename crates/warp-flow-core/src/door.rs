@@ -15,6 +15,12 @@
 //! subscription carries the prompt and the idle status. The transcript, never
 //! the prompt echo, supplies the text.
 //!
+//! The client requires protocol 4 from a `warp-agent` host: after
+//! authentication it pings the door and rejects an old/unknown owner with a
+//! named error instead of using it. [`DoorClient::local`] is passive and never
+//! starts anything; [`DoorClient::ensure_started`] is for run dispatch only
+//! and starts the registered `warp-agent-cli` through the shared kit helper.
+//!
 //! The client never calls `open-workspace` and never uses `run-prompt`: a
 //! session created with `harness create` does not become a workspace row in
 //! the owner's app, which is what the engine wants.
@@ -32,6 +38,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
+use warpui_kit_platform::door as kit_door;
 
 use crate::graph::Step;
 use crate::harness::{Harness, SessionRecord, StepOutcome, StepRequest};
@@ -39,13 +46,22 @@ use crate::{Error, Result};
 
 /// How long the door gets to answer one request.
 ///
-/// Every door verb except `run-prompt` answers within 60 s (`ANSWER_TIMEOUT`
-/// in warp-agent), so this client deadline sees the door's own answer instead
-/// of racing it with a shorter one.
+/// Every door verb answers within 60 s (`ANSWER_TIMEOUT` in warp-agent), so
+/// this client deadline sees the door's own answer instead of racing it with a
+/// shorter one.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long connecting and reading the welcome may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The `app` a protocol-4 door must identify itself as on `ping`.
+const DOOR_APP: &str = "warp-agent";
+
+/// The request id of the protocol handshake's only command.
+const HANDSHAKE_PING_ID: u64 = 1;
+
+/// How many unsolicited pushes are skipped while waiting for the ping answer.
+const HANDSHAKE_SKIP_LIMIT: usize = 64;
 
 /// The cap on waiting for the push that names a freshly created session.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
@@ -75,6 +91,10 @@ const ENDPOINT_RETRY: Duration = Duration::from_secs(1);
 /// The polling interval while an endpoint file is mid-write.
 const ENDPOINT_POLL: Duration = Duration::from_millis(25);
 
+/// The delay between retries while a just-started runtime rotates its
+/// endpoint/token.
+const ENSURE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
 /// The largest welcome line accepted before the handshake is refused.
 const MAX_WELCOME: usize = 64 * 1024;
 
@@ -86,6 +106,32 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<Value>>>>;
 
 /// Why the reader thread stopped, filled in only once on failure.
 type Failure = Arc<Mutex<Option<String>>>;
+
+/// One failed pre-session connection attempt.
+///
+/// A passive caller reports [`AttemptFailure::Retry`] and
+/// [`AttemptFailure::Rejected`] as [`Error::DoorUnavailable`];
+/// [`AttemptFailure::Internal`] keeps its local error. The run-dispatch start
+/// helper retries only [`AttemptFailure::Retry`], because a token rotation or a
+/// host still starting is expected during a CLI start, while an old/unknown
+/// owner is terminal and must never be replaced.
+enum AttemptFailure {
+    /// The endpoint/token rotated or the host is not ready yet.
+    Retry(String),
+    /// A live door speaks an old/unknown protocol or another app.
+    Rejected(String),
+    /// A local failure that is not a door availability problem.
+    Internal(Error),
+}
+
+impl AttemptFailure {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Retry(reason) | Self::Rejected(reason) => Error::DoorUnavailable(reason),
+            Self::Internal(error) => error,
+        }
+    }
+}
 
 /// One unsolicited push from the door, such as a `harness-event`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,56 +224,69 @@ impl DoorClient {
     /// Connect to `127.0.0.1:port` and authenticate with `token`.
     ///
     /// The token is the only thing sent before the door's welcome: it is the
-    /// first line, and its answer carries no `id`. A refused welcome is an
-    /// [`Error::Harness`].
+    /// first line, and its answer carries no `id`. After authentication the
+    /// client pings the door and requires protocol 4 from `warp-agent`; an old
+    /// v3/unknown owner is refused with a named [`Error::DoorUnavailable`]
+    /// instead of being used. Connection, authentication and protocol failures
+    /// before a session exists are typed unavailable; a local socket/encoding
+    /// failure keeps its [`Error::Harness`].
     pub fn connect(port: u16, token: &str) -> Result<Self> {
+        Self::connect_within(port, token, HANDSHAKE_TIMEOUT).map_err(AttemptFailure::into_error)
+    }
+
+    /// One connection attempt with an explicit handshake deadline.
+    fn connect_within(
+        port: u16,
+        token: &str,
+        timeout: Duration,
+    ) -> std::result::Result<Self, AttemptFailure> {
+        let timeout = timeout.max(Duration::from_millis(1));
         let address = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut stream =
-            TcpStream::connect_timeout(&address, HANDSHAKE_TIMEOUT).map_err(|error| {
-                Error::DoorUnavailable(format!(
-                    "connecting to the door at {address} failed: {error}"
-                ))
-            })?;
-        stream
-            .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
-            .map_err(|error| {
-                Error::Harness(format!(
-                    "setting the door handshake timeout failed: {error}"
-                ))
-            })?;
-        stream
-            .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
-            .map_err(|error| {
-                Error::Harness(format!(
-                    "setting the door handshake timeout failed: {error}"
-                ))
-            })?;
+        let mut stream = TcpStream::connect_timeout(&address, timeout).map_err(|error| {
+            AttemptFailure::Retry(format!(
+                "connecting to the door at {address} failed: {error}"
+            ))
+        })?;
+        stream.set_read_timeout(Some(timeout)).map_err(|error| {
+            AttemptFailure::Internal(Error::Harness(format!(
+                "setting the door handshake timeout failed: {error}"
+            )))
+        })?;
+        stream.set_write_timeout(Some(timeout)).map_err(|error| {
+            AttemptFailure::Internal(Error::Harness(format!(
+                "setting the door handshake timeout failed: {error}"
+            )))
+        })?;
 
         let auth = json!({"auth": token});
-        let mut line = serde_json::to_vec(&auth)
-            .map_err(|error| Error::Harness(format!("encoding the door auth failed: {error}")))?;
+        let mut line = serde_json::to_vec(&auth).map_err(|error| {
+            AttemptFailure::Internal(Error::Harness(format!(
+                "encoding the door auth failed: {error}"
+            )))
+        })?;
         line.push(b'\n');
         stream.write_all(&line).map_err(|error| {
-            Error::DoorUnavailable(format!("sending the door auth failed: {error}"))
+            AttemptFailure::Retry(format!("sending the door auth failed: {error}"))
         })?;
         stream.flush().map_err(|error| {
-            Error::DoorUnavailable(format!("sending the door auth failed: {error}"))
+            AttemptFailure::Retry(format!("sending the door auth failed: {error}"))
         })?;
 
         let welcome_line = read_limited_line(&mut stream).map_err(|error| {
-            Error::DoorUnavailable(format!("reading the door welcome failed: {error}"))
+            AttemptFailure::Retry(format!("reading the door welcome failed: {error}"))
         })?;
         let welcome: Value = serde_json::from_str(&welcome_line)
-            .map_err(|error| Error::Harness(format!("the door welcome is not JSON: {error}")))?;
+            .map_err(|_| AttemptFailure::Rejected(unknown_owner("its welcome is not JSON")))?;
         if welcome.get("ok") != Some(&Value::Bool(true)) {
-            return Err(Error::Harness(format!(
+            return Err(AttemptFailure::Retry(format!(
                 "the door refused authentication: {welcome}"
             )));
         }
+        verify_protocol(&mut stream)?;
         stream.set_read_timeout(None).map_err(|error| {
-            Error::Harness(format!(
+            AttemptFailure::Internal(Error::Harness(format!(
                 "clearing the door handshake timeout failed: {error}"
-            ))
+            )))
         })?;
         // The reader is allowed to block until the door speaks; a write gets
         // the same deadline as the answer it precedes, so a wedged socket
@@ -235,7 +294,9 @@ impl DoorClient {
         stream
             .set_write_timeout(Some(REQUEST_TIMEOUT))
             .map_err(|error| {
-                Error::Harness(format!("setting the door write timeout failed: {error}"))
+                AttemptFailure::Internal(Error::Harness(format!(
+                    "setting the door write timeout failed: {error}"
+                )))
             })?;
 
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
@@ -243,7 +304,9 @@ impl DoorClient {
         let closed = Arc::new(AtomicBool::new(false));
         let (event_sender, event_receiver) = mpsc::channel();
         let reader_stream = stream.try_clone().map_err(|error| {
-            Error::Harness(format!("cloning the door connection failed: {error}"))
+            AttemptFailure::Internal(Error::Harness(format!(
+                "cloning the door connection failed: {error}"
+            )))
         })?;
 
         let thread_pending = Arc::clone(&pending);
@@ -260,7 +323,11 @@ impl DoorClient {
                     thread_failure,
                 );
             })
-            .map_err(|error| Error::Harness(format!("starting the door reader failed: {error}")))?;
+            .map_err(|error| {
+                AttemptFailure::Internal(Error::Harness(format!(
+                    "starting the door reader failed: {error}"
+                )))
+            })?;
 
         Ok(Self {
             writer: Mutex::new(stream),
@@ -278,29 +345,46 @@ impl DoorClient {
     /// The token is read first (`ipc.token` then `ipc.port`): warp-agent
     /// publishes the token before the port, so a port that exists implies a
     /// complete token. Both files are retried briefly, because the publisher
-    /// may be caught mid-write.
+    /// may be caught mid-write. This is a passive connect: it never starts the
+    /// runtime and is safe for catalog/read paths; run dispatch uses
+    /// [`DoorClient::ensure_started`].
     pub fn local() -> Result<Self> {
-        let (port, token) = Self::local_endpoint()?;
+        let directory = published_agent_dir()?;
+        Self::local_in(&directory)
+    }
+
+    /// Connect passively to the endpoint directory `agent_dir`.
+    ///
+    /// This is the test seam for [`DoorClient::local`]; it never starts a
+    /// runtime.
+    pub fn local_in(agent_dir: &Path) -> Result<Self> {
+        let (port, token) = Self::local_endpoint_in(agent_dir)?;
         Self::connect(port, &token)
     }
 
     /// Read the published endpoint without connecting to it.
     ///
-    /// Returns the port and the token. Home is resolved from `HOME` first and
-    /// `USERPROFILE` second, so the same code works under a Unix shell on
-    /// Windows.
+    /// Returns the port and the token. Home is resolved with the kit's
+    /// platform precedence (`USERPROFILE` first on Windows, `HOME` first
+    /// elsewhere), skipping empty values, so the client and the spawned host
+    /// always read the same directory.
     pub fn local_endpoint() -> Result<(u16, String)> {
-        let home = home_dir().ok_or_else(|| {
-            Error::DoorUnavailable(
-                "cannot find the door endpoint: neither HOME nor USERPROFILE is set".to_owned(),
-            )
-        })?;
-        let directory = home.join(".warp").join("agent");
-        let port_path = directory.join("ipc.port");
-        let token_path = directory.join("ipc.token");
+        let directory = published_agent_dir()?;
+        Self::local_endpoint_in(&directory)
+    }
 
-        let token = read_endpoint_value(&token_path)?;
-        let port_text = read_endpoint_value(&port_path)?;
+    /// Read the endpoint published in `agent_dir` without connecting to it.
+    pub fn local_endpoint_in(agent_dir: &Path) -> Result<(u16, String)> {
+        Self::local_endpoint_in_within(agent_dir, ENDPOINT_RETRY)
+    }
+
+    fn local_endpoint_in_within(agent_dir: &Path, wait: Duration) -> Result<(u16, String)> {
+        let deadline = Instant::now() + wait.max(Duration::from_millis(1));
+        let port_path = agent_dir.join("ipc.port");
+        let token_path = agent_dir.join("ipc.token");
+
+        let token = read_endpoint_value(&token_path, deadline)?;
+        let port_text = read_endpoint_value(&port_path, deadline)?;
         let port: u16 = port_text.parse().map_err(|_| {
             Error::DoorUnavailable(format!(
                 "the door endpoint file {} does not hold a TCP port: {port_text:?}",
@@ -314,6 +398,79 @@ impl DoorClient {
             )));
         }
         Ok((port, token))
+    }
+
+    /// Ensure a protocol-4 headless runtime is reachable and connect to it.
+    ///
+    /// **Run dispatch only.** This blocks and may spawn the registered
+    /// `warp-agent-cli serve` once through the shared companion helper when no
+    /// protocol-4 host answers. It never launches the GUI and never replaces
+    /// an old/unknown owner. Never call it from a render, catalog or watcher
+    /// path; those use passive [`DoorClient::local`] or
+    /// [`read_catalog`].
+    ///
+    /// Missing companion, spawn failure, old/unknown door owner, persistent
+    /// auth refusal and timeout all become a named
+    /// [`Error::DoorUnavailable`] before any session exists.
+    pub fn ensure_started() -> Result<Self> {
+        let directory = published_agent_dir()?;
+        let registry = warpui_kit_platform::registry::file();
+        Self::ensure_started_within(
+            &directory,
+            &registry,
+            warpui_kit_platform::agent::START_DEADLINE,
+        )
+    }
+
+    /// Ensure a host is answering at `agent_dir`, resolving the companion
+    /// through an explicit registry file.
+    ///
+    /// This is the test seam for [`DoorClient::ensure_started`]; it never
+    /// touches the process's real home. A token rotation between the helper's
+    /// probe and this client's connect is retried with fresh endpoint reads
+    /// while the deadline lasts.
+    pub fn ensure_started_within(
+        agent_dir: &Path,
+        registry_file: &Path,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let budget = timeout.max(Duration::from_millis(1));
+        let deadline = Instant::now() + budget;
+        let mut last_failure: Option<String> = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(start_timeout_error(budget, last_failure.as_deref()));
+            }
+            if let Err(error) = warpui_kit_platform::agent::ensure_started_within(
+                agent_dir,
+                registry_file,
+                remaining,
+            ) {
+                return Err(Error::DoorUnavailable(error.to_string()));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(start_timeout_error(budget, last_failure.as_deref()));
+            }
+            let (port, token) =
+                match Self::local_endpoint_in_within(agent_dir, remaining.min(ENDPOINT_RETRY)) {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => {
+                        last_failure = Some(door_reason(&error));
+                        sleep_before_retry(deadline);
+                        continue;
+                    }
+                };
+            match Self::connect_within(port, &token, remaining.min(HANDSHAKE_TIMEOUT)) {
+                Ok(client) => return Ok(client),
+                Err(AttemptFailure::Retry(reason)) => {
+                    last_failure = Some(reason);
+                    sleep_before_retry(deadline);
+                }
+                Err(failure) => return Err(failure.into_error()),
+            }
+        }
     }
 
     /// Send one request and wait for its answer.
@@ -598,13 +755,26 @@ fn enabled_ids(metadata: &Value) -> HashSet<&str> {
 /// The workflow editor offers these as choices, so a step's `harness`, `model`
 /// and `effort` are picked from what the door actually publishes rather than
 /// typed from memory. A door that is not running is an error the caller shows
-/// as a note; the editor still works, with the fields left free.
+/// as a note; the editor still works, with the fields left free. This is a
+/// passive read: it never starts the runtime.
 ///
 /// An enabled harness is offered whether or not it is available right now: a
 /// person may pick it while its backend is stopped, and dispatch refuses the
 /// pick at the step's turn with a message naming the step.
 pub fn read_catalog() -> Result<Vec<CatalogHarness>> {
     let client = DoorClient::local()?;
+    read_catalog_over(&client)
+}
+
+/// Read the catalog from the endpoint published in `agent_dir`.
+///
+/// This is the passive test seam for [`read_catalog`].
+pub fn read_catalog_in(agent_dir: &Path) -> Result<Vec<CatalogHarness>> {
+    let client = DoorClient::local_in(agent_dir)?;
+    read_catalog_over(&client)
+}
+
+fn read_catalog_over(client: &DoorClient) -> Result<Vec<CatalogHarness>> {
     let metadata = client.request("harness", json!({"method": "metadata", "params": {}}))?;
     let models = client.request("models", json!({"refresh": false}))?;
     let enabled = enabled_ids(&metadata);
@@ -807,15 +977,62 @@ pub struct DoorHarnessFactory {
 enum DoorEndpoint {
     /// Read `~/.warp/agent`'s port and token at each connect.
     Local,
+    /// Read an explicit endpoint directory without starting anything.
+    LocalIn(PathBuf),
+    /// Ensure the headless runtime through the shared helper, then connect.
+    Ensure,
+    /// Ensure at an explicit directory/registry with an explicit deadline.
+    EnsureWithin {
+        agent_dir: PathBuf,
+        registry_file: PathBuf,
+        timeout: Duration,
+    },
     /// A fixed port and token.
     Fixed { port: u16, token: String },
 }
 
 impl DoorHarnessFactory {
-    /// Connect to the endpoint warp-agent publishes under `~/.warp/agent`.
+    /// Connect passively to the endpoint warp-agent publishes under
+    /// `~/.warp/agent`. Never starts the runtime.
     pub fn local() -> Self {
         Self {
             endpoint: DoorEndpoint::Local,
+            timeouts: DoorTimeouts::default(),
+        }
+    }
+
+    /// Connect passively to the endpoint directory `agent_dir`.
+    pub fn local_in(agent_dir: &Path) -> Self {
+        Self {
+            endpoint: DoorEndpoint::LocalIn(agent_dir.to_path_buf()),
+            timeouts: DoorTimeouts::default(),
+        }
+    }
+
+    /// Run-dispatch factory: ensure a protocol-4 headless runtime is
+    /// reachable, starting `warp-agent-cli serve` through the shared helper
+    /// when needed, and never launching the GUI. Built lazily per dispatched
+    /// harness step, so a run with no harness step starts nothing.
+    pub fn ensure_started() -> Self {
+        Self {
+            endpoint: DoorEndpoint::Ensure,
+            timeouts: DoorTimeouts::default(),
+        }
+    }
+
+    /// The test seam for [`DoorHarnessFactory::ensure_started`] at an explicit
+    /// endpoint directory, registry file and deadline.
+    pub fn ensure_started_within(
+        agent_dir: &Path,
+        registry_file: &Path,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            endpoint: DoorEndpoint::EnsureWithin {
+                agent_dir: agent_dir.to_path_buf(),
+                registry_file: registry_file.to_path_buf(),
+                timeout,
+            },
             timeouts: DoorTimeouts::default(),
         }
     }
@@ -838,6 +1055,13 @@ impl crate::harness::HarnessFactory for DoorHarnessFactory {
     fn build(&self) -> Result<DoorHarness> {
         let client = match &self.endpoint {
             DoorEndpoint::Local => DoorClient::local()?,
+            DoorEndpoint::LocalIn(agent_dir) => DoorClient::local_in(agent_dir)?,
+            DoorEndpoint::Ensure => DoorClient::ensure_started()?,
+            DoorEndpoint::EnsureWithin {
+                agent_dir,
+                registry_file,
+                timeout,
+            } => DoorClient::ensure_started_within(agent_dir, registry_file, *timeout)?,
             DoorEndpoint::Fixed { port, token } => DoorClient::connect(*port, token)?,
         };
         Ok(DoorHarness::with_timeouts(client, self.timeouts))
@@ -1418,6 +1642,88 @@ fn set_failure(failure: &Failure, reason: &str) {
     }
 }
 
+/// Ping the authenticated door and require protocol 4 from `warp-agent`.
+fn verify_protocol(stream: &mut TcpStream) -> std::result::Result<(), AttemptFailure> {
+    let ping = kit_door::request_frame(HANDSHAKE_PING_ID, kit_door::cmd::PING, json!({}));
+    let mut raw = serde_json::to_vec(&ping).map_err(|error| {
+        AttemptFailure::Internal(Error::Harness(format!(
+            "encoding the door ping failed: {error}"
+        )))
+    })?;
+    raw.push(b'\n');
+    stream
+        .write_all(&raw)
+        .and_then(|()| stream.flush())
+        .map_err(|error| AttemptFailure::Retry(format!("sending the door ping failed: {error}")))?;
+    for _ in 0..HANDSHAKE_SKIP_LIMIT {
+        let line = read_limited_line(stream).map_err(|error| {
+            AttemptFailure::Retry(format!("reading the door ping answer failed: {error}"))
+        })?;
+        let frame: Value = serde_json::from_str(&line)
+            .map_err(|_| AttemptFailure::Rejected(unknown_owner("its answer is not JSON")))?;
+        if frame.get("event").is_some() {
+            continue;
+        }
+        if frame.get("id").and_then(Value::as_u64) != Some(HANDSHAKE_PING_ID) {
+            continue;
+        }
+        if frame.get("ok") != Some(&Value::Bool(true)) {
+            return Err(AttemptFailure::Rejected(unknown_owner(
+                "it refused the protocol ping",
+            )));
+        }
+        let version = frame
+            .get("version")
+            .and_then(Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok());
+        let app = frame.get("app").and_then(Value::as_str);
+        if version == Some(kit_door::PROTOCOL) && app == Some(DOOR_APP) {
+            return Ok(());
+        }
+        return Err(AttemptFailure::Rejected(protocol_rejection(version, app)));
+    }
+    Err(AttemptFailure::Rejected(unknown_owner(
+        "no ping answer identified the door",
+    )))
+}
+
+/// The reason a live door is not a current `warp-agent` host.
+fn protocol_rejection(version: Option<u32>, app: Option<&str>) -> String {
+    match version {
+        Some(version) if version != kit_door::PROTOCOL => {
+            if version < kit_door::PROTOCOL {
+                format!(
+                    "an old Warp Agent door speaks protocol {version}; this client requires \
+                     protocol {}; close it, then restart or update Warp Agent",
+                    kit_door::PROTOCOL
+                )
+            } else {
+                format!(
+                    "the Warp Agent door speaks protocol {version}; this client requires protocol \
+                     {}; close it, then update warp-flow and Warp Agent",
+                    kit_door::PROTOCOL
+                )
+            }
+        }
+        Some(_) => match app {
+            Some(app) if app != DOOR_APP => format!(
+                "an unknown process (`{app}`) owns the Warp Agent door; close it, then restart or \
+                 update Warp Agent"
+            ),
+            _ => unknown_owner("its ping did not identify warp-agent"),
+        },
+        None => unknown_owner("its ping did not report a protocol version"),
+    }
+}
+
+/// A live listener that is not a protocol-4 `warp-agent` host.
+fn unknown_owner(detail: &str) -> String {
+    format!(
+        "an unknown process owns the Warp Agent door ({detail}); close it, then restart or \
+         update Warp Agent"
+    )
+}
+
 /// The line the door's welcome arrives on; small enough to read byte by byte
 /// so no buffered bytes are lost when the reader thread takes the stream over.
 fn read_limited_line(stream: &mut TcpStream) -> io::Result<String> {
@@ -1452,9 +1758,9 @@ fn read_limited_line(stream: &mut TcpStream) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// Read one endpoint file, retrying briefly while the publisher writes it.
-fn read_endpoint_value(path: &Path) -> Result<String> {
-    let deadline = Instant::now() + ENDPOINT_RETRY;
+/// Read one endpoint file, retrying until `deadline` while the publisher writes
+/// it.
+fn read_endpoint_value(path: &Path, deadline: Instant) -> Result<String> {
     loop {
         match fs::read(path) {
             Ok(bytes) => match String::from_utf8(bytes) {
@@ -1489,13 +1795,70 @@ fn read_endpoint_value(path: &Path) -> Result<String> {
     }
 }
 
-/// The home directory: `HOME` first, `USERPROFILE` second.
-fn home_dir() -> Option<PathBuf> {
-    ["HOME", "USERPROFILE"].iter().find_map(|key| {
-        std::env::var_os(key)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    })
+/// The `~/.warp/agent` endpoint directory for this user.
+///
+/// This mirrors `warpui_kit_platform::paths::app_dir("agent")`, which the
+/// companion helper and the host it starts use: `USERPROFILE` first on Windows
+/// and `HOME` first elsewhere. Using the kit's precedence keeps the spawned
+/// host's publication and this client's read on the same directory. Unlike the
+/// kit's `.` fallback, no usable variable is the explicit unavailable error.
+fn published_agent_dir() -> Result<PathBuf> {
+    published_agent_dir_from(
+        cfg!(windows),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+fn published_agent_dir_from(
+    windows: bool,
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    let candidates = if windows {
+        [userprofile, home]
+    } else {
+        [home, userprofile]
+    };
+    let home = candidates
+        .into_iter()
+        .find_map(|value| value.filter(|value| !value.is_empty()).map(PathBuf::from))
+        .ok_or_else(|| {
+            Error::DoorUnavailable(
+                "cannot find the door endpoint: neither HOME nor USERPROFILE is set".to_owned(),
+            )
+        })?;
+    Ok(home.join(".warp").join("agent"))
+}
+
+/// The reason inside a [`Error::DoorUnavailable`], or the error's display.
+fn door_reason(error: &Error) -> String {
+    match error {
+        Error::DoorUnavailable(reason) => reason.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The named error when a run-dispatch start runs out of its deadline.
+fn start_timeout_error(budget: Duration, last_failure: Option<&str>) -> Error {
+    match last_failure {
+        Some(reason) => Error::DoorUnavailable(format!(
+            "the Warp Agent runtime did not become reachable within {:.1} s: {reason}",
+            budget.as_secs_f64()
+        )),
+        None => Error::DoorUnavailable(format!(
+            "no protocol-4 Warp Agent door became reachable within {:.1} s",
+            budget.as_secs_f64()
+        )),
+    }
+}
+
+/// Sleep briefly before another start-race attempt, never past `deadline`.
+fn sleep_before_retry(deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        thread::sleep(ENSURE_RETRY_INTERVAL.min(remaining));
+    }
 }
 
 /// Insert a string field into a params object.
@@ -2104,5 +2467,60 @@ mod tests {
             timeouts.turn > timeouts.idle,
             "the ceiling is the larger budget: {timeouts:?}"
         );
+    }
+
+    #[test]
+    fn the_endpoint_home_follows_the_kits_platform_precedence() {
+        use std::ffi::OsString;
+
+        // The kit's paths::home() reads USERPROFILE first on Windows and HOME
+        // first elsewhere; the door endpoint directory must use the same order
+        // so the host the kit spawns publishes where this client reads.
+        let home = OsString::from("/home/engine");
+        let profile = OsString::from("/profile/engine");
+        let home_path = PathBuf::from("/home/engine");
+        let profile_path = PathBuf::from("/profile/engine");
+        let agent = |root: &Path| root.join(".warp").join("agent");
+        assert_eq!(
+            published_agent_dir_from(false, Some(home.clone()), Some(profile.clone()))
+                .expect("posix home"),
+            agent(&home_path)
+        );
+        assert_eq!(
+            published_agent_dir_from(true, Some(home.clone()), Some(profile.clone()))
+                .expect("windows profile"),
+            agent(&profile_path)
+        );
+        assert_eq!(
+            published_agent_dir_from(true, Some(home.clone()), None)
+                .expect("windows HOME fallback"),
+            agent(&home_path)
+        );
+        assert_eq!(
+            published_agent_dir_from(false, None, Some(profile.clone()))
+                .expect("posix USERPROFILE fallback"),
+            agent(&profile_path)
+        );
+        assert_eq!(
+            published_agent_dir_from(false, Some(OsString::new()), Some(profile.clone()))
+                .expect("empty HOME is skipped"),
+            agent(&profile_path)
+        );
+        assert_eq!(
+            published_agent_dir_from(true, Some(home), Some(OsString::new()))
+                .expect("empty USERPROFILE is skipped"),
+            agent(&home_path)
+        );
+        for windows in [false, true] {
+            let error =
+                published_agent_dir_from(windows, None, None).expect_err("neither variable is set");
+            match error {
+                Error::DoorUnavailable(reason) => assert!(
+                    reason.contains("neither HOME nor USERPROFILE"),
+                    "the neither-set error names both variables: {reason}"
+                ),
+                other => panic!("neither-set is typed DoorUnavailable: {other:?}"),
+            }
+        }
     }
 }

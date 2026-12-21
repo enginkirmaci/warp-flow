@@ -7928,7 +7928,7 @@ dependencies = [
 
 [[package]]
 name = "warp-flow"
-version = "0.1.166"
+version = "0.1.167"
 dependencies = [
  "anyhow",
  "gpui",
@@ -7950,12 +7950,13 @@ dependencies = [
 
 [[package]]
 name = "warp-flow-core"
-version = "0.1.166"
+version = "0.1.167"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "warpui-kit-platform",
  "warpui-kit-worktree",
 ]
 
