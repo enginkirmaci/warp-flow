@@ -617,6 +617,10 @@ fn the_popover_closes_on_every_path_and_writes_nothing(cx: &mut TestAppContext) 
         cx.debug_bounds("flow-repo-detail").is_some(),
         "the navigation still landed"
     );
+    assert!(
+        cx.debug_bounds("flow-repo-flows").is_some(),
+        "Repos lands on the repository flow view, not the editor"
+    );
 
     // Memory-only state: neither the settings document nor the issue folder
     // changed.

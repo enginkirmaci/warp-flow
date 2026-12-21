@@ -3,19 +3,25 @@
 _Status: accepted. 2026-11-22. Amended 2026-12-19: the two-file half is
 superseded by [ADR-0015](0015-a-gate-is-a-step.md) — `.flow/flow.toml` is gone,
 a gate is a step carrying its own command and folder, and the merge policy is
-the merge step's fields; the folder and the single template stand._
+the merge step's fields; the folder and the template stand. Amended
+2026-12-21: the single-flow half is superseded by
+[ADR-0028](0028-multiple-flows-per-repository.md) — a repository may hold
+additional named flow files beside `workflow.toml`._
 
-A repository warp-flow drives carries one flow file of its own: the workflow
-template a run copies. It lives in `<repo>/.flow/`:
+A repository warp-flow drives carries flow files of its own: the legacy
+workflow template a run copies, and any additional named flows beside it
+(ADR-0028). They live in `<repo>/.flow/`:
 
 ```text
-<repo>/.flow/workflow.toml
+<repo>/.flow/workflow.toml   the legacy flow template
+<repo>/.flow/<id>.toml       additional named flows (ADR-0028)
 ```
 
 The original decision put two files there — `flow.toml` for the gates and merge
 policy and `workflow.toml` for the template — and ADR-0015 removed the first: a
 gate is a step and the merge policy is the merge step's fields. The folder
-stays, and the template is the repository's only flow document.
+stays, and the template is the repository's legacy flow document; ADR-0028
+adds named flows in the same folder without changing the schema.
 
 The deciding factor is that this file is warp-flow's, not the project's. At
 the repository root they read as project configuration — a person opening an

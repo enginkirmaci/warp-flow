@@ -242,28 +242,48 @@ impl WorkflowScreen {
                             // A file that would not parse: say so, and never
                             // the "add a step" invitation — that one leads to a
                             // save that would overwrite the file.
-                            Some(error) if self.graph.is_none() => div()
-                                .debug_selector(|| "flow-workflow-unreadable".into())
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.))
-                                .px(px(theme::scaled(shell::DETAIL_PADDING)))
-                                .py(px(24.))
-                                .child(
-                                    div()
-                                        .text_size(px(theme::font_screen_title()))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::text())
-                                        .child("workflow.toml could not be read"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(theme::code_font())
-                                        .text_size(px(theme::font_mono_meta()))
-                                        .text_color(theme::DANGER)
-                                        .child(error.clone()),
-                                )
-                                .into_any_element(),
+                            Some(error) if self.graph.is_none() => {
+                                // A broken file keeps the editor's unreadable
+                                // state; a repository with no single flow to
+                                // open gets its own honest state. Neither
+                                // offers a working graph to save over.
+                                let selector = if self.flow.is_some() {
+                                    "flow-workflow-unreadable"
+                                } else {
+                                    "flow-workflow-unavailable"
+                                };
+                                let title = match self.flow_identity() {
+                                    Some(identity) => {
+                                        format!("flow `{identity}` could not be opened")
+                                    }
+                                    None if self.flow.is_some() => {
+                                        "The flow file could not be opened".to_owned()
+                                    }
+                                    None => "No flow selected".to_owned(),
+                                };
+                                div()
+                                    .debug_selector(move || selector.into())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.))
+                                    .px(px(theme::scaled(shell::DETAIL_PADDING)))
+                                    .py(px(24.))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::font_screen_title()))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::code_font())
+                                            .text_size(px(theme::font_mono_meta()))
+                                            .text_color(theme::DANGER)
+                                            .child(error.clone()),
+                                    )
+                                    .into_any_element()
+                            }
                             _ => empty_state(
                                 "icons/icon-flow.svg",
                                 "No steps",
@@ -278,6 +298,19 @@ impl WorkflowScreen {
             .path()
             .map(|path| store::display_path(&path))
             .unwrap_or_else(|| "workflow.toml".to_owned());
+        // The person can tell which flow and file they are editing: the
+        // engine-resolved slot, identity and revision share the file line so
+        // the inspector's form still starts at the same height.
+        let flow_header = self.flow.as_ref().map(|flow| {
+            let identity = self.flow_identity().unwrap_or_default();
+            let slot = if flow.is_legacy() {
+                "legacy flow"
+            } else {
+                "named flow"
+            };
+            let revision = self.graph.as_ref().map(|graph| graph.revision).unwrap_or(0);
+            format!("{slot} {identity} · revision {revision}")
+        });
 
         let mut actions = div().flex_shrink_0().flex().items_center().gap(px(6.));
         actions = actions
@@ -366,10 +399,26 @@ impl WorkflowScreen {
                             .id("flow-workflow-path-line")
                             .w_full()
                             .min_w_0()
-                            .truncate()
-                            .font_family(theme::code_font())
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
                             .tooltip(tooltip_text(path.clone()))
-                            .child(path),
+                            .children(flow_header.map(|label| {
+                                div()
+                                    .debug_selector(|| "flow-workflow-flow".into())
+                                    .flex_shrink_0()
+                                    .text_size(px(theme::font_sub()))
+                                    .text_color(theme::text_dim())
+                                    .child(label)
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(theme::code_font())
+                                    .child(path),
+                            ),
                     )
                     .child(div().min_w_0().whitespace_normal().child(
                         "a save appends a revision; a run keeps the revision it started on",

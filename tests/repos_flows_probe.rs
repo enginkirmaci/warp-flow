@@ -1,0 +1,2540 @@
+//! Headless probe for the repository flow view (Task 15): the facts strip,
+//! real flow cards, inline New flow composer placement, auto-open on a no-flow
+//! repository, composer events, snapshot refresh retention, repository switch
+//! reset, honest broken/empty states and no I/O in render.
+//!
+//! The snapshot is built by `store::scan` from real engine files: the shipped
+//! 15-step `.flow/workflow.toml`, a seeded 12-step named flow and an honest
+//! broken file. Facts are read from real scratch repositories by the real
+//! `repo_facts` provider off-thread; the headless probe advances the executor
+//! clock by [`FACTS_SETTLE_DELAY`] and pumps until the strip settles.
+//!
+//! The authoring host is a fake that never returns a draft; Task 14's
+//! `flow_compose_probe` owns draft generation. Here `FlowComposeEvent::Added`
+//! is emitted directly from the embedded composer entity to prove the view's
+//! subscription, closes the composer and exposes the event for the parent's
+//! scan refresh; the new card then appears from the refreshed snapshot.
+//!
+//! The last test opens the whole app to prove the Repos list summary and row
+//! facts count flows from `RepoView::flow_count()`, not the legacy singular
+//! gate count. No router changes are made here (Task 16).
+
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{
+    App, Context, Entity, IntoElement, Modifiers, Point, Render, TestAppContext, VisualTestContext,
+    Window, WindowHandle, div, px, size,
+};
+use gpui_kit::test::TestQueryExt as _;
+use warp_flow::app::Launch;
+use warp_flow::author_host::{
+    AuthorPhase, AuthorRequest, AuthorSnapshot, AuthorStartError, Authoring,
+};
+use warp_flow::host::Host as AppHost;
+use warp_flow::repo_facts::FactsState;
+use warp_flow::store::{self, FlowSource, FlowView, Snapshot};
+use warp_flow::theme;
+use warp_flow::ui::flow_compose::{AUTHOR_POLL_INTERVAL, FlowComposeEvent};
+use warp_flow::ui::flow_facts::relative_flow_path;
+use warp_flow::ui::repo_flows::{FACTS_SETTLE_DELAY, RepoFlowsEvent, RepoFlowsView};
+use warp_flow::ui::screens::Screen;
+use warp_flow::ui::window::{FlowApp, Section};
+use warp_flow_core::author::Draft;
+use warp_flow_core::flows::{FlowRef, flow_path};
+use warp_flow_core::graph::Workflow;
+
+/// The shipped 15-step pipeline, carried by this repository's own `.flow/`.
+const SHIPPED: &str = include_str!("../.flow/workflow.toml");
+
+/// A seeded named 12-step flow covering every step kind and four gates.
+const DELIVERY: &str = r#"
+schema = 3
+name = "delivery"
+revision = 7
+max_parallel = 2
+
+[[step]]
+id = "plan"
+kind = "harness"
+skill = "analyze"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "max"
+produces = "spec.md"
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+
+[[step.edges]]
+to = "plan"
+when = "answer_no"
+max = 2
+on_exhausted = "continue"
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+depends_on = ["approve-plan"]
+
+[[step]]
+id = "version"
+kind = "gate"
+command = "python3 scripts/version.py check"
+cwd = "."
+timeout_secs = 300
+depends_on = ["code"]
+per_task = true
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 1
+
+[[step]]
+id = "fmt"
+kind = "gate"
+command = "cargo fmt --all --check"
+depends_on = ["version"]
+per_task = true
+
+[[step.edges]]
+to = "version"
+when = "gate_failed"
+max = 2
+on_exhausted = "continue"
+
+[[step]]
+id = "lint"
+kind = "gate"
+enabled = false
+command = "cargo clippy --locked --all-targets -- -D warnings"
+depends_on = ["code"]
+per_task = true
+
+[[step.edges]]
+to = "fmt"
+when = "gate_failed"
+max = 3
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "cargo test --locked"
+depends_on = ["lint", "fmt"]
+per_task = true
+
+[[step.edges]]
+to = "code"
+when = "gate_failed"
+max = 2
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+produces = "review.md"
+depends_on = ["test"]
+per_task = true
+
+[[step.edges]]
+to = "code"
+when = "verdict_changes"
+max = 3
+
+[[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+mode = "local"
+push = false
+on_conflict = "resolve-conflict"
+on_gate_failed = "fix-gates"
+
+[[step]]
+id = "resolve-conflict"
+kind = "harness"
+skill = "merge-conflict"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "max"
+depends_on = ["merge"]
+per_task = true
+
+[[step]]
+id = "fix-gates"
+kind = "harness"
+skill = "code"
+harness = "dsh"
+model = "commandcode/deepseek/deepseek-v4.1-flash"
+effort = "high"
+depends_on = ["merge"]
+per_task = true
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+depends_on = ["merge"]
+"#;
+
+/// A small valid flow the parent's scan sees after an Add.
+const REVIEWCHECK: &str = r#"
+schema = 3
+name = "reviewcheck"
+revision = 1
+
+[[step]]
+id = "plan"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "cargo check --locked"
+depends_on = ["plan"]
+
+[[step]]
+id = "report"
+kind = "harness"
+skill = "review"
+depends_on = ["check"]
+"#;
+
+/// Not a workflow at all: the store keeps it as an honest broken flow entry.
+const BROKEN: &str = "this is not a workflow [\n";
+
+/// A long README: the compact strip's excerpt shows the first lines, the
+/// expanded strip shows the tail marker too.
+const LONG_README: &str = "# Probe Repository\n\nFirst paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\nTAIL_MARKER\n";
+
+static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(1);
+
+/// A throwaway folder removed on drop.
+struct Scratch {
+    root: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let n = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "warpflow-repos-flows-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("scratch root");
+        Self { root }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+// ---- scratch repositories --------------------------------------------------
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn write_flow_file(repo: &Path, flow: &FlowRef, text: &str) -> PathBuf {
+    let path = flow_path(repo, flow);
+    fs::create_dir_all(path.parent().expect("the .flow folder")).expect(".flow folder");
+    fs::write(&path, text).expect("flow file");
+    path
+}
+
+fn write_flows(repo: &Path, flows: &[(FlowRef, &str)]) {
+    for (flow, text) in flows {
+        let _ = write_flow_file(repo, flow, text);
+    }
+}
+
+/// A real git repository with a committed README and flows, on `main`.
+fn git_repo(
+    scratch: &Scratch,
+    name: &str,
+    flows: &[(FlowRef, &str)],
+    readme: &str,
+    remote: Option<&str>,
+) -> PathBuf {
+    let repo = scratch.root.join(name);
+    fs::create_dir_all(&repo).expect("repository folder");
+    write_flows(&repo, flows);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("manifest");
+    fs::write(repo.join("README.md"), readme).expect("readme");
+    git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+    git(&repo, &["config", "user.email", "probe@example.com"]);
+    git(&repo, &["config", "user.name", "Repos Flows Probe"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    if let Some(url) = remote {
+        git(&repo, &["remote", "add", "origin", url]);
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "--quiet", "-m", "probe"]);
+    repo
+}
+
+/// A plain folder (not a git repository) with flows, a manifest and a README.
+fn plain_repo(scratch: &Scratch, name: &str, flows: &[(FlowRef, &str)], readme: &str) -> PathBuf {
+    let repo = scratch.root.join(name);
+    fs::create_dir_all(&repo).expect("plain folder");
+    write_flows(&repo, flows);
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("manifest");
+    fs::write(repo.join("README.md"), readme).expect("readme");
+    repo
+}
+
+// ---- fake authoring host ---------------------------------------------------
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A host that records attempts and never produces a draft or starts a live
+/// agent: this probe covers the view's composition and events, while Task 14
+/// covers draft generation.
+struct FakeAuthor {
+    attempts: Mutex<Vec<AuthorRequest>>,
+}
+
+impl FakeAuthor {
+    fn new() -> Self {
+        Self {
+            attempts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn attempts(&self) -> Vec<AuthorRequest> {
+        lock(&self.attempts).clone()
+    }
+}
+
+impl Authoring for FakeAuthor {
+    fn start(&self, request: AuthorRequest) -> Result<(), AuthorStartError> {
+        let repo = request.target.clone();
+        lock(&self.attempts).push(request);
+        Err(AuthorStartError::Worker {
+            repo,
+            reason: "this probe starts no live agent".to_owned(),
+        })
+    }
+
+    fn cancel(&self, _repo: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn snapshot(&self, _repo: &Path) -> Option<AuthorSnapshot> {
+        None
+    }
+
+    fn snapshots(&self) -> Vec<AuthorSnapshot> {
+        Vec::new()
+    }
+
+    fn shutdown(&self) {}
+}
+
+/// A fake authoring host for the scan-refresh retention test: Generate is
+/// accepted and the probe publishes a validated draft when it asks.
+struct DraftAuthor {
+    snapshot: Mutex<Option<AuthorSnapshot>>,
+}
+
+impl DraftAuthor {
+    fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(None),
+        }
+    }
+
+    fn finish(&self, repo: &Path, draft: Draft) {
+        let mut slot = lock(&self.snapshot);
+        let snapshot = slot.get_or_insert_with(|| AuthorSnapshot {
+            repo: repo.to_path_buf(),
+            phase: AuthorPhase::Preparing,
+            workspace: None,
+            based_on: None,
+            draft: None,
+            error: None,
+            cleanup_warnings: Vec::new(),
+            started: "probe-started".to_owned(),
+            finished: None,
+        });
+        snapshot.phase = AuthorPhase::Done;
+        snapshot.draft = Some(draft);
+        snapshot.error = None;
+        snapshot.finished = Some("probe-finished".to_owned());
+    }
+}
+
+impl Authoring for DraftAuthor {
+    fn start(&self, request: AuthorRequest) -> Result<(), AuthorStartError> {
+        *lock(&self.snapshot) = Some(AuthorSnapshot {
+            repo: request.target,
+            phase: AuthorPhase::Generating,
+            workspace: Some(PathBuf::from("/tmp/warpflow-probe-draft-workspace")),
+            based_on: request.example.as_ref().map(|example| example.label()),
+            draft: None,
+            error: None,
+            cleanup_warnings: Vec::new(),
+            started: "probe-started".to_owned(),
+            finished: None,
+        });
+        Ok(())
+    }
+
+    fn cancel(&self, _repo: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn snapshot(&self, repo: &Path) -> Option<AuthorSnapshot> {
+        lock(&self.snapshot)
+            .clone()
+            .filter(|snapshot| snapshot.repo == repo)
+    }
+
+    fn snapshots(&self) -> Vec<AuthorSnapshot> {
+        lock(&self.snapshot).clone().into_iter().collect()
+    }
+
+    fn shutdown(&self) {}
+}
+
+/// One validated draft the fake host can publish for the refresh test.
+const DRAFT_TOML: &str = r#"
+schema = 3
+name = "reviewcheck"
+revision = 9
+
+[[step]]
+id = "plan"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "cargo test --locked"
+depends_on = ["plan"]
+
+[[step]]
+id = "report"
+kind = "harness"
+skill = "review"
+depends_on = ["check"]
+"#;
+
+fn draft_review() -> Draft {
+    let mut workflow = Workflow::parse(DRAFT_TOML).expect("the draft parses");
+    workflow.validate().expect("the draft validates");
+    workflow.revision = 1;
+    let toml = workflow.to_toml().expect("the draft serializes");
+    Draft {
+        workflow,
+        toml,
+        session: "probe-session".to_owned(),
+        based_on: None,
+        cleanup_warnings: Vec::new(),
+    }
+}
+
+// ---- minimal host ----------------------------------------------------------
+
+struct ViewHost {
+    view: Entity<RepoFlowsView>,
+    events: Rc<RefCell<Vec<RepoFlowsEvent>>>,
+}
+
+impl ViewHost {
+    fn new(
+        snapshot: Snapshot,
+        repo: PathBuf,
+        authoring: Arc<dyn Authoring>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let events: Rc<RefCell<Vec<RepoFlowsEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let view = cx.new(|cx| RepoFlowsView::new(&snapshot, &repo, authoring, window, cx));
+        let sink = Rc::clone(&events);
+        cx.subscribe(&view, move |_host, _view, event: &RepoFlowsEvent, cx| {
+            sink.borrow_mut().push(event.clone());
+            cx.notify();
+        })
+        .detach();
+        Self { view, events }
+    }
+}
+
+impl Render for ViewHost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(theme::surface())
+            .flex()
+            .flex_col()
+            .child(self.view.clone())
+    }
+}
+
+fn open_view_host(
+    cx: &mut TestAppContext,
+    snapshot: &Snapshot,
+    repo: &Path,
+    fake: Arc<FakeAuthor>,
+) -> (WindowHandle<ViewHost>, VisualTestContext) {
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let snapshot = snapshot.clone();
+    let repo = repo.to_path_buf();
+    let authoring: Arc<dyn Authoring> = fake;
+    let handle = cx.open_window(size(px(1400.), px(1200.)), move |window, cx| {
+        ViewHost::new(snapshot, repo, authoring, window, cx)
+    });
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    settle(&mut visual);
+    (handle, visual)
+}
+
+// ---- probe helpers ---------------------------------------------------------
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
+fn settle(cx: &mut VisualTestContext) {
+    for _ in 0..5 {
+        cx.run_until_parked();
+        draw(cx);
+    }
+}
+
+fn selector(name: &str) -> &'static str {
+    Box::leak(name.to_string().into_boxed_str())
+}
+
+fn bounds(cx: &mut VisualTestContext, name: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    cx.debug_bounds(selector(name))
+}
+
+fn assert_selector(cx: &mut VisualTestContext, name: &str) {
+    assert!(
+        bounds(cx, name).is_some(),
+        "{name} is missing from the frame"
+    );
+}
+
+fn assert_no_selector(cx: &mut VisualTestContext, name: &str) {
+    assert!(
+        bounds(cx, name).is_none(),
+        "{name} should not be in the frame"
+    );
+}
+
+/// Advance the executor clock past the facts settle window and pump until
+/// `done` holds. The loading state stays visible until the clock moves.
+fn wait_for(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    cx.executor()
+        .advance_clock(FACTS_SETTLE_DELAY + Duration::from_millis(1));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        settle(cx);
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_facts_ready(cx: &mut VisualTestContext) {
+    wait_for(cx, "the repository facts", |cx| {
+        bounds(cx, "flow-repo-flows-facts-ready").is_some()
+    });
+}
+
+fn wait_facts_error(cx: &mut VisualTestContext) {
+    wait_for(cx, "the honest facts error", |cx| {
+        bounds(cx, "flow-repo-flows-facts-error").is_some()
+    });
+}
+
+fn labels(cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .collect()
+    })
+}
+
+fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
+    labels(cx).iter().any(|seen| seen == label)
+}
+
+fn any_label_contains(cx: &mut VisualTestContext, needle: &str) -> bool {
+    labels(cx).iter().any(|seen| seen.contains(needle))
+}
+
+fn click(cx: &mut VisualTestContext, name: &str) {
+    let bounds = bounds(cx, name).unwrap_or_else(|| panic!("{name} is missing from the frame"));
+    let center = Point {
+        x: bounds.origin.x + bounds.size.width / 2.,
+        y: bounds.origin.y + bounds.size.height / 2.,
+    };
+    cx.simulate_click(center, Modifiers::default());
+    settle(cx);
+}
+
+fn view_read<R>(
+    handle: WindowHandle<ViewHost>,
+    cx: &mut VisualTestContext,
+    read: impl FnOnce(&RepoFlowsView, &App) -> R,
+) -> R {
+    handle
+        .read_with(cx, |host, cx| read(host.view.read(cx), cx))
+        .expect("the host window is open")
+}
+
+fn events(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext) -> Vec<RepoFlowsEvent> {
+    handle
+        .read_with(cx, |host, _| host.events.borrow().clone())
+        .expect("the host window is open")
+}
+
+fn composer_open(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext) -> bool {
+    view_read(handle, cx, |view, _| view.composer_open())
+}
+
+fn example_label(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext) -> Option<String> {
+    view_read(handle, cx, |view, _| {
+        view.example_label().map(str::to_owned)
+    })
+}
+
+fn selected_flow(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext) -> Option<PathBuf> {
+    view_read(handle, cx, |view, _| {
+        view.selected_flow().map(Path::to_path_buf)
+    })
+}
+
+fn prompt_text(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext) -> String {
+    view_read(handle, cx, |view, cx| {
+        view.composer_for_probe().read(cx).prompt_text(cx)
+    })
+}
+
+fn composer_selected_label(
+    handle: WindowHandle<ViewHost>,
+    cx: &mut VisualTestContext,
+) -> Option<String> {
+    view_read(handle, cx, |view, cx| {
+        view.composer_for_probe().read(cx).selected_label()
+    })
+}
+
+fn facts_state(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext) -> Option<FactsState> {
+    view_read(handle, cx, |view, _| view.facts_state_for_probe())
+}
+
+fn refresh(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext, snapshot: &Snapshot) {
+    let snapshot = snapshot.clone();
+    handle
+        .update(cx, |host, _window, cx| {
+            host.view
+                .update(cx, |view, cx| view.set_snapshot(&snapshot, cx));
+        })
+        .expect("the host window is open");
+    settle(cx);
+}
+
+fn show_repo(
+    handle: WindowHandle<ViewHost>,
+    cx: &mut VisualTestContext,
+    snapshot: &Snapshot,
+    repo: &Path,
+) {
+    let snapshot = snapshot.clone();
+    let repo = repo.to_path_buf();
+    handle
+        .update(cx, |host, window, cx| {
+            host.view
+                .update(cx, |view, cx| view.show_repo(&snapshot, &repo, window, cx));
+        })
+        .expect("the host window is open");
+    settle(cx);
+}
+
+fn set_prompt(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext, text: &str) {
+    let text = text.to_owned();
+    handle
+        .update(cx, |host, window, cx| {
+            let compose = host.view.read(cx).composer_for_probe().clone();
+            compose.update(cx, |compose, cx| compose.set_prompt(text, window, cx));
+        })
+        .expect("the host window is open");
+    settle(cx);
+}
+
+fn select_flow_for_probe(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext, path: &Path) {
+    let path = path.to_path_buf();
+    handle
+        .update(cx, |host, _window, cx| {
+            host.view.update(cx, |view, cx| view.select_flow(&path, cx));
+        })
+        .expect("the host window is open");
+    settle(cx);
+}
+
+fn reset_view(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext) {
+    handle
+        .update(cx, |host, _window, cx| {
+            host.view.update(cx, |view, cx| view.reset(cx));
+        })
+        .expect("the host window is open");
+    settle(cx);
+}
+
+fn emit_compose_event(
+    handle: WindowHandle<ViewHost>,
+    cx: &mut VisualTestContext,
+    event: FlowComposeEvent,
+) {
+    handle
+        .update(cx, |host, _window, cx| {
+            let compose = host.view.read(cx).composer_for_probe().clone();
+            compose.update(cx, |_compose, cx| cx.emit(event));
+        })
+        .expect("the host window is open");
+    settle(cx);
+}
+
+fn example_key(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext, label: &str) -> String {
+    view_read(handle, cx, |view, cx| {
+        view.composer_for_probe()
+            .read(cx)
+            .examples()
+            .iter()
+            .find(|example| example.label() == label)
+            .unwrap_or_else(|| panic!("example `{label}` is in the data set"))
+            .key()
+            .to_owned()
+    })
+}
+
+/// Select `repo / flow` through the embedded composer's real picker/preview.
+fn select_example(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext, label: &str) {
+    click(cx, "flow-compose-example-trigger");
+    let key = example_key(handle, cx, label);
+    click(cx, &format!("flow-compose-example-view-{key}"));
+    click(cx, "flow-compose-preview-use");
+    settle(cx);
+}
+
+// ---- expected wording ------------------------------------------------------
+
+fn plural(count: usize, word: &str) -> String {
+    if count == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{count} {word}s")
+    }
+}
+
+fn normalize(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn card_label(flow: &FlowView) -> String {
+    let name = flow.label();
+    let file = relative_flow_path(&flow.path);
+    if let Some(problem) = flow.problem.as_deref().map(normalize) {
+        return format!("Open flow {name}, problem: {problem}, {file}");
+    }
+    if flow.is_valid() {
+        let meta = format!(
+            "{} · {}",
+            plural(flow.steps, "step"),
+            plural(flow.gates, "gate")
+        );
+        format!("Open flow {name}, {meta}, {file}")
+    } else {
+        format!("Open flow {name}, unreadable, {file}")
+    }
+}
+
+fn chain_of(flow: &FlowView) -> String {
+    flow.graph
+        .as_ref()
+        .map(|graph| {
+            graph
+                .steps
+                .iter()
+                .map(|step| step.id.clone())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        })
+        .unwrap_or_default()
+}
+
+fn flow_by(flows: &[FlowView], keep: impl Fn(&FlowView) -> bool) -> FlowView {
+    flows
+        .iter()
+        .find(|flow| keep(flow))
+        .cloned()
+        .expect("the seeded flow is in the scanned set")
+}
+
+// ---- cards, facts and no-I/O render ---------------------------------------
+
+#[gpui_kit::gpui::test]
+fn repository_view_renders_real_cards_facts_and_a_compact_readme(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("cards");
+    let repo = git_repo(
+        &scratch,
+        "repo",
+        &[
+            (FlowRef::Legacy, SHIPPED),
+            (FlowRef::Named("delivery".to_owned()), DELIVERY),
+            (FlowRef::Named("broken".to_owned()), BROKEN),
+        ],
+        LONG_README,
+        Some("git@github.com:acme/widget.git"),
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let scanned = snapshot.repo(&repo).expect("the repository is scanned");
+    assert_eq!(
+        scanned.flow_count(),
+        3,
+        "legacy, named and broken are all flows"
+    );
+    let implement = flow_by(&scanned.flows, |flow| flow.source == FlowSource::Legacy);
+    let delivery = flow_by(&scanned.flows, |flow| {
+        flow.id.as_deref() == Some("delivery")
+    });
+    let broken = flow_by(&scanned.flows, |flow| flow.id.as_deref() == Some("broken"));
+    assert!(implement.is_valid() && delivery.is_valid());
+    assert!(!broken.is_valid(), "the broken file stays an honest flow");
+    assert!(broken.problem.is_some());
+    let flows_before: Vec<(PathBuf, Vec<u8>)> = scanned
+        .flows
+        .iter()
+        .map(|flow| {
+            (
+                flow.path.clone(),
+                fs::read(&flow.path).expect("the flow file reads"),
+            )
+        })
+        .collect();
+    let delivery_chain = chain_of(&delivery);
+    assert!(!delivery_chain.is_empty());
+
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake.clone());
+
+    // Loading is honest and the cards never wait on the facts probe.
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-flows-facts-loading");
+    assert_no_selector(&mut cx, "flow-repo-flows-facts-ready");
+    assert_selector(&mut cx, "flow-repo-card-implement");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert_selector(&mut cx, "flow-repo-card-broken");
+    assert_no_selector(&mut cx, "flow-repo-flows-empty");
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-new");
+
+    // Re-rendering does not start the probe synchronously.
+    for _ in 0..3 {
+        draw(&mut cx);
+    }
+    assert_selector(&mut cx, "flow-repo-flows-facts-loading");
+    assert_no_selector(&mut cx, "flow-repo-flows-facts-ready");
+
+    wait_facts_ready(&mut cx);
+    assert_selector(&mut cx, "flow-repo-flows-facts-ready");
+    assert_no_selector(&mut cx, "flow-repo-flows-facts-loading");
+    assert_no_selector(&mut cx, "flow-repo-flows-facts-error");
+    assert_no_selector(&mut cx, "flow-repo-flows-non-git");
+    assert_selector(&mut cx, "flow-repo-flows-readme-excerpt");
+    assert_no_selector(&mut cx, "flow-repo-flows-readme-full");
+    assert_selector(&mut cx, "flow-repo-flows-readme-excerpt-note");
+    assert!(
+        any_label_contains(&mut cx, "First paragraph."),
+        "the compact README excerpt shows the real opening lines"
+    );
+    assert!(
+        !any_label_contains(&mut cx, "TAIL_MARKER"),
+        "the compact excerpt is bounded and says it is an excerpt"
+    );
+
+    // Real facts, inline, with no fixture or Warp Station claim.
+    for label in [
+        "Branch: main",
+        "Working tree: Clean",
+        "Sync: No upstream",
+        "Remote / owner: acme/widget · github.com",
+        "Language / build: Rust · Cargo",
+        "Repository facts",
+        "Read from the repository on this computer, never from Warp Station.",
+    ] {
+        assert!(
+            has_label(&mut cx, label),
+            "the facts strip carries {label:?}; labels: {:?}",
+            labels(&mut cx)
+        );
+    }
+    assert!(
+        labels(&mut cx)
+            .iter()
+            .any(|label| label.starts_with("Last commit: ") && label.contains(" · probe")),
+        "the last commit is the real one"
+    );
+
+    // Card content: name/id, counts, chain, source file and problem state.
+    assert!(has_label(&mut cx, &card_label(&implement)));
+    assert!(has_label(&mut cx, &card_label(&delivery)));
+    assert!(has_label(&mut cx, &card_label(&broken)));
+    for name in ["implement", "delivery", "broken"] {
+        assert!(has_label(&mut cx, name), "the card names {name}");
+    }
+    assert!(has_label(&mut cx, "15 steps · 5 gates"));
+    assert!(has_label(&mut cx, "12 steps · 4 gates"));
+    assert!(has_label(&mut cx, &delivery_chain));
+    assert!(has_label(&mut cx, &chain_of(&implement)));
+    assert!(has_label(&mut cx, ".flow/workflow.toml"));
+    assert!(has_label(&mut cx, ".flow/delivery.toml"));
+    assert!(has_label(&mut cx, ".flow/broken.toml"));
+    let broken_problem = normalize(
+        broken
+            .problem
+            .as_deref()
+            .expect("the broken flow carries a problem"),
+    );
+    assert!(has_label(&mut cx, &format!("Problem: {broken_problem}")));
+    assert_no_selector(&mut cx, "flow-repo-card-broken-meta");
+    assert_no_selector(&mut cx, "flow-repo-card-broken-chain");
+
+    // Accessible names: cards are real buttons.
+    let buttons: Vec<String> = cx.update(|window, _| {
+        window
+            .find_all_by_role(gpui::Role::Button)
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .collect()
+    });
+    for flow in [&implement, &delivery, &broken] {
+        assert!(
+            buttons.contains(&card_label(flow)),
+            "the card for {} is an accessible button: {buttons:?}",
+            flow.label()
+        );
+    }
+    assert_selector(&mut cx, "flow-repo-flows-new");
+    let all = labels(&mut cx);
+    assert!(
+        !all.iter().any(|label| {
+            let lower = label.to_lowercase();
+            lower.contains("save flow") || lower.contains("edit flow")
+        }),
+        "cards carry no edit or save controls: {all:?}"
+    );
+
+    // Activating a card selects it and emits OpenFlow for the exact slot.
+    click(&mut cx, "flow-repo-card-implement");
+    assert_eq!(
+        events(handle, &mut cx),
+        vec![RepoFlowsEvent::OpenFlow {
+            repo: repo.clone(),
+            flow: Some(FlowRef::Legacy),
+            path: implement.path.clone(),
+        }]
+    );
+    assert_eq!(selected_flow(handle, &mut cx), Some(implement.path.clone()));
+    assert!(has_label(
+        &mut cx,
+        &format!("{}, selected", card_label(&implement))
+    ));
+    click(&mut cx, "flow-repo-card-delivery");
+    click(&mut cx, "flow-repo-card-broken");
+    let recorded = events(handle, &mut cx);
+    assert_eq!(recorded.len(), 3, "one OpenFlow per card activation");
+    assert_eq!(
+        recorded[1],
+        RepoFlowsEvent::OpenFlow {
+            repo: repo.clone(),
+            flow: Some(FlowRef::Named("delivery".to_owned())),
+            path: delivery.path.clone(),
+        }
+    );
+    assert_eq!(
+        recorded[2],
+        RepoFlowsEvent::OpenFlow {
+            repo: repo.clone(),
+            flow: Some(FlowRef::Named("broken".to_owned())),
+            path: broken.path.clone(),
+        }
+    );
+    assert_eq!(selected_flow(handle, &mut cx), Some(broken.path.clone()));
+    assert!(has_label(
+        &mut cx,
+        &format!("{}, selected", card_label(&broken))
+    ));
+
+    // The view is read-only: no flow file changed and no draft was requested.
+    let flows_after: Vec<(PathBuf, Vec<u8>)> = scanned
+        .flows
+        .iter()
+        .map(|flow| {
+            (
+                flow.path.clone(),
+                fs::read(&flow.path).expect("the flow file reads"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        flows_before, flows_after,
+        "activating cards never writes a flow file"
+    );
+    assert!(
+        fake.attempts().is_empty(),
+        "no Generate was requested in this probe"
+    );
+
+    // Render reads no README or flow file: changing both on disk without a
+    // scan or facts refresh leaves the loaded strip and cards unchanged.
+    fs::write(
+        repo.join("README.md"),
+        "# Changed on disk\n\nON_DISK_CHANGE_MARKER\n",
+    )
+    .expect("rewrite the readme");
+    fs::write(&delivery.path, BROKEN).expect("break the flow on disk");
+    draw(&mut cx);
+    assert_selector(&mut cx, "flow-repo-flows-facts-ready");
+    assert!(
+        any_label_contains(&mut cx, "First paragraph."),
+        "the strip stays on the loaded facts reading"
+    );
+    assert!(
+        !any_label_contains(&mut cx, "ON_DISK_CHANGE_MARKER"),
+        "render never reads the README from disk"
+    );
+    assert!(
+        has_label(&mut cx, &delivery_chain),
+        "cards render from the snapshot, not the flow files on disk"
+    );
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+}
+
+// ---- empty repository ------------------------------------------------------
+
+#[gpui_kit::gpui::test]
+fn empty_repository_auto_opens_the_composer_and_expands_the_readme(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("empty");
+    let repo = git_repo(&scratch, "empty", &[], LONG_README, None);
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    assert_eq!(
+        snapshot
+            .repo(&repo)
+            .expect("the repository is scanned")
+            .flow_count(),
+        0
+    );
+
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+
+    // Zero flows: the composer starts expanded and focused-ready while the
+    // facts are still loading; there is no fabricated card.
+    assert_selector(&mut cx, "flow-repo-flows-facts-loading");
+    assert_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-compose");
+    assert_selector(&mut cx, "flow-repo-flows-empty");
+    assert_no_selector(&mut cx, "flow-repo-flows-cards");
+    assert_no_selector(&mut cx, "flow-repo-flows-new");
+    assert_no_selector(&mut cx, "flow-repo-card-delivery");
+    assert!(composer_open(handle, &mut cx));
+    assert_eq!(selected_flow(handle, &mut cx), None);
+
+    wait_facts_ready(&mut cx);
+    assert_selector(&mut cx, "flow-repo-flows-facts-ready");
+    assert_selector(&mut cx, "flow-repo-flows-readme-full");
+    assert_no_selector(&mut cx, "flow-repo-flows-readme-excerpt");
+    assert!(
+        any_label_contains(&mut cx, "TAIL_MARKER"),
+        "the expanded README shows the whole text"
+    );
+    assert!(any_label_contains(&mut cx, "First paragraph."));
+    assert!(has_label(&mut cx, "Branch: main"));
+    // The composer stays open and the empty state stays honest.
+    assert_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-empty");
+    assert_no_selector(&mut cx, "flow-repo-flows-cards");
+}
+
+// ---- New flow placement and Cancel ----------------------------------------
+
+#[gpui_kit::gpui::test]
+fn new_flow_opens_the_composer_above_the_cards_and_cancel_closes_it(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("new-flow");
+    let repo = git_repo(
+        &scratch,
+        "repo",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake.clone());
+    wait_facts_ready(&mut cx);
+
+    // With flows the composer is closed and the head offers New flow.
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert!(!composer_open(handle, &mut cx));
+
+    // New flow opens the composer above the cards; the cards stay visible.
+    click(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-compose");
+    assert_no_selector(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert!(composer_open(handle, &mut cx));
+    let facts = bounds(&mut cx, "flow-repo-flows-facts").expect("the facts strip bounds");
+    let compose = bounds(&mut cx, "flow-compose").expect("the composer bounds");
+    let card = bounds(&mut cx, "flow-repo-card-delivery").expect("the card bounds");
+    assert!(
+        facts.origin.y < compose.origin.y,
+        "the facts strip sits above the composer"
+    );
+    assert!(
+        compose.origin.y < card.origin.y,
+        "the composer is placed above the flow cards"
+    );
+
+    // Cancel closes the composer; New flow returns and the cards stay.
+    click(&mut cx, "flow-compose-cancel");
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert!(!composer_open(handle, &mut cx));
+    assert!(
+        events(handle, &mut cx).is_empty(),
+        "closing the composer routes nothing"
+    );
+    assert!(fake.attempts().is_empty());
+}
+
+// ---- honest facts error ----------------------------------------------------
+
+#[gpui_kit::gpui::test]
+fn facts_error_is_honest_and_never_hides_the_cards_or_composer(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("facts-error");
+    let repo = git_repo(
+        &scratch,
+        "vanishing",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    // The folder exists for the scan (so the cards are real) and is gone
+    // before the background facts probe runs.
+    fs::remove_dir_all(&repo).expect("remove the repository before probing");
+
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+    assert_selector(&mut cx, "flow-repo-flows-facts-loading");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+
+    wait_facts_error(&mut cx);
+    assert_selector(&mut cx, "flow-repo-flows-facts-error");
+    assert_no_selector(&mut cx, "flow-repo-flows-facts-ready");
+    assert_no_selector(&mut cx, "flow-repo-flows-readme");
+    assert!(
+        any_label_contains(&mut cx, "Repository details could not be read for"),
+        "the error names the repository and what failed: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        matches!(facts_state(handle, &mut cx), Some(FactsState::Error { .. })),
+        "the provider reports an honest error state"
+    );
+
+    // Neither the cards nor New flow depend on facts.
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    click(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert!(composer_open(handle, &mut cx));
+}
+
+// ---- non-git folder --------------------------------------------------------
+
+#[gpui_kit::gpui::test]
+fn non_git_folder_reports_the_note_and_only_real_file_facts(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("non-git");
+    let repo = plain_repo(
+        &scratch,
+        "plain",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    assert_eq!(
+        snapshot
+            .repo(&repo)
+            .expect("the plain folder is scanned")
+            .flow_count(),
+        1,
+        "flow discovery works for a non-git folder"
+    );
+    let fake = Arc::new(FakeAuthor::new());
+    let (_handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+    wait_facts_ready(&mut cx);
+
+    assert_selector(&mut cx, "flow-repo-flows-non-git");
+    assert!(
+        any_label_contains(&mut cx, "not a git repository"),
+        "a non-git folder carries the Add page's note"
+    );
+    for absent in ["branch", "tree", "sync", "remote", "commit"] {
+        assert_no_selector(&mut cx, &format!("flow-repo-flows-fact-{absent}"));
+    }
+    assert_selector(&mut cx, "flow-repo-flows-fact-language");
+    assert!(has_label(&mut cx, "Language / build: Rust · Cargo"));
+    // It has a flow, so the README stays compact and the card is real.
+    assert_selector(&mut cx, "flow-repo-flows-readme-excerpt");
+    assert_no_selector(&mut cx, "flow-repo-flows-readme-full");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+}
+
+// ---- composer Added / Closed ----------------------------------------------
+
+#[gpui_kit::gpui::test]
+fn added_event_closes_the_composer_and_the_parent_refresh_shows_the_new_card(
+    cx: &mut TestAppContext,
+) {
+    let scratch = Scratch::new("added");
+    let repo = git_repo(
+        &scratch,
+        "repo",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake.clone());
+    wait_facts_ready(&mut cx);
+    click(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-compose");
+    assert!(composer_open(handle, &mut cx));
+
+    // The engine would have written the flow; the test writes the real file
+    // and the parent rescans it.
+    let new_ref = FlowRef::Named("reviewcheck".to_owned());
+    let new_path = write_flow_file(&repo, &new_ref, REVIEWCHECK);
+    let new_snapshot = store::scan(std::slice::from_ref(&repo));
+    assert!(
+        new_snapshot
+            .repo(&repo)
+            .expect("the repository is rescanned")
+            .flows
+            .iter()
+            .any(|flow| flow.id.as_deref() == Some("reviewcheck"))
+    );
+
+    emit_compose_event(
+        handle,
+        &mut cx,
+        FlowComposeEvent::Added {
+            repo: repo.clone(),
+            id: "reviewcheck".to_owned(),
+            flow: new_ref.clone(),
+            path: new_path.clone(),
+        },
+    );
+
+    // Added closes/reset the composer and hands the parent the exact write.
+    assert!(
+        events(handle, &mut cx).contains(&RepoFlowsEvent::FlowAdded {
+            repo: repo.clone(),
+            id: "reviewcheck".to_owned(),
+            flow: new_ref.clone(),
+            path: new_path.clone(),
+        }),
+        "the view emits FlowAdded for the parent's scan: {:?}",
+        events(handle, &mut cx)
+    );
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-new");
+    assert!(!composer_open(handle, &mut cx));
+    assert_eq!(prompt_text(handle, &mut cx), "");
+    assert_no_selector(&mut cx, "flow-repo-card-reviewcheck");
+    assert!(
+        fake.attempts().is_empty(),
+        "the probe never generated a draft"
+    );
+
+    // The parent's refresh is what makes the new card appear; it appears at
+    // once from the snapshot and stays closed.
+    refresh(handle, &mut cx, &new_snapshot);
+    assert_selector(&mut cx, "flow-repo-card-reviewcheck");
+    assert!(has_label(&mut cx, "3 steps · 1 gate"));
+    assert!(has_label(&mut cx, "plan → check → report"));
+    assert!(has_label(&mut cx, ".flow/reviewcheck.toml"));
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+}
+
+// ---- refresh retention and example/cancel ---------------------------------
+
+#[gpui_kit::gpui::test]
+fn snapshot_refresh_keeps_the_composer_prompt_and_example_and_cancel_resets_them(
+    cx: &mut TestAppContext,
+) {
+    let scratch = Scratch::new("refresh");
+    let repo = git_repo(
+        &scratch,
+        "repo",
+        &[
+            (FlowRef::Legacy, SHIPPED),
+            (FlowRef::Named("delivery".to_owned()), DELIVERY),
+            (FlowRef::Named("broken".to_owned()), BROKEN),
+        ],
+        LONG_README,
+        None,
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake.clone());
+    wait_facts_ready(&mut cx);
+
+    click(&mut cx, "flow-repo-flows-new");
+    assert!(composer_open(handle, &mut cx));
+    set_prompt(handle, &mut cx, "Check the release");
+    select_example(handle, &mut cx, "repo / delivery");
+    assert_eq!(
+        example_label(handle, &mut cx).as_deref(),
+        Some("repo / delivery"),
+        "ExampleChanged mirrors the transient repo / flow label"
+    );
+    assert_eq!(
+        composer_selected_label(handle, &mut cx).as_deref(),
+        Some("repo / delivery")
+    );
+    assert_eq!(prompt_text(handle, &mut cx), "Check the release");
+    assert_selector(&mut cx, "flow-repo-card-broken");
+
+    // A same-repository scan refresh keeps the prompt, the example and the
+    // open composer; it never resets them.
+    refresh(handle, &mut cx, &snapshot);
+    assert!(composer_open(handle, &mut cx));
+    assert_selector(&mut cx, "flow-compose");
+    assert_no_selector(&mut cx, "flow-repo-flows-new");
+    assert_eq!(prompt_text(handle, &mut cx), "Check the release");
+    assert_eq!(
+        example_label(handle, &mut cx).as_deref(),
+        Some("repo / delivery")
+    );
+    assert_eq!(
+        composer_selected_label(handle, &mut cx).as_deref(),
+        Some("repo / delivery")
+    );
+    assert!(fake.attempts().is_empty());
+
+    // Cancel (the composer's Closed event) hides and resets the card.
+    click(&mut cx, "flow-compose-cancel");
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-new");
+    assert!(!composer_open(handle, &mut cx));
+    assert_eq!(example_label(handle, &mut cx), None);
+    assert_eq!(composer_selected_label(handle, &mut cx), None);
+    assert_eq!(prompt_text(handle, &mut cx), "");
+
+    // Reopening starts clean, never with the old prompt or example.
+    click(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-compose");
+    assert_eq!(prompt_text(handle, &mut cx), "");
+    assert_eq!(example_label(handle, &mut cx), None);
+    assert_selector(&mut cx, "flow-repo-card-broken");
+}
+
+// ---- repository switch and leave -------------------------------------------
+
+#[gpui_kit::gpui::test]
+fn switching_repositories_resets_and_auto_opens_for_a_no_flow_repository(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("switch");
+    let with_flows = git_repo(
+        &scratch,
+        "with-flows",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let empty = git_repo(
+        &scratch,
+        "empty",
+        &[],
+        "# Empty Repository\n\nEMPTY_MARKER\n",
+        None,
+    );
+    let snapshot = store::scan(&[with_flows.clone(), empty.clone()]);
+    let delivery_path = snapshot
+        .repo(&with_flows)
+        .expect("with-flows is scanned")
+        .flows
+        .iter()
+        .find(|flow| flow.id.as_deref() == Some("delivery"))
+        .expect("delivery is scanned")
+        .path
+        .clone();
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &with_flows, fake.clone());
+    wait_facts_ready(&mut cx);
+
+    // Open the composer, type, choose an example and select a card.
+    click(&mut cx, "flow-repo-flows-new");
+    set_prompt(handle, &mut cx, "keep this prompt");
+    select_example(handle, &mut cx, "with-flows / delivery");
+    select_flow_for_probe(handle, &mut cx, &delivery_path);
+    assert_eq!(
+        example_label(handle, &mut cx).as_deref(),
+        Some("with-flows / delivery")
+    );
+    assert_eq!(selected_flow(handle, &mut cx), Some(delivery_path.clone()));
+
+    // Switching to the no-flow repository leaves the old state and auto-opens
+    // the composer for the first flow.
+    show_repo(handle, &mut cx, &snapshot, &empty);
+    assert!(composer_open(handle, &mut cx));
+    assert_selector(&mut cx, "flow-compose");
+    assert_no_selector(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-repo-flows-empty");
+    assert_no_selector(&mut cx, "flow-repo-flows-cards");
+    assert_eq!(
+        prompt_text(handle, &mut cx),
+        "",
+        "the old prompt is dropped"
+    );
+    assert_eq!(example_label(handle, &mut cx), None);
+    assert_eq!(selected_flow(handle, &mut cx), None);
+    assert!(
+        matches!(
+            facts_state(handle, &mut cx),
+            Some(FactsState::Loading { .. })
+        ),
+        "the new repository's facts load from scratch"
+    );
+    wait_facts_ready(&mut cx);
+    assert_selector(&mut cx, "flow-repo-flows-readme-full");
+    assert!(
+        any_label_contains(&mut cx, "EMPTY_MARKER"),
+        "the facts now read the new repository's README"
+    );
+    assert_selector(&mut cx, "flow-repo-flows-empty");
+
+    // Switching back to the repository with flows closes the composer again.
+    show_repo(handle, &mut cx, &snapshot, &with_flows);
+    wait_facts_ready(&mut cx);
+    assert!(!composer_open(handle, &mut cx));
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert_eq!(prompt_text(handle, &mut cx), "");
+    assert_eq!(example_label(handle, &mut cx), None);
+    assert_eq!(selected_flow(handle, &mut cx), None);
+
+    // Leaving the repository resets an open, filled composer and the facts.
+    click(&mut cx, "flow-repo-flows-new");
+    set_prompt(handle, &mut cx, "left behind");
+    select_example(handle, &mut cx, "with-flows / delivery");
+    reset_view(handle, &mut cx);
+    assert!(!composer_open(handle, &mut cx));
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_eq!(prompt_text(handle, &mut cx), "");
+    assert_eq!(example_label(handle, &mut cx), None);
+    assert_eq!(selected_flow(handle, &mut cx), None);
+    assert_eq!(facts_state(handle, &mut cx), None);
+    assert!(fake.attempts().is_empty());
+}
+
+// ---- Repos list counts -----------------------------------------------------
+
+static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+fn hold_home() -> MutexGuard<'static, ()> {
+    HOME_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[gpui_kit::gpui::test]
+fn repos_list_summary_and_rows_count_flows_not_the_legacy_gate_count(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("list-counts");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary has one HOME test and holds HOME_LOCK for its
+    // whole scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+
+    // repo-a: legacy shipped flow plus a named flow. Its legacy gate count is
+    // 5; its flow count is 2.
+    let repo_a = git_repo(
+        &scratch,
+        "repo-a",
+        &[
+            (FlowRef::Legacy, SHIPPED),
+            (FlowRef::Named("delivery".to_owned()), DELIVERY),
+        ],
+        LONG_README,
+        None,
+    );
+    // repo-b: one named flow and no legacy slot (legacy gate count 0, flow
+    // count 1).
+    let repo_b = git_repo(
+        &scratch,
+        "repo-b",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    // repo-c: no flows at all.
+    let repo_c = git_repo(&scratch, "repo-c", &[], LONG_README, None);
+
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let host = Arc::new(AppHost::new());
+    let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        FlowApp::with_host(
+            Launch {
+                repos: vec![repo_a.clone(), repo_b.clone(), repo_c.clone()],
+            },
+            host,
+            window,
+            cx,
+        )
+    });
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+
+    // Wait for the window's first scan before reading the list.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        settle(&mut cx);
+        let scanned = handle
+            .read_with(&cx, |app, _| app.snapshot_for_probe().repos.len())
+            .expect("the window is open");
+        if scanned == 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the repository scan"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    click(&mut cx, "flow-rail-repos");
+    assert_selector(&mut cx, "flow-list");
+
+    let snapshot = handle
+        .read_with(&cx, |app, _| app.snapshot_for_probe().clone())
+        .expect("the window is open");
+    assert_eq!(
+        snapshot
+            .repos
+            .iter()
+            .map(|repo| repo.flow_count())
+            .sum::<usize>(),
+        3,
+        "the seeded repositories carry three flows in total"
+    );
+    assert_eq!(
+        snapshot.repos.iter().map(|repo| repo.gates).sum::<usize>(),
+        5,
+        "the legacy gate count differs from the flow count, so the assertion is real"
+    );
+
+    // The header summary reads flow counts: 3 repositories · 3 flows, never
+    // the legacy 5 gates.
+    assert!(
+        has_label(&mut cx, "3 repositories · 3 flows"),
+        "the list summary counts flows: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        !has_label(&mut cx, "3 repositories · 5 gates"),
+        "the list summary no longer counts the singular legacy gates"
+    );
+
+    // Each row's second line is path · N flow(s) from RepoView::flow_count().
+    for repo in &snapshot.repos {
+        let path = repo
+            .root
+            .as_deref()
+            .map(store::display_path)
+            .unwrap_or_else(|| store::display_path(&repo.path));
+        let label = format!("{path} · {}", plural(repo.flow_count(), "flow"));
+        assert!(
+            has_label(&mut cx, &label),
+            "the row label {label:?} is on screen: {:?}",
+            labels(&mut cx)
+        );
+    }
+    let expected: Vec<String> = snapshot
+        .repos
+        .iter()
+        .map(|repo| {
+            let path = repo
+                .root
+                .as_deref()
+                .map(store::display_path)
+                .unwrap_or_else(|| store::display_path(&repo.path));
+            format!("{path} · {}", plural(repo.flow_count(), "flow"))
+        })
+        .collect();
+    assert!(expected.iter().any(|label| label.ends_with("· 2 flows")));
+    assert!(expected.iter().any(|label| label.ends_with("· 1 flow")));
+    assert!(expected.iter().any(|label| label.ends_with("· 0 flows")));
+    assert!(
+        expected.iter().all(|label| !label.contains("gate")),
+        "no row counts gates any more: {expected:?}"
+    );
+}
+
+// ---- whole-app Repos routes (Task 16) --------------------------------------
+
+/// A committed issue folder under `repo` that the board's scan picks up, so a
+/// repository row names a real run.
+fn seed_demo_run(repo: &Path) {
+    let issue = repo.join(".scratch/demo-run");
+    fs::create_dir_all(issue.join("issues")).expect("issue folder");
+    fs::write(
+        issue.join("spec.md"),
+        "---\nstatus: ready-for-agent\n---\n\n# A routed run\n\nBody.\n",
+    )
+    .expect("spec.md");
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo-run\nworkflow: implement\nrevision: 1\nstatus: running\n\
+         step: code\n---\n\n# Run\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | code | 01 | 1 | done | 12:00 |\n",
+    )
+    .expect("run.md");
+    fs::write(
+        warp_flow_core::layout::pinned_workflow(&issue),
+        "schema = 3\nname = \"implement\"\nrevision = 1\n\n[[step]]\nid = \"code\"\n\
+         kind = \"harness\"\nskill = \"code\"\nper_task = true\n",
+    )
+    .expect("workflow.toml");
+    fs::write(
+        issue.join("issues/01-task.md"),
+        "# 01: The one task\n\n**What to build:** a thing.\n**Blocked by:** None\n\
+         **Status:** ready-for-agent\n**Category:** feature\n",
+    )
+    .expect("task file");
+}
+
+fn open_flow_app(
+    cx: &mut TestAppContext,
+    repos: Vec<PathBuf>,
+    authoring: Arc<dyn Authoring>,
+) -> WindowHandle<FlowApp> {
+    let host = Arc::new(AppHost::new());
+    cx.open_window(size(px(1500.), px(960.)), move |window, cx| {
+        FlowApp::with_author(Launch { repos }, host, authoring, window, cx)
+    })
+}
+
+fn wait_for_repo_count(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        settle(cx);
+        let scanned = handle
+            .read_with(cx, |app, _| app.snapshot_for_probe().repos.len())
+            .expect("the window is open");
+        if scanned == count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} scanned repositories"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_selector(cx: &mut VisualTestContext, name: &str, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        settle(cx);
+        if bounds(cx, name).is_some() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn app_screen(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext) -> Option<Screen> {
+    handle
+        .read_with(cx, |app, _| app.screen_for_probe())
+        .expect("the window is open")
+}
+
+#[gpui_kit::gpui::test]
+fn repos_default_is_the_flow_view_and_a_named_card_opens_detail_editor_and_back(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("routes-card");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(
+        &scratch,
+        "repo-a",
+        &[
+            (FlowRef::Legacy, SHIPPED),
+            (FlowRef::Named("delivery".to_owned()), DELIVERY),
+        ],
+        LONG_README,
+        None,
+    );
+    let delivery_path = flow_path(&repo, &FlowRef::Named("delivery".to_owned()));
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-repo-a");
+    assert_selector(&mut cx, "flow-repo-detail");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-card-implement");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert_no_selector(&mut cx, "flow-workflow-column");
+    assert_no_selector(&mut cx, "flow-workflow");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Repos);
+            assert_eq!(app.screen_for_probe(), Some(Screen::RepoFlows));
+            assert_eq!(app.selected_repo_for_probe(), Some(repo.as_path()));
+            assert_eq!(app.flow_route_for_probe(), None);
+            assert_eq!(
+                app.history_len_for_probe(),
+                1,
+                "entering Repos pushed the Runs view; selecting the row adds no entry"
+            );
+        })
+        .expect("the window is open");
+    assert!(
+        fake.attempts().is_empty(),
+        "opening Repos renders the flow view without starting an agent"
+    );
+
+    // A named flow card opens read-only Flow detail for that exact flow,
+    // without a duplicate repository head above it.
+    click(&mut cx, "flow-repo-card-delivery");
+    assert_selector(&mut cx, "flow-flowdetail-page");
+    assert_no_selector(&mut cx, "flow-repo-detail");
+    assert_selector(&mut cx, "flow-flowdetail-node-plan");
+    assert_selector(&mut cx, "flow-flowdetail-inspector");
+    assert_selector(&mut cx, "flow-flowdetail-loops");
+    assert!(any_label_contains(&mut cx, "delivery"));
+    assert!(any_label_contains(&mut cx, ".flow/delivery.toml"));
+    assert_no_selector(&mut cx, "flow-flowdetail-save");
+    assert_no_selector(&mut cx, "flow-workflow-add");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.screen_for_probe(), Some(Screen::FlowDetail));
+            assert_eq!(
+                app.flow_route_for_probe(),
+                Some((
+                    repo.clone(),
+                    Some(FlowRef::Named("delivery".to_owned())),
+                    delivery_path.clone()
+                )),
+                "Flow detail keeps the repository and the exact flow slot"
+            );
+            assert_eq!(app.history_len_for_probe(), 2);
+        })
+        .expect("the window is open");
+    let selected_card = handle
+        .read_with(&cx, |app, cx| {
+            app.screens_for_probe()
+                .repo_flows_for_probe()
+                .expect("the flow view exists")
+                .read(cx)
+                .selected_flow()
+                .map(Path::to_path_buf)
+        })
+        .expect("the window is open");
+    assert_eq!(
+        selected_card.as_deref(),
+        Some(delivery_path.as_path()),
+        "the card is selected behind Flow detail"
+    );
+
+    // Open in workflow editor hands off to the flow-scoped editor for the
+    // named file, under the repository head.
+    click(&mut cx, "flow-flowdetail-open-editor");
+    assert_selector(&mut cx, "flow-workflow-column");
+    assert_selector(&mut cx, "flow-workflow-flow");
+    assert_selector(&mut cx, "flow-workflow-add");
+    assert_selector(&mut cx, "flow-repo-detail");
+    assert_no_selector(&mut cx, "flow-flowdetail-page");
+    let (edited_flow, edited_path, edited_identity) = handle
+        .read_with(&cx, |app, cx| {
+            let workflow = app.screens_for_probe().workflow_for_probe();
+            let screen = workflow.read(cx);
+            (
+                screen.flow_for_probe(),
+                screen.flow_path_for_probe(),
+                screen.flow_identity_for_probe(),
+            )
+        })
+        .expect("the window is open");
+    assert_eq!(
+        edited_flow,
+        Some(FlowRef::Named("delivery".to_owned())),
+        "the editor opened the named flow, not the legacy default"
+    );
+    assert_eq!(edited_path, Some(delivery_path.clone()));
+    assert_eq!(edited_identity.as_deref(), Some("delivery"));
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.screen_for_probe(), Some(Screen::Workflow));
+            assert_eq!(
+                app.flow_route_for_probe(),
+                Some((
+                    repo.clone(),
+                    Some(FlowRef::Named("delivery".to_owned())),
+                    delivery_path.clone()
+                )),
+                "the editor is scoped to the flow Flow detail showed"
+            );
+            assert_eq!(app.history_len_for_probe(), 3);
+        })
+        .expect("the window is open");
+    let edited = handle
+        .read_with(&cx, |app, cx| {
+            app.screens_for_probe()
+                .repo_flows_for_probe()
+                .expect("the flow view exists")
+                .read(cx)
+                .selected_flow()
+                .map(Path::to_path_buf)
+        })
+        .expect("the window is open");
+    assert_eq!(edited.as_deref(), Some(delivery_path.as_path()));
+
+    // Back from the editor restores Flow detail with its selected step.
+    click(&mut cx, "flow-back");
+    assert_selector(&mut cx, "flow-flowdetail-page");
+    assert_selector(&mut cx, "flow-flowdetail-selected-plan");
+    assert_no_selector(&mut cx, "flow-repo-detail");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.screen_for_probe(), Some(Screen::FlowDetail));
+            assert_eq!(app.history_len_for_probe(), 2);
+        })
+        .expect("the window is open");
+
+    // Flow detail's own Back returns to the repository flow view, card still
+    // selected, and an empty stack disables the title-bar Back.
+    click(&mut cx, "flow-flowdetail-back");
+    assert_selector(&mut cx, "flow-repo-detail");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert_no_selector(&mut cx, "flow-flowdetail-page");
+    assert_no_selector(&mut cx, "flow-workflow-column");
+    let selected = handle
+        .read_with(&cx, |app, cx| {
+            app.screens_for_probe()
+                .repo_flows_for_probe()
+                .expect("the flow view exists")
+                .read(cx)
+                .selected_flow()
+                .map(Path::to_path_buf)
+        })
+        .expect("the window is open");
+    assert_eq!(selected.as_deref(), Some(delivery_path.as_path()));
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Repos);
+            assert_eq!(app.screen_for_probe(), Some(Screen::RepoFlows));
+            assert_eq!(app.flow_route_for_probe(), None);
+            assert_eq!(app.history_len_for_probe(), 1);
+            assert!(app.back_enabled_for_probe());
+        })
+        .expect("the window is open");
+    // The remaining entry is the Runs board the rail left behind.
+    click(&mut cx, "flow-back");
+    assert_selector(&mut cx, "flow-board");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Runs);
+            assert_eq!(app.history_len_for_probe(), 0);
+            assert!(!app.back_enabled_for_probe());
+        })
+        .expect("the window is open");
+    assert!(
+        fake.attempts().is_empty(),
+        "card, detail, editor and Back start no agent"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn broken_and_deleted_flows_show_honest_detail_errors_and_refresh_on_scans(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("routes-broken");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(
+        &scratch,
+        "repo-a",
+        &[
+            (FlowRef::Legacy, SHIPPED),
+            (FlowRef::Named("delivery".to_owned()), DELIVERY),
+            (FlowRef::Named("broken".to_owned()), BROKEN),
+        ],
+        LONG_README,
+        None,
+    );
+    let delivery_path = flow_path(&repo, &FlowRef::Named("delivery".to_owned()));
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+    click(&mut cx, "flow-rail-repos");
+    assert_selector(&mut cx, "flow-repo-card-broken");
+
+    // A broken flow opens an honest error, never a fabricated graph or facts.
+    click(&mut cx, "flow-repo-card-broken");
+    assert_selector(&mut cx, "flow-flowdetail-error");
+    assert_selector(&mut cx, "flow-flowdetail-error-title");
+    assert_selector(&mut cx, "flow-flowdetail-error-path");
+    assert_selector(&mut cx, "flow-flowdetail-error-message");
+    assert!(has_label(&mut cx, "This flow could not be shown"));
+    assert!(has_label(&mut cx, ".flow/broken.toml"));
+    for absent in [
+        "flow-flowdetail-diagram",
+        "flow-flowdetail-inspector",
+        "flow-flowdetail-loops",
+        "flow-flowdetail-flow-facts",
+        "flow-flowdetail-save",
+    ] {
+        assert_no_selector(&mut cx, absent);
+    }
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::FlowDetail));
+    assert_eq!(
+        handle
+            .read_with(&cx, |app, _| app.flow_route_for_probe())
+            .expect("the window is open"),
+        Some((
+            repo.clone(),
+            Some(FlowRef::Named("broken".to_owned())),
+            flow_path(&repo, &FlowRef::Named("broken".to_owned()))
+        )),
+        "the broken flow still keeps its exact slot identity"
+    );
+
+    // The editor shows its own unreadable state for the broken named file and
+    // offers no edit control that could overwrite it.
+    click(&mut cx, "flow-flowdetail-open-editor");
+    assert_selector(&mut cx, "flow-workflow-unreadable");
+    assert_no_selector(&mut cx, "flow-workflow-add");
+    assert_no_selector(&mut cx, "flow-workflow-save");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
+    click(&mut cx, "flow-back");
+    assert_selector(&mut cx, "flow-flowdetail-error");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::FlowDetail));
+    click(&mut cx, "flow-flowdetail-back");
+    assert_selector(&mut cx, "flow-repo-flows");
+
+    // A valid flow whose file is deleted while its scoped editor is open
+    // degrades to the editor's honest unreadable state, never the previous
+    // graph or a control that could overwrite the missing file.
+    click(&mut cx, "flow-repo-card-delivery");
+    assert_selector(&mut cx, "flow-flowdetail-node-plan");
+    click(&mut cx, "flow-flowdetail-open-editor");
+    assert_selector(&mut cx, "flow-workflow-column");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
+    fs::remove_file(&delivery_path).expect("remove the named flow file");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.executor()
+            .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+        settle(&mut cx);
+        if bounds(&mut cx, "flow-workflow-unreadable").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the editor to reflect the deleted flow"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_selector(&mut cx, "flow-workflow-unreadable");
+    assert_no_selector(&mut cx, "flow-workflow-add");
+    assert_no_selector(&mut cx, "flow-workflow-save");
+    assert_no_selector(&mut cx, "flow-workflow-step-0");
+    assert_eq!(
+        handle
+            .read_with(&cx, |app, _| app.flow_route_for_probe())
+            .expect("the window is open"),
+        Some((
+            repo.clone(),
+            Some(FlowRef::Named("delivery".to_owned())),
+            delivery_path.clone()
+        )),
+        "the editor route keeps the deleted flow's identity"
+    );
+
+    // Back restores Flow detail; the scan's current store reading shows the
+    // same honest missing-flow error there, never the previous graph.
+    click(&mut cx, "flow-back");
+    assert_selector(&mut cx, "flow-flowdetail-error");
+    assert!(has_label(&mut cx, "This flow could not be shown"));
+    assert!(any_label_contains(&mut cx, "no longer in the repository"));
+    assert!(any_label_contains(&mut cx, ".flow/delivery.toml"));
+    assert_no_selector(&mut cx, "flow-flowdetail-diagram");
+    assert_no_selector(&mut cx, "flow-flowdetail-node-plan");
+    assert_no_selector(&mut cx, "flow-flowdetail-flow-facts");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.screen_for_probe(), Some(Screen::FlowDetail));
+            assert_eq!(
+                app.flow_route_for_probe(),
+                Some((
+                    repo.clone(),
+                    Some(FlowRef::Named("delivery".to_owned())),
+                    delivery_path.clone()
+                )),
+                "the route keeps the flow identity while the error is shown"
+            );
+        })
+        .expect("the window is open");
+
+    // Back returns to the flow view, whose scan-updated cards no longer include
+    // the deleted flow.
+    click(&mut cx, "flow-flowdetail-back");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_no_selector(&mut cx, "flow-repo-card-delivery");
+    assert_selector(&mut cx, "flow-repo-card-implement");
+    assert_no_selector(&mut cx, "flow-flowdetail-page");
+    assert!(fake.attempts().is_empty());
+}
+
+#[gpui_kit::gpui::test]
+fn board_repo_navigation_empty_repo_composer_and_generate_use_the_injected_host(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("routes-board-empty");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = git_repo(
+        &scratch,
+        "repo-a",
+        &[
+            (FlowRef::Legacy, SHIPPED),
+            (FlowRef::Named("delivery".to_owned()), DELIVERY),
+        ],
+        LONG_README,
+        None,
+    );
+    seed_demo_run(&repo_a);
+    let repo_empty = git_repo(&scratch, "repo-empty", &[], LONG_README, None);
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo_a.clone(), repo_empty.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 2);
+    wait_for_selector(&mut cx, "flow-card-repo-a-demo-run", "the seeded board run");
+
+    // A repository name on the board opens its repository flow view, and Back
+    // restores the board.
+    click(&mut cx, "flow-board-repo-repo-a");
+    assert_selector(&mut cx, "flow-repo-detail");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert_no_selector(&mut cx, "flow-workflow-column");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Repos);
+            assert_eq!(app.screen_for_probe(), Some(Screen::RepoFlows));
+            assert_eq!(app.selected_repo_for_probe(), Some(repo_a.as_path()));
+            assert_eq!(app.history_len_for_probe(), 1);
+        })
+        .expect("the window is open");
+    click(&mut cx, "flow-back");
+    assert_selector(&mut cx, "flow-board");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Runs);
+            assert_eq!(app.screen_for_probe(), None);
+            assert_eq!(app.history_len_for_probe(), 0);
+        })
+        .expect("the window is open");
+    assert!(fake.attempts().is_empty());
+
+    // Selecting a no-flow repository opens its flow view with the composer
+    // expanded and its empty state honest.
+    click(&mut cx, "flow-rail-repos");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    click(&mut cx, "flow-repo-repo-empty");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-flows-empty");
+    assert_selector(&mut cx, "flow-repo-flows-compose");
+    assert_selector(&mut cx, "flow-compose");
+    assert_no_selector(&mut cx, "flow-repo-card-delivery");
+    let composer_open = handle
+        .read_with(&cx, |app, cx| {
+            app.screens_for_probe()
+                .repo_flows_for_probe()
+                .expect("the flow view exists")
+                .read(cx)
+                .composer_open()
+        })
+        .expect("the window is open");
+    assert!(composer_open, "the composer auto-opens for a no-flow repo");
+    assert!(
+        fake.attempts().is_empty(),
+        "opening the composer starts no draft"
+    );
+
+    // Generate uses the injected authoring seam, never a live agent.
+    let compose = handle
+        .update(&mut cx, |app, _window, cx| {
+            app.screens_for_probe()
+                .repo_flows_for_probe()
+                .expect("the flow view exists")
+                .read(cx)
+                .composer_for_probe()
+                .clone()
+        })
+        .expect("the window is open");
+    handle
+        .update(&mut cx, |_app, window, cx| {
+            compose.update(cx, |compose, cx| {
+                compose.set_prompt("Draft a release flow", window, cx)
+            });
+        })
+        .expect("the window is open");
+    settle(&mut cx);
+    assert_selector(&mut cx, "flow-compose-generate");
+    click(&mut cx, "flow-compose-generate");
+    let attempts = fake.attempts();
+    assert_eq!(
+        attempts.len(),
+        1,
+        "Generate asks the injected Authoring host exactly once"
+    );
+    assert_eq!(
+        attempts[0].target, repo_empty,
+        "the draft targets the selected repository"
+    );
+    assert_selector(&mut cx, "flow-compose-error");
+
+    // Switching to a repository with flows resets the composer and shows its
+    // cards again.
+    click(&mut cx, "flow-repo-repo-a");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_no_selector(&mut cx, "flow-repo-flows-empty");
+}
+
+#[gpui_kit::gpui::test]
+fn flow_added_triggers_a_prompt_scan_so_the_new_card_appears(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("routes-added");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(
+        &scratch,
+        "repo-a",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+    click(&mut cx, "flow-rail-repos");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert_no_selector(&mut cx, "flow-repo-card-reviewcheck");
+
+    // The new flow file is written through the engine; the composer emits
+    // Added and the parent's prompt scan must make the card appear without
+    // waiting for a poll tick.
+    let new_ref = FlowRef::Named("reviewcheck".to_owned());
+    let new_path = write_flow_file(&repo, &new_ref, REVIEWCHECK);
+    let compose = handle
+        .update(&mut cx, |app, _window, cx| {
+            app.screens_for_probe()
+                .repo_flows_for_probe()
+                .expect("the flow view exists")
+                .read(cx)
+                .composer_for_probe()
+                .clone()
+        })
+        .expect("the window is open");
+    handle
+        .update(&mut cx, |_app, _window, cx| {
+            compose.update(cx, |_compose, cx| {
+                cx.emit(FlowComposeEvent::Added {
+                    repo: repo.clone(),
+                    id: "reviewcheck".to_owned(),
+                    flow: new_ref.clone(),
+                    path: new_path.clone(),
+                });
+            });
+        })
+        .expect("the window is open");
+    wait_for_selector(
+        &mut cx,
+        "flow-repo-card-reviewcheck",
+        "the new flow card after FlowAdded",
+    );
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert!(has_label(&mut cx, "3 steps · 1 gate"));
+    assert!(has_label(&mut cx, ".flow/reviewcheck.toml"));
+    assert!(
+        fake.attempts().is_empty(),
+        "the parent's prompt scan started no authoring session"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn scan_refresh_preserves_the_open_composer_prompt_example_draft_and_selection(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("routes-compose-refresh");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(
+        &scratch,
+        "repo-a",
+        &[
+            (FlowRef::Legacy, SHIPPED),
+            (FlowRef::Named("delivery".to_owned()), DELIVERY),
+        ],
+        LONG_README,
+        None,
+    );
+    let author = Arc::new(DraftAuthor::new());
+    let authoring: Arc<dyn Authoring> = author.clone();
+    let handle = open_flow_app(cx, vec![repo.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-repo-a");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+
+    // "New flow" opens the composer above the cards and focuses the prompt.
+    click(&mut cx, "flow-repo-flows-new");
+    assert_selector(&mut cx, "flow-compose");
+    cx.simulate_input("Draft a release flow");
+    draw(&mut cx);
+    let compose = handle
+        .update(&mut cx, |app, _window, cx| {
+            app.screens_for_probe()
+                .repo_flows_for_probe()
+                .expect("the flow view exists")
+                .read(cx)
+                .composer_for_probe()
+                .clone()
+        })
+        .expect("the window is open");
+    assert_eq!(
+        handle
+            .read_with(&cx, |_, cx| compose.read(cx).prompt_text(cx))
+            .expect("the window is open"),
+        "Draft a release flow"
+    );
+
+    // Pick the real existing delivery flow as the example.
+    click(&mut cx, "flow-compose-example-trigger");
+    let key = handle
+        .read_with(&cx, |_, cx| {
+            compose
+                .read(cx)
+                .examples()
+                .iter()
+                .find(|example| example.label() == "repo-a / delivery")
+                .expect("the delivery flow is an example")
+                .key()
+                .to_owned()
+        })
+        .expect("the window is open");
+    click(&mut cx, &format!("flow-compose-example-view-{key}"));
+    click(&mut cx, "flow-compose-preview-use");
+    assert_eq!(
+        handle
+            .read_with(&cx, |_, cx| compose.read(cx).selected_label())
+            .expect("the window is open")
+            .as_deref(),
+        Some("repo-a / delivery")
+    );
+
+    click(&mut cx, "flow-compose-generate");
+    author.finish(&repo, draft_review());
+    for _ in 0..10 {
+        cx.executor()
+            .advance_clock(AUTHOR_POLL_INTERVAL + Duration::from_millis(1));
+        settle(&mut cx);
+        if bounds(&mut cx, "flow-compose-draft").is_some() {
+            break;
+        }
+    }
+    assert_selector(&mut cx, "flow-compose-draft");
+    assert_eq!(
+        handle
+            .read_with(&cx, |_, cx| {
+                compose
+                    .read(cx)
+                    .draft()
+                    .map(|draft| draft.workflow.name.clone())
+            })
+            .expect("the window is open")
+            .as_deref(),
+        Some("reviewcheck")
+    );
+
+    // A real scan refresh (a new flow file appears) must keep the prompt, the
+    // example selection, the ready draft and the selected repository.
+    let extra_ref = FlowRef::Named("extra".to_owned());
+    write_flow_file(
+        &repo,
+        &extra_ref,
+        &REVIEWCHECK.replace("reviewcheck", "extra"),
+    );
+    cx.executor()
+        .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+    wait_for_selector(&mut cx, "flow-repo-card-extra", "the scan-refreshed card");
+    assert_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-compose-draft");
+    assert_eq!(
+        handle
+            .read_with(&cx, |_, cx| compose.read(cx).prompt_text(cx))
+            .expect("the window is open"),
+        "Draft a release flow",
+        "the scan refresh keeps the typed prompt"
+    );
+    assert_eq!(
+        handle
+            .read_with(&cx, |_, cx| compose.read(cx).selected_label())
+            .expect("the window is open")
+            .as_deref(),
+        Some("repo-a / delivery"),
+        "the scan refresh keeps the selected example"
+    );
+    assert_eq!(
+        handle
+            .read_with(&cx, |_, cx| {
+                compose
+                    .read(cx)
+                    .draft()
+                    .map(|draft| draft.workflow.name.clone())
+            })
+            .expect("the window is open")
+            .as_deref(),
+        Some("reviewcheck"),
+        "the scan refresh keeps the ready draft"
+    );
+    assert_eq!(
+        handle
+            .read_with(&cx, |app, _| app
+                .selected_repo_for_probe()
+                .map(Path::to_path_buf))
+            .expect("the window is open"),
+        Some(repo),
+        "the scan refresh keeps the selected repository"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn flow_detail_selection_route_and_card_selection_survive_a_scan_refresh(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("routes-detail-refresh");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(
+        &scratch,
+        "repo-a",
+        &[
+            (FlowRef::Legacy, SHIPPED),
+            (FlowRef::Named("delivery".to_owned()), DELIVERY),
+        ],
+        LONG_README,
+        None,
+    );
+    let delivery_path = flow_path(&repo, &FlowRef::Named("delivery".to_owned()));
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-card-delivery");
+    assert_selector(&mut cx, "flow-flowdetail-node-code");
+
+    // Select a non-default node, then change the store with a real scan while
+    // the detail stays open.
+    click(&mut cx, "flow-flowdetail-node-code");
+    assert_selector(&mut cx, "flow-flowdetail-selected-code");
+    let extra_ref = FlowRef::Named("extra".to_owned());
+    write_flow_file(
+        &repo,
+        &extra_ref,
+        &REVIEWCHECK.replace("reviewcheck", "extra"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.executor()
+            .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+        settle(&mut cx);
+        let flows = handle
+            .read_with(&cx, |app, _| {
+                app.snapshot_for_probe()
+                    .repo(&repo)
+                    .map(|view| view.flows.len())
+                    .unwrap_or(0)
+            })
+            .expect("the window is open");
+        if flows == 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the scan to carry the new flow"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_selector(&mut cx, "flow-flowdetail-page");
+    assert_selector(&mut cx, "flow-flowdetail-selected-code");
+    assert!(has_label(&mut cx, "delivery"));
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::FlowDetail));
+    assert_eq!(
+        handle
+            .read_with(&cx, |app, _| app.flow_route_for_probe())
+            .expect("the window is open"),
+        Some((
+            repo.clone(),
+            Some(FlowRef::Named("delivery".to_owned())),
+            delivery_path.clone()
+        )),
+        "the scan keeps the repository and flow identity"
+    );
+
+    // Back returns to the flow view with the old card still selected and the
+    // new card present from the same scan.
+    click(&mut cx, "flow-flowdetail-back");
+    assert_selector(&mut cx, "flow-repo-card-extra");
+    let selected = handle
+        .read_with(&cx, |app, cx| {
+            app.screens_for_probe()
+                .repo_flows_for_probe()
+                .expect("the flow view exists")
+                .read(cx)
+                .selected_flow()
+                .map(Path::to_path_buf)
+        })
+        .expect("the window is open");
+    assert_eq!(
+        selected.as_deref(),
+        Some(delivery_path.as_path()),
+        "the selected card survives the scan"
+    );
+    assert!(fake.attempts().is_empty());
+}

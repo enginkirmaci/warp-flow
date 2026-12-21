@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use warp_flow_core::artifact::{Document, Issue, Task};
 use warp_flow_core::evidence::StepEvidence;
+use warp_flow_core::flows::FlowSet;
 use warp_flow_core::graph::Workflow;
 use warp_flow_core::layout;
 
@@ -86,7 +87,14 @@ pub(super) fn workflow_name(document: Option<&DocView>) -> Option<String> {
 }
 
 /// Read the workflow a run uses: its own pinned copy, else the repository's
-/// `.flow/workflow.toml` template. A missing or unreadable file is a note and a
+/// default flow.
+///
+/// An existing `<issue>/workflow.toml` always wins and is never replaced by a
+/// repository flow. Without a pin the repository's default is resolved through
+/// the engine's flow set: the legacy `.flow/workflow.toml`, else the sole named
+/// flow. Multiple named flows with no legacy default are an honest note naming
+/// them, never a silent choice of one; a broken default is its own error, not
+/// a fallback to another flow. A missing or unreadable flow is a note and a
 /// log-only fallback, never a failed scan.
 pub(super) fn read_workflow(
     dir: &Path,
@@ -94,28 +102,56 @@ pub(super) fn read_workflow(
     note: &mut Option<String>,
 ) -> Option<(Workflow, PathBuf)> {
     // The run's own copy first: that is the revision it started on. A folder
-    // that carries none reads the repository's template, which is what a run
-    // started by hand or by the CLI uses.
+    // that carries none resolves the repository's default flow, which is what
+    // a run started by hand or by the CLI uses.
     let copy = layout::pinned_workflow(dir);
-    let path = if copy.is_file() {
-        copy
-    } else {
-        match root.map(layout::workflow_file) {
-            Some(template) if template.is_file() => template,
-            _ => copy,
+    if copy.is_file() {
+        return match Workflow::read(&copy) {
+            Ok(workflow) => Some((workflow, copy)),
+            Err(_) => {
+                // The screen states this in one line; a TOML error's own text
+                // can span several, so it is not carried into the row.
+                note.get_or_insert_with(|| {
+                    "workflow.toml could not be read — showing the run log's steps.".to_owned()
+                });
+                None
+            }
+        };
+    }
+    // A folder that is not a git repository has no repository flow set to
+    // resolve; only a pin could supply a graph.
+    let Some(repo_root) = root else {
+        note.get_or_insert_with(|| {
+            "workflow.toml is missing — showing the run log's steps.".to_owned()
+        });
+        return None;
+    };
+    let set = match FlowSet::discover(repo_root) {
+        Ok(set) => set,
+        Err(error) => {
+            note.get_or_insert_with(|| {
+                format!(
+                    "the repository's flows could not be read — showing the run log's steps: \
+                     {error}"
+                )
+            });
+            return None;
         }
     };
-    match Workflow::read(&path) {
-        Ok(workflow) => Some((workflow, path)),
-        Err(_) => {
-            // The screen states this in one line; a TOML error's own text can
-            // span several, so it is not carried into the row.
+    if set.is_empty() {
+        note.get_or_insert_with(|| {
+            "workflow.toml is missing — showing the run log's steps.".to_owned()
+        });
+        return None;
+    }
+    match set.resolve_default() {
+        Ok(resolved) => Some((resolved.workflow, resolved.path)),
+        Err(error) => {
             note.get_or_insert_with(|| {
-                if path.is_file() {
-                    "workflow.toml could not be read — showing the run log's steps.".to_owned()
-                } else {
-                    "workflow.toml is missing — showing the run log's steps.".to_owned()
-                }
+                format!(
+                    "the repository's default flow could not be read — showing the run log's \
+                     steps: {error}"
+                )
             });
             None
         }

@@ -9,6 +9,7 @@ use gpui::prelude::*;
 use gpui::{App, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
 
+use crate::author_host::AuthorHost;
 use crate::door::{Door, SharedBoard};
 use crate::host::Host;
 use crate::ui::window::{Back, FlowApp, FocusSearch, ShowShortcuts, ToggleList};
@@ -41,8 +42,9 @@ pub struct Launch {
 /// The quit path, and the one place it runs from.
 ///
 /// The door goes down first (no new verbs), then every driven run is asked to
-/// stop at its next boundary and its worker joined, then the endpoint is
-/// withdrawn. It is safe to ask twice: the second ask finds nothing to do.
+/// stop at its next boundary and its worker joined, then every authoring
+/// worker is cancelled and its isolated checkout cleaned up, then the endpoint
+/// is withdrawn. It is safe to ask twice: the second ask finds nothing to do.
 ///
 /// It must not depend on gpui's `on_app_quit` alone. Those handlers run only
 /// from `App::shutdown`, which the platform calls once after the event loop
@@ -61,14 +63,24 @@ pub struct Quit(Arc<QuitState>);
 struct QuitState {
     door: Option<Arc<Door>>,
     host: Arc<Host>,
+    author: Option<Arc<AuthorHost>>,
     done: AtomicBool,
 }
 
 impl Quit {
     pub(crate) fn new(door: Option<Arc<Door>>, host: Arc<Host>) -> Self {
+        Self::with_author(door, host, None)
+    }
+
+    pub(crate) fn with_author(
+        door: Option<Arc<Door>>,
+        host: Arc<Host>,
+        author: Option<Arc<AuthorHost>>,
+    ) -> Self {
         Self(Arc::new(QuitState {
             door,
             host,
+            author,
             done: AtomicBool::new(false),
         }))
     }
@@ -81,11 +93,18 @@ impl Quit {
         }
         if let Some(door) = &state.door {
             door.close();
-            state.host.shutdown();
+        }
+        state.host.shutdown();
+        // The authoring workers' sessions are independent of Flow's own
+        // protocol-1 door: cancel and join them before the endpoint goes
+        // away, so a quit never leaves a session or a temporary checkout
+        // behind.
+        if let Some(author) = &state.author {
+            author.shutdown();
+        }
+        if let Some(door) = &state.door {
             door.unpublish();
             tracing::info!("warp-flow's door is withdrawn");
-        } else {
-            state.host.shutdown();
         }
     }
 }
@@ -105,6 +124,20 @@ impl QuitOnDrop {
 #[doc(hidden)]
 pub fn window_guard(door: Option<Arc<Door>>, host: Arc<Host>) -> QuitOnDrop {
     QuitOnDrop(Quit::new(door, host))
+}
+
+/// The window's guard over the app's own door, run host and authoring host.
+///
+/// The app bootstrap hands this to [`FlowApp::with_quit`]; a probe that opens
+/// a window with an authoring host uses it too. Dropping the guard cancels
+/// and cleans up every authoring worker, as it does for driven runs.
+#[doc(hidden)]
+pub fn window_guard_with_author(
+    door: Option<Arc<Door>>,
+    host: Arc<Host>,
+    author: Arc<AuthorHost>,
+) -> QuitOnDrop {
+    QuitOnDrop(Quit::with_author(door, host, Some(author)))
 }
 
 impl Drop for QuitOnDrop {
@@ -148,6 +181,12 @@ pub fn run(launch: Launch) {
             // still opens: the app keeps working with its door down, and the
             // door's absence is a client's problem.
             let host = Arc::new(Host::new());
+            // One authoring host for the window. It starts nothing until the
+            // composer's explicit Generate action; the quit guard below
+            // cancels and cleans up every active draft with the same drop
+            // that stops the run host. The window's composer shares this Arc;
+            // the guard keeps a clone so a quit always reaches it.
+            let author = Arc::new(AuthorHost::new());
             let board = SharedBoard::new();
             let door = match Door::start(Arc::clone(&host), board.clone()) {
                 Ok(door) => {
@@ -162,7 +201,8 @@ pub fn run(launch: Launch) {
             // The quit path is one shared [`Quit`]: the window's view runs it
             // when the last window closes, and this handler is the second net
             // (see `Quit` for why neither can be the only one).
-            let guard = window_guard(door.clone(), Arc::clone(&host));
+            let guard =
+                window_guard_with_author(door.clone(), Arc::clone(&host), Arc::clone(&author));
             let quit = guard.0.clone();
             cx.on_app_quit(move |_| {
                 quit.run();
@@ -186,7 +226,13 @@ pub fn run(launch: Launch) {
                 },
                 cx,
                 move |window, cx| {
-                    cx.new(|cx| FlowApp::with_quit(launch, host, board, guard, window, cx))
+                    // The composer shares the one AuthorHost the guard keeps, so
+                    // an explicit Generate and a quit reach the same workers.
+                    cx.new(|cx| {
+                        FlowApp::with_quit_and_author(
+                            launch, host, board, author, guard, window, cx,
+                        )
+                    })
                 },
             )
             .detach_and_log_err(cx);

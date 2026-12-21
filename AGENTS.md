@@ -10,9 +10,13 @@ the app-specific facts.
 its own: it talks to Warp Agent's headless runtime through the protocol-4
 door. `src/` is the desktop app, `src/bin/warp-flow-cli.rs` the headless
 driver over the same `core::prepare`. Flow's own board door (`src/door.rs`) is
-a separate protocol-1 server and is unchanged. `--version`/`-V` is answered
-before logging or a window, because the family's About list fills itself by
-spawning every installed member with `--version` at a two-second deadline.
+a separate protocol-1 server and is unchanged. A repository's flows are the
+legacy `.flow/workflow.toml` plus named `.flow/<id>.toml` files; the engine's
+`flows` module owns identity, resolution and creation, and a run pins its
+chosen graph to `.scratch/<slug>/workflow.toml` (ADR-0028). `--version`/`-V` is
+answered before logging or a window, because the family's About list fills
+itself by spawning every installed member with `--version` at a two-second
+deadline.
 
 ## The Warp Agent client
 
@@ -28,6 +32,12 @@ spawning every installed member with `--version` at a two-second deadline.
 - Passive paths — the workflow catalog/model read, status/metadata lookups,
   watchers and `--dry-run` — never start a host. Do not put `ensure_started`
   in a render, catalog or watcher path.
+- Flow drafting follows the same explicit/headless rule: only the New flow
+  composer's **Generate with Warp Agent** calls `ensure_started`, through
+  `src/author_host.rs`, for an external protocol-4 session in an isolated
+  temporary draft checkout. The target working tree and its `.flow/` are not
+  written until **Add flow**; catalog reads, Flow detail and example previews
+  never start a host. The core authoring module never calls `ensure_started`.
 - Before a session exists, missing companion, spawn failure, an old v3/unknown
   owner, timeout or persistent auth failure stay `Error::DoorUnavailable` and
   the engine keeps `waiting_for: warp-agent` (no attempt, repair or session).

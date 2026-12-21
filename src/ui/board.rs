@@ -870,8 +870,9 @@ impl FlowApp {
         }
     }
 
-    /// Open one repository from its board row's name in the Repos section.
-    /// The board view is pushed first, so Back returns to the exact scope.
+    /// Open one repository from its board row's name in the Repos section,
+    /// landing on its repository flow view. The board view is pushed first, so
+    /// Back returns to the exact scope.
     pub(crate) fn open_repo_from_board(
         &mut self,
         path: PathBuf,
@@ -880,13 +881,15 @@ impl FlowApp {
     ) {
         if self.section == Section::Repos {
             self.selected_repo = Some(path);
-            self.open_screen(Some(Screen::Workflow), window, cx);
+            self.flow_route = None;
+            self.open_screen(Some(Screen::RepoFlows), window, cx);
             return;
         }
         self.push_history();
         self.adopt_repo(Some(path), cx);
         self.section = Section::Repos;
-        self.open_screen(Some(Screen::Workflow), window, cx);
+        self.flow_route = None;
+        self.open_screen(Some(Screen::RepoFlows), window, cx);
     }
 }
 

@@ -24,8 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, SharedString,
-    WeakEntity, Window, div, px,
+    WeakEntity, Window, div, px, relative,
 };
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, FontTokens, controls, field, fonts, icon, shell};
@@ -36,9 +37,9 @@ use warpui_kit_picker::{
 };
 
 use crate::run_create::{
-    Attachment, MAX_ATTACHMENT_BYTES, Source, create_issue_with_sources, folder_for,
-    folder_for_request_or_sources, ready, repository_documents, scratch_folder,
-    unique_attachment_name,
+    Attachment, FlowChoices, FlowOption, MAX_ATTACHMENT_BYTES, Source,
+    create_issue_with_sources_and_flow, flow_choices, folder_for, folder_for_request_or_sources,
+    ready, repository_documents, scratch_folder, unique_attachment_name,
 };
 use crate::store;
 use crate::theme;
@@ -48,6 +49,10 @@ use crate::ui::window::{FlowApp, repo_label};
 
 /// The history overlay key while the New run page is the detail route.
 pub(crate) const NEW_RUN_OVERLAY: &str = "new-run";
+
+/// The honest empty state when the repository has no flow files at all.
+const NO_FLOW_MESSAGE: &str = "No flows in this repository. The run is created unpinned; Start resolves the repository \
+     default.";
 
 /// The kit picker's asset paths; the family ships the glyphs the shell paints.
 const PICKER_ICONS: PickerIcons = PickerIcons {
@@ -101,6 +106,26 @@ struct PreviewDoc {
     editor: Entity<LiveEditorState>,
 }
 
+/// The Flow choice while the New run page is open: follow the selected
+/// repository's default, or an explicitly picked flow id. Changing the
+/// repository resets it to the default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NewRunFlowChoice {
+    Default,
+    Selected(String),
+}
+
+impl NewRunFlowChoice {
+    /// The flow id a person explicitly picked, or `None` while the choice
+    /// follows the repository default.
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Default => None,
+            Self::Selected(id) => Some(id.as_str()),
+        }
+    }
+}
+
 /// The page a New run is filled in: the repository it lands in, the request,
 /// the selected sources and their preview, the document picker and the folder
 /// the form currently resolves to.
@@ -117,6 +142,9 @@ pub(crate) struct NewRunForm {
     /// The request itself: its first line becomes `spec.md`'s heading and the
     /// rest of the document its body when it is non-empty.
     pub(crate) request: Entity<TextareaState>,
+    /// The repository flow to pin at creation: follow the default until a
+    /// person picks another flow, and reset when the repository changes.
+    pub(crate) flow_choice: NewRunFlowChoice,
     /// The selected sources in selection order. Each holds its bytes, so the
     /// source may move or vanish before Create attempts the copy.
     pub(crate) sources: Vec<NewRunSource>,
@@ -223,6 +251,9 @@ impl FlowApp {
             form.repo = repo;
             form.scratch = scratch;
             form.documents = documents;
+            // A flow belongs to its repository: the choice resets to the new
+            // repository's default rather than carrying the old flow id.
+            form.flow_choice = NewRunFlowChoice::Default;
             form.error = None;
         }
         self.update_new_run_document_rows();
@@ -326,6 +357,7 @@ impl FlowApp {
             repo,
             scratch,
             request: request.clone(),
+            flow_choice: NewRunFlowChoice::Default,
             sources: Vec::new(),
             selected: None,
             slug,
@@ -355,6 +387,227 @@ impl FlowApp {
             self.go_back(window, cx);
         }
         cx.notify();
+    }
+
+    /// The scanned view of `repo`, matching the configured spelling the page
+    /// holds; a repository added by a subfolder keeps that spelling.
+    fn new_run_repo_view(&self, repo: &Path) -> Option<&store::RepoView> {
+        self.snapshot.repo(repo).or_else(|| {
+            self.snapshot
+                .repos
+                .iter()
+                .find(|view| store::same_path(&view.path, repo))
+        })
+    }
+
+    /// The Flow choice data for `repo` from the scanned store, or `None` while
+    /// the repository has not been read yet.
+    fn new_run_flow_choices(&self, repo: &Path) -> Option<FlowChoices> {
+        self.new_run_repo_view(repo)
+            .map(|view| flow_choices(&view.flows, view.flows_problem.as_deref()))
+    }
+
+    /// The flow the page would pin if Create ran now.
+    ///
+    /// Following the default resolves to the scanned default when one exists;
+    /// an explicitly picked flow is kept even when a newer scan no longer
+    /// lists it, so the engine refuses it instead of the page silently
+    /// switching to another flow. With no choice the creation stays unpinned.
+    fn new_run_flow_for_create(&self, form: &NewRunForm) -> Option<String> {
+        match &form.flow_choice {
+            NewRunFlowChoice::Default => self
+                .new_run_flow_choices(&form.repo)
+                .and_then(|choices| choices.default),
+            NewRunFlowChoice::Selected(id) => Some(id.clone()),
+        }
+    }
+
+    /// The flow currently shown as picked: the default while following it, or
+    /// the picked flow while the scan still offers it.
+    fn effective_new_run_flow(&self, form: &NewRunForm, choices: &FlowChoices) -> Option<String> {
+        match &form.flow_choice {
+            NewRunFlowChoice::Default => choices.default.clone(),
+            NewRunFlowChoice::Selected(id) => choices
+                .options
+                .iter()
+                .any(|option| &option.id == id)
+                .then(|| id.clone()),
+        }
+    }
+
+    /// Pick the usable flow `id` for the page's repository.
+    fn select_new_run_flow(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(repo) = self.new_run.as_ref().map(|form| form.repo.clone()) else {
+            return;
+        };
+        // Only a flow the current scan offers as usable is selectable; a stale
+        // click after the flow broke or vanished changes nothing.
+        let usable = self
+            .new_run_flow_choices(&repo)
+            .is_some_and(|choices| choices.options.iter().any(|option| option.id == id));
+        if !usable {
+            return;
+        }
+        let Some(form) = self.new_run.as_mut() else {
+            return;
+        };
+        if form.flow_choice.id() == Some(id) {
+            return;
+        }
+        form.flow_choice = NewRunFlowChoice::Selected(id.to_owned());
+        form.error = None;
+        cx.notify();
+    }
+
+    /// The Flow choice: only this repository's valid flows, the default
+    /// preselected, with broken or unavailable flows reported honestly.
+    fn render_new_run_flow(&self, form: &NewRunForm, cx: &mut Context<Self>) -> AnyElement {
+        let mut section = div()
+            .debug_selector(|| "flow-new-run-flow".into())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-flow-label".into())
+                    .text_size(px(theme::font_label()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_dim())
+                    .child("Flow"),
+            );
+        let Some(choices) = self.new_run_flow_choices(&form.repo) else {
+            return section
+                .child(flow_message(
+                    "flow-new-run-flow-scanning",
+                    "Reading this repository's flows…".to_owned(),
+                    theme::text_muted(),
+                ))
+                .into_any_element();
+        };
+        if let Some(message) = choices.unavailable_message() {
+            return section
+                .child(flow_message(
+                    "flow-new-run-flow-unavailable",
+                    message,
+                    theme::WARN,
+                ))
+                .into_any_element();
+        }
+        if !choices.has_flows {
+            return section
+                .child(flow_message(
+                    "flow-new-run-flow-empty",
+                    NO_FLOW_MESSAGE.to_owned(),
+                    theme::text_muted(),
+                ))
+                .into_any_element();
+        }
+        let selected = self.effective_new_run_flow(form, &choices);
+        let mut options = div()
+            .debug_selector(|| "flow-new-run-flow-options".into())
+            .flex()
+            .flex_wrap()
+            .gap(px(6.));
+        for option in &choices.options {
+            let is_default = choices.default.as_deref() == Some(option.id.as_str());
+            let picked = selected.as_deref() == Some(option.id.as_str());
+            options =
+                options.child(self.render_new_run_flow_option(option, is_default, picked, cx));
+        }
+        section = section.child(options);
+        if let Some(note) = choices.note(form.flow_choice.id()) {
+            section = section.child(flow_message(
+                "flow-new-run-flow-note",
+                note,
+                theme::text_muted(),
+            ));
+        }
+        section.into_any_element()
+    }
+
+    /// One usable flow in the Flow choice.
+    fn render_new_run_flow_option(
+        &self,
+        option: &FlowOption,
+        is_default: bool,
+        picked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = option.id.clone();
+        let click_id = id.clone();
+        let key_id = id.clone();
+        let selector = format!("flow-new-run-flow-{id}");
+        let debug = selector.clone();
+        let meta_debug = format!("flow-new-run-flow-{id}-meta");
+        let mut meta = format!(
+            "{} · {}",
+            plural(option.steps, "step"),
+            plural(option.gates, "gate")
+        );
+        if is_default {
+            meta.push_str(" · default");
+        }
+        div()
+            .id(SharedString::from(selector))
+            .debug_selector(move || debug.clone())
+            .a11y_toggle(format!("Flow {id}"), picked)
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .min_w_0()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if picked {
+                theme::accent()
+            } else {
+                theme::hairline()
+            })
+            .bg(if picked {
+                theme::accent_soft()
+            } else {
+                theme::well()
+            })
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |style| {
+                if picked {
+                    style.bg(theme::raised())
+                } else {
+                    style.border_color(theme::accent()).bg(theme::raised())
+                }
+            })
+            .hover(move |style| {
+                if picked {
+                    style.bg(theme::accent_soft())
+                } else {
+                    style.bg(theme::raised())
+                }
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.select_new_run_flow(&click_id, cx)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.select_new_run_flow(&key_id, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .text_size(px(theme::font_control()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(id),
+            )
+            .child(
+                div()
+                    .debug_selector(move || meta_debug.clone())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(meta),
+            )
+            .test_support()
+            .into_any_element()
     }
 
     /// Keep the shown folder and readiness in step with the request and the
@@ -737,7 +990,14 @@ impl FlowApp {
         if !self.new_run_can_create(&request) {
             return;
         }
-        match create_issue_with_sources(&repo, &request, &attachments, &sources) {
+        let flow = self.new_run_flow_for_create(form);
+        match create_issue_with_sources_and_flow(
+            &repo,
+            &request,
+            &attachments,
+            &sources,
+            flow.as_deref(),
+        ) {
             Ok(key) => {
                 self.pending_run = Some(key);
                 self.new_run = None;
@@ -939,6 +1199,7 @@ impl FlowApp {
                         )
                     }),
             )
+            .child(self.render_new_run_flow(form, cx))
             .child(label("Request"))
             .child(request_area)
             .child(label("Context"))
@@ -1308,6 +1569,46 @@ impl FlowApp {
         self.new_run.as_ref().map(|form| form.repo.clone())
     }
 
+    /// The usable flow ids the Flow choice lists for the page's repository,
+    /// in shown order, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_flow_options_for_probe(&self) -> Vec<String> {
+        self.new_run
+            .as_ref()
+            .and_then(|form| self.new_run_flow_choices(&form.repo))
+            .map(|choices| {
+                choices
+                    .options
+                    .into_iter()
+                    .map(|option| option.id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The flow the page currently shows as selected, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_selected_flow_for_probe(&self) -> Option<String> {
+        let form = self.new_run.as_ref()?;
+        let choices = self.new_run_flow_choices(&form.repo)?;
+        self.effective_new_run_flow(form, &choices)
+    }
+
+    /// The Flow section's honest note, empty-state or unavailable message, for
+    /// the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_flow_note_for_probe(&self) -> Option<String> {
+        let form = self.new_run.as_ref()?;
+        let choices = self.new_run_flow_choices(&form.repo)?;
+        if let Some(message) = choices.unavailable_message() {
+            return Some(message);
+        }
+        if !choices.has_flows {
+            return Some(NO_FLOW_MESSAGE.to_owned());
+        }
+        choices.note(form.flow_choice.id())
+    }
+
     /// The folder line the page shows, for the headless probe.
     #[doc(hidden)]
     pub fn new_run_folder_for_probe(&self) -> Option<String> {
@@ -1514,6 +1815,17 @@ fn document_picker_data(rows: &[NewRunDocumentRow], filter: &str, _window: &Wind
         show_tooltips: false,
         refreshing: false,
     }
+}
+
+/// One readable Flow-section message with its own stable selector.
+fn flow_message(selector: &'static str, text: String, color: gpui::Rgba) -> AnyElement {
+    div()
+        .debug_selector(move || selector.into())
+        .text_size(px(theme::font_sub()))
+        .line_height(relative(1.4))
+        .text_color(color)
+        .child(text)
+        .into_any_element()
 }
 
 /// A field's label: the family's plain-text label, never markdown.

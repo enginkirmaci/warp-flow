@@ -31,16 +31,21 @@ use warpui_kit_core::text_menu::{self, TextMenuAnchor};
 use warpui_kit_markdown::LiveEditorState;
 
 use crate::app::{Launch, Quit, QuitOnDrop};
+use crate::author_host::{AuthorRequest, AuthorSnapshot, AuthorStartError, Authoring};
 use crate::door::SharedBoard;
 use crate::host::{self, Host, HostSnapshot};
 use crate::notify::{self, NoticeKind};
-use crate::store::{self, RunFilter, RunKey, RunState, Snapshot};
+use crate::store::{self, FlowSource, FlowView, RunFilter, RunKey, RunState, Snapshot};
 use crate::theme;
+use crate::ui::flow_detail::FlowDetailEvent;
 use crate::ui::history::History;
+use crate::ui::repo_flows::RepoFlowsEvent;
+use crate::ui::repos_add::{ReposAddEvent, ReposAddPage};
 use crate::ui::screens::settings::SettingsGroup;
 use crate::ui::screens::{Screen, ScreenRepo, ScreenRun, Screens};
 use crate::ui::view_state::{RunTab, ViewState};
-use warpui_kit_core::icon;
+use warp_flow_core::flows::FlowRef;
+use warpui_kit_core::{controls, icon};
 
 gpui::actions!(
     flow,
@@ -113,7 +118,7 @@ impl Section {
     pub fn screen(self) -> Option<Screen> {
         match self {
             Self::Runs => None,
-            Self::Repos => Some(Screen::Workflow),
+            Self::Repos => Some(Screen::RepoFlows),
             Self::Settings => Some(Screen::Settings),
         }
     }
@@ -139,6 +144,96 @@ pub(crate) type OverlayId = Option<&'static str>;
 /// The shared review-confirmation dialog's overlay key in a view snapshot.
 pub(crate) const REVIEW_CONFIRM_OVERLAY: &str = "review-confirm";
 
+/// The Add-repository page's overlay key in a view snapshot.
+pub(crate) const ADD_REPO_OVERLAY: &str = "add-repo";
+
+/// Which repository flow the Repos section is showing in Flow detail or the
+/// flow-scoped editor.
+///
+/// The identity is the configured repository path plus the engine slot and the
+/// file the store read; a scan refresh resolves the current [`FlowView`] from
+/// the store by that path, so a reloaded/deleted flow can never leave a stale
+/// graph behind. It is part of [`ViewSnapshot`] so Back from Flow detail or the
+/// editor restores the exact route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FlowRoute {
+    /// The configured repository path.
+    pub(crate) repo: PathBuf,
+    /// The engine's slot identity, when the flow had one.
+    pub(crate) flow: Option<FlowRef>,
+    /// The flow file the store read.
+    pub(crate) path: PathBuf,
+}
+
+/// The honest problem a FlowView carries when its flow file disappeared from
+/// the repository between scans.
+const MISSING_FLOW_PROBLEM: &str =
+    "This flow is no longer in the repository; press Back to flows to choose another.";
+
+/// The honest problem a FlowView carries when its repository left the scan.
+const MISSING_REPO_PROBLEM: &str =
+    "This repository is no longer configured; press Back to flows to return to the list.";
+
+/// A route change a Flow detail or repository-flow event asked for.
+///
+/// The entities emit events without a window; the window applies the move at
+/// the next frame, where it has the [`Window`] that history restore, focus and
+/// the flow view need.
+enum PendingNav {
+    /// A flow card was activated: open read-only Flow detail for that flow.
+    OpenFlowDetail {
+        repo: PathBuf,
+        flow: Option<FlowRef>,
+        path: PathBuf,
+    },
+    /// Flow detail asked to open the flow-scoped editor for this exact flow.
+    OpenFlowEditor {
+        repo: PathBuf,
+        flow: Option<FlowRef>,
+        path: PathBuf,
+    },
+    /// Flow detail's **Back to flows** was pressed.
+    FlowDetailBack,
+    /// The Add repository page accepted a resolved path.
+    AddRepoSubmit { path: PathBuf },
+    /// The Add repository page cancelled (Cancel, Back or Escape).
+    AddRepoCancel,
+}
+
+/// The authoring seam a window without the app's authoring host gets: probes
+/// and standalone windows never start an agent. Only an explicit Generate
+/// reaches it, and it refuses without spawning a worker.
+struct NoopAuthoring;
+
+impl Authoring for NoopAuthoring {
+    fn start(&self, request: AuthorRequest) -> Result<(), AuthorStartError> {
+        Err(AuthorStartError::Worker {
+            repo: request.target,
+            reason: "no authoring host is attached to this window".to_owned(),
+        })
+    }
+
+    fn cancel(&self, _repo: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn snapshot(&self, _repo: &Path) -> Option<AuthorSnapshot> {
+        None
+    }
+
+    fn snapshots(&self) -> Vec<AuthorSnapshot> {
+        Vec::new()
+    }
+
+    fn shutdown(&self) {}
+}
+
+/// The authoring seam [`FlowApp::new`] and [`FlowApp::with_quit`] use when no
+/// host was injected: a no-op that starts nothing.
+fn default_authoring() -> Arc<dyn Authoring> {
+    Arc::new(NoopAuthoring)
+}
+
 /// One view the Back stack can return to, captured at the window seam.
 ///
 /// Equality is the view's identity: every field except the scroll offsets
@@ -155,6 +250,9 @@ pub(crate) struct ViewSnapshot {
     /// The run tab while a run is open, in the pure three-tab vocabulary.
     pub(crate) run_tab: Option<RunTab>,
     pub(crate) selected_repo: Option<PathBuf>,
+    /// The flow identity the Repos section is showing in Flow detail or the
+    /// flow-scoped editor; `None` for the repository flow view.
+    pub(crate) flow_route: Option<FlowRoute>,
     pub(crate) filter: RunFilter,
     pub(crate) query: String,
     pub(crate) list_hidden: bool,
@@ -173,6 +271,7 @@ impl PartialEq for ViewSnapshot {
             && self.screen == other.screen
             && self.run_tab == other.run_tab
             && self.selected_repo == other.selected_repo
+            && self.flow_route == other.flow_route
             && self.filter == other.filter
             && self.query == other.query
             && self.list_hidden == other.list_hidden
@@ -317,6 +416,10 @@ pub struct FlowApp {
     scan_generation: u64,
     /// The engine host: one blocking run per repository, in memory.
     pub(crate) host: Arc<Host>,
+    /// The flow-authoring seam the repository flow view's composer shares with
+    /// the app's quit guard. A normal window gets the app's `AuthorHost`; a
+    /// probe or a standalone window gets a no-op that starts nothing.
+    pub(crate) authoring: Arc<dyn Authoring>,
     /// The board the door answers with: the snapshot this window adopts. The
     /// door never scans; this handle is the one source of truth they share.
     pub(crate) board: SharedBoard,
@@ -383,6 +486,14 @@ pub struct FlowApp {
     /// The New run form, while it is open. It owns the request, the files
     /// attached to it and the folder the request resolves to.
     pub(crate) new_run: Option<crate::ui::new_run::NewRunForm>,
+    /// The Add repository page, while it is open. It owns the path field, its
+    /// inline error and the candidate facts; the window owns its route,
+    /// history, settings write and landing on the new repository's flow view.
+    pub(crate) add_repo: Option<Entity<ReposAddPage>>,
+    /// A repository added through the Add page whose fresh scan has not landed
+    /// yet. Its flow view is rebuilt from the snapshot that carries it, so a
+    /// new no-flow repository still opens with the composer expanded.
+    pending_added_repo: Option<PathBuf>,
     /// The run a just-created issue folder becomes. The next scan that holds
     /// it selects and opens it, so a create lands on the run, not the board.
     pub(crate) pending_run: Option<RunKey>,
@@ -407,6 +518,12 @@ pub struct FlowApp {
     /// open, so the run column has the whole pane; Repos and Settings each show
     /// their own screens.
     pub(crate) screen: Option<Screen>,
+    /// Which repository flow the Repos section is showing in Flow detail or
+    /// the flow-scoped editor; `None` for the repository flow view.
+    pub(crate) flow_route: Option<FlowRoute>,
+    /// The route flow/detail events asked for, applied at the next frame while
+    /// the window is available.
+    pending_nav: Option<PendingNav>,
     /// Whether the window is maximized, read in `render` so the zoom button's
     /// glyph follows the compositor.
     pub(crate) maximized: bool,
@@ -460,13 +577,6 @@ pub struct FlowApp {
     pub(crate) explain_availability_generation: u32,
     /// The single-line answer field a `text` (or unknown-kind) question uses.
     pub(crate) answer_field: Entity<InputState>,
-    /// Whether the list pane's Add-repository popover is open, and the path
-    /// field it holds. The list pane is the one place a repository is added or
-    /// forgotten now that the Gates tab is gone (ADR-0015).
-    pub(crate) add_repo_open: bool,
-    pub(crate) add_repo_field: Option<Entity<InputState>>,
-    /// Why the last add or remove could not happen, in the list's own words.
-    pub(crate) add_repo_note: Option<String>,
     /// The repository whose row's Forget affordance is armed. The list pane is
     /// the one place a repository is added or forgotten (ADR-0015), and the
     /// affordance takes two presses: the first arms the row and the second
@@ -522,6 +632,34 @@ impl FlowApp {
         Self::with_quit(launch, host, board, quit, window, cx)
     }
 
+    /// Build the window over `host` and an explicit authoring seam. A probe
+    /// passes a fake [`Authoring`] to prove the composer's Generate uses the
+    /// injected host and to assert no agent is started on passive paths.
+    #[doc(hidden)]
+    pub fn with_author(
+        launch: Launch,
+        host: Arc<Host>,
+        authoring: Arc<dyn Authoring>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_board_and_author(launch, host, SharedBoard::new(), authoring, window, cx)
+    }
+
+    /// [`FlowApp::with_board`] with an explicit authoring seam.
+    #[doc(hidden)]
+    pub fn with_board_and_author(
+        launch: Launch,
+        host: Arc<Host>,
+        board: SharedBoard,
+        authoring: Arc<dyn Authoring>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let quit = QuitOnDrop::new(Quit::new(None, Arc::clone(&host)));
+        Self::with_quit_and_author(launch, host, board, authoring, quit, window, cx)
+    }
+
     /// [`FlowApp::with_board`] carrying the app's quit path: the door goes down
     /// and the host stops when this view is released, which the last window's
     /// close does before gpui asks anyone to quit.
@@ -529,6 +667,24 @@ impl FlowApp {
         launch: Launch,
         host: Arc<Host>,
         board: SharedBoard,
+        quit: QuitOnDrop,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_quit_and_author(launch, host, board, default_authoring(), quit, window, cx)
+    }
+
+    /// [`FlowApp::with_quit`] carrying the authoring seam the composer shares
+    /// with the app's quit guard.
+    ///
+    /// The app's bootstrap passes the same `Arc<AuthorHost>` the guard keeps,
+    /// so a quit cancels and cleans up every active draft; a window built
+    /// without one uses the no-op seam that starts nothing.
+    pub fn with_quit_and_author(
+        launch: Launch,
+        host: Arc<Host>,
+        board: SharedBoard,
+        authoring: Arc<dyn Authoring>,
         quit: QuitOnDrop,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -589,6 +745,7 @@ impl FlowApp {
             next_notice: 0,
             scan_generation: 0,
             host,
+            authoring,
             board,
             host_snapshot: HostSnapshot::default(),
             section: Section::Runs,
@@ -614,6 +771,8 @@ impl FlowApp {
             about_license_open: false,
             about_license: None,
             new_run: None,
+            add_repo: None,
+            pending_added_repo: None,
             pending_run: None,
             selected_repo: None,
             selected_run: None,
@@ -623,6 +782,8 @@ impl FlowApp {
             card_bounds: Rc::new(RefCell::new(Vec::new())),
             rail_scroll: ScrollHandle::new(),
             screen: None,
+            flow_route: None,
+            pending_nav: None,
             maximized: false,
             zoom_available: true,
             zoom_retry: false,
@@ -642,9 +803,6 @@ impl FlowApp {
             next_explain_request: 0,
             explain_availability_generation: 0,
             answer_field,
-            add_repo_open: false,
-            add_repo_field: None,
-            add_repo_note: None,
             forget_armed: None,
             window_title: String::new(),
             quit,
@@ -767,8 +925,10 @@ impl FlowApp {
         // adopted: one source of truth, and the door never runs a scan.
         self.board.publish(self.snapshot.clone());
         self.reconcile_selection();
+        self.settle_pending_added_repo(cx);
+        self.refresh_repo_flows_view(cx);
         self.select_pending_run(cx);
-        self.refresh_screens(cx);
+        self.refresh_screens(None, cx);
         cx.notify();
     }
 
@@ -938,7 +1098,7 @@ impl FlowApp {
             return;
         }
         self.host_snapshot = next;
-        self.refresh_screens(cx);
+        self.refresh_screens(None, cx);
         cx.notify();
     }
 
@@ -959,6 +1119,7 @@ impl FlowApp {
             screen: self.screen,
             run_tab: self.run_tab(),
             selected_repo: self.selected_repo.clone(),
+            flow_route: self.flow_route.clone(),
             filter: self.filter,
             query: self.query.clone(),
             list_hidden: self.list_hidden,
@@ -970,6 +1131,7 @@ impl FlowApp {
                 .new_run
                 .as_ref()
                 .map(|_| crate::ui::new_run::NEW_RUN_OVERLAY)
+                .or_else(|| self.add_repo.is_some().then_some(ADD_REPO_OVERLAY))
                 .or_else(|| self.run_ui.brief.is_some().then_some("open-brief"))
                 .or_else(|| {
                     self.run_ui
@@ -1161,6 +1323,8 @@ impl FlowApp {
         // never the page, which owns a form that cannot be recreated from a
         // snapshot.
         self.new_run = None;
+        self.add_repo = None;
+        self.pending_added_repo = None;
         self.section = saved.section;
         self.selected_run = saved.selected_run;
         self.screen = saved.screen.or_else(|| {
@@ -1169,6 +1333,7 @@ impl FlowApp {
                 .flatten()
         });
         self.selected_repo = saved.selected_repo;
+        self.flow_route = saved.flow_route;
         self.scope_cursor = self.selected_repo.clone();
         self.filter = saved.filter;
         self.query = saved.query;
@@ -1202,7 +1367,7 @@ impl FlowApp {
         if saved.overlay != Some(REVIEW_CONFIRM_OVERLAY) {
             self.run_ui.review_modal = None;
         }
-        self.refresh_screens(cx);
+        self.refresh_screens(Some(&mut *window), cx);
         self.focus_screen(window, cx);
         if self.run_ui.brief.is_some() {
             window.focus(&self.brief_focus, cx);
@@ -1240,7 +1405,7 @@ impl FlowApp {
         self.status.open = false;
         self.screen = screen;
         self.sync_selected_tab();
-        self.refresh_screens(cx);
+        self.refresh_screens(Some(&mut *window), cx);
         self.sync_search_placeholder(window, cx);
         self.focus_screen(window, cx);
         cx.notify();
@@ -1264,6 +1429,22 @@ impl FlowApp {
                 self.settings_group = SettingsGroup::default();
                 cx.notify();
             }
+            // The Add repository page keeps its path field focused while the
+            // section is already Repos.
+            if section == Section::Repos {
+                if let Some(page) = self.add_repo.clone() {
+                    page.update(cx, |page, cx| page.focus_path(window, cx));
+                    return;
+                }
+                // Opening Repos again lands on its flow view, not on a Flow
+                // detail or editor route left open from the last visit.
+                if self.screen != Some(Screen::RepoFlows) {
+                    self.push_history();
+                    self.flow_route = None;
+                    self.open_screen(Some(Screen::RepoFlows), window, cx);
+                    return;
+                }
+            }
             window.focus(&self.board_focus, cx);
             return;
         }
@@ -1271,8 +1452,16 @@ impl FlowApp {
         // entry on the Back stack is the view it replaced, so clearing the
         // form before the section push keeps Back restoring that view.
         self.new_run = None;
+        // The Add repository page is discarded when its section is left,
+        // matching the New run form: Back restores the view the page replaced.
+        self.add_repo = None;
         self.push_history();
         self.section = section;
+        if section != Section::Repos {
+            // The flow route belongs to the Repos section; the snapshot pushed
+            // above still carries it for Back to restore.
+            self.flow_route = None;
+        }
         if section == Section::Settings && self.settings_group == SettingsGroup::About {
             // entering Settings from another section opens on its groups, not
             // on the About page it was left on
@@ -1291,9 +1480,14 @@ impl FlowApp {
                     None
                 }
             }
-            // The repository detail has one screen, so a section opens it
-            // directly instead of through a one-variant tab enum.
-            other => other.screen(),
+            // Repos opens the repository flow view; Flow detail and the
+            // flow-scoped editor are reached from a card and carry their own
+            // flow route.
+            Section::Repos => {
+                self.flow_route = None;
+                Some(Screen::RepoFlows)
+            }
+            Section::Settings => Some(Screen::Settings),
         };
         self.open_screen(screen, window, cx);
     }
@@ -1324,8 +1518,9 @@ impl FlowApp {
     /// Open the open run's repository in Repos' existing Workflow editor.
     ///
     /// The Run rail's Template action is the one caller: it leaves the run and
-    /// opens the repository's template, so the view being left — the run, its
-    /// rail view and its selected step — is pushed for Back.
+    /// opens the repository flow matching the run's workflow name when one
+    /// exists, otherwise the repository's default flow. The view being left —
+    /// the run, its rail view and its selected step — is pushed for Back.
     pub(crate) fn open_run_template(
         &mut self,
         repo: PathBuf,
@@ -1333,10 +1528,38 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) {
         self.new_run = None;
+        self.add_repo = None;
         self.push_history();
         self.section = Section::Repos;
+        self.flow_route = self.template_flow_route(&repo);
         self.adopt_repo(Some(repo), cx);
         self.open_screen(Some(Screen::Workflow), window, cx);
+    }
+
+    /// The repository flow the open run's Template action should edit: the
+    /// flow whose identity matches the run's recorded workflow name, else the
+    /// repository default (the existing legacy behavior).
+    fn template_flow_route(&self, repo: &Path) -> Option<FlowRoute> {
+        let run = self
+            .selected_run
+            .as_ref()
+            .and_then(|key| self.snapshot.find(key))?;
+        let name = run_workflow_name(&run.workflow)
+            .or_else(|| run.graph.as_ref().map(|graph| graph.name.clone()))
+            .filter(|name| !name.is_empty() && name != "—")?;
+        let flow = self
+            .snapshot
+            .repo(repo)?
+            .flows
+            .iter()
+            .find(|flow| flow_matches_name(flow, &name))?
+            .clone();
+        let flow_ref = flow.flow_ref()?;
+        Some(FlowRoute {
+            repo: repo.to_path_buf(),
+            flow: Some(flow_ref),
+            path: flow.path,
+        })
     }
 
     /// Open one document of the run's issue folder in the Documents tab.
@@ -1508,15 +1731,31 @@ impl FlowApp {
     }
 
     /// Focus and select the title-bar search field. Only Runs and Repos have
-    /// an active search; a blocking New run form keeps the keyboard.
+    /// an active search; a blocking New run form, the Add repository page and
+    /// the inline flow composer keep the keyboard.
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.search_active() || self.new_run.is_some() {
+        if !self.search_active()
+            || self.new_run.is_some()
+            || self.add_repo.is_some()
+            || self.composer_owns_keyboard(cx)
+        {
             return;
         }
         window.focus(&self.search_focus, cx);
         let field = self.search_field.clone();
         field.update(cx, |state, cx| state.select_all(window, cx));
         cx.notify();
+    }
+
+    /// Whether the repository flow view's inline composer currently owns the
+    /// keyboard (its prompt field is open in the detail pane).
+    fn composer_owns_keyboard(&self, cx: &gpui::App) -> bool {
+        self.section == Section::Repos
+            && self.screen == Some(Screen::RepoFlows)
+            && self
+                .screens
+                .repo_flows_for_probe()
+                .is_some_and(|view| view.read(cx).composer_open())
     }
 
     /// The `Ctrl/Cmd+K` binding's handler: the same focus/select the field's
@@ -1617,7 +1856,12 @@ impl FlowApp {
     /// Hand the open screen the current reading of its run. Only the screen on
     /// display is refreshed: a screen that is not showing catches up when it is
     /// opened, so a poll never builds five views' worth of state.
-    fn refresh_screens(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// `window` is `Some` on navigation and history restore, where the
+    /// repository flow view may need to be built or switched (which focuses the
+    /// composer prompt); a scan tick passes `None` and only updates the entities
+    /// that already exist.
+    fn refresh_screens(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(screen) = self.screen else {
             return;
         };
@@ -1642,8 +1886,18 @@ impl FlowApp {
                 .host_snapshot
                 .active_for(&repo_root)
                 .is_some_and(|host_run| host_run.phase.is_driving());
-            self.screens
-                .show_repo(screen, ScreenRepo { repo, driving }, cx);
+            match screen {
+                Screen::RepoFlows => {
+                    if let Some(window) = window {
+                        self.sync_repo_flows_now(&repo, window, cx);
+                    }
+                }
+                Screen::FlowDetail => self.sync_flow_detail(cx),
+                Screen::Workflow => self.show_workflow_for_repo(&repo, driving, cx),
+                _ => self
+                    .screens
+                    .show_repo(screen, ScreenRepo { repo, driving }, cx),
+            }
             return;
         }
         let Some(run) = self
@@ -1689,6 +1943,247 @@ impl FlowApp {
         }
     }
 
+    /// Point the flow-scoped editor at the route's exact flow, or at the
+    /// repository's default flow when the section is showing the template
+    /// hand-off (no route).
+    fn show_workflow_for_repo(&mut self, repo: &Path, driving: bool, cx: &mut Context<Self>) {
+        let route = self.flow_route.clone().filter(|route| route.repo == repo);
+        let Some(route) = route else {
+            self.screens.show_repo(
+                Screen::Workflow,
+                ScreenRepo {
+                    repo: repo.to_path_buf(),
+                    driving,
+                },
+                cx,
+            );
+            return;
+        };
+        // The store's current reading is authoritative; a flow that vanished
+        // falls back to the honest missing slot (or the editor's own missing
+        // file error for a named flow) rather than a stale graph.
+        let current = self.snapshot.repo(repo).and_then(|view| {
+            view.flows
+                .iter()
+                .find(|flow| flow.path == route.path)
+                .cloned()
+        });
+        if let Some(flow) = current {
+            self.screens
+                .show_workflow_flow_view(repo.to_path_buf(), &flow, cx);
+        } else if let Some(flow_ref) = route.flow.clone() {
+            self.screens
+                .show_workflow_flow(repo.to_path_buf(), flow_ref, cx);
+        } else {
+            let missing = missing_flow_view(&route, MISSING_FLOW_PROBLEM);
+            self.screens
+                .show_workflow_flow_view(repo.to_path_buf(), &missing, cx);
+        }
+    }
+
+    /// Build or switch the repository flow view for `repo`, subscribing to its
+    /// events the first time it is created.
+    fn sync_repo_flows_now(&mut self, repo: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let snapshot = self.snapshot.clone();
+        let authoring = Arc::clone(&self.authoring);
+        let (view, created) = self
+            .screens
+            .show_repo_flows(&snapshot, repo, authoring, window, cx);
+        if created {
+            cx.subscribe(&view, |this, _view, event: &RepoFlowsEvent, cx| {
+                this.on_repo_flows_event(event, cx);
+            })
+            .detach();
+        }
+    }
+
+    /// Update an existing repository flow view from a scan tick. A view for
+    /// another repository, or one that does not exist yet, is left for the
+    /// render seam that has the window needed to build/switch it.
+    fn refresh_repo_flows_view(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo_in_focus() else {
+            return;
+        };
+        self.screens.refresh_repo_flows(&self.snapshot, &repo, cx);
+    }
+
+    /// Make sure the repository flow view entity exists for the rendered
+    /// repository. This is the fallback for a repository change or first visit
+    /// whose navigation had no window (for example a scan reconciliation).
+    fn ensure_repo_flows_for_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section != Section::Repos || self.screen != Some(Screen::RepoFlows) {
+            return;
+        }
+        let Some(repo) = self.repo_in_focus() else {
+            return;
+        };
+        let needs = match self.screens.repo_flows_for_probe() {
+            Some(view) => view.read(cx).repo_path() != repo.as_path(),
+            None => true,
+        };
+        if needs {
+            self.sync_repo_flows_now(&repo, window, cx);
+        }
+    }
+
+    /// Point Flow detail at the store's current [`FlowView`] for the route's
+    /// repository and flow, or at an honest problem FlowView when the flow or
+    /// repository disappeared. The selected step and scroll survive while the
+    /// same flow still has them.
+    fn sync_flow_detail(&mut self, cx: &mut Context<Self>) {
+        let Some(route) = self.flow_route.clone() else {
+            return;
+        };
+        let (repo_name, flow) = self.flow_snapshot_for_route(&route);
+        let (detail, created) = self.screens.show_flow_detail(repo_name, flow, cx);
+        if created {
+            cx.subscribe(&detail, |this, _detail, event: &FlowDetailEvent, cx| {
+                this.on_flow_detail_event(event, cx);
+            })
+            .detach();
+        }
+    }
+
+    /// The repository display name and the current store summary for `route`.
+    /// A flow file or repository that is gone becomes a [`FlowView`] with an
+    /// honest problem and no graph, never the previous frame's graph.
+    fn flow_snapshot_for_route(&self, route: &FlowRoute) -> (String, FlowView) {
+        let repo = self.snapshot.repo(&route.repo);
+        let repo_name = repo
+            .map(|view| view.name.clone())
+            .unwrap_or_else(|| repo_label(&route.repo));
+        let flow = repo
+            .and_then(|view| {
+                view.flows
+                    .iter()
+                    .find(|flow| flow.path == route.path)
+                    .cloned()
+            })
+            .unwrap_or_else(|| {
+                let problem = if repo.is_some() {
+                    MISSING_FLOW_PROBLEM
+                } else {
+                    MISSING_REPO_PROBLEM
+                };
+                missing_flow_view(route, problem)
+            });
+        (repo_name, flow)
+    }
+
+    /// A repository flow card asked to open Flow detail for that exact flow.
+    fn on_repo_flows_event(&mut self, event: &RepoFlowsEvent, cx: &mut Context<Self>) {
+        match event {
+            RepoFlowsEvent::OpenFlow { repo, flow, path } => {
+                self.pending_nav = Some(PendingNav::OpenFlowDetail {
+                    repo: repo.clone(),
+                    flow: flow.clone(),
+                    path: path.clone(),
+                });
+                cx.notify();
+            }
+            RepoFlowsEvent::FlowAdded { .. } => {
+                // The composer already wrote the flow through the engine; a
+                // prompt scan is what makes its card appear from the store.
+                self.refresh_now(cx);
+            }
+        }
+    }
+
+    /// Flow detail asked to go back or to open the flow-scoped editor.
+    fn on_flow_detail_event(&mut self, event: &FlowDetailEvent, cx: &mut Context<Self>) {
+        match event {
+            FlowDetailEvent::Back => {
+                self.pending_nav = Some(PendingNav::FlowDetailBack);
+                cx.notify();
+            }
+            FlowDetailEvent::OpenInEditor { flow, path, .. } => {
+                let repo = self
+                    .flow_route
+                    .as_ref()
+                    .map(|route| route.repo.clone())
+                    .or_else(|| self.selected_repo.clone())
+                    .or_else(|| self.repo_in_focus());
+                if let Some(repo) = repo {
+                    self.pending_nav = Some(PendingNav::OpenFlowEditor {
+                        repo,
+                        flow: flow.clone(),
+                        path: path.clone(),
+                    });
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Open read-only Flow detail for the exact flow a card named.
+    pub(crate) fn open_flow_detail(
+        &mut self,
+        repo: PathBuf,
+        flow: Option<FlowRef>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = self.section == Section::Repos
+            && self.screen == Some(Screen::FlowDetail)
+            && self
+                .flow_route
+                .as_ref()
+                .is_some_and(|route| route.repo == repo && route.path == path);
+        if same {
+            return;
+        }
+        self.new_run = None;
+        self.push_history();
+        self.section = Section::Repos;
+        self.selected_repo = Some(repo.clone());
+        self.scope_cursor = Some(repo.clone());
+        self.flow_route = Some(FlowRoute { repo, flow, path });
+        self.open_screen(Some(Screen::FlowDetail), window, cx);
+    }
+
+    /// Open the flow-scoped editor for the exact flow Flow detail named.
+    pub(crate) fn open_flow_in_editor(
+        &mut self,
+        repo: PathBuf,
+        flow: Option<FlowRef>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = self.section == Section::Repos
+            && self.screen == Some(Screen::Workflow)
+            && self
+                .flow_route
+                .as_ref()
+                .is_some_and(|route| route.repo == repo && route.path == path);
+        if same {
+            return;
+        }
+        self.new_run = None;
+        self.push_history();
+        self.section = Section::Repos;
+        self.selected_repo = Some(repo.clone());
+        self.scope_cursor = Some(repo.clone());
+        self.flow_route = Some(FlowRoute { repo, flow, path });
+        self.open_screen(Some(Screen::Workflow), window, cx);
+    }
+
+    /// Flow detail's **Back to flows**: consume the entry pushed when the
+    /// detail opened, restoring the repository flow view. A detail reached
+    /// without history (for example a restored route) leaves directly.
+    pub(crate) fn flow_detail_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section != Section::Repos || self.screen != Some(Screen::FlowDetail) {
+            return;
+        }
+        if let Some(saved) = self.history.back() {
+            self.apply_view(saved, window, cx);
+        } else {
+            self.flow_route = None;
+            self.open_screen(Some(Screen::RepoFlows), window, cx);
+        }
+    }
+
     /// Keep the filter, cursor and open run attached to things the new
     /// snapshot still holds.
     fn reconcile_selection(&mut self) {
@@ -1727,9 +2222,17 @@ impl FlowApp {
         {
             // The scan lost the run; that is not a navigation step, so the
             // history stack stays where the person left it.
-            self.clear_detail();
+            self.selected_run = None;
+            self.run_ui.reset();
+            if self.section == Section::Runs {
+                self.screen = None;
+            }
         }
-        if self.screen.is_some()
+        // Only a Runs-section screen is a run screen. A Repos flow view, Flow
+        // detail or flow-scoped editor must survive a scan even though no run
+        // is open (or the open run left the snapshot).
+        if self.section == Section::Runs
+            && self.screen.is_some()
             && self
                 .selected_run
                 .as_ref()
@@ -1768,11 +2271,39 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_repo == repo {
+        // Selecting a row behind the Add page leaves the page (discarding its
+        // form) and lands on the selected repository's flow view. Opening the
+        // page already pushed the view it replaced, so no second entry is
+        // pushed here.
+        let closed_add = self.add_repo.take().is_some();
+        if self
+            .pending_added_repo
+            .as_deref()
+            .is_some_and(|pending| repo.as_deref() != Some(pending))
+        {
+            self.pending_added_repo = None;
+        }
+        // Selecting a repository shows its flow view. A click on the selected
+        // row while Flow detail or the editor is open is still that move, not
+        // a no-op; while the flow view already shows, reselecting only focuses.
+        let leaving_flow_screen =
+            self.section == Section::Repos && self.screen != Some(Screen::RepoFlows);
+        if self.selected_repo == repo && !leaving_flow_screen && !closed_add {
             window.focus(&self.board_focus, cx);
             return;
         }
+        if leaving_flow_screen && !closed_add {
+            self.push_history();
+        }
         self.adopt_repo(repo, cx);
+        if self.section == Section::Repos {
+            if self.screen != Some(Screen::RepoFlows) {
+                self.flow_route = None;
+                self.open_screen(Some(Screen::RepoFlows), window, cx);
+            } else {
+                self.refresh_screens(Some(&mut *window), cx);
+            }
+        }
         window.focus(&self.board_focus, cx);
     }
 
@@ -1802,7 +2333,7 @@ impl FlowApp {
         // while `screen` still names the open one, so a row clicked here moves
         // the editor with the head it sits under.
         if self.section == Section::Repos {
-            self.refresh_screens(cx);
+            self.refresh_screens(None, cx);
         }
         // A scope that no longer holds the open run closes it — but that is
         // the Runs section's detail; the Repos section's screen is not a run,
@@ -1821,80 +2352,126 @@ impl FlowApp {
         cx.notify();
     }
 
-    /// Open or close the list pane's Add-repository popover.
-    pub(crate) fn toggle_add_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_repo_open = !self.add_repo_open;
-        self.add_repo_note = None;
-        if self.add_repo_open {
-            let field = match self.add_repo_field.clone() {
-                Some(field) => field,
-                None => {
-                    let field = cx.new(|cx| {
-                        InputState::new(window, cx).placeholder("~/Developments/some-repo")
-                    });
-                    self.add_repo_field = Some(field.clone());
-                    field
-                }
-            };
-            let handle = field.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
+    /// Open the Add repository page in the detail pane, pushing the view the
+    /// page replaces so Back/Cancel/Escape restore it. The list stays beside
+    /// the page and the page works with zero repositories.
+    pub(crate) fn open_add_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = self.add_repo.clone() {
+            page.update(cx, |page, cx| page.focus_path(window, cx));
+            return;
+        }
+        self.new_run = None;
+        self.push_history();
+        // The page belongs to Repos; opening it from the zero-repo Runs list
+        // lands the section there, while a Repos screen (Flow detail/editor)
+        // stays behind the page for Cancel to restore.
+        if self.section != Section::Repos {
+            self.section = Section::Repos;
+            self.screen = Some(Screen::RepoFlows);
+            self.flow_route = None;
+        }
+        let configured = self.settings.repos.clone();
+        let page = cx.new(|cx| ReposAddPage::new(configured, window, cx));
+        cx.subscribe(&page, |this, _page, event: &ReposAddEvent, cx| {
+            this.on_repos_add_event(event, cx);
+        })
+        .detach();
+        self.add_repo = Some(page);
+        cx.notify();
+    }
+
+    /// The Add page emitted Submit or Cancel: remember the move until the next
+    /// frame, where the window can persist settings, scan, navigate and focus.
+    fn on_repos_add_event(&mut self, event: &ReposAddEvent, cx: &mut Context<Self>) {
+        match event {
+            ReposAddEvent::Submit { path } => {
+                self.pending_nav = Some(PendingNav::AddRepoSubmit { path: path.clone() });
+            }
+            ReposAddEvent::Cancel => {
+                self.pending_nav = Some(PendingNav::AddRepoCancel);
+            }
         }
         cx.notify();
     }
 
-    /// Append the typed path to the remembered repositories and select it.
-    ///
-    /// A folder that is not a git repository is still accepted, with a note: it
-    /// is the owner's configuration, and hiding it would explain nothing.
-    pub(crate) fn add_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self.add_repo_field.clone() else {
-            return;
-        };
-        let typed = field.read(cx).value().trim().to_owned();
-        if typed.is_empty() {
-            self.add_repo_note = Some("Type a folder path first.".to_owned());
-            cx.notify();
+    /// Leave the Add page and restore the view it was opened over through
+    /// history, discarding its unsaved form. Back, Cancel and Escape all take
+    /// this path; the title-bar Back reaches the same prior view via
+    /// [`FlowApp::apply_view`].
+    pub(crate) fn close_add_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.add_repo.take().is_none() {
             return;
         }
-        let path = store::resolve_path(&typed);
+        if self.history.is_empty() {
+            window.focus(&self.board_focus, cx);
+        } else {
+            self.go_back(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Persist the Add page's accepted path, scan, select it and land on its
+    /// repository flow view.
+    fn submit_add_repo(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.add_repo.is_none() {
+            return;
+        }
+        // The page validated the folder and duplicate rules before emitting;
+        // re-check existence against the current filesystem and dedupe against
+        // the current settings so a race cannot write a duplicate entry.
         if !path.is_dir() {
-            self.add_repo_note = Some(format!("{} is not a folder.", store::display_path(&path)));
-            cx.notify();
             return;
         }
-        if self
+        let path = if let Some(existing) = self
             .settings
             .repos
             .iter()
-            .any(|repo| store::same_path(repo, &path))
+            .find(|known| store::same_path(known, &path))
+            .cloned()
         {
-            self.add_repo_note = Some(format!(
-                "{} is already in the list.",
-                store::display_path(&path)
-            ));
-            cx.notify();
-            return;
-        }
-        self.add_repo_note = Some(match warp_flow_core::worktree::Repo::open(&path) {
-            Ok(_) => format!("Added {}.", store::display_path(&path)),
-            Err(_) => format!(
-                "Added {} — it is not a git repository, so a run here has no branch to merge.",
-                store::display_path(&path)
-            ),
-        });
-        self.settings.repos.push(path.clone());
-        let added = path.clone();
-        store::Settings::update(|saved| {
-            if !saved.repos.contains(&added) {
-                saved.repos.push(added);
-            }
-        });
-        field.update(cx, |state, cx| state.set_value("", window, cx));
-        self.add_repo_open = false;
-        // the in-memory list already holds the new folder, so a reload would
-        // see no change and skip the scan; the scan is the point
+            existing
+        } else {
+            self.settings.repos.push(path.clone());
+            let added = path.clone();
+            store::Settings::update(|saved| {
+                if !saved.repos.contains(&added) {
+                    saved.repos.push(added);
+                }
+            });
+            path
+        };
+        self.add_repo = None;
+        // The fresh scan builds the new repository's flow view from a snapshot
+        // that already holds it, so a no-flow repository still auto-opens the
+        // composer. The previous repository's view is reset and dropped for
+        // that to be a first open rather than a refresh of a missing snapshot.
+        self.pending_added_repo = Some(path.clone());
+        self.screens.drop_repo_flows(cx);
+        self.section = Section::Repos;
+        self.screen = Some(Screen::RepoFlows);
+        self.flow_route = None;
         self.start_scan(cx);
         self.adopt_repo(Some(path), cx);
+        self.sync_search_placeholder(window, cx);
+        self.focus_screen(window, cx);
+        cx.notify();
+    }
+
+    /// Drop the temporary flow view once the scan carrying a just-added
+    /// repository arrives, so the next frame opens that repository fresh.
+    fn settle_pending_added_repo(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.pending_added_repo.clone() else {
+            return;
+        };
+        if self.snapshot.repo(&path).is_none() {
+            return;
+        }
+        self.pending_added_repo = None;
+        if self.selected_repo.as_deref() == Some(path.as_path())
+            && self.screen == Some(Screen::RepoFlows)
+        {
+            self.screens.drop_repo_flows(cx);
+        }
     }
 
     /// Forget one repository from this window. The checkout is never touched.
@@ -1912,10 +2489,17 @@ impl FlowApp {
         self.settings.forget(&removed);
         let forgotten = removed.clone();
         store::Settings::update(|saved| saved.forget(&forgotten));
-        self.add_repo_note = Some(format!(
-            "Removed {} from this window; the folder is untouched.",
-            store::display_path(&removed)
-        ));
+        if self
+            .pending_added_repo
+            .as_deref()
+            .is_some_and(|pending| store::same_path(pending, &removed))
+        {
+            self.pending_added_repo = None;
+        }
+        if let Some(page) = self.add_repo.clone() {
+            let configured = self.settings.repos.clone();
+            page.update(cx, |page, cx| page.set_configured_repos(configured, cx));
+        }
         self.start_scan(cx);
         if self
             .selected_repo
@@ -1969,6 +2553,7 @@ impl FlowApp {
         if self.new_run.is_some() {
             self.new_run = None;
         }
+        self.add_repo = None;
         // Opening a run pushes the view being left, unless it is already the
         // same run on its Run tab: reopening the same view is not navigation.
         let same = self.section == Section::Runs
@@ -1982,6 +2567,7 @@ impl FlowApp {
         // the run's own tab: opening a run shows what it is doing
         self.screen = Some(Screen::Run);
         self.section = Section::Runs;
+        self.flow_route = None;
         self.sync_selected_tab();
         self.sync_search_placeholder(window, cx);
         self.run_ui.reset();
@@ -2031,7 +2617,7 @@ impl FlowApp {
 
     // ---- rendering ---------------------------------------------------------
 
-    fn render_empty(&self) -> AnyElement {
+    fn render_empty(&mut self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex_1()
             .min_h_0()
@@ -2064,6 +2650,17 @@ impl FlowApp {
                             .text_color(theme::text_dim())
                             .child("Start warp-flow with a repository and it is remembered here."),
                     )
+                    .child(div().debug_selector(|| "flow-empty-add".into()).child(
+                        controls::button(
+                            "flow-empty-add-button",
+                            "Add repository",
+                            controls::BtnKind::Primary(theme::on_accent()),
+                            theme::accent(),
+                            theme::font_control(),
+                            true,
+                            cx.listener(|this, _, window, cx| this.open_add_repo(window, cx)),
+                        ),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -2184,6 +2781,23 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn screen_for_probe(&self) -> Option<Screen> {
         self.screen
+    }
+
+    /// The repository flow route Flow detail or the flow-scoped editor is
+    /// showing, for the routing probe: configured repository, engine slot and
+    /// flow file.
+    #[doc(hidden)]
+    pub fn flow_route_for_probe(&self) -> Option<(PathBuf, Option<FlowRef>, PathBuf)> {
+        self.flow_route
+            .as_ref()
+            .map(|route| (route.repo.clone(), route.flow.clone(), route.path.clone()))
+    }
+
+    /// The Add repository page entity while the route is open, for a probe
+    /// that reads its path, error and candidate facts.
+    #[doc(hidden)]
+    pub fn add_repo_page_for_probe(&self) -> Option<Entity<ReposAddPage>> {
+        self.add_repo.clone()
     }
 
     /// The run the detail pane (and Back) keeps selected.
@@ -2405,6 +3019,8 @@ impl FlowApp {
                 saved.repos.push(added);
             }
         });
+        self.pending_added_repo = Some(path.clone());
+        self.screens.drop_repo_flows(cx);
         self.start_scan(cx);
         self.adopt_repo(Some(path), cx);
         Ok(())
@@ -2435,6 +3051,22 @@ impl FlowApp {
 
 impl Render for FlowApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Route moves requested by the repository flow view or Flow detail
+        // events are applied here, where the window is available for history
+        // restore, focus and building the destination entity.
+        if let Some(nav) = self.pending_nav.take() {
+            match nav {
+                PendingNav::OpenFlowDetail { repo, flow, path } => {
+                    self.open_flow_detail(repo, flow, path, window, cx);
+                }
+                PendingNav::OpenFlowEditor { repo, flow, path } => {
+                    self.open_flow_in_editor(repo, flow, path, window, cx);
+                }
+                PendingNav::FlowDetailBack => self.flow_detail_back(window, cx),
+                PendingNav::AddRepoSubmit { path } => self.submit_add_repo(path, window, cx),
+                PendingNav::AddRepoCancel => self.close_add_repo(window, cx),
+            }
+        }
         self.sync_window_title(window);
         // Pane moves are rebuilt every frame from the panes actually drawn.
         self.pane_nav.begin_frame();
@@ -2691,7 +3323,7 @@ impl FlowApp {
     fn render_runs_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let page_open = self.new_run.is_some();
         if !page_open && self.settings.repos.is_empty() {
-            return self.render_empty();
+            return self.render_empty(cx);
         }
         let open = !page_open
             && self.run_tab().is_some()
@@ -2735,13 +3367,27 @@ impl FlowApp {
             .into_any_element()
     }
 
-    /// The Repos section's detail: the selected repository's head and its
-    /// workflow editor.
+    /// The Repos section's detail: the Add repository page while it is open,
+    /// otherwise the selected repository's flow view or Flow detail (or the
+    /// flow-scoped editor handed off from them).
     fn render_repos_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let body = if self.settings.repos.is_empty() {
-            self.render_empty()
+        let body = if let Some(page) = self.add_repo.clone() {
+            page.into_any_element()
+        } else if self.settings.repos.is_empty() {
+            self.render_empty(cx)
         } else {
-            self.render_repo_detail(window, cx)
+            self.ensure_repo_flows_for_render(window, cx);
+            match self.screen {
+                // Flow detail draws its own header; it is not wrapped under a
+                // second repository head.
+                Some(Screen::FlowDetail) => {
+                    if self.screens.flow_detail_for_probe().is_none() {
+                        self.sync_flow_detail(cx);
+                    }
+                    self.screens.render(Screen::FlowDetail)
+                }
+                _ => self.render_repo_detail(window, cx),
+            }
         };
         // The section's keyboard target: focus_screen parks focus on
         // `board_focus`, so the window's actions (Ctrl/Cmd+K, Back, Ctrl+\)
@@ -2886,6 +3532,49 @@ impl FlowApp {
 }
 
 // ---- small rendering helpers ----------------------------------------------
+
+/// The workflow name a run record names: `run.md`'s `workflow@revision` without
+/// the revision, or the bare name. `None` when the record names no workflow.
+fn run_workflow_name(workflow: &str) -> Option<String> {
+    let name = workflow
+        .rsplit_once('@')
+        .map_or(workflow, |(name, _)| name)
+        .trim();
+    (!name.is_empty() && name != "—").then(|| name.to_owned())
+}
+
+/// Whether a repository flow answers to the run's workflow name: its identity
+/// (the legacy flow's embedded name or a named flow's id) or its parsed graph
+/// name.
+fn flow_matches_name(flow: &FlowView, name: &str) -> bool {
+    flow.id.as_deref() == Some(name)
+        || flow.graph.as_ref().is_some_and(|graph| graph.name == name)
+        || matches!(flow.flow_ref(), Some(FlowRef::Named(id)) if id == name)
+}
+
+/// The honest problem summary for a route whose flow or repository left the
+/// scan: the flow's slot identity is kept for the header, but there is no
+/// graph, revision or fabricated count.
+fn missing_flow_view(route: &FlowRoute, problem: &str) -> FlowView {
+    let (source, id) = match &route.flow {
+        Some(FlowRef::Legacy) => (FlowSource::Legacy, None),
+        Some(FlowRef::Named(id)) => (FlowSource::Named, Some(id.clone())),
+        // An unreadable legacy file has no slot identity. Mark it so
+        // `show_flow_view` reports the unavailable slot rather than opening the
+        // legacy default.
+        None => (FlowSource::Named, None),
+    };
+    FlowView {
+        id,
+        source,
+        path: route.path.clone(),
+        revision: None,
+        graph: None,
+        steps: 0,
+        gates: 0,
+        problem: Some(problem.to_owned()),
+    }
+}
 
 /// A repository's name: the last segment of its path, which is what the runs
 /// list, the detail's head and a debug selector call it.

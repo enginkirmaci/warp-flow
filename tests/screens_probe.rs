@@ -267,8 +267,12 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
     click(cx, "flow-rail-repos");
     assert!(cx.debug_bounds("flow-repo-detail").is_some());
     assert!(
-        cx.debug_bounds("flow-workflow-column").is_some(),
-        "Repos keeps the repository workflow editor"
+        cx.debug_bounds("flow-repo-flows").is_some(),
+        "Repos opens the repository flow view"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-column").is_none(),
+        "the workflow editor is not the Repos default"
     );
     click(cx, "flow-rail-settings");
     assert!(cx.debug_bounds("flow-screen-settings").is_some());

@@ -51,9 +51,37 @@ fn scratch_home(name: &str) -> PathBuf {
     home
 }
 
+/// A minimal valid gate-only flow named `name` at `revision`.
+fn flow_toml(name: &str, revision: u32) -> String {
+    format!(
+        "schema = 3\nname = \"{name}\"\nrevision = {revision}\n\n[[step]]\n\
+         id = \"check\"\nkind = \"gate\"\ncommand = \"true\"\ndepends_on = []\n"
+    )
+}
+
+/// Write the legacy `.flow/workflow.toml` flow of `repo`.
+fn seed_legacy_flow(repo: &Path, name: &str, revision: u32) {
+    let path = warp_flow_core::layout::workflow_file(repo);
+    fs::create_dir_all(path.parent().expect("the .flow folder")).expect("the .flow folder");
+    fs::write(path, flow_toml(name, revision)).expect("legacy flow");
+}
+
+/// Write a named `.flow/<id>.toml` flow of `repo`.
+fn seed_named_flow(repo: &Path, id: &str, revision: u32) {
+    let path = warp_flow_core::layout::named_flow_file(repo, id);
+    fs::create_dir_all(path.parent().expect("the .flow folder")).expect("the .flow folder");
+    fs::write(path, flow_toml(id, revision)).expect("named flow");
+}
+
+/// Read `path` as a workflow, failing the probe when it is not a valid graph.
+fn read_workflow(path: &Path) -> warp_flow_core::graph::Workflow {
+    warp_flow_core::graph::Workflow::read(path)
+        .unwrap_or_else(|error| panic!("{} should be a valid workflow: {error}", path.display()))
+}
+
 /// A throwaway git repository with real repository documents (root README.md
-/// and docs/**/*.md) and the workflow folder a run needs, but no issue folder:
-/// the page is the only way a run appears.
+/// and docs/**/*.md), its legacy default flow and the workflow folder a run
+/// needs, but no issue folder: the page is the only way a run appears.
 fn seed_repo(home: &Path, name: &str) -> PathBuf {
     let repo = home.join(name);
     fs::create_dir_all(&repo).expect("repository folder");
@@ -82,6 +110,7 @@ fn seed_repo(home: &Path, name: &str) -> PathBuf {
     fs::write(repo.join("docs/.hidden/secret.md"), "# Hidden secret\n").expect("hidden doc");
     fs::write(repo.join("docs/notes.txt"), "not markdown\n").expect("non-markdown");
     fs::create_dir_all(warp_flow_core::layout::dir(&repo)).expect("the .flow folder");
+    seed_legacy_flow(&repo, "implement", 1);
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "--quiet", "-m", "probe"]);
     repo
@@ -164,6 +193,12 @@ fn click(cx: &mut VisualTestContext, name: &str) {
     };
     cx.simulate_click(center, Modifiers::default());
     settle(cx);
+}
+
+/// Whether the accessibility tree carries a control with this exact name.
+fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
+    use gpui_kit::test::TestQueryExt as _;
+    cx.update(|window, _| window.try_find_by_label(label).is_some())
 }
 
 fn state<T>(
@@ -273,6 +308,10 @@ fn new_run_is_a_page_in_the_detail_pane_beside_the_runs_list(cx: &mut TestAppCon
         "flow-new-run-triage-note",
         "flow-new-run-branch",
         "flow-new-run-folder",
+        "flow-new-run-flow",
+        "flow-new-run-flow-label",
+        "flow-new-run-flow-options",
+        "flow-new-run-flow-implement",
         "flow-new-run-sources",
         "flow-new-run-source-count",
         "flow-new-run-sources-empty",
@@ -290,6 +329,20 @@ fn new_run_is_a_page_in_the_detail_pane_beside_the_runs_list(cx: &mut TestAppCon
         state(handle, cx, |app| app.new_run_repo_for_probe()),
         Some(repo.clone()),
         "the page defaults to the first configured repository"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_flow_options_for_probe()),
+        vec!["implement".to_owned()],
+        "the Flow choice lists the repository's flow"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("implement".to_owned()),
+        "the legacy flow is preselected as the repository default"
+    );
+    assert!(
+        has_label(cx, "Flow implement"),
+        "the flow choice has an accessible label"
     );
     assert_eq!(
         history_len(handle, cx),
@@ -802,6 +855,20 @@ fn new_run_writes_the_issue_folder_and_opens_the_run(cx: &mut TestAppContext) {
         spec,
         "# Probe the new run form\n\nCreate a run from the screen.\n"
     );
+    let pin = warp_flow_core::layout::pinned_workflow(&folder);
+    assert_eq!(
+        pin,
+        folder.join("workflow.toml"),
+        "the default flow is pinned at the issue folder's workflow.toml"
+    );
+    let pinned = read_workflow(&pin);
+    assert_eq!(pinned.name, "implement");
+    assert_eq!(pinned.revision, 1, "the repository flow's revision is kept");
+    assert_eq!(
+        pinned,
+        read_workflow(&warp_flow_core::layout::workflow_file(&repo)),
+        "the pin is the preselected legacy default's graph"
+    );
 
     // The real scan lands the run, and the window opens it with Start run in reach.
     let key = handle
@@ -884,6 +951,11 @@ fn source_only_create_writes_title_slug_brief_and_copies_the_document(cx: &mut T
         fs::read(repo.join("docs/guide.md")).expect("real document"),
         "the actual repository document is copied into attachments"
     );
+    assert_eq!(
+        read_workflow(&warp_flow_core::layout::pinned_workflow(&issue)).name,
+        "implement",
+        "a selected default flow is pinned beside spec.md"
+    );
     let run = handle
         .read_with(cx, |app, _| app.run_screen_for_probe().cloned())
         .expect("the window is open")
@@ -907,6 +979,13 @@ fn source_only_create_writes_title_slug_brief_and_copies_the_document(cx: &mut T
     assert!(
         repo.join(".scratch/user-guide-2/spec.md").is_file(),
         "a second source-only run gets the next unique slug"
+    );
+    assert_eq!(
+        read_workflow(&warp_flow_core::layout::pinned_workflow(
+            repo.join(".scratch/user-guide-2")
+        ))
+        .name,
+        "implement"
     );
     cleanup(&home);
 }
@@ -1012,6 +1091,11 @@ fn new_run_attaches_files_to_the_request(cx: &mut TestAppContext) {
         fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
         "# Probe the attached request\n\nCreate a run with attachments.\n\n## Attachments\n\n![](attachments/shot.png)\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
     );
+    assert_eq!(
+        read_workflow(&warp_flow_core::layout::pinned_workflow(&issue)).name,
+        "implement",
+        "the created run carries its pinned flow beside the attachments"
+    );
     cleanup(&home);
 }
 
@@ -1082,6 +1166,10 @@ fn new_run_pastes_an_image_into_the_request(cx: &mut TestAppContext) {
             .expect("spec.md")
             .contains("![](attachments/paste-1.png)"),
         "spec.md embeds the pasted image"
+    );
+    assert_eq!(
+        read_workflow(&warp_flow_core::layout::pinned_workflow(&issue)).name,
+        "implement"
     );
     cleanup(&home);
 }
@@ -1188,6 +1276,14 @@ fn new_run_repository_defaults_to_the_scope_and_picks_another(cx: &mut TestAppCo
             .is_file(),
         "the picked repository receives the issue folder"
     );
+    let pinned = read_workflow(&warp_flow_core::layout::pinned_workflow(
+        first.join(".scratch/a-run-for-the-second-repository"),
+    ));
+    assert_eq!(
+        (pinned.name.as_str(), pinned.revision),
+        ("implement", 1),
+        "the picked repository's default flow is pinned"
+    );
     assert!(
         !second.join(".scratch").exists(),
         "the other repository is untouched"
@@ -1224,6 +1320,11 @@ fn new_run_from_a_configured_subfolder_writes_at_the_git_root(cx: &mut TestAppCo
     assert_eq!(
         fs::read_to_string(issue.join("spec.md")).expect("spec.md at the git root"),
         "# Fix the nested checkout\n\nWrite the issue at the git root.\n"
+    );
+    assert_eq!(
+        read_workflow(&warp_flow_core::layout::pinned_workflow(&issue)).name,
+        "implement",
+        "the flow is found at the git root even for a configured subfolder"
     );
     assert!(
         !configured.join(".scratch").exists(),
@@ -1324,6 +1425,419 @@ fn failed_create_keeps_the_form_and_reports_inline(cx: &mut TestAppContext) {
         repo.join(".scratch/create-the-failing-run/spec.md")
             .is_file(),
         "the preserved request still creates the run"
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn new_run_flow_choice_lists_the_repository_flows_and_pins_the_chosen_one(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("flow-choice");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    seed_named_flow(&repo, "review", 4);
+    seed_named_flow(&repo, "release", 2);
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    for selector in [
+        "flow-new-run-flow",
+        "flow-new-run-flow-label",
+        "flow-new-run-flow-implement",
+        "flow-new-run-flow-review",
+        "flow-new-run-flow-release",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "the Flow choice shows {selector}"
+        );
+    }
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_flow_options_for_probe()),
+        vec![
+            "implement".to_owned(),
+            "release".to_owned(),
+            "review".to_owned()
+        ],
+        "only this repository's flows, legacy first then named ids"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("implement".to_owned()),
+        "the legacy flow is the default and is preselected"
+    );
+    for label in ["Flow implement", "Flow release", "Flow review"] {
+        assert!(
+            has_label(cx, label),
+            "the option is named for assistive tech: {label}"
+        );
+    }
+
+    click(cx, "flow-new-run-flow-review");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("review".to_owned()),
+        "clicking a flow picks it"
+    );
+    click(cx, "flow-new-run-request");
+    cx.simulate_input("Pin the review flow");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Create a run pinned to the named flow.");
+    settle(cx);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+
+    let issue = repo.join(".scratch/pin-the-review-flow");
+    assert_eq!(
+        fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
+        "# Pin the review flow\n\nCreate a run pinned to the named flow.\n",
+        "spec.md keeps its request and carries no flow field"
+    );
+    let pin = warp_flow_core::layout::pinned_workflow(&issue);
+    assert_eq!(pin, issue.join("workflow.toml"));
+    let pinned = read_workflow(&pin);
+    assert_eq!(pinned.name, "review");
+    assert_eq!(pinned.revision, 4, "the source flow's revision is pinned");
+    assert_eq!(
+        pinned,
+        read_workflow(&warp_flow_core::layout::named_flow_file(&repo, "review")),
+        "the pin is the selected named flow's graph"
+    );
+
+    // A second run without choosing another flow pins the default (legacy).
+    open_new_run(cx);
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("implement".to_owned()),
+        "reopening the page preselects the default again"
+    );
+    cx.simulate_input("Pin the default flow");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("The legacy default is preselected.");
+    settle(cx);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    let second = repo.join(".scratch/pin-the-default-flow");
+    let pinned = read_workflow(&warp_flow_core::layout::pinned_workflow(&second));
+    assert_eq!((pinned.name.as_str(), pinned.revision), ("implement", 1));
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn changing_the_repository_resets_the_flow_choice_to_its_default(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("flow-reset");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let first = seed_repo(&home, "repo-a");
+    seed_named_flow(&first, "review", 2);
+    let second = seed_repo(&home, "repo-b");
+    seed_legacy_flow(&second, "build", 3);
+    seed_named_flow(&second, "extra", 1);
+    let handle = open_app(cx, vec![first.clone(), second.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("implement".to_owned())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_flow_options_for_probe()),
+        vec!["implement".to_owned(), "review".to_owned()]
+    );
+    click(cx, "flow-new-run-flow-review");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("review".to_owned())
+    );
+
+    click(cx, "flow-new-run-repo-repo-b");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_repo_for_probe()),
+        Some(second.clone())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_flow_options_for_probe()),
+        vec!["build".to_owned(), "extra".to_owned()],
+        "only the picked repository's flows are listed"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("build".to_owned()),
+        "the new repository's default is preselected"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-review").is_none(),
+        "the previous repository's flow option is gone"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-build").is_some(),
+        "the new repository's flow option is shown"
+    );
+    assert!(has_label(cx, "Flow build"));
+
+    click(cx, "flow-new-run-flow-extra");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("extra".to_owned())
+    );
+    click(cx, "flow-new-run-repo-repo-a");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("implement".to_owned()),
+        "returning to the first repository resets to its default, not the prior pick"
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_repository_without_flows_shows_the_empty_state_and_creates_unpinned(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("flow-empty");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    fs::remove_file(warp_flow_core::layout::workflow_file(&repo)).expect("remove the only flow");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert!(cx.debug_bounds("flow-new-run-flow").is_some());
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-empty").is_some(),
+        "the no-flow state is shown honestly"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-implement").is_none(),
+        "no flow option is fabricated"
+    );
+    assert!(
+        state(handle, cx, |app| app.new_run_flow_options_for_probe()).is_empty(),
+        "no flow is offered"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        None
+    );
+    let note = state(handle, cx, |app| app.new_run_flow_note_for_probe())
+        .expect("the empty state message");
+    assert!(note.contains("No flows"), "{note}");
+    assert!(note.contains("unpinned"), "{note}");
+
+    cx.simulate_input("No flow run");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Created without a flow.");
+    settle(cx);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    let issue = repo.join(".scratch/no-flow-run");
+    assert_eq!(
+        fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
+        "# No flow run\n\nCreated without a flow.\n"
+    );
+    assert!(
+        !issue.join("workflow.toml").exists(),
+        "no flow selected keeps the unpinned creation path"
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn broken_flows_are_not_offered_as_usable(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("flow-broken");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    fs::write(
+        warp_flow_core::layout::workflow_file(&repo),
+        flow_toml("implement", 2).replace("depends_on = []", "depends_on = [\"missing\"]"),
+    )
+    .expect("break the legacy flow");
+    seed_named_flow(&repo, "review", 3);
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_flow_options_for_probe()),
+        vec!["review".to_owned()],
+        "the broken legacy flow is not offered"
+    );
+    assert!(cx.debug_bounds("flow-new-run-flow-review").is_some());
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-implement").is_none(),
+        "the broken flow has no option"
+    );
+    assert!(
+        !has_label(cx, "Flow implement"),
+        "a broken flow has no accessible flow option"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        None,
+        "a broken default is not replaced by another flow"
+    );
+    let note = state(handle, cx, |app| app.new_run_flow_note_for_probe())
+        .expect("the broken flow is reported");
+    assert!(note.contains("implement"), "{note}");
+    assert!(note.contains("missing"), "{note}");
+    assert!(note.contains("Not offered"), "{note}");
+
+    click(cx, "flow-new-run-flow-review");
+    click(cx, "flow-new-run-request");
+    cx.simulate_input("Pick the healthy flow");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("The broken legacy flow is not used.");
+    settle(cx);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    let issue = repo.join(".scratch/pick-the-healthy-flow");
+    let pinned = read_workflow(&warp_flow_core::layout::pinned_workflow(&issue));
+    assert_eq!((pinned.name.as_str(), pinned.revision), ("review", 3));
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn an_unreadable_flow_set_shows_unavailable_and_creates_unpinned(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("flow-unavailable");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    // The named flow reuses the legacy identity, so the engine refuses the set.
+    seed_named_flow(&repo, "implement", 2);
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert!(cx.debug_bounds("flow-new-run-flow").is_some());
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-unavailable").is_some(),
+        "the unavailable state is shown honestly"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-implement").is_none(),
+        "no flow is fabricated from an unreadable set"
+    );
+    assert!(state(handle, cx, |app| app.new_run_flow_options_for_probe()).is_empty());
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        None
+    );
+    let note = state(handle, cx, |app| app.new_run_flow_note_for_probe())
+        .expect("the unavailable message");
+    assert!(
+        note.contains("duplicate flow name `implement`"),
+        "the engine's problem is shown: {note}"
+    );
+
+    cx.simulate_input("Unavailable flow run");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Created without a selectable flow.");
+    settle(cx);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    let issue = repo.join(".scratch/unavailable-flow-run");
+    assert!(issue.join("spec.md").is_file());
+    assert!(
+        !issue.join("workflow.toml").exists(),
+        "an unavailable flow set leaves the creation unpinned"
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_flow_that_disappears_before_create_reports_inline_and_leaves_nothing(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("flow-failure");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    seed_named_flow(&repo, "review", 2);
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    click(cx, "flow-new-run-flow-review");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        Some("review".to_owned())
+    );
+    click(cx, "flow-new-run-request");
+    cx.simulate_input("Lose the review flow");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("The flow vanishes before Create.");
+    settle(cx);
+    fs::remove_file(warp_flow_core::layout::named_flow_file(&repo, "review"))
+        .expect("remove the picked flow");
+
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-new-run").is_some(),
+        "a refused pin leaves the page open"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-error").is_some(),
+        "the engine's refusal is shown inline"
+    );
+    let error = state(handle, cx, |app| app.new_run_error_for_probe()).expect("the inline error");
+    assert!(error.contains("review"), "{error}");
+    assert!(error.contains("no flow named"), "{error}");
+    assert!(
+        !repo.join(".scratch").exists(),
+        "a refused flow pin leaves no issue folder or .scratch debris"
+    );
+    assert_eq!(
+        handle
+            .read_with(cx, |app, cx| app.new_run_request_for_probe(cx))
+            .expect("the page is open"),
+        Some("Lose the review flow\nThe flow vanishes before Create.".to_owned()),
+        "the request is preserved"
+    );
+
+    // Restoring the flow lets the same form create the pinned run.
+    seed_named_flow(&repo, "review", 2);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    let issue = repo.join(".scratch/lose-the-review-flow");
+    assert_eq!(
+        read_workflow(&warp_flow_core::layout::pinned_workflow(&issue)).name,
+        "review"
     );
     cleanup(&home);
 }

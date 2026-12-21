@@ -2236,6 +2236,16 @@ fn run_dispatch_uses_the_shared_ensure_and_passive_paths_stay_passive() {
         "the workflow editor must not start the headless runtime from a render/catalog path"
     );
 
+    let author = code_text(include_str!("../../../src/author_host.rs"));
+    assert!(
+        author.contains("DoorClient::ensure_started()"),
+        "the authoring host ensures the headless runtime only on its explicit Generate worker"
+    );
+    assert!(
+        !author.contains("DoorClient::local") && !author.contains("DoorClient::connect"),
+        "the authoring host connects through the explicit ensure path, not a passive connect"
+    );
+
     // No UI source path may trigger a start at all.
     let ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/ui");
     let mut pending = vec![ui_dir];
@@ -2253,6 +2263,37 @@ fn run_dispatch_uses_the_shared_ensure_and_passive_paths_stay_passive() {
                     "{} must not start the runtime from a UI/render path",
                     path.display()
                 );
+            }
+        }
+    }
+
+    // Across the whole app source tree, `ensure_started` is allowed only on
+    // the explicit action paths: the run host driver, the CLI's real run and
+    // the authoring host's explicit Generate worker. Everything else —
+    // watch, catalog, render and passive reads — stays passive.
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src");
+    let allowed = ["author_host.rs", "bin/warp-flow-cli.rs", "host.rs"];
+    let mut pending = vec![src_dir.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("the app source directory") {
+            let path = entry.expect("app source directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+                let relative = path
+                    .strip_prefix(&src_dir)
+                    .expect("a source path under src")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let source = fs::read_to_string(&path).expect("app source");
+                let code = code_text(&source);
+                if code.contains("ensure_started") {
+                    assert!(
+                        allowed.contains(&relative.as_str()),
+                        "{relative} may not call ensure_started; only the explicit run/CLI and \
+                         authoring-host action paths may start the headless runtime"
+                    );
+                }
             }
         }
     }

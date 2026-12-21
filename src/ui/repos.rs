@@ -3,19 +3,20 @@
 //!
 //! A repository row is the design's 64: the star, the name at 15/600, and the
 //! age of its newest run; the second line names the repository's path and how
-//! many gate steps its workflow defines, which is what the section's detail
-//! opens. Hover gives Open in Station and Forget — this list is the one place
+//! many flows it has in its `.flow/` folder, which is what the section's detail
+//! lists. Hover gives Open in Station and Forget — this list is the one place
 //! a repository is added or forgotten, so forgetting one starts here. Forget
 //! takes two presses (the first arms the row) and never touches the folder on
-//! disk. The row selects the repository, which is what the workflow editor
-//! reads. The Runs section picks a repository from its own scope menu; it has
-//! one list, the runs.
+//! disk. The row selects the repository, which is what the repository flow
+//! view reads. The Runs section picks a repository from its own scope menu; it
+//! has one list, the runs.
 //!
-//! The pane's frame, its resize bar and its `+` popover are the family's list
-//! pane, shared with the runs list ([`crate::ui::runs`]).
+//! The pane's frame, its resize bar and its `+` Add-repository entry are the
+//! family's list pane, shared with the runs list ([`crate::ui::runs`]).
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, div, px};
+use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, controls, icon, shell};
 
@@ -51,12 +52,18 @@ impl FlowApp {
             .filter(|repo| !self.settings.is_favorite(&repo.path))
             .filter(|repo| search::matches_repository(&repo.name, &repo.path, query))
             .collect();
-        let gates: usize = favorites
+        let flows: usize = favorites
             .iter()
             .chain(rest.iter())
-            .map(|repo| repo.gates)
+            .map(|repo| repo.flow_count())
             .sum();
         let repositories = favorites.len() + rest.len();
+        let repositories_word = if repositories == 1 {
+            "1 repository".to_owned()
+        } else {
+            format!("{repositories} repositories")
+        };
+        let summary = format!("{repositories_word} · {}", plural(flows, "flow"));
 
         let mut rows = div()
             .id("flow-list-scroll")
@@ -113,35 +120,28 @@ impl FlowApp {
                             .child("Repositories"),
                     )
                     .child(
-                        div()
-                            .relative()
-                            .child(
-                                controls::icon_button("flow-list-add", "Add a repository")
-                                    .debug_selector(|| "flow-list-add".into())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_add_repo(window, cx);
-                                    }))
-                                    .child(icon(
-                                        "icons/icon-plus.svg",
-                                        px(theme::icon_medium()),
-                                        theme::text_muted(),
-                                    )),
-                            )
-                            .when(self.add_repo_open, |slot| {
-                                slot.child(self.render_add_repo_popover(cx))
-                            }),
+                        controls::icon_button("flow-list-add", "Add a repository")
+                            .debug_selector(|| "flow-list-add".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_add_repo(window, cx);
+                            }))
+                            .child(icon(
+                                "icons/icon-plus.svg",
+                                px(theme::icon_medium()),
+                                theme::text_muted(),
+                            )),
                     ),
             )
             .child(
                 div()
+                    .id("flow-list-summary")
                     .debug_selector(|| "flow-list-summary".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(summary.clone())
+                    .test_support()
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::text_muted())
-                    .child(format!(
-                        "{} · {}",
-                        plural(repositories, "repository"),
-                        plural(gates, "gate")
-                    )),
+                    .child(summary),
             );
 
         shell::list_pane(width)
@@ -151,68 +151,6 @@ impl FlowApp {
             .child(rows)
             .child(resize_bar(cx))
             .into_any_element()
-    }
-
-    /// The Add-repository popover: a path field and the button that appends it.
-    ///
-    /// The list pane is the one place a repository is added or forgotten now
-    /// that the Gates tab is gone (ADR-0015). A folder that is not a git
-    /// repository is still accepted, with a note: it is the owner's
-    /// configuration, and hiding it would explain nothing.
-    fn render_add_repo_popover(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut card = controls::popover_card()
-            .id("flow-add-repo")
-            .debug_selector(|| "flow-add-repo".into())
-            .absolute()
-            .top(px(30.))
-            .right_0()
-            .w(px(300.))
-            .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.add_repo_open = false;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .text_size(px(theme::font_label()))
-                    .text_color(theme::text_muted())
-                    .child("Add a repository"),
-            );
-        if let Some(field) = &self.add_repo_field {
-            card = card.child(
-                div()
-                    .px(px(8.))
-                    .pb(px(6.))
-                    .child(warpui_kit_core::field::mono_input(field)),
-            );
-        }
-        card = card.child(div().px(px(8.)).pb(px(4.)).flex().justify_end().child(
-            controls::button(
-                "flow-add-repo-submit",
-                "Add",
-                controls::BtnKind::Primary(theme::on_accent()),
-                theme::accent(),
-                theme::font_control(),
-                true,
-                cx.listener(|this, _, window, cx| {
-                    this.add_repository(window, cx);
-                }),
-            ),
-        ));
-        if let Some(note) = &self.add_repo_note {
-            card = card.child(
-                div()
-                    .debug_selector(|| "flow-add-repo-note".into())
-                    .px(px(8.))
-                    .pb(px(6.))
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child(note.clone()),
-            );
-        }
-        card.into_any_element()
     }
 
     /// The list's first row: every run at once, the default scope.
@@ -476,16 +414,23 @@ fn repo_row_frame(id: impl Into<gpui::ElementId>, selected: bool) -> gpui::State
         .border_color(theme::hairline())
 }
 
-/// The Repos section's second line: the repository's own path and how many gate
-/// steps its `.flow/workflow.toml` defines. A repository row in that section is
-/// a place, not a run count, so it reads the way `Repos › Workflow` will open.
+/// The Repos section's second line: the repository's own path and how many
+/// flows its `.flow/` folder holds (the store's flow count, broken files
+/// included). A repository row in that section is a place, not a run count.
 fn repo_facts_line(repo: &store::RepoView) -> AnyElement {
     let path = repo
         .root
         .as_deref()
         .map(store::display_path)
         .unwrap_or_else(|| store::display_path(&repo.path));
+    let flows = plural(repo.flow_count(), "flow");
+    let label = format!("{path} · {flows}");
+    let id = format!("flow-repo-facts-line-{}", repo.name);
     div()
+        .id(SharedString::from(id))
+        .role(gpui::Role::Group)
+        .aria_label(label)
+        .test_support()
         .flex()
         .items_center()
         .gap(px(8.))
@@ -506,11 +451,7 @@ fn repo_facts_line(repo: &store::RepoView) -> AnyElement {
                 .text_color(theme::line_strong())
                 .child("·"),
         )
-        .child(div().flex_shrink_0().child(format!(
-            "{} {}",
-            repo.gates,
-            plural(repo.gates, "gate")
-        )))
+        .child(div().flex_shrink_0().child(flows))
         .into_any_element()
 }
 

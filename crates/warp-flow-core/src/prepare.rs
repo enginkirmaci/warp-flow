@@ -5,17 +5,22 @@
 //! issue's tasks, and only then contact a harness. This module owns that
 //! sequence once so the two drivers cannot drift (S4a).
 //!
-//! A repository has one flow document (ADR-0015): the workflow carries its gate
-//! steps' commands and its merge step's policy, so there is no second file to
-//! read and no cross-file name to reconcile.
+//! A repository may hold several flows in `.flow/` (ADR-0028): the legacy
+//! `<repo>/.flow/workflow.toml` default and named `<repo>/.flow/<id>.toml`
+//! files. A workflow carries its gate steps' commands and its merge step's
+//! policy, so there is no second file to read and no cross-file name to
+//! reconcile.
 //!
-//! A workflow's template belongs to the repository: `Repos › Workflow` edits
-//! `<repo>/.flow/workflow.toml` and appends a revision, and a run copies the
-//! template it starts on into its issue folder. The issue's copy is what a run
-//! reads, so a template edited mid-run never reaches a run that already
-//! started; when an issue folder carries no copy, preparation falls back to the
-//! repository's template, so a run started by hand or by the CLI reads the same
-//! graph.
+//! A flow belongs to the repository and revises in place; a run copies the flow
+//! it starts on into its issue folder. The issue's pinned copy is what a run
+//! reads, so a flow edited mid-run never reaches a run that already started. An
+//! existing `<issue>/workflow.toml` always wins: an explicit flow selection is
+//! resolved only while the issue is unpinned, and a selection naming another
+//! flow is refused rather than switching a pinned run. When an issue folder
+//! carries no copy, [`prepare_with_flow`] resolves the selected flow, else the
+//! legacy default, else a sole flow, and refuses an ambiguous or broken choice
+//! without falling back; [`prepare`] uses the same default rule with no
+//! selection.
 //!
 //! A run also refuses to start on a working tree that is dirty outside the
 //! issue folder: the engine owns the issue folder and commits only that folder,
@@ -28,12 +33,43 @@ use std::process::Command;
 
 use crate::artifact::{Document, Issue};
 use crate::control::Control;
+use crate::flows::{FlowRef, FlowSet};
 use crate::graph::Workflow;
 use crate::harness::Harness;
 use crate::layout;
 use crate::run::{LogSink, ResumeReason, Runner, RunnerConfig};
 use crate::worktree::Repo;
 use crate::{Error, Result, skill};
+
+/// Where a prepared run's workflow came from.
+///
+/// The issue folder's pinned copy at `<issue>/workflow.toml` always wins; it is
+/// not a repository slot, so a pinned run records [`FlowSource::Pinned`]. Only
+/// an unpinned issue resolves a repository flow, either the legacy default or a
+/// named flow (ADR-0028).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowSource {
+    /// The issue folder's own pinned copy. The run reads only that copy.
+    Pinned,
+    /// A repository flow in `<repo>/.flow/`: the legacy default slot or a named
+    /// flow.
+    Repository(FlowRef),
+}
+
+impl FlowSource {
+    /// Whether the workflow is the issue's pinned copy.
+    pub fn is_pinned(&self) -> bool {
+        matches!(self, Self::Pinned)
+    }
+
+    /// The repository slot the workflow came from, or `None` for a pinned copy.
+    pub fn flow_ref(&self) -> Option<&FlowRef> {
+        match self {
+            Self::Pinned => None,
+            Self::Repository(flow) => Some(flow),
+        }
+    }
+}
 
 /// Everything a run needs before it may contact a harness.
 ///
@@ -48,8 +84,15 @@ pub struct Prepared {
     pub repo: Repo,
     /// The workflow this run's issue folder carries.
     pub workflow: Workflow,
-    /// The file the workflow was read from: the issue's copy, or the
-    /// repository's template when the folder carries none.
+    /// The resolved flow's identity: a named flow's id, the legacy flow's
+    /// embedded `Workflow.name`, or a pinned copy's embedded name. For a named
+    /// flow this equals `workflow.name`.
+    pub flow_id: String,
+    /// Where the workflow came from: the issue's pinned copy or a repository
+    /// flow slot.
+    pub flow_source: FlowSource,
+    /// The file the workflow was read from: the issue's pinned copy, or the
+    /// repository flow when the folder carries none.
     pub workflow_path: PathBuf,
     /// The issue's tasks as they stand at preparation time.
     pub state: Issue,
@@ -57,20 +100,53 @@ pub struct Prepared {
     pub title: String,
 }
 
-/// Read and validate everything a run needs, without contacting a harness.
+/// Read and validate everything a run needs, using the default flow.
+///
+/// An existing `<issue>/workflow.toml` pin always wins. For an unpinned issue
+/// this is [`prepare_with_flow`] with no explicit selection: the legacy flow is
+/// the default, else a sole flow, else multiple named flows are refused.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Run`] when `issue` is not inside a git repository, when the
-/// repository or the issue folder cannot be read, or when the workflow has no
-/// enabled step; the workflow's own parse and validation errors come from
-/// [`Workflow::read`] and [`Workflow::validate`].
+/// The same as [`prepare_with_flow`].
 pub fn prepare(issue: &Path) -> Result<Prepared> {
+    prepare_with_flow(issue, None)
+}
+
+/// Read and validate everything a run needs for an issue, without contacting a
+/// harness, selecting `flow` for an unpinned issue.
+///
+/// `flow` names a flow identity: a named flow's id, or the legacy flow's
+/// embedded `Workflow.name`. An existing `<issue>/workflow.toml` pin always
+/// wins; a selection naming a different flow is refused and the pin is left
+/// untouched, while a selection matching the pinned workflow's name is a
+/// no-op. On an unpinned issue the selection resolves through [`crate::flows`]:
+/// an explicit selection wins, else the legacy default, else a sole flow, else
+/// the repository is ambiguous and refused. A broken or unknown chosen flow is
+/// an error; preparation never falls back to another flow. `flow = None`
+/// applies the default rule alone.
+///
+/// Whether the run is pinned or not, the checks after resolution are the same:
+/// the graph is validated, at least one step is enabled, the issue's tasks are
+/// read and every enabled harness step's skill must ship.
+///
+/// # Errors
+///
+/// Returns [`Error::Flow`] when `flow` is unknown, ambiguous, broken, or names
+/// a different flow than an existing pin; [`Error::Run`] when `issue` is not
+/// inside a git repository, when the issue folder cannot be read, or when the
+/// workflow has no enabled step; the workflow's own parse and validation errors
+/// come from [`Workflow::read`] and [`Workflow::validate`].
+pub fn prepare_with_flow(issue: &Path, flow: Option<&str>) -> Result<Prepared> {
     // Everything a run needs is validated before the harness is contacted, so
     // a bad workflow cannot leave a session behind.
     let repo = Repo::open(issue)?;
-    let workflow_path = resolve_workflow(issue, &repo.root);
-    let workflow = Workflow::read(&workflow_path)?;
+    let ResolvedSource {
+        workflow,
+        flow_id,
+        flow_source,
+        workflow_path,
+    } = resolve_source(issue, &repo.root, flow)?;
     workflow.validate()?;
     // A workflow with nothing switched on would start and immediately succeed
     // without doing anything, which is the worst way to learn every step is off.
@@ -87,38 +163,90 @@ pub fn prepare(issue: &Path) -> Result<Prepared> {
         title: title_of(issue),
         repo,
         workflow,
+        flow_id,
+        flow_source,
         workflow_path,
         state,
     })
 }
 
-/// The workflow file a run reads: the issue folder's copy first, then the
-/// repository's template. The issue's copy is missing only for a run started by
-/// hand or by the CLI before the engine copied one in, so the fallback keeps
-/// those runs on the same graph the window shows.
+/// A workflow and where preparation read it from.
+struct ResolvedSource {
+    workflow: Workflow,
+    flow_id: String,
+    flow_source: FlowSource,
+    workflow_path: PathBuf,
+}
+
+/// Resolve the workflow an issue reads, without validation or skill checks.
 ///
-/// `prepare` reports the issue's own path when neither exists: the error then
-/// names the file the run expected, which is the thing a person can fix.
-pub fn resolve_workflow(issue: &Path, repo_root: &Path) -> PathBuf {
-    let copy = layout::pinned_workflow(issue);
-    if copy.is_file() {
-        return copy;
+/// The issue's pinned copy always wins. Only when it is absent does an explicit
+/// selection or the repository's default rule resolve a flow through
+/// [`FlowSet`]. A selection that differs from the pinned workflow's identity is
+/// refused; the pin is never rewritten.
+fn resolve_source(
+    issue: &Path,
+    repo_root: &Path,
+    selection: Option<&str>,
+) -> Result<ResolvedSource> {
+    let pin = layout::pinned_workflow(issue);
+    if pin.is_file() {
+        let workflow = Workflow::read(&pin)?;
+        if let Some(selected) = selection
+            && selected != workflow.name.as_str()
+        {
+            return Err(Error::Flow(format!(
+                "the issue is already pinned to flow `{}` at {}; the requested flow `{selected}` \
+                 does not match it, and a pinned run cannot switch flows",
+                workflow.name,
+                pin.display()
+            )));
+        }
+        return Ok(ResolvedSource {
+            flow_id: workflow.name.clone(),
+            workflow,
+            flow_source: FlowSource::Pinned,
+            workflow_path: pin,
+        });
     }
-    let template = layout::workflow_file(repo_root);
-    if template.is_file() {
-        return template;
-    }
-    copy
+
+    let set = FlowSet::discover(repo_root)?;
+    let resolved = set.resolve(selection).map_err(|error| {
+        if set.is_empty() {
+            // Keep the issue's pin and the repository's default path in the
+            // refusal: a run needs a flow, and this is where a person adds one.
+            Error::Flow(format!(
+                "{error}; the issue is not pinned at {} and the repository has no flow file at {}",
+                pin.display(),
+                layout::workflow_file(repo_root).display()
+            ))
+        } else {
+            error
+        }
+    })?;
+    Ok(ResolvedSource {
+        flow_id: resolved.id,
+        workflow: resolved.workflow,
+        flow_source: FlowSource::Repository(resolved.source),
+        workflow_path: resolved.path,
+    })
 }
 
 impl Prepared {
+    /// Whether this run reads the issue's pinned copy rather than a repository
+    /// flow. A pinned copy is already in place and [`Prepared::pin_workflow`]
+    /// never rewrites it.
+    pub fn is_pinned(&self) -> bool {
+        self.flow_source.is_pinned()
+    }
+
     /// Pin the graph this run starts on into its issue folder.
     ///
-    /// A template belongs to the repository and gathers revisions while runs
-    /// drive; a run reads the copy it started on, so a save in
-    /// `Repos › Workflow` never changes the graph under a step that is already
-    /// running. A folder that already carries a copy keeps it: that is the
-    /// revision this run was started on.
+    /// A flow belongs to the repository and gathers revisions while runs drive;
+    /// a run reads the copy it started on, so a save in `Repos › Workflow` never
+    /// changes the graph under a step that is already running. A folder that
+    /// already carries a copy keeps it: that is the revision this run was
+    /// started on.
     ///
     /// # Errors
     ///
@@ -382,6 +510,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flows::flow_path;
     use crate::test_support::TempDir;
 
     const WORKFLOW: &str = r#"
@@ -398,8 +527,28 @@ command = "true"
 id = "code"
 kind = "harness"
 skill = "code"
-depends_on = ["check"]
+        depends_on = ["check"]
 "#;
+
+    /// The two-step test workflow under another name, at `revision`.
+    fn flow_toml(name: &str, revision: u32) -> String {
+        WORKFLOW
+            .replacen("implement", name, 1)
+            .replace("revision = 1", &format!("revision = {revision}"))
+    }
+
+    /// The test workflow with a dependency on a step that does not exist.
+    fn broken_toml(name: &str, revision: u32) -> String {
+        flow_toml(name, revision)
+            .replace(r#"depends_on = ["check"]"#, r#"depends_on = ["missing"]"#)
+    }
+
+    /// Write a valid repository flow into `source` under `root`.
+    fn seed_flow(root: &Path, source: FlowRef, name: &str, revision: u32) {
+        let path = flow_path(root, &source);
+        fs::create_dir_all(path.parent().expect("the flow folder")).expect("create .flow");
+        fs::write(path, flow_toml(name, revision)).expect("write the flow");
+    }
 
     /// Run one git command and fail the test when it does.
     fn run_git(dir: &Path, args: &[&str]) {
@@ -419,6 +568,16 @@ depends_on = ["check"]
 
     /// A committed throwaway repository with one issue folder.
     fn fixture(dir: &TempDir) -> (PathBuf, PathBuf) {
+        fixture_with_pin(dir, Some(WORKFLOW))
+    }
+
+    /// A committed throwaway repository with one unpinned issue folder, so
+    /// preparation must resolve the repository's flows.
+    fn unpinned_fixture(dir: &TempDir) -> (PathBuf, PathBuf) {
+        fixture_with_pin(dir, None)
+    }
+
+    fn fixture_with_pin(dir: &TempDir, pin: Option<&str>) -> (PathBuf, PathBuf) {
         let root = dir.path().join("repo");
         fs::create_dir(&root).expect("repository directory");
         run_git(&root, &["init", "--initial-branch=main", "--quiet"]);
@@ -429,7 +588,9 @@ depends_on = ["check"]
 
         let issue = root.join(".scratch/demo");
         fs::create_dir_all(issue.join("issues")).expect("issue folder");
-        fs::write(layout::pinned_workflow(&issue), WORKFLOW).expect("workflow.toml");
+        if let Some(pin) = pin {
+            fs::write(layout::pinned_workflow(&issue), pin).expect("workflow.toml");
+        }
         fs::write(
             issue.join("spec.md"),
             "---\nstatus: ready-for-agent\n---\n\n# Tidy the rail\n\nBody.\n",
@@ -581,6 +742,13 @@ depends_on = ["check"]
         let prepared = prepare(&issue).expect("prepares");
         assert_eq!(prepared.workflow_path, layout::workflow_file(&root));
         assert_eq!(prepared.workflow.name, "implement");
+        assert_eq!(prepared.flow_id, "implement");
+        assert_eq!(
+            prepared.flow_source,
+            FlowSource::Repository(FlowRef::Legacy),
+            "the repository's legacy flow is the default"
+        );
+        assert!(!prepared.is_pinned());
 
         // the run pins the revision it starts on: the copy lands in its folder
         prepared.pin_workflow().expect("pins");
@@ -596,6 +764,8 @@ depends_on = ["check"]
         .expect("a newer copy");
         let prepared = prepare(&issue).expect("prepares");
         assert_eq!(prepared.workflow_path, layout::pinned_workflow(&issue));
+        assert_eq!(prepared.flow_source, FlowSource::Pinned);
+        assert!(prepared.is_pinned());
         prepared.pin_workflow().expect("pins nothing");
         let kept = Workflow::read(layout::pinned_workflow(&issue)).expect("the copy reads");
         assert_eq!(kept.revision, 7, "the pinned copy is the run's own");
@@ -607,7 +777,18 @@ depends_on = ["check"]
         let (_root, issue) = fixture(&dir);
         fs::remove_file(layout::pinned_workflow(&issue)).expect("remove workflow");
         let error = prepare(&issue).expect_err("no workflow");
-        assert!(error.to_string().contains("workflow.toml"), "{error}");
+        assert!(matches!(error, Error::Flow(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("workflow.toml"), "{message}");
+        assert!(
+            message.contains("no flow files"),
+            "the refusal names the repository flow set: {message}"
+        );
+
+        let error = prepare_with_flow(&issue, Some("review")).expect_err("no flow to select");
+        let message = error.to_string();
+        assert!(message.contains("`review`"), "{message}");
+        assert!(message.contains("workflow.toml"), "{message}");
     }
 
     #[test]
@@ -687,5 +868,300 @@ depends_on = ["check"]
         assert_eq!(gate.command, "true");
         assert_eq!(gate.cwd, std::path::PathBuf::from("."));
         assert!(gate.timeout > std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn an_unpinned_issue_resolves_the_selected_flow() {
+        let dir = TempDir::new();
+        let (root, issue) = unpinned_fixture(&dir);
+        seed_flow(&root, FlowRef::Legacy, "implement", 2);
+        seed_flow(&root, FlowRef::Named("review".to_owned()), "review", 3);
+        assert!(!layout::pinned_workflow(&issue).exists());
+
+        let prepared = prepare_with_flow(&issue, Some("review")).expect("the named selection");
+        assert_eq!(prepared.flow_id, "review");
+        assert_eq!(
+            prepared.flow_source,
+            FlowSource::Repository(FlowRef::Named("review".to_owned()))
+        );
+        assert_eq!(
+            prepared.flow_source.flow_ref(),
+            Some(&FlowRef::Named("review".to_owned()))
+        );
+        assert_eq!(
+            prepared.workflow_path,
+            layout::named_flow_file(&root, "review")
+        );
+        assert_eq!(prepared.workflow.name, "review");
+        assert_eq!(prepared.workflow.revision, 3);
+        assert!(!prepared.is_pinned());
+        assert!(
+            !layout::pinned_workflow(&issue).exists(),
+            "preparation alone never pins"
+        );
+
+        // The legacy flow is selected by its embedded name.
+        let legacy = prepare_with_flow(&issue, Some("implement")).expect("the legacy selection");
+        assert_eq!(legacy.flow_id, "implement");
+        assert_eq!(legacy.flow_source, FlowSource::Repository(FlowRef::Legacy));
+        assert_eq!(legacy.workflow_path, layout::workflow_file(&root));
+        assert_eq!(legacy.workflow.revision, 2);
+
+        // The selected flow still pins at the issue's own copy.
+        prepared.pin_workflow().expect("pin the selected flow");
+        assert_eq!(
+            layout::pinned_workflow(&issue),
+            issue.join("workflow.toml"),
+            "the pin stays at <issue>/workflow.toml for a named flow"
+        );
+        let pinned = Workflow::read(layout::pinned_workflow(&issue)).expect("the pin reads");
+        assert_eq!(pinned.name, "review");
+        assert_eq!(pinned.revision, 3);
+    }
+
+    #[test]
+    fn preparation_without_a_selection_uses_the_default_flow() {
+        let dir = TempDir::new();
+        let (root, issue) = unpinned_fixture(&dir);
+        seed_flow(&root, FlowRef::Legacy, "implement", 2);
+        seed_flow(&root, FlowRef::Named("review".to_owned()), "review", 3);
+
+        for prepared in [
+            prepare(&issue).expect("the implicit default"),
+            prepare_with_flow(&issue, None).expect("the explicit default"),
+        ] {
+            assert_eq!(prepared.flow_id, "implement");
+            assert_eq!(
+                prepared.flow_source,
+                FlowSource::Repository(FlowRef::Legacy)
+            );
+            assert_eq!(prepared.workflow_path, layout::workflow_file(&root));
+            assert_eq!(prepared.workflow.name, "implement");
+            assert_eq!(prepared.workflow.revision, 2);
+            assert!(!prepared.is_pinned());
+        }
+
+        // A sole named flow is the default when the repository has no legacy
+        // flow; there is nothing to choose between.
+        let sole = TempDir::new();
+        let (root, issue) = unpinned_fixture(&sole);
+        seed_flow(&root, FlowRef::Named("review".to_owned()), "review", 7);
+        let prepared = prepare(&issue).expect("the sole flow");
+        assert_eq!(prepared.flow_id, "review");
+        assert_eq!(
+            prepared.flow_source,
+            FlowSource::Repository(FlowRef::Named("review".to_owned()))
+        );
+        assert_eq!(
+            prepared.workflow_path,
+            layout::named_flow_file(&root, "review")
+        );
+        assert_eq!(prepared.workflow.revision, 7);
+    }
+
+    #[test]
+    fn multiple_named_flows_without_a_default_are_refused_until_selected() {
+        let dir = TempDir::new();
+        let (root, issue) = unpinned_fixture(&dir);
+        seed_flow(&root, FlowRef::Named("review".to_owned()), "review", 1);
+        seed_flow(&root, FlowRef::Named("run".to_owned()), "run", 1);
+
+        let error = prepare(&issue).expect_err("no default to pick");
+        assert!(matches!(error, Error::Flow(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("review"), "{message}");
+        assert!(message.contains("run"), "{message}");
+        assert!(message.contains("explicitly"), "{message}");
+        let also = prepare_with_flow(&issue, None).expect_err("no default to pick");
+        assert!(also.to_string().contains("explicitly"), "{also}");
+        assert!(
+            !layout::pinned_workflow(&issue).exists(),
+            "a refused preparation pins nothing"
+        );
+
+        let selected = prepare_with_flow(&issue, Some("run")).expect("the explicit selection");
+        assert_eq!(selected.flow_id, "run");
+        assert_eq!(
+            selected.flow_source,
+            FlowSource::Repository(FlowRef::Named("run".to_owned()))
+        );
+        assert_eq!(selected.workflow.name, "run");
+    }
+
+    #[test]
+    fn a_broken_default_is_an_error_not_a_fallback() {
+        let dir = TempDir::new();
+        let (root, issue) = unpinned_fixture(&dir);
+        fs::write(layout::workflow_file(&root), broken_toml("implement", 1))
+            .expect("broken legacy flow");
+        seed_flow(&root, FlowRef::Named("review".to_owned()), "review", 1);
+
+        let error = prepare(&issue).expect_err("the default is broken");
+        assert!(matches!(error, Error::Flow(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("implement"), "{message}");
+        assert!(message.contains("broken"), "{message}");
+        assert!(message.contains("missing"), "{message}");
+        assert!(
+            !message.contains("review"),
+            "the valid named flow is not a fallback: {message}"
+        );
+    }
+
+    #[test]
+    fn a_broken_selected_flow_is_an_error_not_a_fallback() {
+        let dir = TempDir::new();
+        let (root, issue) = unpinned_fixture(&dir);
+        seed_flow(&root, FlowRef::Legacy, "implement", 2);
+        fs::write(
+            layout::named_flow_file(&root, "review"),
+            broken_toml("review", 3),
+        )
+        .expect("broken named flow");
+
+        let error =
+            prepare_with_flow(&issue, Some("review")).expect_err("the selected flow is broken");
+        assert!(matches!(error, Error::Flow(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("review"), "{message}");
+        assert!(message.contains("broken"), "{message}");
+        assert!(message.contains("missing"), "{message}");
+        assert!(
+            !message.contains("implement"),
+            "the valid legacy default is not a fallback: {message}"
+        );
+
+        // A broken extra flow does not break the valid legacy default when it
+        // is not chosen.
+        let prepared = prepare(&issue).expect("the legacy default");
+        assert_eq!(prepared.flow_id, "implement");
+        assert_eq!(
+            prepared.flow_source,
+            FlowSource::Repository(FlowRef::Legacy)
+        );
+    }
+
+    #[test]
+    fn a_pinned_issue_refuses_a_different_selection_and_keeps_its_pin() {
+        let dir = TempDir::new();
+        let (root, issue) = fixture(&dir);
+        seed_flow(&root, FlowRef::Named("review".to_owned()), "review", 4);
+        let pin = layout::pinned_workflow(&issue);
+        let before = fs::read(&pin).expect("read the pin");
+
+        let error = prepare_with_flow(&issue, Some("review"))
+            .expect_err("a pinned run cannot switch flows");
+        assert!(matches!(error, Error::Flow(_)), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("pinned to flow `implement`"),
+            "the refusal names the pinned flow: {message}"
+        );
+        assert!(
+            message.contains("`review`"),
+            "the refusal names the requested flow: {message}"
+        );
+        assert!(
+            message.contains("cannot switch"),
+            "the refusal says why: {message}"
+        );
+        assert_eq!(
+            fs::read(&pin).expect("read the pin"),
+            before,
+            "a refused selection leaves the pin byte-for-byte unchanged"
+        );
+
+        let prepared = prepare(&issue).expect("the pin still prepares");
+        assert_eq!(prepared.flow_id, "implement");
+        assert_eq!(prepared.flow_source, FlowSource::Pinned);
+        assert!(prepared.is_pinned());
+    }
+
+    #[test]
+    fn a_matching_selection_keeps_the_pin_and_reads_only_it() {
+        let dir = TempDir::new();
+        let (root, issue) = fixture(&dir);
+        // A repository flow with the same identity, at another revision, must
+        // not be read for a pinned issue.
+        seed_flow(&root, FlowRef::Legacy, "implement", 9);
+        let pin = layout::pinned_workflow(&issue);
+        let before = fs::read(&pin).expect("read the pin");
+
+        let prepared =
+            prepare_with_flow(&issue, Some("implement")).expect("a matching selection is a no-op");
+        assert_eq!(prepared.flow_id, "implement");
+        assert_eq!(prepared.flow_source, FlowSource::Pinned);
+        assert!(prepared.is_pinned());
+        assert_eq!(prepared.workflow_path, pin);
+        assert_eq!(
+            prepared.workflow.revision, 1,
+            "the pin is the run's source, not the repository flow"
+        );
+        assert_eq!(
+            fs::read(&pin).expect("read the pin"),
+            before,
+            "a matching selection leaves the pin byte-for-byte unchanged"
+        );
+
+        // Pinning again is also a no-op and never rewrites the pin.
+        prepared.pin_workflow().expect("pins nothing");
+        assert_eq!(fs::read(&pin).expect("read the pin"), before);
+    }
+
+    #[test]
+    fn an_existing_pin_wins_over_an_unusable_repository_flow_set() {
+        let dir = TempDir::new();
+        let (root, issue) = fixture(&dir);
+        // A duplicate identity makes repository discovery fail; a pinned issue
+        // never discovers or resolves repository flows.
+        seed_flow(&root, FlowRef::Legacy, "review", 2);
+        seed_flow(&root, FlowRef::Named("review".to_owned()), "review", 2);
+        assert!(
+            crate::flows::FlowSet::discover(&root).is_err(),
+            "the fixture's repository flow set is unusable"
+        );
+
+        for selected in [None, Some("implement")] {
+            let prepared = prepare_with_flow(&issue, selected)
+                .expect("the pin wins even when the repository flows cannot be read");
+            assert_eq!(prepared.flow_source, FlowSource::Pinned);
+            assert_eq!(prepared.flow_id, "implement");
+            assert_eq!(prepared.workflow_path, layout::pinned_workflow(&issue));
+        }
+    }
+
+    #[test]
+    fn a_selected_flow_gets_the_same_enabled_step_and_skill_checks() {
+        let dir = TempDir::new();
+        let (root, issue) = unpinned_fixture(&dir);
+        seed_flow(&root, FlowRef::Legacy, "implement", 1);
+        fs::write(
+            layout::named_flow_file(&root, "disabled"),
+            "schema = 3\nname = \"disabled\"\nrevision = 1\n\n[[step]]\n\
+             id = \"code\"\nkind = \"harness\"\nskill = \"code\"\nenabled = false\n",
+        )
+        .expect("a flow with nothing enabled");
+        fs::write(
+            layout::named_flow_file(&root, "unshipped"),
+            flow_toml("unshipped", 1).replace(r#"skill = "code""#, r#"skill = "repair""#),
+        )
+        .expect("a flow naming an unshipped skill");
+
+        let error = prepare_with_flow(&issue, Some("disabled"))
+            .expect_err("nothing enabled in the selected flow");
+        assert!(error.to_string().contains("no enabled step"), "{error}");
+        assert!(
+            error.to_string().contains("disabled.toml"),
+            "the refusal names the selected flow's file: {error}"
+        );
+
+        let error = prepare_with_flow(&issue, Some("unshipped"))
+            .expect_err("the selected flow names a skill this build does not ship");
+        assert!(error.to_string().contains("`repair`"), "{error}");
+        assert!(error.to_string().contains("does not ship"), "{error}");
+
+        // The valid legacy default still prepares when the selection is absent:
+        // the checks refuse the chosen flow, they do not poison the set.
+        prepare(&issue).expect("the legacy default is valid");
     }
 }

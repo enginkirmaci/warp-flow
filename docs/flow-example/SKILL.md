@@ -47,17 +47,21 @@ or, without the repository, copy this whole directory there under that name.
    `max_parallel`, gate `command`/`cwd`/`timeout_secs`, `harness`/`model`/
    `effort` (names warp-agent publishes; ask the user if the catalog is not
    available), and `produces` only if the skills need it.
-6. **Write `<repo>/.flow/workflow.toml`.** If the repository already has a
-   template, show the proposed diff and get approval before replacing it. A new
-   file creates the `.flow/` folder.
+6. **Write the draft.** In Warp Flow's isolated New flow session, write
+   `.flow/workflow.toml` inside the session checkout; the app validates it and
+   adds it as the new flow. When running this skill manually in a chat, write
+   `<repo>/.flow/workflow.toml` (the legacy slot); if the repository already has
+   a legacy flow, the non-destructive choice is a new `<repo>/.flow/<id>.toml`
+   with `name = <id>`. Show the proposed diff and get approval before replacing
+   an existing file. A new file creates the `.flow/` folder.
 7. **Validate.** Warp Flow's Repos screen validates before saving and refuses a
    graph the engine would refuse; tell the user to open the repository there
    and check the step menu. `warp-flow-cli run <issue-dir> --dry-run` prints
    the prepared plan without running anything when an issue folder is
    available.
 8. **Report** a short table of the kept, changed and dropped steps and why,
-   then tell the user to open Repos › Workflow for that repository to review
-   and enable it.
+   then tell the user to open Repos for that repository to review the flow card
+   and **Open in workflow editor** / enable it.
 
 ## Rules
 
@@ -70,6 +74,8 @@ or, without the repository, copy this whole directory there under that name.
   model), ask one concrete question instead of guessing.
 - The user's flow file is the only flow document; no second config file.
 - Reply in the user's language.
-- Warp Flow's Repos screen has no "generate with agent" button today: the
-  sampling happens in a chat opened on the target repository (Warp Agent or
-  DeepSeek Harness), then the user reopens Repos › Workflow to see the result.
+- In Warp Flow's Repos view, **New flow** starts this skill in an isolated
+  draft session and shows the validated draft for **Add flow**. The manual chat
+  route remains when you want to run the skill outside the app: open a chat on
+  the target repository (Warp Agent or DeepSeek Harness), then review the flow
+  in Repos / Flow detail.

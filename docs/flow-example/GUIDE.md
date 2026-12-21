@@ -75,16 +75,21 @@ drop `version` and `bump`, wire the remaining gates from `code`, and leave
 
 ## Validate and use
 
-- The Repos screen validates the file before saving and refuses a graph the
-  engine would refuse; a repository with no template opens on the shipped menu
-  with every step off, so either copy this file in or build the same shape there.
+- Repos validates a flow before saving or adding and refuses a graph the engine
+  would refuse; a repository with no flow opens on the shipped menu with every
+  step off, so either copy this file in or build the same shape there. A
+  repository with a legacy flow can hold more: each additional flow is
+  `.flow/<id>.toml` with `name = <id>` (ADR-0028).
 - `warp-flow-cli run <issue-dir> --dry-run` prints the prepared plan without
   running anything.
 - A run pins the file when it starts; a save only reaches the next run.
 
 ## Creating one for another repo with an agent
 
-The same example is installed as the `warp-flow-example-flow` skill in
+Warp Flow's Repos view has an inline **New flow** composer: **Generate with Warp
+Agent** runs this skill in an isolated draft checkout and shows the validated
+draft for **Add flow**, with an optional existing workflow as the example. The
+same example is also installed as the `warp-flow-example-flow` skill in
 `~/.agents/skills/`, so a chat in Warp Agent or DeepSeek Harness opened on the
 target repository can read it, inspect the repository's real build commands and
 write the adapted file. A prompt that works:

@@ -118,6 +118,32 @@ cwd = "."
 timeout_secs = 30
 "#;
 
+/// A gate-only flow naming `name` at `revision`, whose command is `command`.
+/// The host fixtures run it with the repository root as the working directory.
+fn flow(name: &str, revision: u32, command: &str) -> String {
+    format!(
+        r#"
+schema = 3
+name = "{name}"
+revision = {revision}
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "{command}"
+cwd = "."
+timeout_secs = 30
+"#
+    )
+}
+
+/// A gate-only flow whose one step touches `marker` inside the probe issue
+/// folder, proving which graph ran without dirtying the working tree outside
+/// `.scratch/`.
+fn marker_flow(name: &str, revision: u32, marker: &str) -> String {
+    flow(name, revision, &format!("touch .scratch/demo/{marker}"))
+}
+
 /// One committed repository with an issue folder.
 struct Fixture {
     _scratch: ScratchDir,
@@ -127,6 +153,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, workflow: &str) -> Self {
+        Self::with_flows(name, Some(workflow), &[])
+    }
+
+    /// A committed repository with one issue folder carrying `pinned` when
+    /// given, and repository flow files under `.flow/` named by their file
+    /// name. An unpinned issue resolves the seeded flows at start.
+    fn with_flows(name: &str, pinned: Option<&str>, flows: &[(&str, &str)]) -> Self {
         let scratch = ScratchDir::new(name);
         let repo = scratch.path().join("repo");
         fs::create_dir(&repo).expect("repository directory");
@@ -139,8 +172,19 @@ impl Fixture {
 
         let issue = repo.join(".scratch/demo");
         fs::create_dir_all(issue.join("issues")).expect("issue folder");
-        fs::write(warp_flow_core::layout::pinned_workflow(&issue), workflow)
-            .expect("workflow.toml");
+        if let Some(workflow) = pinned {
+            fs::write(warp_flow_core::layout::pinned_workflow(&issue), workflow)
+                .expect("workflow.toml");
+        }
+        for (file, contents) in flows {
+            let path = match file.strip_suffix(".toml") {
+                Some("workflow") => warp_flow_core::layout::workflow_file(&repo),
+                Some(id) => warp_flow_core::layout::named_flow_file(&repo, id),
+                None => panic!("`{file}` is not a flow file"),
+            };
+            fs::create_dir_all(path.parent().expect("the flow folder")).expect("create .flow");
+            fs::write(path, contents).expect("repository flow");
+        }
         fs::write(
             issue.join("spec.md"),
             "---\nstatus: ready-for-agent\n---\n\n# Probe run\n\nBody.\n",
@@ -555,6 +599,214 @@ fn a_refused_start_carries_the_engine_message() {
         1,
         "the failed slot is replaced, not duplicated"
     );
+}
+
+#[test]
+fn an_explicit_flow_on_an_unpinned_issue_is_pinned_and_run() {
+    let legacy = flow("probe", 2, "touch .scratch/demo/probe.txt");
+    let review = marker_flow("review", 3, "review.txt");
+    let flows = [
+        ("workflow.toml", legacy.as_str()),
+        ("review.toml", review.as_str()),
+    ];
+    let fixture = Fixture::with_flows("flow-select", None, &flows);
+    assert!(
+        !warp_flow_core::layout::pinned_workflow(&fixture.issue).exists(),
+        "the issue starts unpinned"
+    );
+    let host = Host::with_factory(probe_factory(Arc::new(ProbeGate::default())));
+
+    host.start_with_flow(&fixture.issue, Some("review"))
+        .expect("the selected start");
+    wait_for_phase(&host, &fixture.issue, Phase::Done);
+
+    let pin = warp_flow_core::layout::pinned_workflow(&fixture.issue);
+    let pinned = warp_flow_core::graph::Workflow::read(&pin).expect("the pin reads");
+    assert_eq!(pinned.name, "review");
+    assert_eq!(pinned.revision, 3);
+    let record = Document::read(fixture.issue.join("run.md")).expect("run.md parses");
+    assert_eq!(record.front.get("workflow"), Some("review"));
+    assert_eq!(record.front.get("revision"), Some("3"));
+    assert!(
+        fixture.issue.join("review.txt").is_file(),
+        "the selected flow's step ran"
+    );
+    assert!(
+        !fixture.issue.join("probe.txt").exists(),
+        "the legacy default did not run"
+    );
+    assert_eq!(
+        fs::read(warp_flow_core::layout::workflow_file(&fixture.repo)).expect("the legacy flow"),
+        legacy.as_bytes(),
+        "pinning copies the selected flow without touching its source"
+    );
+
+    host.shutdown_within(Duration::from_secs(1));
+}
+
+#[test]
+fn a_host_start_without_a_selection_uses_the_default_flow() {
+    let legacy = marker_flow("probe", 2, "probe.txt");
+    let review = marker_flow("review", 4, "review.txt");
+    let flows = [
+        ("workflow.toml", legacy.as_str()),
+        ("review.toml", review.as_str()),
+    ];
+    let fixture = Fixture::with_flows("flow-default", None, &flows);
+    let host = Host::with_factory(probe_factory(Arc::new(ProbeGate::default())));
+
+    host.start(&fixture.issue).expect("the default start");
+    wait_for_phase(&host, &fixture.issue, Phase::Done);
+
+    let pin = warp_flow_core::layout::pinned_workflow(&fixture.issue);
+    let pinned = warp_flow_core::graph::Workflow::read(&pin).expect("the pin reads");
+    assert_eq!(pinned.name, "probe");
+    assert_eq!(pinned.revision, 2);
+    assert!(fixture.issue.join("probe.txt").is_file());
+    assert!(
+        !fixture.issue.join("review.txt").exists(),
+        "the unreferenced named flow did not run"
+    );
+
+    host.shutdown_within(Duration::from_secs(1));
+}
+
+#[test]
+fn an_existing_pin_wins_and_a_conflicting_selection_is_refused() {
+    let pinned_flow = marker_flow("probe", 1, "probe.txt");
+    let review = marker_flow("review", 4, "review.txt");
+    let flows = [("review.toml", review.as_str())];
+    let fixture = Fixture::with_flows("flow-conflict", Some(&pinned_flow), &flows);
+    let pin = warp_flow_core::layout::pinned_workflow(&fixture.issue);
+    let before = fs::read(&pin).expect("the pin");
+    let host = Host::with_factory(probe_factory(Arc::new(ProbeGate::default())));
+
+    host.start_with_flow(&fixture.issue, Some("review"))
+        .expect("the worker starts");
+    let error = wait_for_error(&host, &fixture.issue);
+    assert!(
+        error.contains("pinned to flow `probe`"),
+        "the refusal names the pinned flow: {error}"
+    );
+    assert!(
+        error.contains("`review`"),
+        "the refusal names the requested flow: {error}"
+    );
+    assert!(
+        error.contains("cannot switch"),
+        "the refusal says why: {error}"
+    );
+    assert_eq!(
+        fs::read(&pin).expect("the pin"),
+        before,
+        "a refused selection leaves the pin unchanged"
+    );
+    assert!(
+        !fixture.issue.join("run.md").exists(),
+        "a refused selection starts no run"
+    );
+    assert!(
+        !fixture.issue.join("probe.txt").exists() && !fixture.issue.join("review.txt").exists()
+    );
+
+    // A selection matching the pin is a no-op: the pinned graph still runs
+    // and the pin is kept byte for byte.
+    host.start_with_flow(&fixture.issue, Some("probe"))
+        .expect("the matching start");
+    wait_for_phase(&host, &fixture.issue, Phase::Done);
+    assert_eq!(
+        fs::read(&pin).expect("the pin"),
+        before,
+        "a matching selection keeps the pin"
+    );
+    let record = Document::read(fixture.issue.join("run.md")).expect("run.md parses");
+    assert_eq!(record.front.get("workflow"), Some("probe"));
+    assert!(fixture.issue.join("probe.txt").is_file());
+    assert!(!fixture.issue.join("review.txt").exists());
+
+    host.shutdown_within(Duration::from_secs(1));
+}
+
+#[test]
+fn resume_reads_the_pin_and_never_switches_to_the_repository_default() {
+    let pinned_flow = marker_flow("probe", 1, "pinned.txt");
+    let other = marker_flow("other", 1, "default.txt");
+    let flows = [("workflow.toml", other.as_str())];
+    let fixture = Fixture::with_flows("flow-resume", Some(&pinned_flow), &flows);
+    let pin = warp_flow_core::layout::pinned_workflow(&fixture.issue);
+    let before = fs::read(&pin).expect("the pin");
+    fs::write(
+        fixture.issue.join("run.md"),
+        "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: paused\n\
+         started: 2026-01-01T00:00:00Z\n---\n\n# Run: probe\n",
+    )
+    .expect("the paused record");
+    let host = Host::with_factory(probe_factory(Arc::new(ProbeGate::default())));
+
+    host.resume(&fixture.issue).expect("resume");
+    wait_for_phase(&host, &fixture.issue, Phase::Done);
+
+    assert_eq!(
+        fs::read(&pin).expect("the pin"),
+        before,
+        "resume does not rewrite the pin"
+    );
+    assert!(
+        fixture.issue.join("pinned.txt").is_file(),
+        "the resume ran the pinned flow"
+    );
+    assert!(
+        !fixture.issue.join("default.txt").exists(),
+        "the resume did not fall back to the repository default"
+    );
+    let record = Document::read(fixture.issue.join("run.md")).expect("run.md parses");
+    assert_eq!(record.front.get("workflow"), Some("probe"));
+    assert_eq!(record.front.get("status"), Some("done"));
+
+    host.shutdown_within(Duration::from_secs(1));
+}
+
+#[test]
+fn retry_reads_the_pin_and_never_switches_to_the_repository_default() {
+    let failing_pin = flow("probe", 1, "touch .scratch/demo/pinned.txt && exit 1");
+    let other = marker_flow("other", 1, "default.txt");
+    let flows = [("workflow.toml", other.as_str())];
+    let fixture = Fixture::with_flows("flow-retry", Some(&failing_pin), &flows);
+    let pin = warp_flow_core::layout::pinned_workflow(&fixture.issue);
+    let before = fs::read(&pin).expect("the pin");
+    let host = Host::with_factory(probe_factory(Arc::new(ProbeGate::default())));
+
+    host.start(&fixture.issue).expect("the pinned start");
+    wait_for_phase(&host, &fixture.issue, Phase::Blocked);
+    assert!(fixture.issue.join("pinned.txt").is_file());
+    assert!(
+        !fixture.issue.join("default.txt").exists(),
+        "the pinned start did not use the repository default"
+    );
+
+    // Clear the marker and retry the blocked record: the retry must run the
+    // same pinned gate, not re-resolve the repository's default flow.
+    fs::remove_file(fixture.issue.join("pinned.txt")).expect("clear the marker");
+    host.retry(&fixture.issue).expect("retry the blocked run");
+    wait_for_phase(&host, &fixture.issue, Phase::Blocked);
+    assert!(
+        fixture.issue.join("pinned.txt").is_file(),
+        "the retry ran the pinned flow's gate again"
+    );
+    assert!(
+        !fixture.issue.join("default.txt").exists(),
+        "the retry did not switch to the repository default"
+    );
+    assert_eq!(
+        fs::read(&pin).expect("the pin"),
+        before,
+        "retry does not rewrite the pin"
+    );
+    let record = Document::read(fixture.issue.join("run.md")).expect("run.md parses");
+    assert_eq!(record.front.get("workflow"), Some("probe"));
+    assert_eq!(record.front.get("status"), Some("blocked"));
+
+    host.shutdown_within(Duration::from_secs(1));
 }
 
 #[test]

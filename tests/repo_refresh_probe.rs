@@ -131,13 +131,13 @@ fn a_repository_added_in_the_screen_reaches_the_board_at_once(cx: &mut TestAppCo
         "the second repository is not known yet"
     );
 
-    // select the first run, then open the repository section from the rail: its
-    // one tab is the repository's workflow
+    // select the first run, then open the repository section from the rail:
+    // Repos opens the repository flow view
     click(cx, "flow-card-repo-a-alpha-run");
     click(cx, "flow-rail-repos");
     assert!(
-        cx.debug_bounds("flow-workflow").is_some(),
-        "the workflow screen is showing"
+        cx.debug_bounds("flow-repo-flows").is_some(),
+        "the repository flow view is showing"
     );
     handle
         .update(cx, |app, _window, cx| {
@@ -214,7 +214,11 @@ fn a_repository_added_in_the_screen_reaches_the_board_at_once(cx: &mut TestAppCo
             )
         })
         .expect("the window is open");
-    assert_eq!(screen, None, "the removed run's screen is closed");
+    assert_eq!(
+        screen,
+        Some(warp_flow::ui::screens::Screen::RepoFlows),
+        "the Repos route stays on its flow view when the removed run leaves the scan"
+    );
     assert_eq!(selected, None, "and nothing keeps it selected");
     // the run column is the Runs section's, so walk back to it before reading
     // which rows the scan holds

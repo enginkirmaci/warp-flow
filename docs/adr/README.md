@@ -4,8 +4,8 @@ Architecture decisions for warp-flow. The numbers are inherited from
 warp-suite: the family's contract decisions stay there (warp-flow's own door is
 ADR-0012 there), so the series starts at 0008 and a new decision takes the next
 free number in the family series — the two repositories share one numbering
-sequence, and numbers are never reused. This repository's highest is 0027, so
-its next decision takes 0028.
+sequence, and numbers are never reused. This repository's highest is 0029, so
+its next decision takes 0030.
 
 Write one when a choice is hard to reverse and someone later will ask why. One
 record per decision. An accepted ADR is amended in place when the contract it
@@ -24,9 +24,9 @@ enforced.
 | [0009](0009-the-issue-folder-is-the-protocol.md) | The issue folder is the protocol | accepted, amended |
 | [0010](0010-workflows-are-declarative-and-revisable.md) | Workflows are declarative and revisable | accepted, amended |
 | [0011](0011-warp-flow-reaches-harnesses-through-the-door.md) | warp-flow reaches harnesses through the warp-agent door | accepted, amended |
-| [0013](0013-a-repository-keeps-its-flow-files-in-one-folder.md) | A repository keeps its flow files in one folder | accepted, amended; one half superseded by 0015 |
+| [0013](0013-a-repository-keeps-its-flow-files-in-one-folder.md) | A repository keeps its flow files in one folder | accepted, amended; one half superseded by 0015, one by 0028 |
 | [0014](0014-a-steps-place-is-its-dependencies.md) | A step's place is its dependencies | superseded in one respect by 0018, amended |
-| [0015](0015-a-gate-is-a-step.md) | A gate is a step | accepted; supersedes part of 0013 |
+| [0015](0015-a-gate-is-a-step.md) | A gate is a step | accepted, amended; supersedes part of 0013 |
 | [0016](0016-a-step-may-send-the-work-back.md) | A step may send the work back | accepted; superseded in one respect by 0023 |
 | [0017](0017-a-step-names-the-harness-it-runs-on.md) | A step names the harness it runs on | accepted |
 | [0018](0018-the-file-is-read-downwards.md) | The file is read downwards | accepted; supersedes part of 0014 |
@@ -39,3 +39,5 @@ enforced.
 | [0025](0025-a-session-may-stop-and-ask.md) | A session may stop and ask | accepted, amended |
 | [0026](0026-the-session-write-boundary-belongs-to-the-harness.md) | The session write boundary is the harness's | proposed |
 | [0027](0027-review-actions-and-held-results.md) | Review actions are engine operations | accepted |
+| [0028](0028-multiple-flows-per-repository.md) | A repository may hold more than one flow | accepted |
+| [0029](0029-warp-agent-flow-authoring.md) | Warp Agent authors a flow in an isolated draft workspace | accepted |

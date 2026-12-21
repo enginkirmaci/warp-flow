@@ -65,8 +65,10 @@ repository, lane word, current step and task (the Runs list keeps every
 repository and its unfiltered totals); on Repos it narrows the repository list
 by name or path. Clearing the query restores every match, and Back restores the
 query and the filtered view. `Repos` lists the repositories and opens the
-selected one's workflow graph; it is also where a repository is added, starred
-and forgotten.
+selected one's flows: a repository facts strip, flow cards and an inline
+**New flow** composer, with a card opening the read-only **Flow detail** and
+**Open in workflow editor** reaching the editor. The list is also where a
+repository is added (on an **Add repository** page), starred and forgotten.
 
 `Runs` is the repository scope list beside the seven-lane board. The list is
 headed by Runs, Refresh and the one filled **New run**, then the real "N runs
@@ -159,6 +161,18 @@ prompt and result are persisted in Agent's durable run record under
 `~/.warp/agent/runs/`, and Flow's own logs never carry the prompt or the
 answer.
 
+The one AI action that can add a flow is the flow view's **New flow**
+composer: **Generate with Warp Agent** asks an external protocol-4 session for
+a draft, optionally naming an existing workflow from any repository as the
+example (`repo / flow`, previewable). The session runs in an isolated temporary
+checkout seeded from the repository and its current `.flow/`; it writes a draft
+there, never the target. Warp Flow parses and validates the draft, and only
+**Add flow** writes `.flow/workflow.toml` (first flow) or `.flow/<id>.toml` to the
+target. Cancel, Discard and quit leave the target repository unchanged. This is
+the only flow-authoring path that starts the headless runtime on demand;
+catalog reads, flow detail and example previews stay passive. No skill or
+template picker is shown.
+
 The rail is `Runs`, `Repos`, then `Settings` at its foot. Opening a run puts its
 three tabs in the run's head:
 
@@ -184,7 +198,8 @@ graph-derived phases with real `N / M done` progress (a workflow that fits no
 phase gets one Steps group); a step with no job reads `skipped` or "not run
 yet", never done. Its Workflow view draws the same pinned graph read-only with
 the selected step highlighted, selecting a node selects that step just as a row
-does, and **Template** opens the repository's workflow editor in `Repos`. The
+does, and **Template** opens the run's matching repository flow in the editor
+(or the repository default when it has no match). The
 question card is the engine's approval in the UI: the two shipped gates offer
 their real choices and consequences (Approve the plan / Send it back to
 analyze; Approve the result / Hold the result). On the plan gate the prompt
@@ -250,11 +265,21 @@ an unsaved draft is kept per file when switching documents. Selecting a
 document, or following **Open in Documents** from the Run evidence, pushes
 history and restores the selection and scroll on Back.
 
-`Repos` is the window a person edits: opening a repository shows its workflow
-editor — the repository's step graph with its revisions, drawn as a graph of
-nodes and arrows — a node per step, an arrow per dependency and a loop per
-back-edge, so a fork, a join and a loop are visible as such. The file is read
-downwards: a step that names nothing waits for every step above it,
+`Repos` opens on the selected repository's flow view. The list's **+** and the
+empty state open an **Add repository** page: typing a folder reads its real
+facts — branch, working tree, sync, remote/owner, language/build, last commit
+and README — before it is added, and the repository view keeps a compact facts
+strip above the flow cards (expanded with the README while the repository has no
+flows). **New flow** opens an inline composer above the cards; a description
+asks Warp Agent for a draft, optionally with an existing workflow from any
+repository as the example (`repo / flow`, previewable). A card opens the
+read-only **Flow detail** — the diagram, a Loops legend from every declared
+edge and a complete step inspector — and **Open in workflow editor** opens the
+editor for that exact flow. The editor draws the flow's step graph with its
+revisions as a graph of nodes and arrows — a node per step, an arrow per
+dependency and a loop per back-edge, so a fork, a join and a loop are visible
+as such. The file is read downwards: a step that names nothing waits for every
+step above it,
 `depends_on = []` is a root, and a list is exactly what the step waits for — so
 a pipeline needs no `depends_on` list, and the shipped template names only its
 explicit chains (the gates from `code`, the merge's repair steps and the close
@@ -386,25 +411,29 @@ review actions are app and host operations, not `warp-flow-cli` commands.
 
 ## What a repository carries
 
-One file belongs to warp-flow rather than to the project, so it lives in a
-folder of its own:
+warp-flow keeps its own files in the repository's `.flow/` folder:
 
 ```text
-<repo>/.flow/workflow.toml   the workflow template a run copies
+<repo>/.flow/workflow.toml   the legacy/default flow, and the first flow
+<repo>/.flow/<id>.toml       additional named flows
 ```
 
-It is the repository's only flow document. A gate is a step that carries its
-own command, folder and timeout, and the merge policy is the merge step's
-fields — there is no second file to keep in step with this one. The file is
-read downwards: a step that names nothing waits for every step above it,
-`depends_on = []` waits for nothing, and a list waits for exactly those steps,
-so two steps with no dependency between them may run at the same time, up to
-the workflow's `max_parallel` (ADR-0018).
+The legacy file's identity is its embedded `name`; a named flow's `name` is its
+id, and both share one unique set, so a duplicate name or the reserved
+`workflow` id is refused. A repository with no flows writes its first flow to
+the legacy slot; later flows are `.flow/<id>.toml` at revision 1 (ADR-0028). No
+manifest is kept. A gate is a step that carries its own command, folder and
+timeout, and the merge policy is the merge step's fields — there is no second
+file to keep in step with a flow. Each flow is read downwards: a step that
+names nothing waits for every step above it, `depends_on = []` waits for
+nothing, and a list waits for exactly those steps, so two steps with no
+dependency between them may run at the same time, up to the workflow's
+`max_parallel` (ADR-0018).
 
-`warp-flow-core`'s `layout` module owns the path, so the engine and the app
-cannot disagree about where the file lives. A repository that has never been
-driven has no `.flow/` yet: the first save from the repository's workflow
-editor creates the folder.
+`warp-flow-core`'s `flows` and `layout` modules own these paths and rules, so the
+engine and the app cannot disagree about where a flow lives. A repository with
+no flows gets `.flow/` when its first flow is added — by the editor's save or by
+the New flow composer's Add flow.
 
 An issue folder keeps its own pinned copy beside its other artifacts
 (`.scratch/<feature-slug>/workflow.toml`): that is the revision the run started

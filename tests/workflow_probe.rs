@@ -14,6 +14,7 @@ use gpui_kit::test::TestQueryExt as _;
 use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::screens::{ScreenRun, WorkflowScreen};
+use warp_flow_core::flows::FlowRef;
 use warp_flow_core::graph::{OnExhausted, StepKind, Trigger, Workflow};
 
 static HOME_LOCK: Mutex<()> = Mutex::new(());
@@ -136,6 +137,41 @@ name = "implement"
 revision = 1
 max_parallel = 2
 "#;
+
+/// A valid named flow: its name equals its file id, and its one step is not
+/// the legacy template's pipeline.
+const NAMED_REVIEW: &str = r#"
+schema = 3
+name = "review"
+revision = 2
+
+[[step]]
+id = "inspect"
+kind = "harness"
+skill = "review"
+produces = "review.md"
+"#;
+
+/// A second valid named flow, at a different revision.
+const NAMED_BUILD: &str = r#"
+schema = 3
+name = "build"
+revision = 6
+
+[[step]]
+id = "compile"
+kind = "gate"
+command = "cargo build"
+depends_on = []
+"#;
+
+/// Write a named flow through the engine's path rule.
+fn seed_named(repo: &Path, id: &str, template: &str) -> PathBuf {
+    let path = warp_flow_core::layout::named_flow_file(repo, id);
+    std::fs::create_dir_all(path.parent().expect("the .flow folder")).expect("the .flow folder");
+    std::fs::write(&path, template).expect("the named flow");
+    path
+}
 
 /// A committed throwaway repository with one issue folder.
 fn seed_repo(home: &Path, workflow: Option<&str>) -> (PathBuf, PathBuf) {
@@ -342,6 +378,73 @@ fn open_repository(cx: &mut TestAppContext, repo: &Path) -> gpui::WindowHandle<S
         });
         ScreenHost(screen)
     })
+}
+
+/// Open the flow-scoped editor on one exact flow slot.
+fn open_flow_at(
+    cx: &mut TestAppContext,
+    repo: &Path,
+    flow: FlowRef,
+) -> gpui::WindowHandle<ScreenHost> {
+    let repo = repo.to_path_buf();
+    cx.open_window(size(px(1200.), px(860.)), |_window, cx| {
+        let screen = cx.new(WorkflowScreen::new);
+        screen.update(cx, |screen, cx| {
+            screen.show_flow(repo.clone(), flow.clone(), cx);
+        });
+        ScreenHost(screen)
+    })
+}
+
+/// Point an open editor at another repository flow, as a route/poll would.
+fn show_flow_on(
+    handle: &gpui::WindowHandle<ScreenHost>,
+    cx: &mut VisualTestContext,
+    repo: &Path,
+    flow: FlowRef,
+) {
+    let repo = repo.to_path_buf();
+    handle
+        .update(cx, |host, _, cx| {
+            host.0
+                .update(cx, |screen, cx| screen.show_flow(repo.clone(), flow, cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+}
+
+/// Point an open editor at a repository's default flow, as the window's poll
+/// does.
+fn show_repository_on(
+    handle: &gpui::WindowHandle<ScreenHost>,
+    cx: &mut VisualTestContext,
+    repo: &Path,
+) {
+    let repo = repo.to_path_buf();
+    handle
+        .update(cx, |host, _, cx| {
+            host.0
+                .update(cx, |screen, cx| screen.show_repository(repo.clone(), cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+}
+
+/// The flow slot the editor reports.
+fn flow_of(handle: &gpui::WindowHandle<ScreenHost>, cx: &mut VisualTestContext) -> Option<FlowRef> {
+    handle
+        .read_with(cx, |host, cx| host.0.read(cx).flow_for_probe())
+        .expect("the window is open")
+}
+
+/// The exact file the editor reports it reads and saves.
+fn flow_path_of(
+    handle: &gpui::WindowHandle<ScreenHost>,
+    cx: &mut VisualTestContext,
+) -> Option<PathBuf> {
+    handle
+        .read_with(cx, |host, cx| host.0.read(cx).flow_path_for_probe())
+        .expect("the window is open")
 }
 
 /// The working graph as the editor holds it.
@@ -2459,6 +2562,458 @@ fn the_picture_grows_with_the_text_size(cx: &mut TestAppContext) {
             design(sized)
         );
     }
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// ---- the flow-scoped editor ------------------------------------------------
+
+/// A named flow opens its own `.flow/<id>.toml`, names it in the header, and
+/// saves only that file: the legacy flow, a run's pin and the issue folder stay
+/// byte-for-byte untouched.
+#[gpui_kit::gpui::test]
+fn a_named_flow_loads_and_saves_to_its_own_file(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("named-save");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, issue) = seed_repo(&home, Some(WORKFLOW));
+    let legacy_path = warp_flow_core::layout::workflow_file(&repo);
+    std::fs::write(&legacy_path, WORKFLOW).expect("the legacy flow");
+    let legacy_before = std::fs::read(&legacy_path).expect("legacy bytes");
+    let pin_path = warp_flow_core::layout::pinned_workflow(&issue);
+    let pin_before = std::fs::read(&pin_path).expect("pin bytes");
+    let named_path = seed_named(&repo, "review", NAMED_REVIEW);
+
+    let handle = open_flow_at(cx, &repo, FlowRef::Named("review".to_owned()));
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.name, "review");
+    assert_eq!(graph.revision, 2);
+    assert_eq!(graph.steps.len(), 1);
+    assert_eq!(
+        flow_of(&handle, cx),
+        Some(FlowRef::Named("review".to_owned())),
+        "the screen carries the exact flow identity"
+    );
+    assert_eq!(
+        flow_path_of(&handle, cx),
+        Some(named_path.clone()),
+        "the engine resolves the named flow's own path"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-flow").is_some(),
+        "the header names the flow being edited"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-path").is_some(),
+        "the header names the file being edited"
+    );
+
+    click(cx, "flow-workflow-add");
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_some());
+    click(cx, "flow-workflow-save");
+
+    let saved = Workflow::read(&named_path).expect("the named flow was written");
+    assert_eq!(saved.revision, 3, "a save appends to the named flow");
+    assert_eq!(saved.steps.len(), 2);
+    assert_eq!(saved.name, "review");
+    assert_eq!(
+        std::fs::read(&legacy_path).expect("legacy bytes"),
+        legacy_before,
+        "saving a named flow leaves the legacy flow byte-for-byte unchanged"
+    );
+    assert_eq!(
+        Workflow::read(&legacy_path).expect("legacy").revision,
+        4,
+        "the legacy flow keeps its own revision"
+    );
+    assert_eq!(
+        std::fs::read(&pin_path).expect("pin bytes"),
+        pin_before,
+        "saving a repository flow never touches a run's pinned copy"
+    );
+    let revisions = handle
+        .read_with(cx, |host, cx| host.0.read(cx).revisions_for_probe())
+        .expect("the window is open");
+    assert_eq!(
+        revisions,
+        vec![(2, 1, "the file"), (3, 2, "you")],
+        "the Revisions card follows the named file's own revisions"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The same-open guard is keyed by the flow identity: a poll of the same flow
+/// keeps the unsaved edit, while a poll or hand-off for another flow loads that
+/// flow's file rather than leaving the previous flow on screen.
+#[gpui_kit::gpui::test]
+fn switching_flows_reloads_the_requested_flow_and_preserves_same_flow_state(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("flow-switch");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    std::fs::write(warp_flow_core::layout::workflow_file(&repo), WORKFLOW)
+        .expect("the legacy flow");
+    seed_named(&repo, "review", NAMED_REVIEW);
+    let build_path = seed_named(&repo, "build", NAMED_BUILD);
+
+    let handle = open_flow_at(cx, &repo, FlowRef::Named("review".to_owned()));
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    assert_eq!(graph_of(&handle, cx).name, "review");
+
+    // An unsaved edit on review survives a poll of the same flow.
+    click(cx, "flow-workflow-add");
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_some());
+    show_flow_on(&handle, cx, &repo, FlowRef::Named("review".to_owned()));
+    assert!(
+        cx.debug_bounds("flow-workflow-dirty").is_some(),
+        "a poll of the same flow never discards the unsaved edit"
+    );
+    assert_eq!(
+        graph_of(&handle, cx).steps.len(),
+        2,
+        "the working graph is still the edited one"
+    );
+
+    // A poll of a different flow must not be mistaken for the same flow.
+    show_flow_on(&handle, cx, &repo, FlowRef::Named("build".to_owned()));
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.name, "build");
+    assert_eq!(graph.revision, 6);
+    assert_eq!(graph.steps.len(), 1);
+    assert_eq!(
+        flow_of(&handle, cx),
+        Some(FlowRef::Named("build".to_owned()))
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-dirty").is_none(),
+        "the newly opened flow starts clean from its own file"
+    );
+
+    // The same flow still reloads when its file changed on disk.
+    std::fs::write(
+        &build_path,
+        NAMED_BUILD.replace("revision = 6", "revision = 7"),
+    )
+    .expect("external edit of build");
+    show_flow_on(&handle, cx, &repo, FlowRef::Named("build".to_owned()));
+    let graph = graph_of(&handle, cx);
+    assert_eq!(
+        graph.revision, 7,
+        "a poll reloads a changed file for the same flow"
+    );
+    assert_eq!(graph.name, "build");
+
+    // Returning to review reads its file again: the unsaved edit was only in
+    // memory and was never written to the named file.
+    show_flow_on(&handle, cx, &repo, FlowRef::Named("review".to_owned()));
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.name, "review");
+    assert_eq!(graph.revision, 2);
+    assert_eq!(graph.steps.len(), 1);
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_none());
+
+    // The legacy slot is a flow too: it opens through the same entry point.
+    show_flow_on(&handle, cx, &repo, FlowRef::Legacy);
+    assert_eq!(flow_of(&handle, cx), Some(FlowRef::Legacy));
+    assert_eq!(
+        flow_path_of(&handle, cx),
+        Some(warp_flow_core::layout::workflow_file(&repo))
+    );
+    assert_eq!(graph_of(&handle, cx).name, "implement");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `show_repository` resolves a legacy default through the flow set even when
+/// named flows also exist.
+#[gpui_kit::gpui::test]
+fn the_repository_default_prefers_the_legacy_flow_when_named_flows_exist(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("default-legacy");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    let legacy_path = warp_flow_core::layout::workflow_file(&repo);
+    std::fs::write(&legacy_path, WORKFLOW).expect("the legacy flow");
+    seed_named(&repo, "review", NAMED_REVIEW);
+
+    let handle = open_repository(cx, &repo);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.name, "implement");
+    assert_eq!(graph.revision, 4);
+    assert_eq!(graph.steps.len(), 3);
+    assert_eq!(flow_of(&handle, cx), Some(FlowRef::Legacy));
+    assert_eq!(flow_path_of(&handle, cx), Some(legacy_path));
+    assert!(
+        cx.debug_bounds("flow-workflow-flow").is_some(),
+        "the header names the legacy flow"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Without a legacy slot, a sole named flow is the repository's default: it
+/// opens and saves at `.flow/<id>.toml`, never the legacy path.
+#[gpui_kit::gpui::test]
+fn a_sole_named_flow_is_the_repository_default_and_saves_there(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("default-sole-named");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    let named_path = seed_named(&repo, "review", NAMED_REVIEW);
+
+    let handle = open_repository(cx, &repo);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.name, "review");
+    assert_eq!(graph.revision, 2);
+    assert_eq!(
+        flow_of(&handle, cx),
+        Some(FlowRef::Named("review".to_owned()))
+    );
+    assert_eq!(flow_path_of(&handle, cx), Some(named_path.clone()));
+    assert!(
+        !warp_flow_core::layout::workflow_file(&repo).exists(),
+        "a sole named default is not a legacy template"
+    );
+
+    click(cx, "flow-workflow-add");
+    click(cx, "flow-workflow-save");
+    let saved = Workflow::read(&named_path).expect("the sole named flow was written");
+    assert_eq!(saved.revision, 3);
+    assert_eq!(saved.steps.len(), 2);
+    assert!(
+        !warp_flow_core::layout::workflow_file(&repo).exists(),
+        "saving the sole named default never starts using the legacy slot"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Multiple named flows with no legacy default are never chosen arbitrarily:
+/// the screen shows the engine's choice error and no writable graph, and only
+/// an explicit hand-off opens one. A legacy flow added later becomes the
+/// default again.
+#[gpui_kit::gpui::test]
+fn multiple_named_flows_without_legacy_are_not_chosen_arbitrarily(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("default-ambiguous");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    let review_path = seed_named(&repo, "review", NAMED_REVIEW);
+    let build_path = seed_named(&repo, "build", NAMED_BUILD);
+    let review_before = std::fs::read(&review_path).expect("review bytes");
+    let build_before = std::fs::read(&build_path).expect("build bytes");
+    let legacy_path = warp_flow_core::layout::workflow_file(&repo);
+
+    let handle = open_repository(cx, &repo);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = handle
+        .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
+        .expect("the window is open");
+    assert!(graph.is_none(), "no flow is invented for an ambiguous set");
+    assert_eq!(flow_of(&handle, cx), None);
+    assert_eq!(
+        flow_path_of(&handle, cx),
+        None,
+        "there is no path to write when no flow was chosen"
+    );
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the screen states the ambiguity");
+    assert!(
+        error.contains("review") && error.contains("build") && error.contains("explicitly"),
+        "the choice error names the flows and what to do: {error}"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-unavailable").is_some(),
+        "the honest unavailable state is drawn"
+    );
+    for control in [
+        "flow-workflow-save",
+        "flow-workflow-add-front",
+        "flow-workflow-add",
+        "flow-workflow-add-end",
+        "flow-workflow-step-0",
+    ] {
+        assert!(
+            cx.debug_bounds(control).is_none(),
+            "an ambiguous set offers no `{control}`"
+        );
+    }
+    assert!(
+        !legacy_path.exists(),
+        "no arbitrary flow was copied into the legacy slot"
+    );
+    assert_eq!(
+        std::fs::read(&review_path).expect("review bytes"),
+        review_before
+    );
+    assert_eq!(
+        std::fs::read(&build_path).expect("build bytes"),
+        build_before
+    );
+
+    // Only an explicit hand-off opens one of the named flows.
+    show_flow_on(&handle, cx, &repo, FlowRef::Named("review".to_owned()));
+    assert_eq!(graph_of(&handle, cx).name, "review");
+    assert_eq!(graph_of(&handle, cx).revision, 2);
+    assert_eq!(
+        flow_of(&handle, cx),
+        Some(FlowRef::Named("review".to_owned()))
+    );
+    assert!(cx.debug_bounds("flow-workflow-flow").is_some());
+
+    // Once a legacy flow exists, the repository default resolves to it and a
+    // repository poll switches from the named flow rather than keeping it.
+    std::fs::write(&legacy_path, WORKFLOW).expect("the legacy default");
+    show_repository_on(&handle, cx, &repo);
+    assert_eq!(graph_of(&handle, cx).name, "implement");
+    assert_eq!(graph_of(&handle, cx).revision, 4);
+    assert_eq!(flow_of(&handle, cx), Some(FlowRef::Legacy));
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A broken or missing named flow is reported and never overwritten with a
+/// shipped shape; an invalid id is refused before any path is built.
+#[gpui_kit::gpui::test]
+fn a_broken_or_missing_named_flow_is_reported_and_never_overwritten(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("named-broken");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    let legacy_path = warp_flow_core::layout::workflow_file(&repo);
+    std::fs::write(&legacy_path, WORKFLOW).expect("the legacy flow");
+    let legacy_before = std::fs::read(&legacy_path).expect("legacy bytes");
+    let broken = "schema = 3\nname = \"review\"\nrevision = 2\n\n[[step]]\nid = \"bad\"\n\
+                  kind = \"nonsense\"\n";
+    let named_path = seed_named(&repo, "review", broken);
+    let broken_before = std::fs::read(&named_path).expect("broken bytes");
+
+    let handle = open_flow_at(cx, &repo, FlowRef::Named("review".to_owned()));
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = handle
+        .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
+        .expect("the window is open");
+    assert!(graph.is_none(), "a broken named file has no working copy");
+    assert_eq!(
+        flow_of(&handle, cx),
+        Some(FlowRef::Named("review".to_owned()))
+    );
+    assert_eq!(flow_path_of(&handle, cx), Some(named_path.clone()));
+    assert!(
+        cx.debug_bounds("flow-workflow-unreadable").is_some(),
+        "the editor says the named file could not be opened"
+    );
+    for link in [
+        "flow-workflow-add-front",
+        "flow-workflow-add",
+        "flow-workflow-add-end",
+    ] {
+        assert!(
+            cx.debug_bounds(link).is_none(),
+            "a broken named file offers no `{link}` to overwrite it"
+        );
+    }
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| screen.save_for_probe(cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+    assert_eq!(
+        std::fs::read(&named_path).expect("broken bytes"),
+        broken_before,
+        "the broken named file is byte-for-byte what it was"
+    );
+    assert_eq!(
+        std::fs::read(&legacy_path).expect("legacy bytes"),
+        legacy_before
+    );
+
+    // A named flow that does not exist is an error, not a new document.
+    show_flow_on(&handle, cx, &repo, FlowRef::Named("absent".to_owned()));
+    let graph = handle
+        .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
+        .expect("the window is open");
+    assert!(
+        graph.is_none(),
+        "a missing named flow is not created by opening it"
+    );
+    let absent_path = warp_flow_core::layout::named_flow_file(&repo, "absent");
+    assert_eq!(flow_path_of(&handle, cx), Some(absent_path.clone()));
+    assert!(
+        !absent_path.exists(),
+        "opening a missing named flow writes nothing"
+    );
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the missing named flow is reported");
+    assert!(error.contains("does not exist"), "{error}");
+    assert!(cx.debug_bounds("flow-workflow-unreadable").is_some());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| screen.save_for_probe(cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+    assert!(
+        !absent_path.exists(),
+        "Save could not create a missing named flow"
+    );
+    assert_eq!(
+        std::fs::read(&legacy_path).expect("legacy bytes"),
+        legacy_before
+    );
+
+    // An invalid id is refused before any path is built.
+    show_flow_on(&handle, cx, &repo, FlowRef::Named("../escape".to_owned()));
+    assert_eq!(flow_of(&handle, cx), None);
+    assert_eq!(
+        flow_path_of(&handle, cx),
+        None,
+        "no path is built from a bad id"
+    );
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the invalid id is reported");
+    assert!(error.contains("flow id"), "{error}");
+    assert!(cx.debug_bounds("flow-workflow-unavailable").is_some());
+    assert!(
+        !repo.parent().expect("home").join("escape.toml").exists(),
+        "an invalid id never escapes the .flow folder"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }

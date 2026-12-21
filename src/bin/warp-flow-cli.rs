@@ -4,7 +4,7 @@
 //! in `warp-flow-core`.
 //!
 //! ```text
-//! warp-flow-cli run <issue-dir> [--max-attempts N] [--dry-run]
+//! warp-flow-cli run <issue-dir> [--flow <id>] [--max-attempts N] [--dry-run]
 //! warp-flow-cli status <issue-dir>
 //! warp-flow-cli answer <issue-dir> <NN> <text>
 //! ```
@@ -12,7 +12,11 @@
 //! `run` exits 0 when the run is done, 1 when it waits on a question, 2 when
 //! it cannot continue (blocked, paused, abandoned or a closed record), and 3
 //! on any error.
-//! There is no argument-parsing crate: the surface is three commands and two
+//! `--flow <id>` selects a repository flow for an unpinned issue: it resolves
+//! and pins the chosen graph on a real run, while `--dry-run` resolves and
+//! prints it without pinning. An existing pin always wins, and a conflicting
+//! selection is refused rather than switching the run.
+//! There is no argument-parsing crate: the surface is three commands and three
 //! flags, and the parser below rejects unknown flags instead of guessing.
 
 use std::path::{Path, PathBuf};
@@ -22,7 +26,7 @@ use warp_flow_core::artifact::Document;
 use warp_flow_core::control::KeepGoing;
 use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::graph::StepKind;
-use warp_flow_core::prepare::{Prepared, prepare};
+use warp_flow_core::prepare::{Prepared, prepare, prepare_with_flow};
 use warp_flow_core::run::{
     DEFAULT_MAX_ATTEMPTS, LogSink, ResumeReason, RunStatus, closed_record_refusal, is_closed_status,
 };
@@ -38,7 +42,7 @@ const EXIT_ERROR: u8 = 3;
 
 /// The one usage block every argument error points at.
 const USAGE: &str = "usage:\n  \
-    warp-flow-cli run <issue-dir> [--max-attempts N] [--dry-run]\n  \
+    warp-flow-cli run <issue-dir> [--flow <id>] [--max-attempts N] [--dry-run]\n  \
     warp-flow-cli status <issue-dir>\n  \
     warp-flow-cli answer <issue-dir> <NN> <text>";
 
@@ -71,10 +75,11 @@ fn dispatch(args: &[String]) -> Result<u8, String> {
     }
 }
 
-/// `warp-flow-cli run <issue-dir> [--max-attempts N] [--dry-run]`.
+/// `warp-flow-cli run <issue-dir> [--flow <id>] [--max-attempts N] [--dry-run]`.
 fn command_run(args: &[String]) -> Result<u8, String> {
     let RunArgs {
         issue,
+        flow,
         max_attempts,
         dry_run,
     } = parse_run_args(args)?;
@@ -96,8 +101,14 @@ fn command_run(args: &[String]) -> Result<u8, String> {
 
     // Everything a run needs is validated before the door is contacted, so a
     // bad workflow file cannot leave a session behind. The app's host prepares
-    // a run through the same core function.
-    let prepared = prepare(&issue).map_err(|error| error.to_string())?;
+    // a run through the same core function. An explicit `--flow` resolves the
+    // selection while the issue is unpinned; an existing pin still wins and a
+    // conflicting selection is refused by the engine.
+    let prepared = match flow.as_deref() {
+        Some(selected) => prepare_with_flow(&issue, Some(selected)),
+        None => prepare(&issue),
+    }
+    .map_err(|error| error.to_string())?;
     if dry_run {
         // A dry run prints the plan and starts nothing, so it is also the one
         // path the engine's own `Runner::build` check cannot reach: a person
@@ -105,7 +116,7 @@ fn command_run(args: &[String]) -> Result<u8, String> {
         prepared
             .require_clean()
             .map_err(|error| error.to_string())?;
-        print_plan(&prepared, max_attempts);
+        print_plan(&prepared, max_attempts, flow.is_some());
         return Ok(EXIT_DONE);
     }
     // the repository's template is pinned into the issue folder, so this run
@@ -256,6 +267,7 @@ fn command_answer(args: &[String]) -> Result<u8, String> {
 #[derive(Debug)]
 struct RunArgs {
     issue: PathBuf,
+    flow: Option<String>,
     max_attempts: Option<u32>,
     dry_run: bool,
 }
@@ -263,6 +275,7 @@ struct RunArgs {
 /// Parse `run`'s arguments; unknown flags are errors, not ignored.
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut issue: Option<PathBuf> = None;
+    let mut flow = None;
     let mut max_attempts = None;
     let mut dry_run = false;
     let mut arguments = args.iter();
@@ -270,6 +283,15 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--dry-run" => dry_run = true,
+            "--flow" => {
+                let Some(value) = arguments.next() else {
+                    return Err(format!("--flow needs a flow id\n{USAGE}"));
+                };
+                if value.is_empty() {
+                    return Err(format!("--flow needs a flow id\n{USAGE}"));
+                }
+                flow = Some(value.clone());
+            }
             "--max-attempts" => {
                 let Some(value) = arguments.next() else {
                     return Err(format!("--max-attempts needs a number\n{USAGE}"));
@@ -293,6 +315,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let issue = issue.ok_or_else(|| format!("run needs an issue directory\n{USAGE}"))?;
     Ok(RunArgs {
         issue,
+        flow,
         max_attempts,
         dry_run,
     })
@@ -347,12 +370,15 @@ fn single_path(args: &[String], command: &str) -> Result<PathBuf, String> {
 }
 
 /// Print what a run would do, without connecting to the door or writing a file.
-fn print_plan(prepared: &Prepared, max_attempts: u32) {
-    print!("{}", plan_text(prepared, max_attempts));
+fn print_plan(prepared: &Prepared, max_attempts: u32, explicit_flow: bool) {
+    print!("{}", plan_text(prepared, max_attempts, explicit_flow));
 }
 
 /// The dry run's plan, one line per fact, ending in a newline.
-fn plan_text(prepared: &Prepared, max_attempts: u32) -> String {
+///
+/// `explicit_flow` adds the resolved flow's identity so a `--flow` dry run
+/// names what it chose; a run without the flag keeps the existing plan text.
+fn plan_text(prepared: &Prepared, max_attempts: u32, explicit_flow: bool) -> String {
     let repo = &prepared.repo;
     let issue = &prepared.issue;
     let workflow = &prepared.workflow;
@@ -366,6 +392,11 @@ fn plan_text(prepared: &Prepared, max_attempts: u32) -> String {
         format!("resume: {}", if prepared.resume() { "yes" } else { "no" }),
         "steps:".to_owned(),
     ];
+    if explicit_flow {
+        // After the issue, before the workflow: the plan reads location, then
+        // which flow was chosen, then the graph it resolved to.
+        lines.insert(2, format!("flow: {}", prepared.flow_id));
+    }
     for step in &workflow.steps {
         let mut line = format!("  {}: {}", step.id, kind_name(step.kind));
         if !step.enabled {
@@ -473,14 +504,45 @@ mod tests {
         ]))
         .expect("arguments parse");
         assert_eq!(parsed.issue, PathBuf::from(".scratch/demo"));
+        assert_eq!(parsed.flow, None);
         assert_eq!(parsed.max_attempts, Some(5));
         assert!(parsed.dry_run);
+    }
+
+    #[test]
+    fn run_accepts_flow_before_and_after_the_issue() {
+        for arguments in [
+            &["--flow", "review", ".scratch/demo", "--dry-run"][..],
+            &[".scratch/demo", "--flow", "review", "--dry-run"][..],
+        ] {
+            let parsed = parse_run_args(&args(arguments)).expect("arguments parse");
+            assert_eq!(
+                parsed.issue,
+                PathBuf::from(".scratch/demo"),
+                "{arguments:?}"
+            );
+            assert_eq!(parsed.flow.as_deref(), Some("review"), "{arguments:?}");
+            assert!(parsed.dry_run, "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn flow_needs_an_id_and_is_never_a_missing_flag_value() {
+        for arguments in [&["--flow"][..], &[".scratch/demo", "--flow"][..]] {
+            let error = parse_run_args(&args(arguments)).expect_err("--flow needs an id");
+            assert!(error.contains("--flow needs a flow id"), "{error}");
+            assert!(error.contains("usage:"), "{error}");
+        }
+        let error = parse_run_args(&args(&[".scratch/demo", "--flow", ""]))
+            .expect_err("an empty flow id is no id");
+        assert!(error.contains("--flow needs a flow id"), "{error}");
     }
 
     #[test]
     fn no_max_attempts_flag_leaves_the_budget_to_the_record() {
         let parsed = parse_run_args(&args(&[".scratch/demo"])).expect("arguments parse");
         assert_eq!(parsed.max_attempts, None);
+        assert_eq!(parsed.flow, None);
     }
 
     #[test]
@@ -707,6 +769,26 @@ model = "commandcode/deepseek/deepseek-v4.1-flash"
 effort = "max"
 "#;
 
+    /// A gate-only flow named `name` at `revision` whose command touches
+    /// `marker` inside the issue folder, so a run proves which graph ran
+    /// without dirtying the working tree outside `.scratch/`.
+    fn marker_flow(name: &str, revision: u32, marker: &str) -> String {
+        format!(
+            r#"
+schema = 3
+name = "{name}"
+revision = {revision}
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "touch {marker}"
+cwd = "."
+timeout_secs = 30
+"#
+        )
+    }
+
     fn git(dir: &Path, args: &[&str]) {
         let output = std::process::Command::new("git")
             .args(args)
@@ -721,9 +803,15 @@ effort = "max"
         );
     }
 
-    /// A committed repository with one issue folder and `workflow` pinned.
-    /// Returns the scratch root and the canonical issue folder.
-    fn cli_repo(name: &str, workflow: &str) -> (PathBuf, PathBuf) {
+    /// A committed repository with one issue folder, an optional pinned
+    /// `workflow.toml`, and repository flow files under `.flow/` named by their
+    /// file name. Returns the scratch root, the repository and the canonical
+    /// issue folder.
+    fn cli_repo_with_flows(
+        name: &str,
+        pinned: Option<&str>,
+        flows: &[(&str, &str)],
+    ) -> (PathBuf, PathBuf, PathBuf) {
         let root = scratch(name);
         let repo = root.join("repo");
         std::fs::create_dir(&repo).expect("repository");
@@ -733,8 +821,19 @@ effort = "max"
         git(&repo, &["config", "commit.gpgsign", "false"]);
         let issue = repo.join(".scratch/demo");
         std::fs::create_dir_all(issue.join("issues")).expect("issue folder");
-        std::fs::write(warp_flow_core::layout::pinned_workflow(&issue), workflow)
-            .expect("workflow.toml");
+        if let Some(workflow) = pinned {
+            std::fs::write(warp_flow_core::layout::pinned_workflow(&issue), workflow)
+                .expect("workflow.toml");
+        }
+        for (file, contents) in flows {
+            let path = match file.strip_suffix(".toml") {
+                Some("workflow") => warp_flow_core::layout::workflow_file(&repo),
+                Some(id) => warp_flow_core::layout::named_flow_file(&repo, id),
+                None => panic!("`{file}` is not a flow file"),
+            };
+            std::fs::create_dir_all(path.parent().expect("the flow folder")).expect("create .flow");
+            std::fs::write(path, contents).expect("repository flow");
+        }
         std::fs::write(
             issue.join("spec.md"),
             "---\nstatus: ready-for-agent\n---\n\n# Probe run\n",
@@ -742,7 +841,14 @@ effort = "max"
         .expect("spec.md");
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "--quiet", "-m", "issue"]);
-        (root, issue.canonicalize().expect("canonical issue"))
+        (root, repo, issue.canonicalize().expect("canonical issue"))
+    }
+
+    /// A committed repository with one issue folder and `workflow` pinned.
+    /// Returns the scratch root and the canonical issue folder.
+    fn cli_repo(name: &str, workflow: &str) -> (PathBuf, PathBuf) {
+        let (root, _repo, issue) = cli_repo_with_flows(name, Some(workflow), &[]);
+        (root, issue)
     }
 
     /// A dry run's plan names every catalog choice a harness step makes, so a
@@ -751,7 +857,7 @@ effort = "max"
     fn a_dry_run_plan_prints_the_harness_model_and_effort() {
         let (root, issue) = cli_repo("plan-harness", HARNESS_WORKFLOW);
         let prepared = prepare(&issue).expect("the harness workflow prepares");
-        let plan = plan_text(&prepared, DEFAULT_MAX_ATTEMPTS);
+        let plan = plan_text(&prepared, DEFAULT_MAX_ATTEMPTS, false);
         let line = plan
             .lines()
             .find(|line| line.trim_start().starts_with("analyze:"))
@@ -763,6 +869,260 @@ effort = "max"
         );
         assert!(line.contains(" effort max"), "{line}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_flow_flag_keeps_default_resolution_and_the_existing_plan_output() {
+        let legacy = marker_flow("probe", 2, ".scratch/demo/probe.txt");
+        let review = marker_flow("review", 4, ".scratch/demo/review.txt");
+        let flows = [
+            ("workflow.toml", legacy.as_str()),
+            ("review.toml", review.as_str()),
+        ];
+        let (root, repo, issue) = cli_repo_with_flows("flow-default", None, &flows);
+        let legacy_before =
+            std::fs::read(warp_flow_core::layout::workflow_file(&repo)).expect("the legacy flow");
+
+        // No flag, dry run: the default flow resolves and nothing is pinned.
+        let code = command_run(&[issue.display().to_string(), "--dry-run".to_owned()])
+            .expect("the default dry run");
+        assert_eq!(code, EXIT_DONE);
+        assert!(
+            !warp_flow_core::layout::pinned_workflow(&issue).exists(),
+            "a dry run never pins"
+        );
+        let prepared = prepare(&issue).expect("the legacy default prepares");
+        assert_eq!(prepared.flow_id, "probe");
+        let plan = plan_text(&prepared, DEFAULT_MAX_ATTEMPTS, false);
+        let prefix = format!(
+            "repo: {}\nissue: {}\nworkflow: probe revision 2\n",
+            prepared.repo.root.display(),
+            prepared.issue.display()
+        );
+        assert!(
+            plan.starts_with(&prefix),
+            "the no-flag plan keeps its existing lines: {plan}"
+        );
+        assert!(
+            !plan.lines().any(|line| line.starts_with("flow: ")),
+            "the no-flag plan adds no flow line: {plan}"
+        );
+        assert!(!issue.join("probe.txt").exists() && !issue.join("review.txt").exists());
+
+        // No flag, real run: the legacy default is pinned and runs.
+        let code = command_run(&[issue.display().to_string()]).expect("the default real run");
+        assert_eq!(code, EXIT_DONE);
+        let pin = warp_flow_core::layout::pinned_workflow(&issue);
+        let pinned = warp_flow_core::graph::Workflow::read(&pin).expect("the pin reads");
+        assert_eq!(pinned.name, "probe");
+        assert_eq!(pinned.revision, 2);
+        let record = Document::read(issue.join("run.md")).expect("run.md parses");
+        assert_eq!(record.front.get("workflow"), Some("probe"));
+        assert_eq!(record.front.get("revision"), Some("2"));
+        assert!(issue.join("probe.txt").is_file());
+        assert!(
+            !issue.join("review.txt").exists(),
+            "the default run did not pick the named flow"
+        );
+        assert_eq!(
+            std::fs::read(warp_flow_core::layout::workflow_file(&repo)).expect("the legacy flow"),
+            legacy_before,
+            "the selected flow's repository file is untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flow_dry_run_resolves_and_prints_without_pinning() {
+        let legacy = marker_flow("probe", 2, ".scratch/demo/probe.txt");
+        let review = marker_flow("review", 4, ".scratch/demo/review.txt");
+        let flows = [
+            ("workflow.toml", legacy.as_str()),
+            ("review.toml", review.as_str()),
+        ];
+        let (root, _repo, issue) = cli_repo_with_flows("flow-dry-run", None, &flows);
+
+        let code = command_run(&[
+            issue.display().to_string(),
+            "--flow".to_owned(),
+            "review".to_owned(),
+            "--dry-run".to_owned(),
+        ])
+        .expect("the selected dry run");
+        assert_eq!(code, EXIT_DONE);
+        assert!(
+            !warp_flow_core::layout::pinned_workflow(&issue).exists(),
+            "a --flow dry run never pins"
+        );
+        assert!(!issue.join("run.md").exists(), "a dry run starts nothing");
+        assert!(
+            !issue.join("probe.txt").exists() && !issue.join("review.txt").exists(),
+            "a dry run runs no step"
+        );
+
+        // The plan names the chosen flow and the graph it resolved to.
+        let prepared = prepare_with_flow(&issue, Some("review")).expect("the selected flow");
+        assert_eq!(prepared.flow_id, "review");
+        let plan = plan_text(&prepared, DEFAULT_MAX_ATTEMPTS, true);
+        assert!(
+            plan.lines().any(|line| line == "flow: review"),
+            "the plan names the chosen flow: {plan}"
+        );
+        assert!(
+            plan.contains("workflow: review revision 4"),
+            "the plan carries the chosen graph: {plan}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flow_real_run_pins_the_selected_flow_and_runs_it() {
+        let legacy = marker_flow("probe", 2, ".scratch/demo/probe.txt");
+        let review = marker_flow("review", 4, ".scratch/demo/review.txt");
+        let flows = [
+            ("workflow.toml", legacy.as_str()),
+            ("review.toml", review.as_str()),
+        ];
+        let (root, repo, issue) = cli_repo_with_flows("flow-pin", None, &flows);
+        let legacy_before =
+            std::fs::read(warp_flow_core::layout::workflow_file(&repo)).expect("the legacy flow");
+
+        // The flag is accepted before the issue, like any other run flag.
+        let code = command_run(&[
+            "--flow".to_owned(),
+            "review".to_owned(),
+            issue.display().to_string(),
+        ])
+        .expect("the selected real run");
+        assert_eq!(code, EXIT_DONE);
+
+        let pin = warp_flow_core::layout::pinned_workflow(&issue);
+        let pinned = warp_flow_core::graph::Workflow::read(&pin).expect("the pin reads");
+        assert_eq!(pinned.name, "review");
+        assert_eq!(pinned.revision, 4);
+        let record = Document::read(issue.join("run.md")).expect("run.md parses");
+        assert_eq!(record.front.get("workflow"), Some("review"));
+        assert_eq!(record.front.get("revision"), Some("4"));
+        assert!(
+            issue.join("review.txt").is_file(),
+            "the selected flow's step ran"
+        );
+        assert!(
+            !issue.join("probe.txt").exists(),
+            "the legacy default did not run"
+        );
+        assert_eq!(
+            std::fs::read(warp_flow_core::layout::workflow_file(&repo)).expect("the legacy flow"),
+            legacy_before,
+            "pinning copies the selected flow without touching its source"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_conflicting_flow_is_refused_and_a_matching_selection_is_a_no_op() {
+        let pinned_flow = marker_flow("probe", 1, ".scratch/demo/probe.txt");
+        let review = marker_flow("review", 4, ".scratch/demo/review.txt");
+        let flows = [("review.toml", review.as_str())];
+        let (root, _repo, issue) = cli_repo_with_flows("flow-conflict", Some(&pinned_flow), &flows);
+        let pin = warp_flow_core::layout::pinned_workflow(&issue);
+        let before = std::fs::read(&pin).expect("the pin");
+
+        let error = command_run(&[
+            issue.display().to_string(),
+            "--flow".to_owned(),
+            "review".to_owned(),
+        ])
+        .expect_err("a conflicting selection is refused");
+        assert!(error.contains("pinned to flow `probe`"), "{error}");
+        assert!(error.contains("`review`"), "{error}");
+        assert!(error.contains("cannot switch"), "{error}");
+        assert_eq!(
+            std::fs::read(&pin).expect("the pin"),
+            before,
+            "a refused selection leaves the pin unchanged"
+        );
+        assert!(
+            !issue.join("run.md").exists(),
+            "a refused selection starts no run"
+        );
+        assert!(!issue.join("probe.txt").exists() && !issue.join("review.txt").exists());
+
+        let code = command_run(&[
+            issue.display().to_string(),
+            "--flow".to_owned(),
+            "probe".to_owned(),
+        ])
+        .expect("a matching selection is a no-op");
+        assert_eq!(code, EXIT_DONE);
+        assert_eq!(
+            std::fs::read(&pin).expect("the pin"),
+            before,
+            "a matching selection keeps the pin byte for byte"
+        );
+        let record = Document::read(issue.join("run.md")).expect("run.md parses");
+        assert_eq!(record.front.get("workflow"), Some("probe"));
+        assert!(issue.join("probe.txt").is_file());
+        assert!(!issue.join("review.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unknown_or_ambiguous_flow_is_a_clear_error() {
+        let legacy = marker_flow("probe", 1, ".scratch/demo/probe.txt");
+        let review = marker_flow("review", 1, ".scratch/demo/review.txt");
+        let flows = [
+            ("workflow.toml", legacy.as_str()),
+            ("review.toml", review.as_str()),
+        ];
+        let (unknown_root, _repo, issue) = cli_repo_with_flows("flow-unknown", None, &flows);
+        let error = command_run(&[
+            issue.display().to_string(),
+            "--flow".to_owned(),
+            "missing".to_owned(),
+            "--dry-run".to_owned(),
+        ])
+        .expect_err("an unknown flow is refused");
+        assert!(error.contains("no flow named `missing`"), "{error}");
+        assert!(
+            error.contains("probe") && error.contains("review"),
+            "the refusal names the available flows: {error}"
+        );
+        assert!(!warp_flow_core::layout::pinned_workflow(&issue).exists());
+
+        let review = marker_flow("review", 1, ".scratch/demo/review.txt");
+        let build = marker_flow("build", 1, ".scratch/demo/build.txt");
+        let flows = [
+            ("review.toml", review.as_str()),
+            ("build.toml", build.as_str()),
+        ];
+        let (ambiguous_root, _repo, issue) = cli_repo_with_flows("flow-ambiguous", None, &flows);
+        let error = command_run(&[issue.display().to_string(), "--dry-run".to_owned()])
+            .expect_err("multiple named flows without a selection are ambiguous");
+        assert!(error.contains("choose a flow explicitly"), "{error}");
+        assert!(
+            error.contains("review") && error.contains("build"),
+            "the refusal names the available flows: {error}"
+        );
+        assert!(!warp_flow_core::layout::pinned_workflow(&issue).exists());
+
+        // The explicit selection resolves the ambiguity without pinning in a
+        // dry run.
+        let code = command_run(&[
+            issue.display().to_string(),
+            "--flow".to_owned(),
+            "build".to_owned(),
+            "--dry-run".to_owned(),
+        ])
+        .expect("an explicit selection resolves the ambiguity");
+        assert_eq!(code, EXIT_DONE);
+        assert!(
+            !warp_flow_core::layout::pinned_workflow(&issue).exists(),
+            "resolving the selection in a dry run pins nothing"
+        );
+
+        let _ = std::fs::remove_dir_all(&unknown_root);
+        let _ = std::fs::remove_dir_all(&ambiguous_root);
     }
 
     #[test]

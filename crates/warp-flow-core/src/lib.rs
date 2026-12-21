@@ -17,10 +17,12 @@
 #![warn(missing_docs)]
 
 pub mod artifact;
+pub mod author;
 pub mod control;
 pub mod diff;
 pub mod door;
 pub mod evidence;
+pub mod flows;
 pub mod gate;
 pub mod graph;
 pub mod harness;
@@ -93,6 +95,11 @@ pub enum Error {
     /// A workflow is not a valid graph.
     #[error("invalid workflow: {0}")]
     Workflow(String),
+
+    /// A flow-set operation failed: a bad id, a duplicate name, or a flow
+    /// that cannot be resolved.
+    #[error("flow: {0}")]
+    Flow(String),
 
     /// A gate could not be run.
     #[error("gate `{gate}`: {reason}")]

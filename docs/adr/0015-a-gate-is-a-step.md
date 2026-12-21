@@ -2,13 +2,16 @@
 
 _Status: accepted. 2026-11-23. Supersedes the two-file half of
 [ADR-0013](0013-a-repository-keeps-its-flow-files-in-one-folder.md): the folder
-stays, the second file does not._
+stays, the second file does not. Amended 2026-12-21: a repository may hold
+additional named flow files beside `.flow/workflow.toml`
+([ADR-0028](0028-multiple-flows-per-repository.md)); the gate-as-a-step and
+merge-step-policy decisions stand._
 
 A gate is a step whose kind is `gate`. It carries its own `command`, `cwd` and
 `timeout_secs`, and it sits in the graph like any other step, with dependencies
 and a place in the order. `.flow/flow.toml` is gone; the merge policy
-(`mode`, `push`) moves onto the merge step. A repository has one flow document:
-`.flow/workflow.toml`.
+(`mode`, `push`) moves onto the merge step. A repository's legacy flow document
+is `.flow/workflow.toml`; ADR-0028 adds named flows beside it.
 
 The deciding factor is that the two-file split made one thing out of two. A gate
 was declared in `flow.toml` and *named* by a step in `workflow.toml`, so the

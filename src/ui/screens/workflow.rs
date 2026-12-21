@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 use gpui::{AppContext, Context, Entity, FocusHandle, ScrollHandle, SharedString, Window};
 use gpui_kit::component::input::{InputEvent, InputState};
+use warp_flow_core::flows::{FlowRef, FlowSet, flow_path, validate_id};
 use warp_flow_core::graph::{Step, StepKind, Workflow};
 use warp_flow_core::layout;
 use warp_flow_core::worktree::Repo;
@@ -208,6 +209,13 @@ pub struct WorkflowScreen {
     /// the template is read and written at `<root>/.flow/workflow.toml`, not
     /// under a subfolder the repository was configured by.
     repo_root: Option<PathBuf>,
+    /// Which repository flow slot this screen edits. The path is resolved
+    /// through the engine's `flow-store` rules from the repository and this
+    /// slot, never built here; the same-open/reload guard compares it so a
+    /// poll of one flow can never be mistaken for the flow on screen. `None`
+    /// while reading a run's pinned copy, or when no single repository flow
+    /// could be selected for an honest error state.
+    flow: Option<FlowRef>,
     /// Whether this is the run's read-only reading (`read_only` in the
     /// payload) rather than the repository's editor.
     read_only: bool,
@@ -245,6 +253,34 @@ pub struct WorkflowScreen {
     select_focus: [FocusHandle; 3],
 }
 
+/// The repository's default flow slot, resolved through the engine's flow set.
+///
+/// The legacy slot is the default; a repository with no flow files starts from
+/// the legacy slot so its first save writes the legacy path. A sole flow is
+/// the default even when it is broken — the editor opens that slot so its
+/// broken-file guard can report the problem without overwriting it. Multiple
+/// named flows with no legacy default have no default: the engine's ambiguity
+/// error is returned so the screen shows an honest choice, never an arbitrary
+/// flow.
+fn repository_default_flow(root: &std::path::Path) -> Result<FlowRef, String> {
+    let set = FlowSet::discover(root).map_err(|error| error.to_string())?;
+    if set.is_empty() {
+        return Ok(FlowRef::Legacy);
+    }
+    match set.resolve_default() {
+        Ok(resolved) => Ok(resolved.source),
+        Err(error) => {
+            if let Some(legacy) = set.legacy() {
+                Ok(legacy.source.clone())
+            } else if let [only] = set.entries() {
+                Ok(only.source.clone())
+            } else {
+                Err(error.to_string())
+            }
+        }
+    }
+}
+
 impl WorkflowScreen {
     /// A screen with no run.
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -252,6 +288,7 @@ impl WorkflowScreen {
             run: None,
             repo: None,
             repo_root: None,
+            flow: None,
             read_only: false,
             graph: None,
             loaded: None,
@@ -327,12 +364,24 @@ impl WorkflowScreen {
         if same {
             return;
         }
+        // A run reads its own pinned copy (`<issue>/workflow.toml`); it is
+        // not the repository flow this screen edited a moment ago. Clearing
+        // the repository identity makes `path` resolve the pin, never a
+        // repository slot.
+        self.repo = None;
+        self.repo_root = None;
+        self.flow = None;
         self.load_graph(cx);
     }
 
-    /// Show `repo`'s workflow template: the file the repository's runs are
-    /// cut from. A save appends a revision here, and every run started after it
-    /// reads that revision; a run already driving keeps the copy it pinned.
+    /// Show `repo`'s default flow: the file the repository's runs are cut
+    /// from. The engine's flow set resolves the default — the legacy
+    /// `.flow/workflow.toml` when it exists, else a sole named flow, else (for
+    /// a repository with no flow files) the legacy slot the first save writes.
+    /// Multiple named flows with no legacy default are ambiguous: the screen
+    /// shows the engine's choice error instead of picking one. A save appends
+    /// a revision here, and every run started after it reads that revision; a
+    /// run already driving keeps the copy it pinned.
     pub fn show_repository(&mut self, repo: PathBuf, cx: &mut Context<Self>) {
         // An unsaved edit survives the window's two-second poll, and so does a
         // repository already on screen: reloading would throw the edit away.
@@ -340,19 +389,103 @@ impl WorkflowScreen {
         // repository, or one whose file changed under it — and the file is
         // re-read on every open, so a template created after the first visit
         // appears without switching repositories.
-        let same = self.run.is_none() && self.repo.as_ref() == Some(&repo);
+        let same_repo = self.run.is_none() && self.repo.as_ref() == Some(&repo);
+        // Resolve the git root once: a repository configured by a subfolder
+        // keeps its configured spelling as identity, while its flows are the
+        // checkout's one `<root>/.flow/` set.
+        let root = self.repository_root(&repo, same_repo);
+        let root_path = root.as_deref().unwrap_or(repo.as_path());
+        match repository_default_flow(root_path) {
+            Ok(flow) => self.open_repository_flow(repo, root, flow, same_repo, cx),
+            Err(message) => self.show_unavailable(repo, root, message, cx),
+        }
+    }
+
+    /// Show one repository flow in the editor: a named `.flow/<id>.toml` flow
+    /// or the legacy `.flow/workflow.toml` slot. The path is resolved by the
+    /// engine from the repository and `flow`; a save writes exactly that file
+    /// and never a run pin or another flow.
+    ///
+    /// The same-open/reload guard includes `flow`, so polling one flow never
+    /// preserves or reloads another. A dirty edit survives a poll of the same
+    /// flow; switching to a different flow opens that flow's file.
+    pub fn show_flow(&mut self, repo: PathBuf, flow: FlowRef, cx: &mut Context<Self>) {
+        let same_repo = self.run.is_none() && self.repo.as_ref() == Some(&repo);
+        let root = self.repository_root(&repo, same_repo);
+        if let Some(id) = flow.named_id()
+            && let Err(error) = validate_id(id)
+        {
+            self.show_unavailable(repo, root, error.to_string(), cx);
+            return;
+        }
+        self.open_repository_flow(repo, root, flow, same_repo, cx);
+    }
+
+    /// Show the flow a store [`store::FlowView`] names. The view is the scan's
+    /// reading of a repository flow, so its slot is the engine's `FlowRef`;
+    /// the editor still resolves the path itself from that identity.
+    pub fn show_flow_view(
+        &mut self,
+        repo: PathBuf,
+        flow: &store::FlowView,
+        cx: &mut Context<Self>,
+    ) {
+        let same_repo = self.run.is_none() && self.repo.as_ref() == Some(&repo);
+        match flow.flow_ref() {
+            Some(flow_ref) => self.show_flow(repo, flow_ref, cx),
+            None => {
+                let root = self.repository_root(&repo, same_repo);
+                self.show_unavailable(
+                    repo,
+                    root,
+                    format!(
+                        "flow `{}` at {} has no slot identity; reopen the repository and its \
+                         flows",
+                        flow.label(),
+                        flow.path.display()
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// The checkout root where the repository's `.flow/` folder lives, reused
+    /// for a repository already on screen so a poll costs no git child.
+    fn repository_root(&self, repo: &std::path::Path, same_repo: bool) -> Option<PathBuf> {
+        if same_repo {
+            self.repo_root.clone()
+        } else {
+            Repo::open(repo).ok().map(|opened| opened.root)
+        }
+    }
+
+    /// Open a resolved repository flow, keeping the same-open and reload
+    /// guards keyed by the repository *and* the flow slot.
+    fn open_repository_flow(
+        &mut self,
+        repo: PathBuf,
+        repo_root: Option<PathBuf>,
+        flow: FlowRef,
+        same_repo: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let same = same_repo && self.flow.as_ref() == Some(&flow);
         if same {
             if self.dirty {
                 return;
             }
             // A poll that changed nothing must not rebuild the editor (and
             // drop the selected step, the open fields or the status). Reload
-            // only when the template on disk actually differs.
-            let path = self.path().unwrap_or_else(|| layout::workflow_file(&repo));
-            let on_disk = Workflow::read(&path).ok();
-            let unchanged = match &on_disk {
-                Some(graph) => self.loaded.as_ref() == Some(graph),
-                None => self.loaded.is_none() && !path.is_file(),
+            // only when this flow's file on disk actually differs.
+            let on_disk = self.path().map(|path| {
+                let read = Workflow::read(&path).ok();
+                (read, path)
+            });
+            let unchanged = match on_disk {
+                Some((Some(graph), _)) => self.loaded.as_ref() == Some(&graph),
+                Some((None, path)) => self.loaded.is_none() && !path.is_file(),
+                None => self.loaded.is_none(),
             };
             if unchanged {
                 return;
@@ -360,13 +493,38 @@ impl WorkflowScreen {
         }
         self.run = None;
         self.read_only = false;
-        // Resolve the git root once: a repository configured by a subfolder
-        // keeps its configured spelling as identity, while the template is
-        // the checkout's one `<root>/.flow/workflow.toml`.
-        self.repo_root = Repo::open(&repo).ok().map(|opened| opened.root);
+        self.repo_root = repo_root;
         self.repo = Some(repo);
+        self.flow = Some(flow);
         self.load_graph(cx);
         self.refresh_catalog(cx);
+    }
+
+    /// Show an honest error state when no single flow can be opened (an
+    /// ambiguous flow set, an unreadable flow set, or an invalid flow id).
+    /// There is no working graph and no path to save, so the editor cannot
+    /// silently fall back to the legacy slot or overwrite a flow file.
+    fn show_unavailable(
+        &mut self,
+        repo: PathBuf,
+        repo_root: Option<PathBuf>,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.run = None;
+        self.read_only = false;
+        self.repo_root = repo_root;
+        self.repo = Some(repo);
+        self.flow = None;
+        self.graph = None;
+        self.loaded = None;
+        self.selected = 0;
+        self.fields = None;
+        self.dirty = false;
+        self.status = None;
+        self.error = Some(message);
+        self.revisions.clear();
+        cx.notify();
     }
 
     /// Seed the working copy from the scan (no filesystem read: the scan already
@@ -415,6 +573,30 @@ impl WorkflowScreen {
         let Some(path) = self.path() else {
             return;
         };
+        // The legacy slot's first save may create `workflow.toml` from the
+        // shipped shape (the existing fresh-repository behavior). A named
+        // flow is only ever created through the flow-store creation path, so
+        // a missing named file is an honest error, never a new document
+        // offered over the name.
+        if !path.is_file() && self.flow.as_ref().is_some_and(|flow| !flow.is_legacy()) {
+            let label = self
+                .flow_identity()
+                .unwrap_or_else(|| layout::file_name(&path));
+            self.selected = 0;
+            self.loaded = None;
+            self.dirty = false;
+            self.status = None;
+            self.error = Some(format!(
+                "flow `{label}` does not exist at {}; add a new flow from the repository \
+                 instead of writing one here",
+                path.display()
+            ));
+            self.fields = None;
+            self.revisions.clear();
+            self.graph = None;
+            cx.notify();
+            return;
+        }
         let read = Workflow::read(&path);
         let error = read.as_ref().err().map(|error| {
             if path.is_file() {
@@ -471,7 +653,8 @@ impl WorkflowScreen {
     fn path(&self) -> Option<PathBuf> {
         if let Some(repo) = &self.repo {
             let root = self.repo_root.as_deref().unwrap_or(repo.as_path());
-            return Some(layout::workflow_file(root));
+            let flow = self.flow.as_ref()?;
+            return Some(flow_path(root, flow));
         }
         let run = self.run.as_ref()?;
         Some(
@@ -480,6 +663,19 @@ impl WorkflowScreen {
                 .clone()
                 .unwrap_or_else(|| layout::pinned_workflow(run.issue())),
         )
+    }
+
+    /// The flow identity the editor header names: a named flow's id, or the
+    /// legacy flow's embedded `Workflow.name` when its graph is loaded.
+    fn flow_identity(&self) -> Option<String> {
+        match self.flow.as_ref()? {
+            FlowRef::Legacy => self
+                .graph
+                .as_ref()
+                .or(self.loaded.as_ref())
+                .map(|graph| graph.name.clone()),
+            FlowRef::Named(id) => Some(id.clone()),
+        }
     }
 
     /// The revision `run.md` says this run uses, when it names one.
@@ -1119,5 +1315,25 @@ impl WorkflowScreen {
     #[doc(hidden)]
     pub fn open_select_for_probe(&self) -> Option<&'static str> {
         self.open_select.map(CatalogField::id)
+    }
+
+    /// Which repository flow slot the editor is showing, for a probe that
+    /// checks the flow-scoped identity.
+    #[doc(hidden)]
+    pub fn flow_for_probe(&self) -> Option<FlowRef> {
+        self.flow.clone()
+    }
+
+    /// The exact file the editor reads and saves, resolved through the
+    /// engine's flow rules, for a probe that checks the path.
+    #[doc(hidden)]
+    pub fn flow_path_for_probe(&self) -> Option<PathBuf> {
+        self.path()
+    }
+
+    /// The flow identity the header names, for a probe that checks it.
+    #[doc(hidden)]
+    pub fn flow_identity_for_probe(&self) -> Option<String> {
+        self.flow_identity()
     }
 }

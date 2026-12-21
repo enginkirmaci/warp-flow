@@ -22,7 +22,7 @@ use serde::Serialize;
 use warp_flow_core::artifact::Document;
 use warp_flow_core::control::{SharedControl, Signal};
 use warp_flow_core::door::DoorHarnessFactory;
-use warp_flow_core::prepare::{Prepared, prepare};
+use warp_flow_core::prepare::{Prepared, prepare, prepare_with_flow};
 pub use warp_flow_core::review::{
     ApproveHeldResultApplied, ApproveHeldResultEligibility, ApproveHeldResultOutcome,
     RequestChangesApplied, RequestChangesEligibility, RequestChangesOutcome,
@@ -441,12 +441,33 @@ impl Host {
     /// that is not defined or a dirty working tree is a `start` error the run
     /// screen can show, never a panic and never a half-started run.
     pub fn start(&self, issue: &Path) -> std::result::Result<(), String> {
-        self.begin(issue, DriveMode::Fresh, None)
+        self.begin(issue, DriveMode::Fresh, None, None)
+    }
+
+    /// Start a fresh run for `issue` with an explicit flow selection.
+    ///
+    /// `flow` names a flow in the repository by its identity: a named flow's
+    /// id, or the legacy flow's embedded `Workflow.name` (ADR-0028). A flow
+    /// selection is resolved only while the issue is unpinned; an existing
+    /// `<issue>/workflow.toml` always wins, and a selection naming a different
+    /// flow is refused by the engine with a message naming the pinned flow and
+    /// the requested one. The refusal surfaces as the run's failed phase error,
+    /// like every other preparation failure in [`Host::start`]. `None` applies
+    /// the default resolution rule, so it behaves exactly like [`Host::start`].
+    ///
+    /// Resume and retry never take a selection: once an issue is pinned, its
+    /// copy is the run's only workflow source.
+    pub fn start_with_flow(
+        &self,
+        issue: &Path,
+        flow: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        self.begin(issue, DriveMode::Fresh, flow, None)
     }
 
     /// Continue `issue`'s run from `run.md`, on a worker thread.
     pub fn resume(&self, issue: &Path) -> std::result::Result<(), String> {
-        self.begin(issue, DriveMode::Resume(ResumeReason::Continue), None)
+        self.begin(issue, DriveMode::Resume(ResumeReason::Continue), None, None)
     }
 
     /// Continue a blocked run because a person pressed Retry.
@@ -457,7 +478,7 @@ impl Host {
     /// continued, a question answered, a takeover, an abandon being recorded —
     /// goes through [`Host::resume`] and keeps the budgets already spent.
     pub fn retry(&self, issue: &Path) -> std::result::Result<(), String> {
-        self.begin(issue, DriveMode::Resume(ResumeReason::Retry), None)
+        self.begin(issue, DriveMode::Resume(ResumeReason::Retry), None, None)
     }
 
     /// Ask a driven run to pause at its next step boundary.
@@ -510,6 +531,7 @@ impl Host {
             _ => self.begin(
                 &issue,
                 DriveMode::Resume(ResumeReason::Continue),
+                None,
                 Some(Signal::Abandon),
             ),
         }
@@ -854,6 +876,7 @@ impl Host {
         &self,
         issue: &Path,
         mode: DriveMode,
+        flow: Option<&str>,
         initial: Option<Signal>,
     ) -> std::result::Result<(), String> {
         let issue = canonical_issue(issue);
@@ -911,6 +934,9 @@ impl Host {
         }
 
         let context_issue = issue.clone();
+        // The engine resolves the selection on the worker thread; own the id
+        // so the thread closure does not borrow the caller's `&str`.
+        let selection = flow.map(str::to_owned);
         let factory = Arc::clone(&self.factory);
         let worker = Arc::clone(&state);
         let name = format!("warp-flow-run-{}", worker.id());
@@ -924,7 +950,7 @@ impl Host {
                 // cannot start a run the merge queue would refuse later. Every
                 // refusal is the run's error and a failed phase, which the
                 // window already draws.
-                let prepared = match prepare(&context_issue) {
+                let prepared = match prepare_with_flow(&context_issue, selection.as_deref()) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         fail_run(&worker, error.to_string());

@@ -339,6 +339,8 @@ mod tests {
             dirty: false,
             note: None,
             gates: 2,
+            flows: Vec::new(),
+            flows_problem: None,
             runs,
         }
     }

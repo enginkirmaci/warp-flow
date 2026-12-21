@@ -16,6 +16,7 @@ use warp_flow::app::Launch;
 use warp_flow::host::Host;
 use warp_flow::store::RunFilter;
 use warp_flow::theme;
+use warp_flow::ui::screens::Screen;
 use warp_flow::ui::view_state::{RailView, RunTab, ViewState};
 use warp_flow::ui::window::{FlowApp, Section};
 
@@ -45,6 +46,20 @@ fn seed_repo(home: &Path, name: &str) -> PathBuf {
     let repo = home.join(name);
     std::fs::create_dir_all(repo.join(".scratch")).expect("repository folder");
     repo
+}
+
+/// Write one real repository flow through the engine's path rule.
+fn seed_flow(repo: &Path, flow: &warp_flow_core::flows::FlowRef, name: &str, step: &str) {
+    let path = warp_flow_core::flows::flow_path(repo, flow);
+    std::fs::create_dir_all(path.parent().expect("flow folder")).expect("flow folder");
+    std::fs::write(
+        &path,
+        format!(
+            "schema = 3\nname = \"{name}\"\nrevision = 1\n\n[[step]]\nid = \"{step}\"\n\
+             kind = \"harness\"\nskill = \"code\"\n"
+        ),
+    )
+    .expect("flow file");
 }
 
 /// One scanned run under `repo`: a real spec and run record, a one-step pinned
@@ -171,6 +186,18 @@ fn history_len(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext) -> usi
 
 fn back_enabled(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext) -> bool {
     state(handle, cx, |app| app.back_enabled_for_probe())
+}
+
+fn wait_for_selector(cx: &mut VisualTestContext, name: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while cx.debug_bounds(selector(name)).is_none() {
+        settle(cx);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {name}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// A wheel notch at `at`: the pointer moves first so the scroll hitbox is the
@@ -799,6 +826,169 @@ fn run_scroll_restores_with_the_run_view_and_creates_no_entry(cx: &mut TestAppCo
     assert!(cx.debug_bounds("flow-board").is_some());
     assert!(cx.debug_bounds("flow-detail").is_none());
     assert_eq!(history_len(handle, cx), 0);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn add_page_flow_detail_and_the_flow_editor_restore_through_history(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("repos-routes");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    cx.update(warp_flow::app::bind_keys);
+    let repo = seed_repo(&home, "repo-a");
+    seed_flow(
+        &repo,
+        &warp_flow_core::flows::FlowRef::Legacy,
+        "implement",
+        "legacy-step",
+    );
+    seed_flow(
+        &repo,
+        &warp_flow_core::flows::FlowRef::Named("delivery".to_owned()),
+        "delivery",
+        "deliver",
+    );
+    let delivery = warp_flow_core::flows::flow_path(
+        &repo,
+        &warp_flow_core::flows::FlowRef::Named("delivery".to_owned()),
+    );
+
+    let handle = open_app(cx, vec![repo.clone()], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    click(cx, "flow-rail-repos");
+    wait_for_selector(cx, "flow-repo-flows");
+    click(cx, "flow-repo-repo-a");
+    assert_eq!(
+        state(handle, cx, |app| app
+            .selected_repo_for_probe()
+            .map(Path::to_path_buf)),
+        Some(repo.clone())
+    );
+    assert_eq!(history_len(handle, cx), 1);
+
+    // Repository flow view → named Flow detail → flow-scoped editor.
+    click(cx, "flow-repo-card-delivery");
+    assert!(cx.debug_bounds("flow-flowdetail-page").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app.screen_for_probe()),
+        Some(Screen::FlowDetail)
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.flow_route_for_probe()),
+        Some((
+            repo.clone(),
+            Some(warp_flow_core::flows::FlowRef::Named("delivery".to_owned())),
+            delivery.clone()
+        ))
+    );
+    assert_eq!(history_len(handle, cx), 2);
+
+    click(cx, "flow-flowdetail-open-editor");
+    assert!(cx.debug_bounds("flow-workflow-column").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app.screen_for_probe()),
+        Some(Screen::Workflow)
+    );
+    assert_eq!(history_len(handle, cx), 3);
+
+    // The Add page opened over the editor pushes that route; Cancel restores
+    // the exact flow-scoped editor and its flow identity.
+    click(cx, "flow-list-add");
+    assert!(cx.debug_bounds("flow-add-repo-page").is_some());
+    assert_eq!(history_len(handle, cx), 4);
+    click(cx, "flow-add-repo-cancel");
+    assert!(cx.debug_bounds("flow-add-repo-page").is_none());
+    assert!(cx.debug_bounds("flow-workflow-column").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app.screen_for_probe()),
+        Some(Screen::Workflow)
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.flow_route_for_probe()),
+        Some((
+            repo.clone(),
+            Some(warp_flow_core::flows::FlowRef::Named("delivery".to_owned())),
+            delivery.clone()
+        ))
+    );
+    assert_eq!(history_len(handle, cx), 3);
+
+    // Back from the editor restores the named Flow detail with its selected
+    // step and flow route.
+    click(cx, "flow-back");
+    assert!(cx.debug_bounds("flow-flowdetail-page").is_some());
+    assert!(cx.debug_bounds("flow-flowdetail-node-deliver").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app.screen_for_probe()),
+        Some(Screen::FlowDetail)
+    );
+    assert_eq!(history_len(handle, cx), 2);
+
+    // Add page from Flow detail: Cancel and Alt+Left both restore Flow detail.
+    click(cx, "flow-list-add");
+    assert!(cx.debug_bounds("flow-add-repo-page").is_some());
+    assert_eq!(history_len(handle, cx), 3);
+    click(cx, "flow-add-repo-cancel");
+    assert!(cx.debug_bounds("flow-add-repo-page").is_none());
+    assert!(cx.debug_bounds("flow-flowdetail-page").is_some());
+    assert_eq!(history_len(handle, cx), 2);
+
+    click(cx, "flow-list-add");
+    cx.simulate_keystrokes("alt-left");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-add-repo-page").is_none());
+    assert!(cx.debug_bounds("flow-flowdetail-page").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app.screen_for_probe()),
+        Some(Screen::FlowDetail)
+    );
+    assert_eq!(history_len(handle, cx), 2);
+
+    // Flow detail's Back restores the repository flow view and the selected
+    // repository.
+    click(cx, "flow-flowdetail-back");
+    assert!(cx.debug_bounds("flow-repo-flows").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app.screen_for_probe()),
+        Some(Screen::RepoFlows)
+    );
+    assert_eq!(
+        state(handle, cx, |app| app
+            .selected_repo_for_probe()
+            .map(Path::to_path_buf)),
+        Some(repo.clone())
+    );
+    assert_eq!(state(handle, cx, |app| app.flow_route_for_probe()), None);
+    assert_eq!(history_len(handle, cx), 1);
+
+    // Leaving the Add page through the rail discards the page and pushes the
+    // view behind it; Back returns to that repository view, never the form.
+    click(cx, "flow-list-add");
+    assert_eq!(history_len(handle, cx), 2);
+    click(cx, "flow-rail-runs");
+    assert_eq!(
+        state(handle, cx, |app| app.section_for_probe()),
+        Section::Runs
+    );
+    assert_eq!(history_len(handle, cx), 2);
+    click(cx, "flow-back");
+    assert!(cx.debug_bounds("flow-add-repo-page").is_none());
+    assert!(cx.debug_bounds("flow-repo-flows").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app.section_for_probe()),
+        Section::Repos
+    );
+    assert_eq!(
+        state(handle, cx, |app| app
+            .selected_repo_for_probe()
+            .map(Path::to_path_buf)),
+        Some(repo)
+    );
+    assert_eq!(history_len(handle, cx), 1);
 
     let _ = std::fs::remove_dir_all(&home);
 }

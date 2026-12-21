@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod assets;
+pub mod author_host;
 pub mod door;
 pub mod explain;
 pub mod host;
@@ -10,6 +11,7 @@ pub mod instance;
 pub mod logging;
 pub mod notify;
 pub mod paths;
+pub mod repo_facts;
 pub mod run_create;
 pub mod store;
 pub mod theme;

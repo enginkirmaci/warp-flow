@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
+use warp_flow_core::flows::{FlowSet, is_valid_id};
 use warp_flow_core::graph::{StepKind, Workflow};
 use warp_flow_core::layout;
 use warp_flow_core::worktree::Repo;
 
-use super::model::{Column, RepoView, Run, RunKey, RunState, Snapshot};
+use super::model::{Column, FlowView, RepoView, Run, RunKey, RunState, Snapshot};
 use super::reads::{
     first_heading, is_attempt_row, open_questions, read_doc, read_evidence, read_repairs,
     read_sessions, read_tasks, read_workflow, table_rows, workflow_name,
@@ -27,6 +28,64 @@ const DIRTY_TTL: Duration = Duration::from_secs(10);
 
 /// The metadata of one file, as the cache compares it.
 type FileStamp = Option<(u64, Option<SystemTime>)>;
+
+/// The metadata of one repository's whole flow set: the legacy
+/// `.flow/workflow.toml` and every valid `.flow/<id>.toml`, keyed by file name.
+///
+/// A run without a pinned copy reads the repository's default flow, which can
+/// be the legacy file or a named one, so a cache that only watched
+/// `workflow.toml` could keep serving a graph from a flow that changed or
+/// stopped being the default. Unrelated files and subdirectories are ignored,
+/// matching [`FlowSet::discover`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct FlowStamp {
+    files: Vec<(String, FileStamp)>,
+    /// Whether `.flow/` exists but could not be read: an unreadable folder is
+    /// not an empty one.
+    unreadable: bool,
+}
+
+impl FlowStamp {
+    fn of(repo_root: &Path) -> Self {
+        let folder = layout::dir(repo_root);
+        let read = match fs::read_dir(&folder) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Self::default();
+            }
+            Err(_) => {
+                return Self {
+                    files: Vec::new(),
+                    unreadable: true,
+                };
+            }
+        };
+        let mut files = Vec::new();
+        for item in read.flatten() {
+            let path = item.path();
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if path.is_dir() {
+                continue;
+            }
+            let is_flow = name == layout::WORKFLOW_FILE
+                || name.strip_suffix(".toml").is_some_and(is_valid_id);
+            if !is_flow {
+                continue;
+            }
+            let stamp = fs::metadata(&path)
+                .ok()
+                .map(|meta| (meta.len(), meta.modified().ok()));
+            files.push((name, stamp));
+        }
+        files.sort();
+        Self {
+            files,
+            unreadable: false,
+        }
+    }
+}
 
 /// The filesystem facts that decide what `Repo::open` would answer, without
 /// running git to ask it.
@@ -81,13 +140,21 @@ struct CachedRun {
     /// own `Run.key.repo` instead of sharing a key.
     repo_path: PathBuf,
     repo_root: Option<PathBuf>,
-    /// The repository template's stamp, for a run whose folder carries no pinned
-    /// copy: editing the template changes the graph such a run reads.
-    template: FileStamp,
+    /// The repository's whole flow-set stamp, for a run whose folder carries no
+    /// pinned copy: editing the default flow — legacy or named — changes the
+    /// graph such a run reads.
+    template: FlowStamp,
     run: Run,
 }
 
-/// One repository's slow answers: its dirty mark and its gate count.
+/// The flow summaries and discovery problem read from one flow-set stamp.
+#[derive(Clone)]
+struct CachedFlows {
+    flows: Vec<FlowView>,
+    problem: Option<String>,
+}
+
+/// One repository's slow answers: its dirty mark, gate count and flow set.
 #[derive(Default)]
 pub(super) struct CachedRepo {
     /// The root `Repo::open` resolved for this configured folder, and the
@@ -108,10 +175,15 @@ pub(super) struct CachedRepo {
     open_failed: Option<(RepoStamp, Instant, String)>,
     dirty: Option<(Instant, bool)>,
     gates: Option<(FileStamp, usize)>,
+    /// The flow summaries and their problem, keyed by the whole flow-set stamp
+    /// so an edit to any flow — including a named one — refreshes them.
+    flows: Option<(FlowStamp, CachedFlows)>,
 }
 
 /// A scan that remembers what it read, so a poll that changed nothing does not
-/// parse the same folders again.
+/// parse the same folders again. The repository's flow set is cached by a
+/// stamp over the legacy file and every valid named flow file, so editing a
+/// named flow invalidates its summary and any run that falls back to it.
 ///
 /// The window owns one for its lifetime. An issue folder is fingerprinted by
 /// its files' names, sizes and mtimes; an unchanged folder reuses the `Run`
@@ -157,6 +229,7 @@ impl Scanner {
         // the repository's own gate steps, read once per scan: the Repos list shows
         // the count, and a bad file is a note on the rows rather than a failed scan
         let gates = self.gate_count(&scan_root);
+        let (flows, flows_problem) = self.flow_summaries(&scan_root);
         let template = template_stamp(root.as_deref());
 
         let scratch = scan_root.join(".scratch");
@@ -171,7 +244,13 @@ impl Scanner {
                     }
                     let dir = canonical_dir(&dir);
                     seen.insert(dir.clone());
-                    runs.push(self.run(&dir, path, root.as_deref(), note.as_deref(), template));
+                    runs.push(self.run(
+                        &dir,
+                        path,
+                        root.as_deref(),
+                        note.as_deref(),
+                        template.clone(),
+                    ));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -195,6 +274,8 @@ impl Scanner {
             dirty,
             note,
             gates,
+            flows,
+            flows_problem,
             runs,
         }
     }
@@ -206,7 +287,7 @@ impl Scanner {
         repo_path: &Path,
         repo_root: Option<&Path>,
         note: Option<&str>,
-        template: FileStamp,
+        template: FlowStamp,
     ) -> Run {
         let fingerprint = fingerprint(dir);
         let repo_root_owned = repo_root.map(Path::to_path_buf);
@@ -220,7 +301,7 @@ impl Scanner {
         {
             return cached.run.clone();
         }
-        let scan_stamp = run_stamp(fingerprint, template, repo_path, repo_root, note);
+        let scan_stamp = run_stamp(fingerprint, &template, repo_path, repo_root, note);
         let run = scan_run(dir, repo_path, repo_root, note, scan_stamp);
         self.runs.insert(
             cache_key,
@@ -323,6 +404,36 @@ impl Scanner {
         entry.gates = Some((stamp, count));
         count
     }
+
+    /// The repository's flow summaries, from the cache when no flow file moved.
+    ///
+    /// Discovery is the engine's: a broken flow is a summary with a problem,
+    /// and a refused set (for example duplicate identities) yields no
+    /// fabricated flows and a repository-level problem instead.
+    fn flow_summaries(&mut self, scan_root: &Path) -> (Vec<FlowView>, Option<String>) {
+        let stamp = FlowStamp::of(scan_root);
+        {
+            let entry = self.repos.entry(scan_root.to_path_buf()).or_default();
+            if let Some((known, cached)) = &entry.flows
+                && *known == stamp
+            {
+                return (cached.flows.clone(), cached.problem.clone());
+            }
+        }
+        let (flows, problem) = match FlowSet::discover(scan_root) {
+            Ok(set) => (set.entries().iter().map(FlowView::from).collect(), None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        let entry = self.repos.entry(scan_root.to_path_buf()).or_default();
+        entry.flows = Some((
+            stamp,
+            CachedFlows {
+                flows: flows.clone(),
+                problem: problem.clone(),
+            },
+        ));
+        (flows, problem)
+    }
 }
 
 impl Default for Scanner {
@@ -380,11 +491,10 @@ fn fingerprint_into(dir: &Path, state: &mut impl Hasher) {
     }
 }
 
-/// The metadata that decides whether a repository's workflow template changed.
-fn template_stamp(repo_root: Option<&Path>) -> FileStamp {
-    repo_root
-        .and_then(|root| fs::metadata(layout::workflow_file(root)).ok())
-        .map(|meta| (meta.len(), meta.modified().ok()))
+/// The metadata that decides whether a repository's default flow may have
+/// changed: the whole flow set, legacy and valid named files together.
+fn template_stamp(repo_root: Option<&Path>) -> FlowStamp {
+    repo_root.map(FlowStamp::of).unwrap_or_default()
 }
 
 /// The identity of one scanned reading: folder metadata, template stamp,
@@ -393,7 +503,7 @@ fn template_stamp(repo_root: Option<&Path>) -> FileStamp {
 /// comparing whole transcripts on every refresh.
 fn run_stamp(
     fingerprint: u64,
-    template: FileStamp,
+    template: &FlowStamp,
     repo_path: &Path,
     repo_root: Option<&Path>,
     note: Option<&str>,

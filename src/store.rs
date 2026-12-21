@@ -21,9 +21,9 @@ mod scan;
 mod views;
 
 pub use model::{
-    Column, LaneView, LogGroup, Question, Repair, RepoView, Run, RunFilter, RunKey, RunRow,
-    RunState, Session, Snapshot, StepEvidence, StepState, StepView, TaskProgress, TaskRow,
-    age_words,
+    Column, FlowSource, FlowView, LaneView, LogGroup, Question, Repair, RepoView, Run, RunFilter,
+    RunKey, RunRow, RunState, Session, Snapshot, StepEvidence, StepState, StepView, TaskProgress,
+    TaskRow, age_words,
 };
 pub use reads::{is_attempt_row, step_attempts};
 pub use scan::{Scanner, scan};
@@ -271,6 +271,7 @@ mod tests {
     use std::process::Command;
 
     use warp_flow_core::artifact::Status;
+    use warp_flow_core::flows::FlowRef;
     use warp_flow_core::graph::{Step, StepKind};
     use warp_flow_core::layout;
 
@@ -811,6 +812,39 @@ depends_on = ["code"]
         dir
     }
 
+    /// A minimal gate step named `id`, with a valid command.
+    fn gate(id: &str) -> String {
+        format!("[[step]]\nid = \"{id}\"\nkind = \"gate\"\ncommand = \"true\"\n\n")
+    }
+
+    /// A minimal harness step named `id`, with a shipped skill.
+    fn harness(id: &str) -> String {
+        format!("[[step]]\nid = \"{id}\"\nkind = \"harness\"\nskill = \"code\"\n\n")
+    }
+
+    /// A complete flow TOML with `steps` as its `[[step]]` declarations.
+    fn flow_toml(name: &str, revision: u32, steps: &str) -> String {
+        format!("schema = 3\nname = \"{name}\"\nrevision = {revision}\n\n{steps}")
+    }
+
+    /// Initialize a throwaway git repository for scans that resolve a root.
+    fn init_git(dir: &Path) {
+        for args in [
+            vec!["init", "--initial-branch=main", "--quiet"],
+            vec!["config", "user.email", "probe@example.com"],
+            vec!["config", "user.name", "Probe"],
+            vec!["config", "commit.gpgsign", "false"],
+        ] {
+            let status = Command::new("git")
+                .args(&args)
+                .current_dir(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
     #[test]
     fn the_repairs_read_in_order_with_their_reason() {
         let dir = scratch_dir("repairs");
@@ -963,6 +997,500 @@ depends_on = []
         let snapshot = scan(std::slice::from_ref(&dir));
         assert_eq!(snapshot.repos[0].gates, 0);
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The store exposes one summary per flow in the repository's `.flow/`
+    /// folder, legacy first and named ids in order, with the parsed graph and
+    /// its step and gate counts.
+    #[test]
+    fn flow_summaries_list_legacy_and_named_flows_with_counts() {
+        let dir = scratch_dir("flow-summaries");
+        let folder = layout::dir(&dir);
+        fs::create_dir_all(&folder).expect(".flow folder");
+        let legacy_steps = format!("{}{}{}", harness("analyze"), gate("fmt"), gate("test"));
+        fs::write(
+            layout::workflow_file(&dir),
+            flow_toml("implement", 3, &legacy_steps),
+        )
+        .expect("legacy flow");
+        let review_steps = format!("{}{}", harness("review"), gate("check"));
+        fs::write(
+            layout::named_flow_file(&dir, "review"),
+            flow_toml("review", 5, &review_steps),
+        )
+        .expect("review flow");
+        fs::write(
+            layout::named_flow_file(&dir, "build"),
+            flow_toml("build", 1, &gate("build")),
+        )
+        .expect("build flow");
+        fs::write(folder.join("notes.txt"), "not a flow").expect("unrelated file");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let repo = &snapshot.repos[0];
+        assert_eq!(repo.flow_count(), 3);
+        let ids: Vec<Option<&str>> = repo.flows.iter().map(|flow| flow.id.as_deref()).collect();
+        assert_eq!(
+            ids,
+            [Some("implement"), Some("build"), Some("review")],
+            "legacy first, then named ids in order"
+        );
+
+        let legacy = &repo.flows[0];
+        assert_eq!(legacy.source, FlowSource::Legacy);
+        assert_eq!(legacy.path, layout::workflow_file(&dir));
+        assert_eq!(legacy.revision, Some(3));
+        assert_eq!(legacy.steps, 3);
+        assert_eq!(legacy.gates, 2);
+        assert!(legacy.is_valid());
+        assert_eq!(
+            legacy.graph.as_ref().map(|graph| graph.name.as_str()),
+            Some("implement")
+        );
+        assert_eq!(legacy.flow_ref(), Some(FlowRef::Legacy));
+
+        let review = &repo.flows[2];
+        assert_eq!(review.id.as_deref(), Some("review"));
+        assert_eq!(review.source, FlowSource::Named);
+        assert_eq!(review.path, layout::named_flow_file(&dir, "review"));
+        assert_eq!(review.revision, Some(5));
+        assert_eq!(review.steps, 2);
+        assert_eq!(review.gates, 1);
+        assert_eq!(review.problem, None);
+        assert_eq!(review.graph.as_ref().map(|graph| graph.revision), Some(5));
+        assert_eq!(review.flow_ref(), Some(FlowRef::Named("review".to_owned())));
+        assert_eq!(
+            repo.gates, 2,
+            "the legacy gate count stays available for existing consumers"
+        );
+        assert_eq!(repo.flows_problem, None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A broken flow is still listed, with its problem and no parsed graph;
+    /// the store never invents counts or a default for a file that did not
+    /// validate.
+    #[test]
+    fn broken_flows_are_listed_with_problems_and_no_graph() {
+        let dir = scratch_dir("flow-problems");
+        let folder = layout::dir(&dir);
+        fs::create_dir_all(&folder).expect(".flow folder");
+        fs::write(
+            layout::workflow_file(&dir),
+            flow_toml("implement", 1, &gate("test")),
+        )
+        .expect("legacy flow");
+        fs::write(folder.join("malformed.toml"), "this is not toml = = =")
+            .expect("malformed named flow");
+        let invalid = "[[step]]\nid = \"check\"\nkind = \"gate\"\ncommand = \"true\"\n\
+                       depends_on = [\"missing\"]\n";
+        fs::write(
+            folder.join("invalid-graph.toml"),
+            flow_toml("invalid-graph", 2, invalid),
+        )
+        .expect("invalid graph flow");
+        fs::write(
+            folder.join("mismatch.toml"),
+            flow_toml("other-name", 3, &gate("test")),
+        )
+        .expect("mismatched name flow");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let repo = &snapshot.repos[0];
+        assert_eq!(repo.flows_problem, None, "the set is readable as a set");
+        let ids: Vec<Option<&str>> = repo.flows.iter().map(|flow| flow.id.as_deref()).collect();
+        assert_eq!(
+            ids,
+            [
+                Some("implement"),
+                Some("invalid-graph"),
+                Some("malformed"),
+                Some("mismatch"),
+            ]
+        );
+
+        let malformed = &repo.flows[2];
+        assert_eq!(malformed.revision, None);
+        assert!(malformed.problem.is_some());
+        assert!(malformed.graph.is_none());
+        assert_eq!((malformed.steps, malformed.gates), (0, 0));
+
+        let invalid = &repo.flows[1];
+        assert_eq!(invalid.revision, Some(2));
+        assert!(
+            invalid
+                .problem
+                .as_deref()
+                .is_some_and(|problem| problem.contains("missing")),
+            "{:?}",
+            invalid.problem
+        );
+        assert!(invalid.graph.is_none());
+        assert_eq!((invalid.steps, invalid.gates), (0, 0));
+
+        let mismatch = &repo.flows[3];
+        assert_eq!(mismatch.revision, Some(3));
+        assert!(
+            mismatch
+                .problem
+                .as_deref()
+                .is_some_and(|problem| problem.contains("does not match")),
+            "{:?}",
+            mismatch.problem
+        );
+        assert!(mismatch.graph.is_none());
+
+        // A legacy file whose identity cannot be read has no id to invent; it
+        // is listed with its problem and file-name label instead.
+        fs::write(layout::workflow_file(&dir), "not toml").expect("broken legacy flow");
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let legacy = &snapshot.repos[0].flows[0];
+        assert_eq!(legacy.source, FlowSource::Legacy);
+        assert_eq!(legacy.id, None);
+        assert!(legacy.problem.is_some());
+        assert_eq!(legacy.graph, None);
+        assert_eq!((legacy.steps, legacy.gates), (0, 0));
+        assert_eq!(legacy.label(), "workflow.toml (unreadable)");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Duplicate identities are refused by the engine's discovery; the store
+    /// reports the refusal instead of fabricating a flow or picking one.
+    #[test]
+    fn duplicate_flow_identities_are_reported_without_fabricating_flows() {
+        let dir = scratch_dir("flow-duplicates");
+        fs::create_dir_all(layout::dir(&dir)).expect(".flow folder");
+        fs::write(
+            layout::workflow_file(&dir),
+            flow_toml("review", 1, &gate("test")),
+        )
+        .expect("legacy flow");
+        fs::write(
+            layout::named_flow_file(&dir, "review"),
+            flow_toml("review", 1, &gate("test")),
+        )
+        .expect("named flow");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let repo = &snapshot.repos[0];
+        assert!(
+            repo.flows.is_empty(),
+            "no flow is invented when the flow set is refused"
+        );
+        let problem = repo.flows_problem.as_deref().expect("discovery problem");
+        assert!(
+            problem.contains("duplicate flow name `review`"),
+            "{problem}"
+        );
+        assert!(problem.contains("workflow.toml"), "{problem}");
+        assert!(problem.contains("review.toml"), "{problem}");
+        assert_eq!(
+            repo.gates, 1,
+            "the legacy gate count is still read on its own"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The scanner caches flow summaries by the whole flow set, so editing a
+    /// named file refreshes its summary while an unchanged poll stays cached.
+    #[test]
+    fn a_named_flow_edit_refreshes_cached_summaries() {
+        let dir = scratch_dir("flow-cache");
+        fs::create_dir_all(layout::dir(&dir)).expect(".flow folder");
+        fs::write(
+            layout::workflow_file(&dir),
+            flow_toml("implement", 1, &gate("test")),
+        )
+        .expect("legacy flow");
+        let review = layout::named_flow_file(&dir, "review");
+        fs::write(&review, flow_toml("review", 1, &gate("check"))).expect("review flow");
+
+        let find = |snapshot: &Snapshot, id: &str| -> FlowView {
+            snapshot.repos[0]
+                .flows
+                .iter()
+                .find(|flow| flow.id.as_deref() == Some(id))
+                .cloned()
+                .expect("the flow summary is present")
+        };
+
+        let mut scanner = Scanner::new();
+        let first = scanner.scan(std::slice::from_ref(&dir));
+        let initial = find(&first, "review");
+        assert_eq!(initial.revision, Some(1));
+        assert_eq!(initial.steps, 1);
+        assert_eq!(initial.gates, 1);
+
+        let same = scanner.scan(std::slice::from_ref(&dir));
+        assert_eq!(
+            first.repos, same.repos,
+            "an unchanged flow set reuses the cached summaries"
+        );
+
+        // The named file changes outside the issue folder; its summary must
+        // refresh without watching only workflow.toml.
+        let steps = format!("{}{}", harness("review"), gate("check"));
+        fs::write(&review, flow_toml("review", 2, &steps)).expect("edited review flow");
+        let after = scanner.scan(std::slice::from_ref(&dir));
+        let edited = find(&after, "review");
+        assert_eq!(edited.revision, Some(2));
+        assert_eq!(edited.steps, 2);
+        assert_eq!(edited.gates, 1);
+        assert_eq!(edited.graph.as_ref().map(|graph| graph.revision), Some(2));
+        assert_eq!(
+            find(&after, "implement"),
+            find(&first, "implement"),
+            "the untouched legacy summary is unchanged"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A run with no pinned copy resolves a sole named flow as the repository
+    /// default, and a named-file edit invalidates its cached graph too.
+    #[test]
+    fn a_run_fallback_uses_a_named_default_and_notices_its_edit() {
+        let dir = scratch_dir("flow-run-named");
+        let root = dir.join("repo");
+        fs::create_dir_all(root.join(".scratch/demo")).expect("issue folder");
+        fs::write(root.join(".scratch/demo/spec.md"), "# Demo\n").expect("spec");
+        init_git(&root);
+        fs::create_dir_all(layout::dir(&root)).expect(".flow folder");
+        let review = layout::named_flow_file(&root, "review");
+        fs::write(&review, flow_toml("review", 1, &gate("check"))).expect("review flow");
+
+        let mut scanner = Scanner::new();
+        let first = scanner.scan(std::slice::from_ref(&root));
+        let run = &first.repos[0].runs[0];
+        assert_eq!(
+            run.graph.as_ref().map(|graph| graph.name.as_str()),
+            Some("review")
+        );
+        assert_eq!(run.workflow_path.as_deref(), Some(review.as_path()));
+        assert_eq!(run.workflow_note, None);
+
+        let steps = format!("{}{}", harness("review"), gate("check"));
+        fs::write(&review, flow_toml("review", 2, &steps)).expect("edited review flow");
+        let second = scanner.scan(std::slice::from_ref(&root));
+        let run = &second.repos[0].runs[0];
+        assert_eq!(
+            run.graph.as_ref().map(|graph| graph.revision),
+            Some(2),
+            "the named-file edit reaches the run that falls back to it"
+        );
+        assert_eq!(run.graph.as_ref().map(|graph| graph.steps.len()), Some(2));
+        assert_eq!(run.workflow_path.as_deref(), Some(review.as_path()));
+        assert_eq!(run.workflow_note, None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A pinned copy always wins over the repository flow set, including a
+    /// broken pin, which must not silently fall through to a valid default.
+    #[test]
+    fn read_workflow_prefers_a_pinned_copy_over_the_repository_default() {
+        let dir = scratch_dir("flow-pinned-first");
+        let repo = dir.join("repo");
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::create_dir_all(layout::dir(&repo)).expect(".flow folder");
+        fs::write(
+            layout::workflow_file(&repo),
+            flow_toml("implement", 4, &gate("test")),
+        )
+        .expect("legacy flow");
+        fs::write(
+            layout::named_flow_file(&repo, "review"),
+            flow_toml("review", 2, &gate("check")),
+        )
+        .expect("review flow");
+        let pin = layout::pinned_workflow(&issue);
+        fs::write(&pin, flow_toml("pinned", 7, &harness("pinned"))).expect("pin");
+
+        let mut note = None;
+        let (workflow, path) =
+            read_workflow(&issue, Some(&repo), &mut note).expect("the pinned copy reads");
+        assert_eq!(note, None);
+        assert_eq!(path, pin);
+        assert_eq!(workflow.name, "pinned");
+        assert_eq!(workflow.revision, 7);
+
+        fs::write(&pin, "not toml").expect("broken pin");
+        let mut note = None;
+        assert!(
+            read_workflow(&issue, Some(&repo), &mut note).is_none(),
+            "a broken pin is an error, not a reason to read a repository flow"
+        );
+        let note = note.expect("the broken pin is noted");
+        assert!(note.contains("could not be read"), "{note}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Unpinned reads follow the engine's default rule: legacy default, else a
+    /// sole flow, and an ambiguous or broken default is refused with the flows
+    /// named, never silently replaced by another.
+    #[test]
+    fn read_workflow_resolves_the_default_and_refuses_ambiguity_or_a_broken_default() {
+        // The legacy flow is the default when named flows also exist.
+        let dir = scratch_dir("flow-default");
+        let repo = dir.join("repo");
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::create_dir_all(layout::dir(&repo)).expect(".flow folder");
+        fs::write(
+            layout::workflow_file(&repo),
+            flow_toml("implement", 3, &gate("test")),
+        )
+        .expect("legacy flow");
+        fs::write(
+            layout::named_flow_file(&repo, "review"),
+            flow_toml("review", 5, &gate("check")),
+        )
+        .expect("review flow");
+        let mut note = None;
+        let (workflow, path) =
+            read_workflow(&issue, Some(&repo), &mut note).expect("legacy default");
+        assert_eq!(note, None);
+        assert_eq!(workflow.name, "implement");
+        assert_eq!(path, layout::workflow_file(&repo));
+        let _ = fs::remove_dir_all(dir);
+
+        // Multiple named flows with no legacy default: refuse, naming both.
+        let dir = scratch_dir("flow-ambiguous");
+        let repo = dir.join("repo");
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::create_dir_all(layout::dir(&repo)).expect(".flow folder");
+        fs::write(
+            layout::named_flow_file(&repo, "review"),
+            flow_toml("review", 1, &gate("check")),
+        )
+        .expect("review flow");
+        fs::write(
+            layout::named_flow_file(&repo, "run"),
+            flow_toml("run", 1, &gate("test")),
+        )
+        .expect("run flow");
+        let mut note = None;
+        assert!(
+            read_workflow(&issue, Some(&repo), &mut note).is_none(),
+            "an ambiguous default is not picked arbitrarily"
+        );
+        let note = note.expect("ambiguity note");
+        assert!(note.contains("review"), "{note}");
+        assert!(note.contains("run"), "{note}");
+        assert!(note.contains("explicitly"), "{note}");
+        let _ = fs::remove_dir_all(dir);
+
+        // A broken legacy default is refused, not replaced by a valid named
+        // flow.
+        let dir = scratch_dir("flow-broken-default");
+        let repo = dir.join("repo");
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::create_dir_all(layout::dir(&repo)).expect(".flow folder");
+        let broken = "[[step]]\nid = \"check\"\nkind = \"gate\"\ncommand = \"true\"\n\
+                      depends_on = [\"missing\"]\n";
+        fs::write(
+            layout::workflow_file(&repo),
+            flow_toml("implement", 1, broken),
+        )
+        .expect("broken legacy flow");
+        fs::write(
+            layout::named_flow_file(&repo, "review"),
+            flow_toml("review", 1, &gate("check")),
+        )
+        .expect("review flow");
+        let mut note = None;
+        assert!(read_workflow(&issue, Some(&repo), &mut note).is_none());
+        let note = note.expect("broken default note");
+        assert!(note.contains("implement"), "{note}");
+        assert!(note.contains("broken"), "{note}");
+        assert!(
+            !note.contains("review"),
+            "the valid named flow is not a fallback: {note}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Existing single-flow repositories keep the same summary and legacy gate
+    /// count; the new named-flow support changes nothing for them.
+    #[test]
+    fn a_legacy_only_repository_keeps_its_single_flow_summary() {
+        let dir = scratch_dir("flow-legacy-only");
+        fs::create_dir_all(layout::dir(&dir)).expect(".flow folder");
+        let steps = format!("{}{}", gate("fmt"), gate("test"));
+        fs::write(
+            layout::workflow_file(&dir),
+            flow_toml("implement", 2, &steps),
+        )
+        .expect("legacy flow");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let repo = &snapshot.repos[0];
+        assert_eq!(repo.flows.len(), 1);
+        let flow = &repo.flows[0];
+        assert_eq!(flow.id.as_deref(), Some("implement"));
+        assert_eq!(flow.source, FlowSource::Legacy);
+        assert_eq!(flow.path, layout::workflow_file(&dir));
+        assert_eq!(flow.revision, Some(2));
+        assert_eq!(flow.steps, 2);
+        assert_eq!(flow.gates, 2);
+        assert_eq!(flow.problem, None);
+        assert!(flow.graph.is_some());
+        assert_eq!(repo.flows_problem, None);
+        assert_eq!(repo.gates, 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The flow summaries live in the window's snapshot, not on the board
+    /// door: protocol 1 and schema version 1 keep the same repository payload.
+    #[test]
+    fn flow_summaries_do_not_change_the_board_door_payload() {
+        let dir = scratch_dir("flow-door-shape");
+        fs::create_dir_all(layout::dir(&dir)).expect(".flow folder");
+        fs::write(
+            layout::workflow_file(&dir),
+            flow_toml("implement", 1, &gate("test")),
+        )
+        .expect("legacy flow");
+        fs::write(
+            layout::named_flow_file(&dir, "review"),
+            flow_toml("review", 2, &gate("check")),
+        )
+        .expect("review flow");
+
+        let snapshot = scan(std::slice::from_ref(&dir));
+        let repo = &snapshot.repos[0];
+        assert_eq!(repo.flows.len(), 2, "the snapshot carries both flows");
+        let payload =
+            serde_json::to_value(&snapshot.repos).expect("the board serializes to the door");
+        let object = payload[0].as_object().expect("a repository object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["dirty", "gates", "name", "note", "path", "root", "runs"],
+            "the board payload keeps exactly its existing repository fields"
+        );
+
+        let mut without_flows = repo.clone();
+        without_flows.flows.clear();
+        without_flows.flows_problem = Some("ignored on the wire".to_owned());
+        assert_eq!(
+            serde_json::to_value(repo).expect("repo json"),
+            serde_json::to_value(&without_flows).expect("repo json"),
+            "flow summaries and their problem are skipped on the wire"
+        );
+        assert_eq!(
+            crate::door::PROTOCOL,
+            1,
+            "warp-flow's own door stays protocol 1"
+        );
+        assert_eq!(
+            crate::door::SCHEMA_VERSION,
+            1,
+            "the board door schema stays version 1"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

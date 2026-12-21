@@ -1161,7 +1161,11 @@ fn a_repository_name_opens_repos_and_back_restores_the_board(cx: &mut TestAppCon
     click(cx, "flow-board-repo-repo-a");
     page.read_with(cx, |page, _| {
         assert_eq!(page.section_for_probe(), Section::Repos);
-        assert_eq!(page.screen_for_probe(), Some(Screen::Workflow));
+        assert_eq!(
+            page.screen_for_probe(),
+            Some(Screen::RepoFlows),
+            "a repository name opens its repository flow view, not the editor"
+        );
         assert_eq!(
             page.selected_repo_for_probe(),
             Some(repo.as_path()),
@@ -1174,6 +1178,14 @@ fn a_repository_name_opens_repos_and_back_restores_the_board(cx: &mut TestAppCon
         );
     });
     assert!(cx.debug_bounds("flow-repo-detail").is_some());
+    assert!(
+        cx.debug_bounds("flow-repo-flows").is_some(),
+        "the repository flow view is under the repository head"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-column").is_none(),
+        "the editor is not the Repos default"
+    );
 
     click(cx, "flow-back");
     page.read_with(cx, |page, _| {

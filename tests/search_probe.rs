@@ -557,6 +557,29 @@ fn repos_search_filters_the_repository_list_by_name_and_path(cx: &mut TestAppCon
         );
     }
 
+    // These repositories have no flows, so the flow view's inline composer is
+    // open and owns the keyboard: Ctrl-K must not steal focus into search or
+    // lose the prompt. Closing the composer returns the keyboard to the window.
+    assert!(
+        cx.debug_bounds("flow-compose").is_some(),
+        "the no-flow repository opens its composer"
+    );
+    let search = search_focus(handle, cx);
+    cx.simulate_keystrokes("ctrl-k");
+    settle(cx);
+    assert_ne!(
+        focused(cx),
+        Some(search),
+        "Ctrl+K yields to the open inline composer"
+    );
+    assert_eq!(query(handle, cx), "");
+    assert_eq!(history_len(handle, cx), opened);
+    click(cx, "flow-compose-cancel");
+    assert!(
+        cx.debug_bounds("flow-compose").is_none(),
+        "closing the composer gives the keyboard back to the window"
+    );
+
     // A path-only term narrows the list to the repository under that path.
     cx.simulate_keystrokes("ctrl-k");
     settle(cx);

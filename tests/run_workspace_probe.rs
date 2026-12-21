@@ -104,6 +104,28 @@ fn seed_workflow(repo: &Path, id: &str, steps: &str) {
     .expect("workflow.toml");
 }
 
+/// Rename a seeded run's recorded/pinned workflow so Template matching sees a
+/// named repository flow rather than the default `implement` record.
+fn set_run_workflow_name(repo: &Path, id: &str, name: &str) {
+    let dir = issue_dir(repo, id);
+    let run_path = dir.join("run.md");
+    let text = std::fs::read_to_string(&run_path).expect("run.md");
+    let text = text
+        .replace("workflow: implement", &format!("workflow: {name}"))
+        .replace(
+            "**Workflow:** `implement`",
+            &format!("**Workflow:** `{name}`"),
+        );
+    std::fs::write(&run_path, text).expect("run.md");
+    let pinned = warp_flow_core::layout::pinned_workflow(&dir);
+    let text = std::fs::read_to_string(&pinned).expect("workflow.toml");
+    std::fs::write(
+        &pinned,
+        text.replacen("name = \"implement\"", &format!("name = \"{name}\""), 1),
+    )
+    .expect("workflow.toml");
+}
+
 fn seed_task(repo: &Path, id: &str, number: u32, title: &str) {
     let dir = issue_dir(repo, id);
     let issues = dir.join("issues");
@@ -985,6 +1007,121 @@ fn the_workflow_rail_template_opens_the_repository_editor_and_back_restores_the_
         "the top-level Workflow tab is gone; the pinned graph stays in the Run rail"
     );
 
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_workflow_rail_template_opens_the_matching_named_flow_else_the_default(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("graph-template-named");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+
+    // Two repository flows: the legacy default and a named delivery flow.
+    let flow_dir = warp_flow_core::layout::dir(&repo);
+    std::fs::create_dir_all(&flow_dir).expect("flow folder");
+    std::fs::write(
+        warp_flow_core::layout::workflow_file(&repo),
+        "schema = 3\nname = \"implement\"\nrevision = 9\n\n\
+         [[step]]\nid = \"legacy-only\"\nkind = \"harness\"\nskill = \"code\"\n",
+    )
+    .expect("legacy flow");
+    let delivery = warp_flow_core::flows::flow_path(
+        &repo,
+        &warp_flow_core::flows::FlowRef::Named("delivery".to_owned()),
+    );
+    std::fs::create_dir_all(delivery.parent().expect("flow folder")).expect("flow folder");
+    std::fs::write(
+        &delivery,
+        "schema = 3\nname = \"delivery\"\nrevision = 3\n\n\
+         [[step]]\nid = \"named-only\"\nkind = \"harness\"\nskill = \"code\"\n",
+    )
+    .expect("named flow");
+
+    for (id, workflow_name) in [("run-named", "delivery"), ("run-default", "unmatched")] {
+        seed_spec(&repo, id, "ready-for-agent", "Template run", "Body.");
+        seed_run(
+            &repo,
+            id,
+            "running",
+            "code",
+            &[("code", "-", 1, "running", "2026-11-21T12:05:00Z")],
+        );
+        seed_workflow(
+            &repo,
+            id,
+            "[[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\n",
+        );
+        set_run_workflow_name(&repo, id, workflow_name);
+        seed_task(&repo, id, 1, "The task");
+    }
+
+    let (handle, page) = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    // The run's recorded "delivery" workflow opens the named delivery flow.
+    click(cx, "flow-card-repo-a-run-named");
+    click(cx, "flow-rail-mode-workflow");
+    click(cx, "flow-rail-template");
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.section_for_probe(), Section::Repos);
+        assert_eq!(page.screen_for_probe(), Some(Screen::Workflow));
+        assert_eq!(
+            page.flow_route_for_probe(),
+            Some((
+                repo.clone(),
+                Some(warp_flow_core::flows::FlowRef::Named("delivery".to_owned())),
+                delivery.clone()
+            )),
+            "Template scopes the editor to the run's named flow"
+        );
+    });
+    assert!(cx.debug_bounds("flow-workflow-column").is_some());
+    assert!(
+        cx.update(
+            |window, _| window.find_by_label("Step named-only, harness").role()
+                == Some(Role::ListBoxOption)
+        ),
+        "the editor opened the named delivery flow, not the legacy default"
+    );
+    // Back restores the run and its selected step.
+    click(cx, "flow-back");
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.section_for_probe(), Section::Runs);
+        assert_eq!(page.screen_for_probe(), Some(Screen::Run));
+    });
+    assert!(cx.debug_bounds("flow-run").is_some());
+    assert!(cx.debug_bounds("flow-rail-graph").is_some());
+    // Close the restored run to return to the board for the second run.
+    click(cx, "flow-back");
+    assert!(cx.debug_bounds("flow-board").is_some());
+
+    // A run naming no repository flow falls back to the legacy default.
+    click(cx, "flow-card-repo-a-run-default");
+    click(cx, "flow-rail-mode-workflow");
+    click(cx, "flow-rail-template");
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.screen_for_probe(), Some(Screen::Workflow));
+        assert_eq!(
+            page.flow_route_for_probe(),
+            None,
+            "Template falls back to the repository default when no flow matches"
+        );
+    });
+    assert!(
+        cx.update(
+            |window, _| window.find_by_label("Step legacy-only, harness").role()
+                == Some(Role::ListBoxOption)
+        ),
+        "the fallback editor opened the repository's legacy default flow"
+    );
+    click(cx, "flow-back");
+    assert!(cx.debug_bounds("flow-run").is_some());
     cleanup(home);
 }
 

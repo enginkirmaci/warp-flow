@@ -21,7 +21,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use crate::store::{self, RunKey};
+use warp_flow_core::flows::FlowSet;
+use warp_flow_core::graph::Workflow;
+
+use crate::store::{self, FlowSource, FlowView, RunKey};
 
 /// A request's file, already read: the bytes Create writes into the issue
 /// folder and the image a chip draws, decoded once at attach time.
@@ -531,6 +534,167 @@ pub fn scratch_folder(repo: &Path) -> PathBuf {
         .unwrap_or_else(|_| repo.join(".scratch"))
 }
 
+/// One usable flow the New run page offers for the selected repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowOption {
+    /// The flow's identity: a named flow's id, or the legacy flow's embedded
+    /// `Workflow.name`.
+    pub id: String,
+    /// Whether this flow lives in the legacy `.flow/workflow.toml` slot.
+    pub legacy: bool,
+    /// How many steps the validated graph declares.
+    pub steps: usize,
+    /// How many gate steps the validated graph declares.
+    pub gates: usize,
+}
+
+/// The Flow choice a repository offers on the New run page, built from the
+/// store's scanned flow summaries.
+///
+/// Only valid flows are offered. Broken flows are reported in [`Self::broken`]
+/// and never presented as usable; a repository-level discovery problem is
+/// carried in [`Self::problem`] instead of fabricating a flow. The default
+/// mirrors the engine's unpinned default rule over the whole flow set: the
+/// legacy flow when present, else a sole flow; a broken or ambiguous default
+/// has no preselection, and a valid named flow remains selectable beside a
+/// broken legacy default just as [`FlowSet::resolve_selected`] allows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowChoices {
+    /// The valid flows, in store order: legacy first, then named ids in order.
+    pub options: Vec<FlowOption>,
+    /// The repository default flow's id when one can be preselected, else
+    /// `None` (no flows, a broken default or multiple named flows without a
+    /// legacy default).
+    pub default: Option<String>,
+    /// The flows that were excluded, as `(label, problem)`.
+    pub broken: Vec<(String, String)>,
+    /// Why the repository's flow set could not be discovered at all.
+    pub problem: Option<String>,
+    /// Whether the repository has any flow file, valid or broken.
+    pub has_flows: bool,
+}
+
+impl FlowChoices {
+    /// The message for a repository with flows that cannot offer a choice:
+    /// discovery failed, or every flow file is broken.
+    pub fn unavailable_message(&self) -> Option<String> {
+        if let Some(problem) = &self.problem {
+            return Some(format!(
+                "The repository's flows could not be read: {problem}"
+            ));
+        }
+        if self.has_flows && self.options.is_empty() {
+            return Some(format!(
+                "No usable flow in this repository. {}",
+                broken_details(&self.broken)
+            ));
+        }
+        None
+    }
+
+    /// The honest note shown beside the Flow choice.
+    ///
+    /// `explicit` is the flow id a person picked, when they picked one. A
+    /// picked flow that is no longer offered is called out instead of being
+    /// silently replaced by the default; broken flows beside a usable choice
+    /// are named; and a repository without a default says so, because a run
+    /// created without a choice stays unpinned.
+    pub fn note(&self, explicit: Option<&str>) -> Option<String> {
+        if !self.has_flows || self.problem.is_some() || self.options.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(id) = explicit
+            && !self.options.iter().any(|option| option.id == id)
+        {
+            parts.push(match self.broken.iter().find(|(label, _)| label == id) {
+                Some((_, problem)) => {
+                    format!("The selected flow `{id}` is no longer usable: {problem}")
+                }
+                None => format!(
+                    "The selected flow `{id}` is no longer available in this repository; choose \
+                     another."
+                ),
+            });
+        }
+        if !self.broken.is_empty() {
+            parts.push(format!("Not offered: {}.", broken_details(&self.broken)));
+        }
+        if self.default.is_none() && explicit.is_none() {
+            parts.push(
+                "No default flow here; choose one to pin it, or leave the run unpinned.".to_owned(),
+            );
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+}
+
+/// `(label, problem)` pairs in one readable sentence.
+fn broken_details(broken: &[(String, String)]) -> String {
+    if broken.is_empty() {
+        return "no flow file could be validated".to_owned();
+    }
+    broken
+        .iter()
+        .map(|(label, problem)| format!("`{label}` ({problem})"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Build the Flow choice for one repository from the store's flow summaries.
+///
+/// The engine owns discovery, validation and default resolution; this only
+/// partitions the summaries the store already produced into usable options
+/// and honest problems. A legacy flow's embedded name is its identity, so it
+/// is compared as the engine compares it.
+pub fn flow_choices(flows: &[FlowView], flows_problem: Option<&str>) -> FlowChoices {
+    let mut choices = FlowChoices {
+        problem: flows_problem.map(str::to_owned),
+        has_flows: !flows.is_empty(),
+        ..FlowChoices::default()
+    };
+    if choices.problem.is_some() {
+        // The store refused the flow set (for example a duplicate identity);
+        // there is no summary to choose from and none is invented here.
+        return choices;
+    }
+    for flow in flows {
+        match (&flow.id, flow.is_valid()) {
+            (Some(id), true) => choices.options.push(FlowOption {
+                id: id.clone(),
+                legacy: flow.source == FlowSource::Legacy,
+                steps: flow.steps,
+                gates: flow.gates,
+            }),
+            (None, true) => choices
+                .broken
+                .push((flow.label(), "the flow has no identity".to_owned())),
+            _ => choices.broken.push((
+                flow.label(),
+                flow.problem
+                    .clone()
+                    .unwrap_or_else(|| "the flow has no validated graph".to_owned()),
+            )),
+        }
+    }
+    choices.default = default_flow_id(flows);
+    choices
+}
+
+/// The flow the engine's unpinned default rule would pick, if it can be
+/// preselected: the legacy flow when present, else a sole flow. A broken
+/// default yields `None` (never another flow), and multiple named flows
+/// without a legacy default are ambiguous, so nothing is preselected.
+fn default_flow_id(flows: &[FlowView]) -> Option<String> {
+    if let Some(legacy) = flows.iter().find(|flow| flow.source == FlowSource::Legacy) {
+        return legacy.is_valid().then(|| legacy.id.clone()).flatten();
+    }
+    match flows {
+        [only] => only.is_valid().then(|| only.id.clone()).flatten(),
+        _ => None,
+    }
+}
+
 /// `name`, or `name-2`, `name-3`, … when `taken` already holds it.
 ///
 /// The number goes before the extension (`shot.png` → `shot-2.png`), so the
@@ -640,6 +804,10 @@ pub fn create_issue(
 /// listed under `## Attachments` with its mime. Duplicate source identities are
 /// copied once; a failed read or write leaves no issue folder behind.
 ///
+/// This keeps the unpinned creation path: no `<issue>/workflow.toml` is
+/// written and Start resolves the repository's default flow. Use
+/// [`create_issue_with_sources_and_flow`] to pin a selected flow at creation.
+///
 /// # Errors
 ///
 /// Neither a request nor a source was given, an attachment's name is not a
@@ -651,6 +819,36 @@ pub fn create_issue_with_sources(
     request: &str,
     attachments: &[Attachment],
     sources: &[Source],
+) -> Result<RunKey, String> {
+    create_issue_with_sources_and_flow(repo, request, attachments, sources, None)
+}
+
+/// Write a new issue folder for a request, attachments and sources, pinning
+/// `flow` into the new folder when one is selected.
+///
+/// `flow` names a repository flow identity (a named flow's id, or the legacy
+/// flow's embedded `Workflow.name`). It is resolved and validated through the
+/// engine's [`FlowSet::resolve`] before anything is written: an unknown,
+/// broken or ambiguous selection returns an error and creates nothing. The
+/// resolved graph is then written by the engine as `<issue>/workflow.toml`
+/// before `spec.md` is written last, so the created run is pinned to the flow
+/// it was created with and cannot drift when the repository flow changes.
+/// With no selection the creation stays unpinned, exactly as
+/// [`create_issue_with_sources`].
+///
+/// Every failure after the issue folder exists removes it, pin included, so a
+/// failed creation leaves no partial issue folder behind.
+///
+/// # Errors
+///
+/// The same as [`create_issue_with_sources`], plus the engine's error when
+/// `flow` cannot be resolved, validated or pinned.
+pub fn create_issue_with_sources_and_flow(
+    repo: &Path,
+    request: &str,
+    attachments: &[Attachment],
+    sources: &[Source],
+    flow: Option<&str>,
 ) -> Result<RunKey, String> {
     let request = request.trim();
     if !ready(request, sources) {
@@ -671,6 +869,12 @@ pub fn create_issue_with_sources(
         })?
         .root;
     validate_attachment_names(attachments)?;
+    // Resolve and validate the selected flow before the issue folder exists:
+    // a broken or unknown selection must leave nothing behind.
+    let pinned_flow = match flow {
+        Some(selection) => Some(resolve_pinned_flow(&root, selection)?),
+        None => None,
+    };
 
     let mut unique_sources: Vec<&Source> = Vec::new();
     for source in sources {
@@ -704,6 +908,7 @@ pub fn create_issue_with_sources(
 
     let spec = spec_document_for(&title, request, &labels, &all_attachments);
     let written = write_attachments(&issue, &all_attachments)
+        .and_then(|()| write_pinned_flow(&issue, pinned_flow.as_ref()))
         .and_then(|()| write_atomic_bytes(&issue.join("spec.md"), spec.as_bytes()));
     if let Err(error) = written {
         // A folder that holds `attachments/` needs `remove_dir_all`; one file
@@ -716,6 +921,32 @@ pub fn create_issue_with_sources(
         repo: repo.to_path_buf(),
         id: slug,
     })
+}
+
+/// Resolve and validate `flow` in `root` through the engine.
+fn resolve_pinned_flow(root: &Path, flow: &str) -> Result<Workflow, String> {
+    let set = FlowSet::discover(root).map_err(|error| error.to_string())?;
+    let resolved = set.resolve(Some(flow)).map_err(|error| error.to_string())?;
+    resolved
+        .workflow
+        .validate()
+        .map_err(|error| error.to_string())?;
+    Ok(resolved.workflow)
+}
+
+/// Pin the resolved graph into the issue folder through the engine.
+///
+/// The engine owns both the pin's path
+/// ([`warp_flow_core::layout::pinned_workflow`]) and its atomic write
+/// ([`Workflow::write`]); the creation layer never builds or writes the pin
+/// itself.
+fn write_pinned_flow(issue: &Path, workflow: Option<&Workflow>) -> Result<(), String> {
+    let Some(workflow) = workflow else {
+        return Ok(());
+    };
+    workflow
+        .write(warp_flow_core::layout::pinned_workflow(issue))
+        .map_err(|error| error.to_string())
 }
 
 /// Every attachment name must be a plain, unique file name in the issue folder.
@@ -1693,6 +1924,415 @@ mod tests {
             !repo.join(".scratch").exists(),
             "nothing is created before every source reads"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A minimal valid gate-only flow named `name` at `revision`.
+    fn flow_toml(name: &str, revision: u32) -> String {
+        format!(
+            "schema = 3\nname = \"{name}\"\nrevision = {revision}\n\n[[step]]\n\
+             id = \"check\"\nkind = \"gate\"\ncommand = \"true\"\ndepends_on = []\n"
+        )
+    }
+
+    /// Write `flow_toml(name, revision)` into `source` under `repo`.
+    fn seed_flow(repo: &Path, source: warp_flow_core::flows::FlowRef, name: &str, revision: u32) {
+        let path = warp_flow_core::flows::flow_path(repo, &source);
+        fs::create_dir_all(path.parent().expect(".flow")).expect(".flow folder");
+        fs::write(path, flow_toml(name, revision)).expect("flow file");
+    }
+
+    /// A throwaway repository with one legacy flow, plus its containing
+    /// scratch folder so the test can clean both up.
+    fn repo_with_legacy_flow(name: &str, flow_name: &str, revision: u32) -> (PathBuf, PathBuf) {
+        let dir = scratch(name);
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        seed_flow(
+            &repo,
+            warp_flow_core::flows::FlowRef::Legacy,
+            flow_name,
+            revision,
+        );
+        (dir, repo)
+    }
+
+    #[test]
+    fn flow_choices_offer_only_valid_flows_with_the_engine_default() {
+        use warp_flow_core::flows::FlowRef;
+
+        let dir = scratch("flow-choices");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        seed_flow(&repo, FlowRef::Legacy, "implement", 3);
+        seed_flow(&repo, FlowRef::Named("review".to_owned()), "review", 5);
+        seed_flow(&repo, FlowRef::Named("release".to_owned()), "release", 2);
+
+        let snapshot = store::scan(std::slice::from_ref(&repo));
+        let view = &snapshot.repos[0];
+        assert_eq!(view.flows_problem, None);
+        let choices = flow_choices(&view.flows, view.flows_problem.as_deref());
+        assert!(choices.has_flows);
+        assert_eq!(choices.problem, None);
+        assert_eq!(
+            choices
+                .options
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect::<Vec<_>>(),
+            ["implement", "release", "review"],
+            "legacy first, then named ids in store order"
+        );
+        let legacy = &choices.options[0];
+        assert!(legacy.legacy);
+        assert_eq!((legacy.steps, legacy.gates), (1, 1));
+        assert_eq!(
+            choices.default.as_deref(),
+            Some("implement"),
+            "the legacy flow is the default when present"
+        );
+        assert!(choices.broken.is_empty());
+        assert_eq!(choices.note(None), None, "the legacy default needs no note");
+        assert_eq!(choices.unavailable_message(), None);
+        let _ = fs::remove_dir_all(&dir);
+
+        // A sole named flow is the default when there is no legacy flow.
+        let dir = scratch("flow-choices-sole");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        seed_flow(&repo, FlowRef::Named("review".to_owned()), "review", 7);
+        let snapshot = store::scan(std::slice::from_ref(&repo));
+        let choices = flow_choices(
+            &snapshot.repos[0].flows,
+            snapshot.repos[0].flows_problem.as_deref(),
+        );
+        assert_eq!(
+            choices
+                .options
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect::<Vec<_>>(),
+            ["review"]
+        );
+        assert_eq!(choices.default.as_deref(), Some("review"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Multiple named flows with no legacy default are ambiguous: nothing
+        // is preselected, and the page says so.
+        let dir = scratch("flow-choices-ambiguous");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        seed_flow(&repo, FlowRef::Named("review".to_owned()), "review", 1);
+        seed_flow(&repo, FlowRef::Named("run".to_owned()), "run", 1);
+        let snapshot = store::scan(std::slice::from_ref(&repo));
+        let choices = flow_choices(
+            &snapshot.repos[0].flows,
+            snapshot.repos[0].flows_problem.as_deref(),
+        );
+        assert_eq!(choices.options.len(), 2);
+        assert_eq!(choices.default, None);
+        let note = choices.note(None).expect("no-default note");
+        assert!(note.contains("No default flow"), "{note}");
+        assert!(note.contains("unpinned"), "{note}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flow_choices_exclude_broken_flows_and_report_them_honestly() {
+        use warp_flow_core::flows::FlowRef;
+
+        // A broken legacy default does not hide a valid named flow, does not
+        // become selectable, and is not replaced as the default.
+        let dir = scratch("flow-choices-broken-legacy");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        let folder = warp_flow_core::layout::dir(&repo);
+        fs::create_dir_all(&folder).expect(".flow folder");
+        fs::write(
+            warp_flow_core::layout::workflow_file(&repo),
+            flow_toml("implement", 1).replace("depends_on = []", "depends_on = [\"missing\"]"),
+        )
+        .expect("broken legacy");
+        seed_flow(&repo, FlowRef::Named("review".to_owned()), "review", 2);
+        let snapshot = store::scan(std::slice::from_ref(&repo));
+        let choices = flow_choices(
+            &snapshot.repos[0].flows,
+            snapshot.repos[0].flows_problem.as_deref(),
+        );
+        assert_eq!(
+            choices
+                .options
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect::<Vec<_>>(),
+            ["review"],
+            "only the valid named flow is offered"
+        );
+        assert_eq!(
+            choices.default, None,
+            "a broken legacy default is never replaced by another flow"
+        );
+        assert_eq!(choices.broken.len(), 1);
+        assert_eq!(choices.broken[0].0, "implement");
+        assert!(choices.broken[0].1.contains("missing"));
+        let note = choices.note(None).expect("broken-flow note");
+        assert!(note.contains("Not offered"), "{note}");
+        assert!(
+            note.contains("implement") && note.contains("missing"),
+            "{note}"
+        );
+        let stale = choices.note(Some("gone")).expect("stale selection note");
+        assert!(
+            stale.contains("`gone`") && stale.contains("no longer available"),
+            "{stale}"
+        );
+        assert_eq!(choices.unavailable_message(), None);
+        let _ = fs::remove_dir_all(&dir);
+
+        // A broken extra flow beside a valid legacy default is excluded while
+        // the legacy default stays preselected.
+        let dir = scratch("flow-choices-broken-extra");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        seed_flow(&repo, FlowRef::Legacy, "implement", 1);
+        let folder = warp_flow_core::layout::dir(&repo);
+        fs::write(folder.join("broken.toml"), "not toml").expect("broken named");
+        let snapshot = store::scan(std::slice::from_ref(&repo));
+        let choices = flow_choices(
+            &snapshot.repos[0].flows,
+            snapshot.repos[0].flows_problem.as_deref(),
+        );
+        assert_eq!(
+            choices
+                .options
+                .iter()
+                .map(|option| option.id.as_str())
+                .collect::<Vec<_>>(),
+            ["implement"]
+        );
+        assert_eq!(choices.default.as_deref(), Some("implement"));
+        assert_eq!(choices.broken.len(), 1);
+        assert_eq!(choices.broken[0].0, "broken");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Every flow broken: nothing is offered and the page says why.
+        let dir = scratch("flow-choices-all-broken");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        let folder = warp_flow_core::layout::dir(&repo);
+        fs::create_dir_all(&folder).expect(".flow folder");
+        fs::write(folder.join("malformed.toml"), "not toml").expect("malformed");
+        let snapshot = store::scan(std::slice::from_ref(&repo));
+        let choices = flow_choices(
+            &snapshot.repos[0].flows,
+            snapshot.repos[0].flows_problem.as_deref(),
+        );
+        assert!(choices.options.is_empty());
+        assert_eq!(choices.default, None);
+        let message = choices.unavailable_message().expect("unavailable message");
+        assert!(message.contains("No usable flow"), "{message}");
+        assert!(message.contains("malformed"), "{message}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flow_choices_report_an_unreadable_flow_set_without_inventing_one() {
+        use warp_flow_core::flows::FlowRef;
+
+        let dir = scratch("flow-choices-unreadable");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        seed_flow(&repo, FlowRef::Legacy, "review", 1);
+        // The named slot reuses the legacy identity: discovery refuses the set.
+        seed_flow(&repo, FlowRef::Named("review".to_owned()), "review", 1);
+        let snapshot = store::scan(std::slice::from_ref(&repo));
+        let view = &snapshot.repos[0];
+        assert!(view.flows.is_empty());
+        assert!(view.flows_problem.is_some());
+        let choices = flow_choices(&view.flows, view.flows_problem.as_deref());
+        assert!(choices.options.is_empty());
+        assert_eq!(choices.default, None);
+        let message = choices.unavailable_message().expect("unavailable message");
+        assert!(
+            message.contains("duplicate flow name `review`"),
+            "{message}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_selected_flow_is_pinned_before_spec_md_with_its_identity_and_revision() {
+        use warp_flow_core::flows::FlowRef;
+
+        let (dir, repo) = repo_with_legacy_flow("pin-selected", "implement", 3);
+        seed_flow(&repo, FlowRef::Named("review".to_owned()), "review", 7);
+
+        let key = create_issue_with_sources_and_flow(
+            &repo,
+            "Pin the chosen graph",
+            &[],
+            &[],
+            Some("review"),
+        )
+        .expect("issue created");
+        let issue = repo.join(".scratch").join(&key.id);
+        assert_eq!(key.id, "pin-the-chosen-graph");
+        assert_eq!(
+            fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
+            "# Pin the chosen graph\n",
+            "spec.md carries no flow field"
+        );
+        let pin = warp_flow_core::layout::pinned_workflow(&issue);
+        assert_eq!(pin, issue.join("workflow.toml"));
+        let pinned = Workflow::read(&pin).expect("the pin reads");
+        assert_eq!(pinned.name, "review", "the pin carries the chosen identity");
+        assert_eq!(pinned.revision, 7, "the repository flow's revision is kept");
+        let source = Workflow::read(warp_flow_core::layout::named_flow_file(&repo, "review"))
+            .expect("the source flow reads");
+        assert_eq!(
+            pinned, source,
+            "the pinned graph is the selected flow's graph"
+        );
+
+        // The legacy flow is selected by its embedded name too.
+        let key = create_issue_with_sources_and_flow(
+            &repo,
+            "Pin the legacy graph",
+            &[],
+            &[],
+            Some("implement"),
+        )
+        .expect("legacy selection creates");
+        let pinned = Workflow::read(warp_flow_core::layout::pinned_workflow(
+            repo.join(".scratch").join(&key.id),
+        ))
+        .expect("legacy pin reads");
+        assert_eq!(pinned.name, "implement");
+        assert_eq!(pinned.revision, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creation_without_a_selected_flow_stays_unpinned() {
+        let (dir, repo) = repo_with_legacy_flow("unpinned-create", "implement", 4);
+
+        let key =
+            create_issue_with_sources(&repo, "Leave the run unpinned", &[], &[]).expect("wrapper");
+        let issue = repo.join(".scratch").join(&key.id);
+        assert!(
+            !issue.join("workflow.toml").exists(),
+            "the existing no-flow wrapper writes no pin"
+        );
+        assert_eq!(
+            fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
+            "# Leave the run unpinned\n"
+        );
+
+        let key = create_issue_with_sources_and_flow(&repo, "Explicitly unpinned", &[], &[], None)
+            .expect("explicit no-flow creation");
+        assert!(
+            !repo
+                .join(".scratch")
+                .join(&key.id)
+                .join("workflow.toml")
+                .exists(),
+            "an explicit None writes no pin either"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_or_missing_selected_flow_creates_nothing() {
+        use warp_flow_core::flows::FlowRef;
+
+        let (dir, repo) = repo_with_legacy_flow("pin-failure", "implement", 1);
+        seed_flow(&repo, FlowRef::Named("review".to_owned()), "review", 2);
+        fs::write(
+            warp_flow_core::layout::named_flow_file(&repo, "review"),
+            flow_toml("review", 2).replace("depends_on = []", "depends_on = [\"missing\"]"),
+        )
+        .expect("broken selected flow");
+
+        let error =
+            create_issue_with_sources_and_flow(&repo, "Broken flow run", &[], &[], Some("review"))
+                .expect_err("a broken selected flow is refused");
+        assert!(error.contains("review"), "{error}");
+        assert!(error.contains("broken"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+        assert!(
+            !repo.join(".scratch").exists(),
+            "a refused flow creates no issue folder or .scratch debris"
+        );
+
+        let error =
+            create_issue_with_sources_and_flow(&repo, "Missing flow run", &[], &[], Some("gone"))
+                .expect_err("an unknown selected flow is refused");
+        assert!(error.contains("no flow named `gone`"), "{error}");
+        assert!(!repo.join(".scratch").exists());
+
+        // The valid legacy flow is still selectable after the refusals.
+        let key = create_issue_with_sources_and_flow(
+            &repo,
+            "Valid flow run",
+            &[],
+            &[],
+            Some("implement"),
+        )
+        .expect("a valid selection creates");
+        assert!(
+            repo.join(".scratch")
+                .join(&key.id)
+                .join("workflow.toml")
+                .is_file()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pinned_create_keeps_attachments_sources_and_slug() {
+        let (dir, repo) = repo_with_legacy_flow("pin-with-sources", "implement", 2);
+        fs::write(repo.join("README.md"), "# Readme\n").expect("readme");
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "the failing log\n").expect("notes");
+        let attachment = read_attachment(&notes, &[]).expect("notes read");
+        let source = Source::local(repo.join("README.md")).expect("readme source");
+
+        let key = create_issue_with_sources_and_flow(
+            &repo,
+            "Pinned with sources",
+            &[attachment],
+            std::slice::from_ref(&source),
+            Some("implement"),
+        )
+        .expect("issue created");
+        assert_eq!(key.id, "pinned-with-sources");
+        let issue = repo.join(".scratch").join(&key.id);
+        assert_eq!(
+            fs::read(issue.join("attachments/notes.txt")).expect("notes copied"),
+            b"the failing log\n"
+        );
+        assert_eq!(
+            fs::read(issue.join("attachments/README.md")).expect("source copied"),
+            b"# Readme\n"
+        );
+        assert_eq!(
+            fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
+            "# Pinned with sources\n\nThis run was created from the selected source: \
+             `README.md`.\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) \
+             — text/plain\n- [attachments/README.md](attachments/README.md) — text/plain\n"
+        );
+        let pinned =
+            Workflow::read(warp_flow_core::layout::pinned_workflow(&issue)).expect("pin reads");
+        assert_eq!(pinned.name, "implement");
+        assert_eq!(pinned.revision, 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -230,9 +230,11 @@ impl FlowApp {
 
     // ---- the repository ---------------------------------------------------
 
-    /// The repository detail: its head, then the one screen it opens — the
-    /// workflow template editor. It was a one-tab strip until the Gates screen
-    /// became a step (ADR-0015) and the tab stopped choosing anything.
+    /// The repository detail: its head, then the screen it opens — the
+    /// repository flow view by default, or the flow-scoped workflow editor when
+    /// Flow detail or the Run rail's Template action handed off to it. The
+    /// repository head stays above either; Flow detail (which draws its own
+    /// header) renders without this wrapper.
     pub(crate) fn render_repo_detail(
         &mut self,
         _window: &mut Window,
@@ -242,7 +244,10 @@ impl FlowApp {
             return self.render_no_run();
         };
         let name = crate::ui::window::repo_label(&repo);
-        let body = self.screens.render(Screen::Workflow);
+        let body = match self.screen {
+            Some(Screen::Workflow) => self.screens.render(Screen::Workflow),
+            _ => self.screens.render(Screen::RepoFlows),
+        };
         div()
             .id("flow-repo-detail")
             .debug_selector(|| "flow-repo-detail".into())

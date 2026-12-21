@@ -1,4 +1,4 @@
-//! Where a repository keeps the one file warp-flow reads.
+//! Where a repository keeps its flow files.
 //!
 //! A repository's workflow is warp-flow's own file, not the project's: it
 //! belongs in `<repo>/.flow/`, so a repository warp-flow drives gains one
@@ -7,15 +7,22 @@
 //! reader and a writer can never disagree about where a file lives.
 //!
 //! ```text
-//! <repo>/.flow/workflow.toml   the workflow template a run copies
+//! <repo>/.flow/workflow.toml   the legacy slot: the default flow and the
+//!                              first flow of a fresh repository
+//! <repo>/.flow/<id>.toml       an additional named flow (ADR-0028)
 //! ```
 //!
-//! There is one file, not two: a gate is a step that carries its own command,
-//! and the merge policy is the merge step's fields (ADR-0015).
+//! There is one kind of file, not two: a gate is a step that carries its own
+//! command, and the merge policy is the merge step's fields (ADR-0015). The
+//! legacy slot's identity is the `Workflow.name` inside it; a named flow's
+//! file id is its `Workflow.name` (ADR-0028). This module only joins paths —
+//! [`crate::flows`] owns the id grammar, the uniqueness rules and the
+//! default/selection policy.
 //!
 //! An issue folder keeps its own pinned copy beside its other artifacts
 //! (ADR-0009): `.scratch/<feature-slug>/workflow.toml` is the revision that run
-//! started on, and it is the issue folder's file, not the repository's.
+//! started on, whatever repository flow it came from, and it is the issue
+//! folder's file, not the repository's.
 
 use std::path::{Path, PathBuf};
 
@@ -30,9 +37,21 @@ pub fn dir(repo_root: impl AsRef<Path>) -> PathBuf {
     repo_root.as_ref().join(DIR)
 }
 
-/// `<repo>/.flow/workflow.toml`: the repository's workflow template.
+/// `<repo>/.flow/workflow.toml`: the repository's legacy workflow template.
+///
+/// This is the default flow and the slot a repository with no flow files
+/// writes its first flow to (ADR-0028).
 pub fn workflow_file(repo_root: impl AsRef<Path>) -> PathBuf {
     dir(repo_root).join(WORKFLOW_FILE)
+}
+
+/// `<repo>/.flow/<id>.toml`: an additional named flow's template.
+///
+/// `id` must be a flow id validated by [`crate::flows::validate_id`]; the
+/// grammar lives there so a reader and a writer cannot disagree about which
+/// file names are flows. The helper only joins the path.
+pub fn named_flow_file(repo_root: impl AsRef<Path>, id: &str) -> PathBuf {
+    dir(repo_root).join(format!("{id}.toml"))
 }
 
 /// `<issue>/workflow.toml`: the revision a run pinned into its issue folder.
@@ -62,6 +81,19 @@ mod tests {
         assert_eq!(dir(root), Path::new("/repo/.flow"));
         assert_eq!(workflow_file(root), Path::new("/repo/.flow/workflow.toml"));
         assert_eq!(workflow_file(root).parent(), Some(dir(root).as_path()));
+    }
+
+    #[test]
+    fn a_named_flow_lives_beside_the_legacy_slot() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            named_flow_file(root, "review"),
+            Path::new("/repo/.flow/review.toml")
+        );
+        assert_eq!(
+            named_flow_file(root, "review").parent(),
+            Some(dir(root).as_path())
+        );
     }
 
     #[test]

@@ -7,7 +7,9 @@ use std::time::SystemTime;
 use serde::Serialize;
 use warp_flow_core::artifact::Status;
 pub use warp_flow_core::evidence::StepEvidence;
+use warp_flow_core::flows::{FlowEntry, FlowRef};
 use warp_flow_core::graph::{StepKind, Workflow};
+use warp_flow_core::layout;
 
 use super::folder_name;
 
@@ -754,6 +756,102 @@ pub struct Repair {
     pub path: PathBuf,
 }
 
+/// Which `.flow/` slot a repository flow occupies.
+///
+/// This is the store's serializable reading of the engine's
+/// [`FlowRef`]: the legacy default slot (`workflow.toml`) or a named
+/// (`<id>.toml`) flow. The engine still owns the path and identity rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowSource {
+    /// The legacy `<repo>/.flow/workflow.toml` default.
+    Legacy,
+    /// An additional `<repo>/.flow/<id>.toml` flow.
+    Named,
+}
+
+/// One repository flow, as the scan hands it to the UI.
+///
+/// The summary is built from the engine's [`warp_flow_core::flows::FlowSet`],
+/// so the store never reimplements discovery, validation or the default rule.
+/// A broken file is still a flow entry, with its [`FlowView::problem`], and not
+/// a hidden file or a fabricated valid graph. `id` is `None` only for a legacy
+/// file whose identity could not be read; a named flow always carries its file
+/// id even when its contents are broken.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FlowView {
+    /// The flow's identity: a named flow's id, or the legacy flow's embedded
+    /// `Workflow.name`. `None` only when the legacy file could not be read.
+    pub id: Option<String>,
+    /// The `.flow/` slot the flow occupies.
+    pub source: FlowSource,
+    /// The flow file the summary was read from.
+    pub path: PathBuf,
+    /// The revision the file records, when its TOML was readable.
+    pub revision: Option<u32>,
+    /// The parsed and validated graph, present only for a usable flow.
+    pub graph: Option<Workflow>,
+    /// How many steps the parsed graph declares; zero when there is no graph.
+    pub steps: usize,
+    /// How many gate steps the parsed graph declares; zero without a graph.
+    pub gates: usize,
+    /// Why the flow cannot be used, or `None` when it is valid.
+    pub problem: Option<String>,
+}
+
+impl FlowView {
+    /// Whether the flow is valid and can be rendered or run.
+    pub fn is_valid(&self) -> bool {
+        self.problem.is_none() && self.graph.is_some()
+    }
+
+    /// A human label for the flow: its identity, or the unreadable legacy file
+    /// name when the identity could not be read.
+    pub fn label(&self) -> String {
+        match &self.id {
+            Some(id) => id.clone(),
+            None => format!("{} (unreadable)", layout::file_name(&self.path)),
+        }
+    }
+
+    /// The engine's slot reference for this flow, when its identity is known.
+    pub fn flow_ref(&self) -> Option<FlowRef> {
+        match self.source {
+            FlowSource::Legacy => Some(FlowRef::Legacy),
+            FlowSource::Named => self.id.clone().map(FlowRef::Named),
+        }
+    }
+}
+
+impl From<&FlowEntry> for FlowView {
+    fn from(entry: &FlowEntry) -> Self {
+        let source = match &entry.source {
+            FlowRef::Legacy => FlowSource::Legacy,
+            FlowRef::Named(_) => FlowSource::Named,
+        };
+        let (steps, gates) = entry.workflow.as_ref().map_or((0, 0), |workflow| {
+            (
+                workflow.steps.len(),
+                workflow
+                    .steps
+                    .iter()
+                    .filter(|step| step.kind == StepKind::Gate)
+                    .count(),
+            )
+        });
+        Self {
+            id: entry.id.clone(),
+            source,
+            path: entry.path.clone(),
+            revision: entry.revision,
+            graph: entry.workflow.clone(),
+            steps,
+            gates,
+            problem: entry.problem.clone(),
+        }
+    }
+}
+
 /// One configured repository.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RepoView {
@@ -767,14 +865,36 @@ pub struct RepoView {
     pub dirty: bool,
     /// Why the repository or its `.scratch/` could not be read.
     pub note: Option<String>,
-    /// How many gate steps the repository's `.flow/workflow.toml` defines. The
-    /// Repos list counts them the way a person reads the file, without opening
-    /// it.
+    /// How many gate steps the repository's legacy `.flow/workflow.toml`
+    /// defines. Kept for existing consumers while the Repos list still reads
+    /// the singular count; per-flow step and gate counts live on
+    /// [`RepoView::flows`].
     pub gates: usize,
+    /// Every flow file in the repository's `.flow/` folder: the legacy flow
+    /// first, then named flows in id order, broken ones included with their
+    /// problem. Empty when the repository has no flows or the flow set could
+    /// not be discovered ([`RepoView::flows_problem`] then says why).
+    ///
+    /// Not on the board door: warp-flow's protocol-1 `runs` payload keeps its
+    /// existing schema and field shape, so the window's snapshot is this
+    /// field's only reader.
+    #[serde(skip)]
+    pub flows: Vec<FlowView>,
+    /// Why the repository's flow set could not be discovered, for example two
+    /// files claiming one identity. `None` when discovery succeeded, even when
+    /// individual flows are broken. Not on the board door, as `flows`.
+    #[serde(skip)]
+    pub flows_problem: Option<String>,
     pub runs: Vec<Run>,
 }
 
 impl RepoView {
+    /// How many flows the repository has, broken ones included: the count the
+    /// Repos list shows once it reads flow summaries.
+    pub fn flow_count(&self) -> usize {
+        self.flows.len()
+    }
+
     /// Runs per state in the design's summary order: attention first, then
     /// work in flight, quiet lanes, and landed last.
     pub fn state_counts(&self) -> Vec<(Column, usize)> {
