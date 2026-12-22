@@ -827,7 +827,7 @@ impl RepoFlowsView {
                     .test_support()
                     .whitespace_normal()
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.3))
+                    .line_height(relative(1.45))
                     .text_color(theme::DANGER)
                     .child(problem_text),
             );
@@ -1151,7 +1151,7 @@ fn facts_error(path: &Path, message: &str, cx: &mut Context<RepoFlowsView>) -> A
                 .min_w_0()
                 .whitespace_normal()
                 .text_size(px(theme::font_micro()))
-                .line_height(relative(1.3))
+                .line_height(relative(1.45))
                 .text_color(theme::text_muted())
                 .child(message.to_owned()),
         )
@@ -1594,7 +1594,7 @@ fn flows_problem(message: &str) -> AnyElement {
         .px(px(10.))
         .py(px(8.))
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.3))
+        .line_height(relative(1.45))
         .child(icon(
             "icons/icon-info.svg",
             px(theme::icon_tiny()),

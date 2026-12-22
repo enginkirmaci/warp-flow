@@ -950,7 +950,7 @@ impl ChangesScreen {
                     .flex_1()
                     .min_w(px(0.))
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.3))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_muted())
                     .line_clamp(2)
                     .child(intent),

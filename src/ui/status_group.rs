@@ -35,7 +35,7 @@ use crate::ui::plural;
 use crate::ui::runs::{state_hue, state_icon};
 use crate::ui::window::{FlowApp, repo_label};
 
-const STATUS_HEIGHT: f32 = 28.;
+const STATUS_HEIGHT: f32 = 30.;
 const POPOVER_WIDTH: f32 = 420.;
 const POPOVER_MAX_HEIGHT: f32 = 680.;
 
@@ -212,7 +212,7 @@ impl FlowApp {
             .flex()
             .items_center()
             .gap(px(8.))
-            .min_h(px(theme::scaled(42.)))
+            .min_h(px(theme::scaled(44.)))
             .pl(px(14.))
             .pr(px(8.))
             .py(px(6.))
@@ -221,7 +221,7 @@ impl FlowApp {
             .child(
                 div()
                     .debug_selector(|| "flow-status-title".into())
-                    .text_size(px(theme::font_body()))
+                    .text_size(px(theme::font_brand()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
                     .child("Run statuses"),

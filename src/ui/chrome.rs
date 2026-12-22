@@ -1,7 +1,7 @@
 //! The window's chrome: the title bar and the rail.
 //!
-//! The title bar is the family's 46: this app's mark and name, the two sibling
-//! windows it can open, the one activity chip, the list toggle, the shared text
+//! The title bar is the family's 46: this app's mark and name, the family row,
+//! the one activity chip, the list toggle, the shared text
 //! size and palette controls, and the window buttons. The rail is the design's
 //! 76: the two work sections at the top, Settings pinned to the foot, and the
 //! one pip that says how many runs wait on a person.
@@ -72,40 +72,8 @@ impl FlowApp {
                     .debug_selector(|| "flow-titlebar-left".into())
                     .child(brand())
                     .child(shell::bar_separator())
-                    // the family: the sibling windows this one can open
-                    .child(
-                        shell::app_links()
-                            .child(
-                                shell::app_link(
-                                    "launch-station",
-                                    AppId::Station,
-                                    "Open Warp Station",
-                                )
-                                .tooltip(tooltip_text("Open Warp Station"))
-                                .on_click(cx.listener(
-                                    |_, _, _, _| {
-                                        if let Err(error) =
-                                            warpui_kit_platform::sibling::open("warp-station")
-                                        {
-                                            tracing::warn!(
-                                                "could not launch warp-station: {error}"
-                                            );
-                                        }
-                                    },
-                                )),
-                            )
-                            .child(
-                                shell::app_link("launch-agent", AppId::Agent, "Open Warp Agent")
-                                    .tooltip(tooltip_text("Open Warp Agent"))
-                                    .on_click(cx.listener(|_, _, _, _| {
-                                        if let Err(error) =
-                                            warpui_kit_platform::sibling::open("warp-agent")
-                                        {
-                                            tracing::warn!("could not launch warp-agent: {error}");
-                                        }
-                                    })),
-                            ),
-                    )
+                    // the family: the shared titlebar row
+                    .child(shell::family_links(AppId::Flow, true))
                     // After the app links, before the search field: Back is
                     // the shell's one history control.
                     .child(self.back_button(cx)),

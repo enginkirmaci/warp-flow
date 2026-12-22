@@ -785,7 +785,7 @@ impl ReposAddPage {
                     .role(gpui::Role::Alert)
                     .aria_label(error.clone())
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.3))
+                    .line_height(relative(1.45))
                     .text_color(theme::DANGER)
                     .child(error),
             );
@@ -1053,7 +1053,7 @@ fn facts_error(path: &Path, message: &str) -> AnyElement {
         .px(px(10.))
         .py(px(8.))
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.3))
+        .line_height(relative(1.45))
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
@@ -1174,7 +1174,7 @@ fn fact_pill(
         .gap(px(theme::scaled(5.)))
         .h(px(theme::scaled(theme::PILL_HEIGHT)))
         .px(px(theme::scaled(8.)))
-        .rounded(px(theme::scaled(11.)))
+        .rounded_full()
         .border_1()
         .border_color(theme::hairline())
         .bg(theme::panel())
@@ -1449,7 +1449,7 @@ fn readme_fact(readme: &Readme) -> AnyElement {
                     .min_w_0()
                     .whitespace_normal()
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.3))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_dim())
                     .child(readme_problem_text(path, problem)),
             );

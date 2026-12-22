@@ -350,7 +350,7 @@ fn back_edges(workflow: &Workflow) -> Vec<String> {
     edges
 }
 
-/// One 24 px icon button for the rail header. It is the same shape in both the
+/// One 26 px compact icon button for the rail header. It is the same shape in both the
 /// Steps and Workflow views: quiet glyph, hover wash, focus ring.
 fn rail_icon_button(
     selector: &'static str,
@@ -369,8 +369,8 @@ fn rail_icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(theme::scaled(24.)))
-        .rounded(px(4.))
+        .size(px(theme::scaled(26.)))
+        .rounded(px(6.))
         .hover(|style| style.bg(theme::raised()))
         .on_click(on_click)
         .child(icon(

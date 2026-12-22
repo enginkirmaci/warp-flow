@@ -390,13 +390,14 @@ impl Screens {
     }
 }
 
-/// A screen that has nothing to draw yet: one quiet line and its selector, so
-/// a probe can see the routing is right before a screen exists.
+/// A screen that has nothing to draw yet: the family's empty-state title and
+/// its selector, so a probe can see the routing is right before a screen
+/// exists.
 pub(crate) fn placeholder(key: &'static str) -> AnyElement {
     div()
         .id(SharedString::from(format!("flow-screen-{key}")))
         .debug_selector(move || format!("flow-screen-{key}"))
-        .role(gpui::Role::Status)
+        .role(gpui::Role::Heading)
         .flex()
         .flex_1()
         .items_center()

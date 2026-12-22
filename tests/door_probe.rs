@@ -717,12 +717,12 @@ fn ping_reports_the_app_its_own_protocol_and_the_schema() {
 fn the_titlebar_gui_link_and_flows_own_protocol_1_door_are_unchanged() {
     let chrome = include_str!("../src/ui/chrome.rs");
     assert!(
-        chrome.contains("shell::app_link(\"launch-agent\", AppId::Agent, \"Open Warp Agent\")"),
-        "the titlebar still carries the independent Open Warp Agent link"
+        chrome.contains("shell::family_links(AppId::Flow, true)"),
+        "the titlebar still carries the shared family row with the Agent link"
     );
     assert!(
-        chrome.contains("warpui_kit_platform::sibling::open(\"warp-agent\")"),
-        "the link still opens the GUI on demand; it is not required for a run"
+        !chrome.contains("shell::app_link("),
+        "the family row is the kit's, not a hand-rebuilt link list"
     );
     assert_eq!(
         warp_flow::door::PROTOCOL,

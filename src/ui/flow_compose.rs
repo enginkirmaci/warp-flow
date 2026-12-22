@@ -2029,7 +2029,7 @@ impl FlowCompose {
             .test_support()
             .w_full()
             .text_size(px(theme::font_sub()))
-            .line_height(relative(1.3))
+            .line_height(relative(1.45))
             .text_color(theme::DANGER)
             .whitespace_normal()
             .child(error)
