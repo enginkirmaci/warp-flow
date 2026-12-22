@@ -831,7 +831,7 @@ fn run_scroll_restores_with_the_run_view_and_creates_no_entry(cx: &mut TestAppCo
 }
 
 #[gpui_kit::gpui::test]
-fn add_page_flow_detail_and_the_flow_editor_restore_through_history(cx: &mut TestAppContext) {
+fn add_page_and_the_flow_editor_restore_through_history(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("repos-routes");
     cx.update(gpui_kit::init);
@@ -870,12 +870,13 @@ fn add_page_flow_detail_and_the_flow_editor_restore_through_history(cx: &mut Tes
     );
     assert_eq!(history_len(handle, cx), 1);
 
-    // Repository flow view → named Flow detail → flow-scoped editor.
+    // Repository flow view → the flow-scoped editor directly from a card.
     click(cx, "flow-repo-card-delivery");
-    assert!(cx.debug_bounds("flow-flowdetail-page").is_some());
+    assert!(cx.debug_bounds("flow-workflow-column").is_some());
+    assert!(cx.debug_bounds("flow-repo-back").is_some());
     assert_eq!(
         state(handle, cx, |app| app.screen_for_probe()),
-        Some(Screen::FlowDetail)
+        Some(Screen::Workflow)
     );
     assert_eq!(
         state(handle, cx, |app| app.flow_route_for_probe()),
@@ -886,20 +887,12 @@ fn add_page_flow_detail_and_the_flow_editor_restore_through_history(cx: &mut Tes
         ))
     );
     assert_eq!(history_len(handle, cx), 2);
-
-    click(cx, "flow-flowdetail-open-editor");
-    assert!(cx.debug_bounds("flow-workflow-column").is_some());
-    assert_eq!(
-        state(handle, cx, |app| app.screen_for_probe()),
-        Some(Screen::Workflow)
-    );
-    assert_eq!(history_len(handle, cx), 3);
 
     // The Add page opened over the editor pushes that route; Cancel restores
     // the exact flow-scoped editor and its flow identity.
     click(cx, "flow-list-add");
     assert!(cx.debug_bounds("flow-add-repo-page").is_some());
-    assert_eq!(history_len(handle, cx), 4);
+    assert_eq!(history_len(handle, cx), 3);
     click(cx, "flow-add-repo-cancel");
     assert!(cx.debug_bounds("flow-add-repo-page").is_none());
     assert!(cx.debug_bounds("flow-workflow-column").is_some());
@@ -915,54 +908,50 @@ fn add_page_flow_detail_and_the_flow_editor_restore_through_history(cx: &mut Tes
             delivery.clone()
         ))
     );
-    assert_eq!(history_len(handle, cx), 3);
+    assert_eq!(history_len(handle, cx), 2);
 
-    // Back from the editor restores the named Flow detail with its selected
-    // step and flow route.
+    // Title-bar Back from the editor restores the repository flow view and the
+    // selected repository; the editor's own Back to flows consumes that same
+    // pushed entry.
     click(cx, "flow-back");
-    assert!(cx.debug_bounds("flow-flowdetail-page").is_some());
-    assert!(cx.debug_bounds("flow-flowdetail-node-deliver").is_some());
-    assert_eq!(
-        state(handle, cx, |app| app.screen_for_probe()),
-        Some(Screen::FlowDetail)
-    );
-    assert_eq!(history_len(handle, cx), 2);
-
-    // Add page from Flow detail: Cancel and Alt+Left both restore Flow detail.
-    click(cx, "flow-list-add");
-    assert!(cx.debug_bounds("flow-add-repo-page").is_some());
-    assert_eq!(history_len(handle, cx), 3);
-    click(cx, "flow-add-repo-cancel");
-    assert!(cx.debug_bounds("flow-add-repo-page").is_none());
-    assert!(cx.debug_bounds("flow-flowdetail-page").is_some());
-    assert_eq!(history_len(handle, cx), 2);
-
-    click(cx, "flow-list-add");
-    cx.simulate_keystrokes("alt-left");
-    settle(cx);
-    assert!(cx.debug_bounds("flow-add-repo-page").is_none());
-    assert!(cx.debug_bounds("flow-flowdetail-page").is_some());
-    assert_eq!(
-        state(handle, cx, |app| app.screen_for_probe()),
-        Some(Screen::FlowDetail)
-    );
-    assert_eq!(history_len(handle, cx), 2);
-
-    // Flow detail's Back restores the repository flow view and the selected
-    // repository.
-    click(cx, "flow-flowdetail-back");
     assert!(cx.debug_bounds("flow-repo-flows").is_some());
     assert_eq!(
         state(handle, cx, |app| app.screen_for_probe()),
         Some(Screen::RepoFlows)
     );
-    assert_eq!(
-        state(handle, cx, |app| app
-            .selected_repo_for_probe()
-            .map(Path::to_path_buf)),
-        Some(repo.clone())
-    );
     assert_eq!(state(handle, cx, |app| app.flow_route_for_probe()), None);
+    assert_eq!(history_len(handle, cx), 1);
+
+    click(cx, "flow-repo-card-delivery");
+    assert!(cx.debug_bounds("flow-workflow-column").is_some());
+    assert_eq!(history_len(handle, cx), 2);
+    click(cx, "flow-repo-back");
+    assert!(cx.debug_bounds("flow-repo-flows").is_some());
+    assert!(cx.debug_bounds("flow-workflow-column").is_none());
+    assert_eq!(
+        state(handle, cx, |app| app.screen_for_probe()),
+        Some(Screen::RepoFlows)
+    );
+    assert_eq!(history_len(handle, cx), 1);
+
+    // Add page from the flow view: Cancel and Alt+Left both restore the view.
+    click(cx, "flow-list-add");
+    assert!(cx.debug_bounds("flow-add-repo-page").is_some());
+    assert_eq!(history_len(handle, cx), 2);
+    click(cx, "flow-add-repo-cancel");
+    assert!(cx.debug_bounds("flow-add-repo-page").is_none());
+    assert!(cx.debug_bounds("flow-repo-flows").is_some());
+    assert_eq!(history_len(handle, cx), 1);
+
+    click(cx, "flow-list-add");
+    cx.simulate_keystrokes("alt-left");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-add-repo-page").is_none());
+    assert!(cx.debug_bounds("flow-repo-flows").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app.screen_for_probe()),
+        Some(Screen::RepoFlows)
+    );
     assert_eq!(history_len(handle, cx), 1);
 
     // Leaving the Add page through the rail discards the page and pushes the

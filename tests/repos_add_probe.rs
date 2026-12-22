@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     Focusable as _, Modifiers, Point, TestAppContext, VisualTestContext, WindowHandle, px, size,
 };
+use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::{Launch, bind_keys};
 use warp_flow::host::Host;
 use warp_flow::repo_facts::FactsState;
@@ -229,6 +230,24 @@ fn focused(cx: &mut VisualTestContext) -> Option<gpui::FocusHandle> {
     cx.update(|window, cx| window.focused(cx))
 }
 
+fn labels(cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .collect()
+    })
+}
+
+fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
+    labels(cx).iter().any(|seen| seen == label)
+}
+
+fn any_label_contains(cx: &mut VisualTestContext, needle: &str) -> bool {
+    labels(cx).iter().any(|seen| seen.contains(needle))
+}
+
 fn page_path(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext) -> String {
     let page = handle
         .read_with(cx, |app, _| app.add_repo_page_for_probe())
@@ -283,7 +302,7 @@ fn type_path(cx: &mut VisualTestContext, path: &Path) {
 }
 
 #[gpui_kit::gpui::test]
-fn the_plus_opens_the_add_page_and_cancel_back_escape_and_alt_left_restore_the_view(
+fn the_plus_opens_the_add_page_cancel_escape_and_alt_left_restore_the_view_and_back_opens_the_board(
     cx: &mut TestAppContext,
 ) {
     let _guard = hold_home();
@@ -311,9 +330,11 @@ fn the_plus_opens_the_add_page_and_cancel_back_escape_and_alt_left_restore_the_v
     for name in [
         "flow-add-repo-page",
         "flow-add-repo-title",
-        "flow-add-repo-subtitle",
         "flow-add-repo-back",
         "flow-add-repo-path",
+        "flow-add-repo-path-label",
+        "flow-add-repo-folder-card",
+        "flow-add-repo-grid",
         "flow-add-repo-cancel",
         "flow-add-repo-submit",
         "flow-add-repo-note",
@@ -322,6 +343,19 @@ fn the_plus_opens_the_add_page_and_cancel_back_escape_and_alt_left_restore_the_v
         "flow-add-repo-facts-empty",
     ] {
         assert_selector(&mut cx, name);
+    }
+    assert_no_selector(&mut cx, "flow-add-repo-subtitle");
+    for label in [
+        "Back to repositories",
+        "Add repository",
+        "Folder path",
+        "Repository details",
+    ] {
+        assert!(
+            has_label(&mut cx, label),
+            "the page exposes the {label:?} accessible name; labels: {:?}",
+            labels(&mut cx)
+        );
     }
     assert_no_selector(&mut cx, "flow-add-repo");
     assert!(
@@ -348,12 +382,22 @@ fn the_plus_opens_the_add_page_and_cancel_back_escape_and_alt_left_restore_the_v
         Some(existing.clone())
     );
 
-    // The page's own Back does the same.
+    // The page's Back to repositories breadcrumb is navigation to the
+    // repository overview, not Cancel: it lands on the Runs board with All
+    // Repos scope. The view the page replaced is still under it for Back.
     click(&mut cx, "flow-list-add");
     assert_eq!(page_path(handle, &mut cx), "", "a fresh page starts empty");
     click(&mut cx, "flow-add-repo-back");
     assert_no_selector(&mut cx, "flow-add-repo-page");
+    assert_selector(&mut cx, "flow-board");
+    assert_eq!(
+        state(handle, &mut cx, |app| app.section_for_probe()),
+        Section::Runs
+    );
+    assert_eq!(history_len(handle, &mut cx), 2);
+    click(&mut cx, "flow-back");
     assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-card-implement");
     assert_eq!(history_len(handle, &mut cx), 1);
 
     // Escape follows the one Cancel/Back path.
@@ -483,20 +527,66 @@ fn the_page_shows_real_loading_ready_non_git_duplicate_and_missing_facts_and_err
     );
     assert_selector(&mut cx, "flow-add-repo-loading");
     assert_no_selector(&mut cx, "flow-add-repo-facts-ready");
+    assert_selector(&mut cx, "flow-add-repo-resolved");
+    assert!(
+        any_label_contains(&mut cx, "candidate · reading"),
+        "the resolved line says the reading is still loading; labels: {:?}",
+        labels(&mut cx)
+    );
     settle_facts(&mut cx);
     wait_for_selector(&mut cx, "flow-add-repo-facts-ready", "the candidate facts");
     assert_no_selector(&mut cx, "flow-add-repo-loading");
+    assert_selector(&mut cx, "flow-add-repo-resolved");
+    assert!(
+        has_label(&mut cx, "candidate · git repository · branch main"),
+        "the resolved line names the folder and its branch; labels: {:?}",
+        labels(&mut cx)
+    );
+    assert_no_selector(&mut cx, "flow-add-repo-non-git");
+    assert!(
+        !any_label_contains(&mut cx, "Warp Station"),
+        "the page never claims its facts come from Warp Station; labels: {:?}",
+        labels(&mut cx)
+    );
     for name in [
         "flow-add-repo-fact-branch",
         "flow-add-repo-fact-tree",
         "flow-add-repo-fact-sync",
+        "flow-add-repo-fact-owner",
         "flow-add-repo-fact-remote",
         "flow-add-repo-fact-language",
+        "flow-add-repo-fact-build",
         "flow-add-repo-fact-commit",
         "flow-add-repo-fact-readme",
+        "flow-add-repo-facts-name",
+        "flow-add-repo-facts-source",
     ] {
         assert_selector(&mut cx, name);
     }
+    assert!(
+        has_label(&mut cx, "Repository details read from the local folder"),
+        "the details card's source hint is local; labels: {:?}",
+        labels(&mut cx)
+    );
+    // The design's two-column content grid: the Folder card on the left, the
+    // details card on the right, both starting at the same top edge, inside a
+    // max-width 920 band.
+    let folder_card = bounds(&mut cx, "flow-add-repo-folder-card").expect("the folder card");
+    let facts_card = bounds(&mut cx, "flow-add-repo-facts").expect("the details card");
+    let grid = bounds(&mut cx, "flow-add-repo-grid").expect("the content grid");
+    assert!(
+        folder_card.origin.x < facts_card.origin.x,
+        "the details card sits to the right of the Folder card"
+    );
+    assert!(
+        (folder_card.origin.y - facts_card.origin.y).abs() < px(1.),
+        "both columns start on the same row"
+    );
+    assert!(
+        grid.size.width <= px(920.5) && grid.size.width > px(800.),
+        "the content grid is capped near 920 px: {:?}",
+        grid.size.width
+    );
     let facts = page_facts(handle, &mut cx).expect("the facts are ready");
     assert!(facts.is_git);
     assert_eq!(facts.path, candidate);
@@ -523,9 +613,19 @@ fn the_page_shows_real_loading_ready_non_git_duplicate_and_missing_facts_and_err
     type_path(&mut cx, &plain);
     settle_facts(&mut cx);
     wait_for_selector(&mut cx, "flow-add-repo-non-git", "the non-git note");
+    assert!(
+        has_label(&mut cx, "plain · not a git repository"),
+        "a plain folder's resolved line says it is not a git repository; labels: {:?}",
+        labels(&mut cx)
+    );
     assert_no_selector(&mut cx, "flow-add-repo-fact-branch");
     assert_no_selector(&mut cx, "flow-add-repo-fact-commit");
+    assert_no_selector(&mut cx, "flow-add-repo-fact-owner");
+    assert_no_selector(&mut cx, "flow-add-repo-fact-remote");
+    assert_selector(&mut cx, "flow-add-repo-fact-language");
+    assert_selector(&mut cx, "flow-add-repo-fact-build");
     assert_selector(&mut cx, "flow-add-repo-fact-readme");
+    assert!(!any_label_contains(&mut cx, "Warp Station"));
     let plain_facts = page_facts(handle, &mut cx).expect("the plain folder facts");
     assert!(!plain_facts.is_git);
     assert_eq!(plain_facts.path, plain);

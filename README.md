@@ -65,10 +65,13 @@ repository, lane word, current step and task (the Runs list keeps every
 repository and its unfiltered totals); on Repos it narrows the repository list
 by name or path. Clearing the query restores every match, and Back restores the
 query and the filtered view. `Repos` lists the repositories and opens the
-selected one's flows: a repository facts strip, flow cards and an inline
-**New flow** composer, with a card opening the read-only **Flow detail** and
-**Open in workflow editor** reaching the editor. The list is also where a
-repository is added (on an **Add repository** page), starred and forgotten.
+selected one's flows: a **Back to repositories** head, the compact repository
+strip, flow cards with a chip chain and an inline **New flow** composer; a card
+opens the flow-scoped workflow editor directly (there is no separate read-only
+Flow detail page; the example preview reuses its read-only graph/inspector
+body). **Back to repositories** and the list's **All Repos** row open the Runs
+board with All Repos scope. The list is also where a repository
+is added (on an **Add repository** page), starred and forgotten.
 
 `Runs` is the repository scope list beside the seven-lane board. The list is
 headed by Runs, Refresh and the one filled **New run**, then the real "N runs
@@ -270,13 +273,15 @@ empty state open an **Add repository** page: typing a folder reads its real
 facts — branch, working tree, sync, remote/owner, language/build, last commit
 and README — before it is added, and the repository view keeps a compact facts
 strip above the flow cards (expanded with the README while the repository has no
-flows). **New flow** opens an inline composer above the cards; a description
-asks Warp Agent for a draft, optionally with an existing workflow from any
-repository as the example (`repo / flow`, previewable). A card opens the
-read-only **Flow detail** — the diagram, a Loops legend from every declared
-edge and a complete step inspector — and **Open in workflow editor** opens the
-editor for that exact flow. The editor draws the flow's step graph with its
-revisions as a graph of nodes and arrows — a node per step, an arrow per
+flows). **New flow** opens an inline composer above the cards with a suggested
+first-flow or docs prompt that can be edited; a description asks Warp Agent for
+a draft, optionally with an existing workflow from any repository as the example
+(`repo / flow`, previewable). Choosing an example row selects it; **View** opens
+the diagram preview. A card opens the
+flow-scoped editor for that exact flow: a **Back to flows** head, the flow name
+and repository/steps/gates meta, and the editor's **Workflow diagram** heading
+above its graph. The editor draws the flow's step graph with its revisions as a
+graph of nodes and arrows — a node per step, an arrow per
 dependency and a loop per back-edge, so a fork, a join and a loop are visible
 as such. The file is read downwards: a step that names nothing waits for every
 step above it,

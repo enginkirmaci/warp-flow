@@ -1,4 +1,4 @@
-# Spec: Flow views — Flow detail and flow-scoped editor — V1
+# Spec: Flow views — read-only preview and flow-scoped editor — V1
 
 Status: implemented  
 Depends on: `flow-store`  
@@ -7,8 +7,9 @@ Umbrella: [`../SPEC-repositories.md`](../SPEC-repositories.md) · Map:
 
 ## Objective
 
-Give every flow a read-only **Flow detail** page with the existing workflow
-diagram, a loops legend and a complete step inspector, and make the existing
+Give the example preview and the flow-scoped editor a shared read-only **flow
+body** (formerly the routed Flow detail page, removed in the simplification
+pass) with the existing workflow diagram, a loops legend and a complete step inspector, and make the existing
 workflow editor open, reload and save a selected flow rather than only the
 single legacy template. The read-only presentation is shared with the example
 preview and draft surfaces so facts and wording cannot drift.
@@ -35,30 +36,42 @@ hand-off to the editor edits the right `.flow` file with existing revision rules
 
 ## New behavior
 
-### Flow detail page
+### Flow detail read-only body (preview) — revised
 
-- A read-only Flow detail route/screen opens from a repository flow card (and
-  from the flow-scoped editor's Back? see below). It identifies its flow via the
-  `flow-store` flow reference/id and repository; it does not build paths or
-  choose defaults itself.
+- In the simplification pass the separate routed Flow detail page was removed:
+  repository flow cards open the flow-scoped editor directly. The read-only
+  body described below remains as the shared example-preview component in
+  `flow-compose`; it is not a routed screen and has no page header/actions.
+- The routed screen, had it existed, identifies its flow via the `flow-store`
+  flow reference/id and repository; it does not build paths or choose defaults
+  itself.
 - It reads loaded flow data from the store snapshot (flow summaries include the
   parsed graph when valid) or an explicit background load; no filesystem/git
   reads in render. Preserve the selected step and scroll position across scan
   refreshes when the step still exists; select a deterministic readable step
   when the flow changes or the previous selection disappears.
-- Header: flow name, repository name/path, **Back to flows** and **Open in
-  workflow editor**. Flow facts: repository, file path shown relative (for
-  example `.flow/implement.toml` or `.flow/workflow.toml`), revision, step and
-  gate counts. `based_on` is not a flow-file fact in V1 and is not shown as a
-  persisted fact.
-- Body (wide layout): the workflow diagram using the existing `ui::graph`
-  layout/route/diagram, with the same translatable/accessible node treatment
-  and scrolling/clamping policy as the editor; clicking a node selects that
-  step. Next to it the read-only inspector for the selected step; below the
-  graph a **Loops** legend derived from `Workflow::edges()` — sender, target,
-  trigger (`when`), max/budget and exhaustion policy — matching every declared
-  edge painted as a loop. Do not use a dependency-only/ancestor-filtered legend
-  that disagrees with the graph.
+- Header: a plain **Back to flows** link, the flow name as title, and one meta
+  line with a repository glyph, repository name and `N steps · M gates`
+  (`N steps · no gates` when none). **Open in workflow editor** stays at the
+  right. The transient `from <based_on>` suffix is shown only when a caller
+  supplies it; `based_on` is not a persisted flow-file fact in V1. The old
+  subtitle/path row and the separate flow-facts strip are removed.
+- Body (wide layout): a quiet **Workflow diagram** heading with the hint
+  "Arrows read downwards; accent arrows loop back", then the workflow diagram
+  using the existing `ui::graph` layout/route/diagram, with the same
+  translatable/accessible node treatment and scrolling/clamping policy as the
+  editor; clicking a node selects that step. Next to it the read-only inspector
+  for the selected step; at the bottom of the diagram column a **Loops** legend
+  derived from `Workflow::edges()` — sender, target, trigger (`when`),
+  max/budget and exhaustion policy — matching every declared edge painted as a
+  loop. Do not use a dependency-only/ancestor-filtered legend that disagrees
+  with the graph.
+- Inspector header: kind glyph, step name and `kind · step N of M` (the visible
+  "Read-only" badge is removed; the surface still has no editing controls).
+  Below the step sections and a divider, the flow facts are shown: Flow,
+  Repository, File (relative `.flow/...toml`), Revision and Size
+  (`N steps · M gates`). The inspector uses the design's quiet single-column
+  rows and separators rather than boxed cards.
 - Read-only inspector shows every declared step fact, grouped clearly: id, kind,
   enabled/disabled, per-task; for harness — skill, harness, model, effort; for
   gate — command, folder/cwd, timeout, produces; for merge — on-conflict and
@@ -68,7 +81,7 @@ hand-off to the editor edits the right `.flow` file with existing revision rules
   (target, trigger, max, exhaustion). Use one shared wording source for labels
   and values; every value has a stable debug selector/accessible name.
 - There are no edit, add, remove, move, enable/disable, save, delete or
-  run-state controls in Flow detail. It shows no run state or fabricated step
+  run-state controls in the read-only body. It shows no run state or fabricated step
   states.
 - Missing/broken/unreadable flows show an honest error/problem panel with the
   path and message; no graph or fake facts are drawn. A valid but empty graph
@@ -80,6 +93,12 @@ hand-off to the editor edits the right `.flow` file with existing revision rules
 
 ### Flow-scoped editor
 
+- The editor is now the direct destination of a repository flow card. Its
+  repository-page wrapper draws the design header: **Back to flows**, the flow
+  name, repository/steps/gates meta, and the graph column gets a **Workflow
+  diagram** heading with the hint "Arrows read downwards; accent arrows loop
+  back". Flow facts stay in the existing editor head/path line; the editor's
+  own Save/Add/Remove/Revisions controls stay unchanged.
 - `WorkflowScreen` gains a flow-scoped entry point (for example
   `show_flow(repo, flow)`) that loads and saves the exact flow path from
   `flow-store`. Its same-open/reload identity includes the flow id and path so
@@ -156,7 +175,7 @@ run/flow store semantics. Shared shell routing files have one integration owner
   (dependencies declared vs resolved, each step kind, merge repairs). Reuse the
   graph unit tests for 12- and 15-step flows; cycles in an invalid draft still
   render safely.
-- Flow detail probe: seeded legacy and named flows; card/detail navigation;
+- Flow views probe: seeded legacy and named flows; read-only preview body; card/editor navigation;
   12/15-node diagrams; node click changes the inspector; every inspector field
   and flow fact; loops legend matches declared edges; no `flow-workflow-add*`/
   save/edit controls; broken/missing flow error; narrow width scroll; preserved
@@ -179,14 +198,15 @@ run/flow store semantics. Shared shell routing files have one integration owner
   the graph layout/rendering contract, showing or persisting `based_on`, or
   editing flow files from Flow detail. Changing `WorkflowScreen` read-only run
   behavior requires care and is outside this module.
-- **Never:** put edit/save/kind/dependency controls in Flow detail; invent step
+- **Never:** put edit/save/kind/dependency controls in the read-only preview body; invent step
   states or run states; silently default an ambiguous flow; edit a pinned run
   copy from the repository editor; read `.flow`/git in a render function; break
   the existing editor's save guards or run Template hand-off.
 
 ## Success Criteria
 
-1. A flow card opens Flow detail with diagram, selectable nodes, full read-only
+1. A flow card opens the flow-scoped editor directly; the shared read-only body
+   (example preview) shows the diagram, selectable nodes, full read-only
    step facts, flow facts and a loops legend that exactly reflects declared
    edges; no editing controls; broken/missing flows show an honest error.
 2. The read-only diagram/inspector/legend is reused by the example preview via a

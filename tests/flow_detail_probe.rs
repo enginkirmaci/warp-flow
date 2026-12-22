@@ -592,6 +592,17 @@ fn refresh(handle: WindowHandle<Host>, cx: &mut VisualTestContext, repo: &str, f
     settle(cx);
 }
 
+fn set_based_on(handle: WindowHandle<Host>, cx: &mut VisualTestContext, label: Option<&str>) {
+    let label = label.map(str::to_owned);
+    handle
+        .update(cx, |host, _window, cx| {
+            host.detail
+                .update(cx, |detail, cx| detail.set_based_on(label, cx));
+        })
+        .expect("the host window is open");
+    settle(cx);
+}
+
 fn select(handle: WindowHandle<Host>, cx: &mut VisualTestContext, id: &str) {
     let id = id.to_owned();
     handle
@@ -662,8 +673,7 @@ fn flow_facts_name_the_flow_repository_file_revision_and_counts() {
             ("repo", "repo"),
             ("path", ".flow/workflow.toml"),
             ("revision", "4"),
-            ("steps", "15"),
-            ("gates", "5"),
+            ("size", "15 steps · 5 gates"),
         ]
     );
     assert_eq!(facts[2].accessible(), "File: .flow/workflow.toml");
@@ -708,8 +718,7 @@ fn flow_facts_name_the_flow_repository_file_revision_and_counts() {
     assert_eq!(value("flow"), "delivery");
     assert_eq!(value("path"), ".flow/delivery.toml");
     assert_eq!(value("revision"), "7");
-    assert_eq!(value("steps"), "12");
-    assert_eq!(value("gates"), "4");
+    assert_eq!(value("size"), "12 steps · 4 gates");
 }
 
 #[test]
@@ -1057,11 +1066,42 @@ fn detail_draws_twelve_and_fifteen_step_flows_with_facts_and_loops(cx: &mut Test
     assert_selector(cx, "flow-flowdetail-page");
     assert_selector(cx, "flow-flowdetail-header");
     assert_selector(cx, "flow-flowdetail-back");
+    assert_selector(cx, "flow-flowdetail-title");
+    assert_selector(cx, "flow-flowdetail-meta");
     assert_selector(cx, "flow-flowdetail-open-editor");
+    assert_selector(cx, "flow-flowdetail-graph-head");
+    assert_selector(cx, "flow-flowdetail-graph-title");
+    assert_selector(cx, "flow-flowdetail-graph-hint");
+    assert_selector(cx, "flow-flowdetail-column");
     assert_selector(cx, "flow-flowdetail-diagram");
     assert_selector(cx, "flow-flowdetail-inspector");
+    assert_selector(cx, "flow-flowdetail-step-head");
+    assert_selector(cx, "flow-flowdetail-step-title");
+    assert_selector(cx, "flow-flowdetail-step-kind");
+    assert_selector(cx, "flow-flowdetail-inspector-divider");
+    assert_selector(cx, "flow-flowdetail-flow-facts");
+    assert_selector(cx, "flow-flowdetail-loops");
+    assert_selector(cx, "flow-flowdetail-loops-title");
     assert_label(cx, "implement");
+    assert_label(cx, "repo · 15 steps · 5 gates");
+    assert_label(cx, "Workflow diagram");
+    assert_label(cx, "Arrows read downwards; accent arrows loop back");
+    assert_label(cx, "analyze");
+    assert_label(cx, "harness · step 1 of 15");
+    assert_label(cx, "Flow facts");
     assert_eq!(selected(handle, cx).as_deref(), Some("analyze"));
+
+    // The design has no separate subtitle/path row, no top facts strip and no
+    // visible Read-only badge.
+    for name in [
+        "flow-flowdetail-subtitle",
+        "flow-flowdetail-facts-strip",
+        "flow-flowdetail-read-only",
+        "flow-flowdetail-back-button",
+    ] {
+        assert_no_selector(cx, name);
+    }
+    assert_no_label(cx, "Read-only");
 
     let legacy_graph = legacy.graph.as_ref().expect("the legacy graph");
     assert_eq!(legacy_graph.steps.len(), 15);
@@ -1075,8 +1115,7 @@ fn detail_draws_twelve_and_fifteen_step_flows_with_facts_and_loops(cx: &mut Test
     assert_label(cx, "Repository: repo");
     assert_label(cx, "File: .flow/workflow.toml");
     assert_label(cx, "Revision: 4");
-    assert_label(cx, "Steps: 15");
-    assert_label(cx, "Gates: 5");
+    assert_label(cx, "Size: 15 steps · 5 gates");
 
     // The column grows to the picture, like the workflow editor's.
     let layout = warp_flow::ui::graph::layout(legacy_graph);
@@ -1128,8 +1167,9 @@ fn detail_draws_twelve_and_fifteen_step_flows_with_facts_and_loops(cx: &mut Test
     assert_label(cx, "Flow: delivery");
     assert_label(cx, "File: .flow/delivery.toml");
     assert_label(cx, "Revision: 7");
-    assert_label(cx, "Steps: 12");
-    assert_label(cx, "Gates: 4");
+    assert_label(cx, "Size: 12 steps · 4 gates");
+    assert_label(cx, "repo · 12 steps · 4 gates");
+    assert_label(cx, "harness · step 1 of 12");
     assert_no_label(cx, "File: .flow/workflow.toml");
     let delivery_graph = delivery.graph.as_ref().expect("the delivery graph");
     assert_eq!(delivery_graph.steps.len(), 12);
@@ -1161,8 +1201,10 @@ fn clicking_nodes_renders_every_kind_and_every_inspector_fact(cx: &mut TestAppCo
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
     assert_eq!(selected(handle, cx).as_deref(), Some("plan"));
+    assert_no_selector(cx, "flow-flowdetail-read-only");
+    assert_no_label(cx, "Read-only");
 
-    for step in &graph.steps {
+    for (index, step) in graph.steps.iter().enumerate() {
         click(cx, &format!("flow-flowdetail-node-{}", step.id));
         assert_eq!(
             selected(handle, cx).as_deref(),
@@ -1171,6 +1213,15 @@ fn clicking_nodes_renders_every_kind_and_every_inspector_fact(cx: &mut TestAppCo
             step.id
         );
         assert_selector(cx, &format!("flow-flowdetail-selected-{}", step.id));
+        assert_label(
+            cx,
+            &format!(
+                "{} · step {} of {}",
+                warp_flow::ui::graph::kind_word(step.kind),
+                index + 1,
+                graph.steps.len()
+            ),
+        );
         let reading = step_reading(&graph, step);
         assert_reading_rendered(cx, "flow-flowdetail", &reading);
     }
@@ -1323,6 +1374,54 @@ fn the_header_actions_emit_events_and_do_not_route(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
+fn the_header_meta_line_shows_a_transient_based_on_label_only_when_passed(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("based-on");
+    let repo = scratch.repo(&[
+        (FlowRef::Legacy, SHIPPED),
+        (FlowRef::Named("delivery".to_owned()), DELIVERY),
+    ]);
+    let flows = scan_flows(&repo);
+    let legacy = find_flow(&flows, "implement");
+    let delivery = find_flow(&flows, "delivery");
+
+    let handle = open_host(cx, "repo", legacy, 1200., 1000.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // No label is invented: the meta line is the repository and the size.
+    assert_label(cx, "repo · 15 steps · 5 gates");
+    assert_no_selector(cx, "flow-flowdetail-based-on");
+    assert_no_label(cx, "from warp-flow / implement");
+
+    // A caller's transient label appears after the size, as in the design.
+    set_based_on(handle, cx, Some("warp-flow / implement"));
+    assert_selector(cx, "flow-flowdetail-based-on");
+    assert_label(cx, "repo · 15 steps · 5 gates · from warp-flow / implement");
+    assert_eq!(
+        handle
+            .read_with(cx, |host, cx| host
+                .detail
+                .read(cx)
+                .based_on()
+                .map(str::to_owned))
+            .expect("the host window is open"),
+        Some("warp-flow / implement".to_owned())
+    );
+
+    // Whitespace is not a label.
+    set_based_on(handle, cx, Some("   "));
+    assert_no_selector(cx, "flow-flowdetail-based-on");
+    assert_label(cx, "repo · 15 steps · 5 gates");
+
+    // Switching flows drops the stale label instead of carrying it over.
+    set_based_on(handle, cx, Some("warp-flow / implement"));
+    assert_selector(cx, "flow-flowdetail-based-on");
+    refresh(handle, cx, "repo", delivery);
+    assert_no_selector(cx, "flow-flowdetail-based-on");
+    assert_label(cx, "repo · 12 steps · 4 gates");
+}
+
+#[gpui_kit::gpui::test]
 fn broken_and_missing_flows_show_an_honest_error_without_fabricated_facts(cx: &mut TestAppContext) {
     let scratch = Scratch::new("broken");
     let cycle = r#"
@@ -1366,6 +1465,10 @@ depends_on = ["a"]
     assert_label(cx, "This flow could not be shown");
     assert_label(cx, ".flow/broken.toml");
     assert_label(cx, &problem);
+    // Beside an error the meta line names the repository only: no zero
+    // step/gate count is passed off as a fact of an unreadable file.
+    assert_label(cx, "repo");
+    assert_no_label(cx, "repo · 0 steps · 0 gates");
 
     // No graph, no inspector, no legend and no flow facts for a broken flow.
     for name in [
@@ -1433,12 +1536,12 @@ fn a_valid_but_empty_graph_shows_an_empty_state(cx: &mut TestAppContext) {
     assert_no_selector(cx, "flow-flowdetail-diagram");
     assert_no_selector(cx, "flow-flowdetail-inspector");
     assert_no_selector(cx, "flow-flowdetail-loops");
-    // The flow facts still stand for a valid empty flow.
-    assert_label(cx, "Flow: empty");
-    assert_label(cx, "File: .flow/empty.toml");
-    assert_label(cx, "Revision: 2");
-    assert_label(cx, "Steps: 0");
-    assert_label(cx, "Gates: 0");
+    // The header still names the flow and its real size; the empty panel
+    // replaces the graph and the step inspector (and its flow facts).
+    assert_label(cx, "empty");
+    assert_label(cx, "repo · 0 steps · 0 gates");
+    assert_no_selector(cx, "flow-flowdetail-flow-facts");
+    assert_no_selector(cx, "flow-flowdetail-fact-flow");
     assert_eq!(selected(handle, cx), None);
     click(cx, "flow-flowdetail-back");
     assert_eq!(events(handle, cx), vec![FlowDetailEvent::Back]);
@@ -1632,7 +1735,9 @@ fn the_preview_uses_its_own_prefix_and_caller_supplied_chrome(cx: &mut TestAppCo
     // The shared body uses the preview prefix, not the detail prefix.
     for name in [
         "flow-example-preview-page",
-        "flow-example-preview-facts-strip",
+        "flow-example-preview-graph-head",
+        "flow-example-preview-graph-title",
+        "flow-example-preview-graph-hint",
         "flow-example-preview-flow-facts",
         "flow-example-preview-fact-path",
         "flow-example-preview-column",
@@ -1640,12 +1745,22 @@ fn the_preview_uses_its_own_prefix_and_caller_supplied_chrome(cx: &mut TestAppCo
         "flow-example-preview-diagram",
         "flow-example-preview-node-plan",
         "flow-example-preview-inspector",
+        "flow-example-preview-step-head",
+        "flow-example-preview-step-title",
+        "flow-example-preview-step-kind",
+        "flow-example-preview-inspector-divider",
         "flow-example-preview-loops",
+        "flow-example-preview-loops-title",
         "flow-example-preview-loop-0",
     ] {
         assert_selector(cx, name);
     }
     for name in [
+        "flow-example-preview-header",
+        "flow-example-preview-back",
+        "flow-example-preview-meta",
+        "flow-example-preview-facts-strip",
+        "flow-example-preview-read-only",
         "flow-flowdetail-page",
         "flow-flowdetail-header",
         "flow-flowdetail-back",
@@ -1668,7 +1783,10 @@ fn the_preview_uses_its_own_prefix_and_caller_supplied_chrome(cx: &mut TestAppCo
         })
         .expect("the preview window is open");
     assert_label(cx, "File: .flow/delivery.toml");
-    assert_label(cx, "Steps: 12");
+    assert_label(cx, "Size: 12 steps · 4 gates");
+    assert_label(cx, "Workflow diagram");
+    assert_label(cx, "Arrows read downwards; accent arrows loop back");
+    assert_no_label(cx, "Read-only");
 
     // Node selection works in the preview and updates the shared inspector.
     click(cx, "flow-example-preview-node-version");
@@ -1678,6 +1796,7 @@ fn the_preview_uses_its_own_prefix_and_caller_supplied_chrome(cx: &mut TestAppCo
     assert_label(cx, "Kind: gate");
     assert_label(cx, "Command: python3 scripts/version.py check");
     assert_label(cx, "Loop 1 target: code");
+    assert_label(cx, "gate · step 4 of 12");
     let step = flow
         .graph
         .as_ref()

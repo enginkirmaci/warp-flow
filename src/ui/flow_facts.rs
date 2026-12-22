@@ -395,11 +395,20 @@ pub fn step_reading(workflow: &Workflow, step: &Step) -> StepReading {
     }
 }
 
-/// The flow facts a person sees in the header: identity, repository, the
-/// relative file, revision and counts. `based_on` is deliberately absent — it
-/// is transient compose state, never a fact of the flow file.
-pub fn flow_facts(repo_name: &str, flow: &FlowView) -> Vec<Fact> {
-    let (steps, gates) = match flow.graph.as_ref() {
+/// The steps/gates counts of `flow`: the parsed graph's real counts when the
+/// flow is valid, else the store summary. Shared by the header's one meta line
+/// and the inspector's `Size` fact, so the two cannot disagree.
+pub fn flow_size(flow: &FlowView) -> String {
+    let (steps, gates) = flow_counts(flow);
+    format!(
+        "{} · {}",
+        crate::ui::plural(steps, "step"),
+        crate::ui::plural(gates, "gate")
+    )
+}
+
+fn flow_counts(flow: &FlowView) -> (usize, usize) {
+    match flow.graph.as_ref() {
         Some(graph) => (
             graph.steps.len(),
             graph
@@ -409,7 +418,14 @@ pub fn flow_facts(repo_name: &str, flow: &FlowView) -> Vec<Fact> {
                 .count(),
         ),
         None => (flow.steps, flow.gates),
-    };
+    }
+}
+
+/// The flow facts a person sees in the inspector, below the step's own facts:
+/// identity, repository, the relative file, revision and size (steps/gates).
+/// `based_on` is deliberately absent — it is transient compose state, never a
+/// fact of the flow file.
+pub fn flow_facts(repo_name: &str, flow: &FlowView) -> Vec<Fact> {
     let name = flow
         .id
         .clone()
@@ -424,8 +440,7 @@ pub fn flow_facts(repo_name: &str, flow: &FlowView) -> Vec<Fact> {
         Fact::new("repo", "Repository", repo_name),
         Fact::new("path", "File", relative_flow_path(&flow.path)).mono(true),
         Fact::new("revision", "Revision", revision),
-        Fact::new("steps", "Steps", steps.to_string()),
-        Fact::new("gates", "Gates", gates.to_string()),
+        Fact::new("size", "Size", flow_size(flow)),
     ]
 }
 

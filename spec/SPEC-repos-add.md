@@ -44,23 +44,35 @@ history, list selection and search focus sane.
   its own history snapshot, leaves the repository list beside it, and Back
   returns to the prior selection/page. It must open and be usable when
   `settings.repos` is empty (do not depend on a selected repo/screen payload).
-- Page content: title **Add repository**; a monospaced folder-path field focused
-  on entry (empty by default, no fixture path); a primary **Add repository**
-  button; Cancel/Back; an inline error area; and a **Repository details** panel
-  with a loading/ready/error state. Copy says the facts are read from the
-  repository; do not claim they come from Warp Station when they are local.
-- Keyboard: Enter in the path field submits when valid; Escape/Back follows the
-  existing page convention (no destructive surprise!). All controls have debug
-  selectors and accessible names; the path field has an accessible label.
+- Page content follows the Benim layout: a header with the **Back to
+  repositories** breadcrumb, title **Add repository**, **Cancel** and primary
+  **+ Add repository** (no header subtitle); a two-column grid (about 920 px,
+  16 px gap, 360 px form column) that folds to one column below the 1250 px
+  window breakpoint. The left column is a bordered **Folder** card with the
+  monospaced path field focused on entry (empty by default, no fixture path),
+  the inline error and a resolved line (`folder name · git repository · branch
+  <branch>`, `not a git repository`, or a loading wording), followed by honest
+  helper text. The right column is a bordered **Repository details** card with a
+  local source hint (`from this folder`, never Warp Station), the repository
+  name and branch/sync/tree pills, Owner/Remote/Language/Build/Last commit rows,
+  and a README section; loading/empty/error/non-git states stay honest.
+- Keyboard: Enter in the path field submits when valid; Escape and **Cancel**
+  restore the page's prior view through history (no destructive surprise); the
+  **Back to repositories** breadcrumb emits its own event and lands on the Runs
+  board with All Repos scope (the page's open already pushed the prior view, so
+  the breadcrumb adds no second history entry). All controls have debug selectors
+  and accessible names; the path field has an accessible label.
 
 ### Path validation and facts preview
 
 - On a settled path (and at submit), if the path resolves to an existing folder,
   start `repo-facts` loading off the UI thread. A late result for an older path
-  must not replace the current panel. While loading show a loading state; on a
-  git repo show branch, tree, sync, remote/owner, language/build, last commit
-  and README as available; on a non-git folder show the existing "not a git
-  repository" note and no invented facts.
+  must not replace the current panel. While loading show a loading state and the
+  resolved line's loading wording; on a git repo show branch, tree, sync,
+  remote/owner, language/build, last commit and README as available and the
+  resolved line `folder · git repository · branch <branch>`; on a non-git folder
+  show the existing "not a git repository" note in the resolved line and card and
+  no invented facts. The non-git note is not shown for a valid git checkout.
 - Path rules stay the existing ones: `store::resolve_path` (including `~`),
   `is_dir`, duplicate detection with `store::same_path` against configured
   repos, and acceptance of non-git folders with a note. Missing folder, empty
@@ -76,8 +88,10 @@ history, list selection and search focus sane.
   opens that repository's flow view. The candidate facts may seed the strip
   while the fresh snapshot loads; no duplicate setting is added.
 - If the user had typed an invalid path, their text remains after the error.
-  Back/Cancel closes the page and discards the unsaved form state (matching New
+  Cancel/Escape closes the page and discards the unsaved form state (matching New
   run's route semantics); the repository list and prior selection are restored.
+  The **Back to repositories** breadcrumb discards the form and opens the Runs
+  board All Repos; title-bar Back still restores the page's prior view.
 
 ### Search focus and list
 
@@ -130,7 +144,8 @@ adding (`repos-flows`), the flow cards, or the facts provider.
 ## Testing Strategy
 
 - Page probe: `+` opens the page; empty state opens it with zero repositories;
-  list stays beside it; Back returns; path input focus and Enter/Cancel/Escape;
+  list stays beside it; Back to repositories opens the board and Cancel/Escape
+  restore the prior view; path input focus and Enter/Cancel/Escape;
   Ctrl-K does not lose the form; loading/ready/error facts panel; non-git note;
   duplicate/missing/empty errors leave input intact; submit adds the repo,
   updates settings and lands on the repository flow view; extra add and forget
@@ -160,8 +175,9 @@ adding (`repos-flows`), the flow cards, or the facts provider.
 ## Success Criteria
 
 1. With zero or more repositories, the list `+` and empty state open the Add
-   repository page; the old popover is gone; Back/Cancel behave; history
-   restores the list/selection.
+   repository page; the old popover is gone; the Benim two-column page shows;
+   the Back breadcrumb opens the Runs board All Repos and Cancel/Escape restore
+   the prior view; history restores the list/selection.
 2. Typing a valid path shows the real facts panel (or non-git/git error state)
    off-thread, with no fixture data; invalid/duplicate/empty paths produce
    inline errors and leave the entered text.

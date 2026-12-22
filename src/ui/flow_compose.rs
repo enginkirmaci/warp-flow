@@ -52,23 +52,29 @@
 //!   with its steps/gates meta. Broken flows, the built-in
 //!   `warp-flow-example-flow` skill entry and anything that is not a scanned
 //!   repository flow are never offered;
-//! - the picker: a collapsed control showing `Choose an existing workflow…` or
-//!   `repo / flow`, opening a grouped list (current repository first) with a
-//!   **None** choice and a per-row **View** affordance, closing on a click
-//!   outside or Escape and reachable from the keyboard;
-//! - the preview: **View** opens a modal panel whose header names
-//!   `repo / flow` and whose body is [`FlowDetail::new_preview`] — the shared
-//!   read-only diagram, step inspector and Loops legend, never a second graph
-//!   implementation. The header carries **Close** and **Use as example**; the
+//! - the picker: an **Example workflow** label above a full-width trigger
+//!   showing `Choose an existing workflow…` or `repo / flow`, opening a
+//!   grouped inline menu (current repository first) with a **None** choice, a
+//!   **View** link per row, closing on a click outside or Escape and
+//!   reachable from the keyboard. A row click (or Enter/Space on the active
+//!   row) selects that example directly, closes the menu and emits
+//!   [`FlowComposeEvent::ExampleChanged`] without opening the preview;
+//! - the preview: **View** opens the wide modal dialog whose header names
+//!   `repo / flow` beside a flow-tile glyph and an icon-only Close X, and
+//!   whose body is [`FlowDetail::new_preview`] — the shared read-only diagram,
+//!   step inspector and Loops legend, never a second graph implementation.
+//!   The footer carries the **Example workflow** hint, **Close** and **Use as
+//!   example** (or **Selected** when this example is already selected); the
 //!   preview never edits or adds a flow and closes without changing the
 //!   selection;
 //! - keyboard: the focused trigger opens with Enter, Space or ArrowDown;
 //!   Up/Down/Home/End move the active row through **None** and the examples,
-//!   Enter/Space activates it (None clears, a flow row opens its preview) and
-//!   Escape closes the list. In the preview Escape is **Close** and Enter is
-//!   **Use as example**; closing without Use leaves the selection alone;
-//! - the transient selection: **Use as example** selects the previewed flow
-//!   and exposes `Based on repo / flow` in state and beside the picker;
+//!   Enter/Space activates it (None clears, a flow row selects that example)
+//!   and Escape closes the list. In the preview Escape is **Close** and Enter
+//!   is **Use as example**; closing without Use leaves the selection alone;
+//! - the transient selection: a row or **Use as example** selects the example
+//!   and its `repo / flow` shows on the trigger; the draft card carries the
+//!   transient `Based on repo / flow` tag from [`FlowCompose::based_on_label`].
 //!   **None** clears it. Nothing named `based_on` is ever written to a flow
 //!   file (this module writes no file at all).
 //!
@@ -102,7 +108,9 @@
 //!   the composer: it cancels an active authoring job and drops the prompt,
 //!   selection and unsaved draft.
 //! - Call [`FlowCompose::focus_prompt`] when the card opens if the view wants
-//!   the field focused. The view owns the card's open/closed placement;
+//!   the field focused; call [`FlowCompose::prefill_default_prompt`] to seed
+//!   the design's suggested prompt before that. The view owns the card's
+//!   open/closed placement;
 //!   **Cancel** emits [`FlowComposeEvent::Closed`], **Add flow** success emits
 //!   [`FlowComposeEvent::Added`], and the view refreshes the repository flow
 //!   list and closes the card in reaction. The preview is a window-level
@@ -112,21 +120,22 @@
 //! # Stable debug selectors
 //!
 //! - `flow-compose`, `flow-compose-title`
-//! - `flow-compose-prompt-label`, `flow-compose-prompt`,
-//!   `flow-compose-generate`, `flow-compose-cancel`
+//! - `flow-compose-prompt`, `flow-compose-generate`, `flow-compose-cancel`
 //! - `flow-compose-error`, `flow-compose-progress`
 //! - `flow-compose-draft`, `flow-compose-draft-name`,
-//!   `flow-compose-draft-id`, `flow-compose-draft-meta`,
-//!   `flow-compose-draft-chain`, `flow-compose-draft-based-on`,
-//!   `flow-compose-adding`, `flow-compose-add`, `flow-compose-discard`
+//!   `flow-compose-draft-meta`, `flow-compose-draft-chain`,
+//!   `flow-compose-draft-based-on`, `flow-compose-adding`,
+//!   `flow-compose-add`, `flow-compose-discard`
 //! - `flow-compose-example`, `flow-compose-example-label`,
-//!   `flow-compose-example-trigger`, `flow-compose-example-based-on`
+//!   `flow-compose-example-trigger`
 //! - `flow-compose-example-panel`, `flow-compose-example-list`,
 //!   `flow-compose-example-none`, `flow-compose-example-empty`,
 //!   `flow-compose-example-group-<index>`,
 //!   `flow-compose-example-row-<key>`, `flow-compose-example-view-<key>`
 //! - `flow-compose-preview`, `flow-compose-preview-backdrop`,
-//!   `flow-compose-preview-title`, `flow-compose-preview-close`,
+//!   `flow-compose-preview-icon`, `flow-compose-preview-title`,
+//!   `flow-compose-preview-close`, `flow-compose-preview-body`,
+//!   `flow-compose-preview-hint`, `flow-compose-preview-close-footer`,
 //!   `flow-compose-preview-use`
 //! - the preview body keeps Flow detail's own `flow-example-preview-*`
 //!   selectors (`page`, `facts-strip`, `diagram`, `node-<step>`,
@@ -136,28 +145,26 @@
 //! repository label and the flow's identity; [`ComposeExample::key`] exposes
 //! it. Its [`ComposeExample::id`] is the stable selection identity.
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
     FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render, Role,
     SharedString, Size, Window, anchored, deferred, div, point, px, relative,
 };
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, Position, TextareaState};
 use warpui_kit_core::A11y as _;
 use warpui_kit_core::{controls, field, icon, shell};
 
 use crate::author_host::{AuthorPhase, AuthorRequest, AuthorSnapshot, AuthorStartError, Authoring};
 use crate::store::{FlowView, Snapshot};
 use crate::theme;
+use crate::ui::flow_chain::render_chain;
 use crate::ui::flow_detail::FlowDetail;
 use crate::ui::plural;
 use warp_flow_core::author::Draft;
@@ -172,11 +179,22 @@ pub const AUTHOR_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The prompt placeholder. It is a placeholder only, never a value: the field
 /// starts empty and nothing here is ever sent unless the person types it.
-pub const PROMPT_PLACEHOLDER: &str =
-    "Describe the flow you want, e.g. what it should check, fix and verify.";
+pub const PROMPT_PLACEHOLDER: &str = "What should this flow do?";
 
 /// The collapsed picker text while no example is selected.
 pub const PICKER_PLACEHOLDER: &str = "Choose an existing workflow…";
+
+/// The prompt field's height: the design's 78 px textarea rather than the
+/// older, taller box.
+const PROMPT_MIN_HEIGHT: f32 = 78.;
+
+/// The inline example menu's height cap before it scrolls.
+const PICKER_MENU_MAX_HEIGHT: f32 = 300.;
+
+/// The example preview dialog's width and its shared detail body's height,
+/// matching the design's wide dialog.
+const PREVIEW_WIDTH: f32 = 920.;
+const PREVIEW_BODY_HEIGHT: f32 = 540.;
 
 /// The built-in skill example. It is never a selectable entry: it stays Warp
 /// Agent's hidden fallback when no existing flow is chosen.
@@ -498,6 +516,11 @@ fn grouped(examples: &[ComposeExample]) -> Vec<(String, Vec<&ComposeExample>)> {
 struct PreviewState {
     example: ComposeExample,
     detail: Entity<FlowDetail>,
+    /// A transient based-on label, when the previewed example carries one.
+    /// Scanned repository flows have no persisted `based_on`, so this is
+    /// `None` for every example the picker offers today; the footer then says
+    /// "Example workflow".
+    based_on: Option<String>,
 }
 
 /// The inline composer: example picker/preview, prompt, draft and Add state.
@@ -519,9 +542,6 @@ pub struct FlowCompose {
     picker_open: bool,
     /// The keyboard-active row: 0 is **None**, 1.. are `examples[index - 1]`.
     active_row: usize,
-    /// Where the trigger painted last frame, so the deferred panel can anchor
-    /// there and a press on the trigger is not mistaken for a click outside.
-    picker_anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// The open preview modal, if any.
     preview: Option<PreviewState>,
     /// Focus of the picker trigger: it keeps keyboard navigation while the
@@ -588,7 +608,6 @@ impl FlowCompose {
             selected: None,
             picker_open: false,
             active_row: 0,
-            picker_anchor: Rc::new(RefCell::new(None)),
             preview: None,
             focus: cx.focus_handle(),
             preview_focus: cx.focus_handle(),
@@ -739,6 +758,29 @@ impl FlowCompose {
         self.prompt
             .update(cx, |state, cx| state.set_value(text, window, cx));
         self.prompt_changed(cx);
+    }
+
+    /// Seed the design's suggested prompt when the repository view opens the
+    /// composer: **Create an implement flow for &lt;repo&gt;.** for a repository
+    /// with no flow yet, or **Add a docs flow based on &lt;flow&gt;, with no
+    /// build gates.** when a flow is already there. It is an ordinary prompt
+    /// edit: the same field update as [`FlowCompose::set_prompt`], a stale
+    /// error is cleared, **Generate** arms from the new text and the card is
+    /// notified. The view calls it; the composer never seeds itself.
+    pub(crate) fn prefill_default_prompt(
+        &mut self,
+        repo_name: &str,
+        flow_name: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = suggested_prompt(repo_name, flow_name);
+        self.set_prompt(text.clone(), window, cx);
+        // `set_value` leaves a multi-line field's caret at 0..0; the suggestion
+        // is meant to be edited, so put the caret after its last character.
+        let end = Position::new(0, text.chars().count() as u32);
+        self.prompt
+            .update(cx, |state, cx| state.set_cursor_position(end, window, cx));
     }
 
     /// Put keyboard focus in the prompt field; the embedding view calls this
@@ -1170,6 +1212,33 @@ impl FlowCompose {
         cx.notify();
     }
 
+    /// Choose one example directly from its picker row (or the keyboard-active
+    /// row): close the menu, keep focus on the trigger and emit
+    /// [`FlowComposeEvent::ExampleChanged`] only when the selection actually
+    /// changed. This is the plain **select** path; it never opens the preview.
+    fn select_example_by_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(example) = self
+            .examples
+            .iter()
+            .find(|example| example.key() == key)
+            .cloned()
+        else {
+            return;
+        };
+        let changed = self
+            .selected
+            .as_ref()
+            .is_none_or(|selected| selected.id() != example.id());
+        let label = example.label();
+        self.selected = Some(example);
+        self.picker_open = false;
+        window.focus(&self.focus, cx);
+        if changed {
+            cx.emit(FlowComposeEvent::ExampleChanged(Some(label)));
+        }
+        cx.notify();
+    }
+
     /// Open the preview for the example with `key`, if the data set still has
     /// it. The picker closes; the preview body is the shared read-only Flow
     /// detail entity in its preview mode.
@@ -1184,7 +1253,11 @@ impl FlowCompose {
         };
         let detail =
             cx.new(|_| FlowDetail::new_preview(example.repo.clone(), example.flow.clone()));
-        self.preview = Some(PreviewState { example, detail });
+        self.preview = Some(PreviewState {
+            example,
+            detail,
+            based_on: None,
+        });
         self.picker_open = false;
         window.focus(&self.preview_focus, cx);
         cx.notify();
@@ -1221,7 +1294,8 @@ impl FlowCompose {
     }
 
     /// Activate the keyboard-active row: **None** clears the example, a flow
-    /// row opens its preview.
+    /// row selects that example directly (the preview stays behind its own
+    /// **View** affordance).
     fn activate_active_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_row == 0 {
             self.clear_selection(window, cx);
@@ -1235,7 +1309,7 @@ impl FlowCompose {
         else {
             return;
         };
-        self.open_preview_by_key(&key, window, cx);
+        self.select_example_by_key(&key, window, cx);
     }
 
     /// The trigger's keys: Enter/Space/ArrowDown open the list (or activate
@@ -1294,9 +1368,10 @@ impl FlowCompose {
         }
     }
 
-    /// The picker row: the example label, the steps/gates meta and the View
-    /// affordance. The whole row is the View action (and is keyboard-activated
-    /// through the trigger's active row).
+    /// The picker row: a radio/check, the flow glyph, the flow name with its
+    /// steps/gates meta, and a trailing **View** link that opens the preview.
+    /// Selecting the row itself chooses the example directly; it is also
+    /// reachable with the trigger's keyboard-active row.
     fn render_example_row(
         &self,
         example: &ComposeExample,
@@ -1305,7 +1380,7 @@ impl FlowCompose {
     ) -> AnyElement {
         let key = example.key().to_owned();
         let label = example.label();
-        let accessible = format!("View {label}, {}", example.meta());
+        let accessible = format!("Select {label}, {}", example.meta());
         let row_selector = format!("{PICKER_PREFIX}-row-{}", example.key());
         let view_selector = format!("{PICKER_PREFIX}-view-{}", example.key());
         let selected = self
@@ -1314,7 +1389,10 @@ impl FlowCompose {
             .is_some_and(|selected| selected.id() == example.id());
         let meta = example.meta();
         let flow_label = example.flow_label();
-        div()
+        let select_key = key.clone();
+        let view_key = key.clone();
+        let view_key_down = key.clone();
+        let option = div()
             .id(SharedString::from(row_selector.clone()))
             .debug_selector(move || row_selector.clone())
             .role(Role::Button)
@@ -1322,59 +1400,100 @@ impl FlowCompose {
             .test_support()
             .occlude()
             .cursor_pointer()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(px(8.))
-            .min_h(px(theme::scaled(30.)))
-            .w_full()
+            .min_h(px(theme::scaled(32.)))
             .px(px(8.))
-            .py(px(4.))
             .rounded(px(5.))
             .when(active || selected, |row| row.bg(theme::raised()))
             .hover(|style| style.bg(theme::raised()))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_preview_by_key(&key, window, cx);
+                cx.stop_propagation();
+                this.select_example_by_key(&select_key, window, cx);
             }))
-            .child(check_slot(selected))
+            .child(radio_slot(selected))
+            .child(icon(
+                "icons/icon-flow.svg",
+                px(theme::scaled(13.)),
+                theme::accent_ink(),
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(1.))
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(7.))
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(theme::font_label()))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child(flow_label),
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(theme::font_micro()))
                             .text_color(theme::text_muted())
                             .child(meta),
                     ),
-            )
-            .child(
-                div()
-                    .debug_selector(move || view_selector.clone())
-                    .flex_shrink_0()
-                    .h(px(theme::scaled(24.)))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme::line_strong())
-                    .bg(theme::panel())
-                    .text_size(px(theme::font_micro()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child("View"),
-            )
+            );
+        let view_aria = format!("View {label}");
+        let view = div()
+            .id(SharedString::from(view_selector.clone()))
+            .debug_selector(move || view_selector.clone())
+            .role(Role::Button)
+            .aria_label(view_aria)
+            .test_support()
+            .occlude()
+            .cursor_pointer()
+            .tab_index(0)
+            .flex_shrink_0()
+            .h(px(theme::scaled(26.)))
+            .px(px(theme::scaled(6.)))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .rounded(px(4.))
+            .text_size(px(theme::font_micro()))
+            .text_color(theme::text_dim())
+            .hover(|style| style.bg(theme::panel()).text_color(theme::text()))
+            .focus_visible(|style| style.bg(theme::panel()).text_color(theme::text()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_preview_by_key(&view_key, window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.stop_propagation();
+                    this.open_preview_by_key(&view_key_down, window, cx);
+                }
+            }))
+            .child(icon(
+                "icons/icon-flow.svg",
+                px(theme::scaled(12.)),
+                theme::text_muted(),
+            ))
+            .child("View");
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .w_full()
+            .min_w_0()
+            .pr(px(4.))
+            .pb(px(4.))
+            .child(option)
+            .child(view)
             .into_any_element()
     }
 
@@ -1393,17 +1512,16 @@ impl FlowCompose {
             .flex()
             .items_center()
             .gap(px(8.))
-            .min_h(px(theme::scaled(30.)))
+            .min_h(px(theme::scaled(32.)))
             .w_full()
             .px(px(8.))
-            .py(px(4.))
             .rounded(px(5.))
             .when(active || selected, |row| row.bg(theme::raised()))
             .hover(|style| style.bg(theme::raised()))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.clear_selection(window, cx);
             }))
-            .child(check_slot(selected))
+            .child(radio_slot(selected))
             .child(
                 div()
                     .flex_1()
@@ -1413,22 +1531,17 @@ impl FlowCompose {
                     .text_color(theme::text_dim())
                     .child("None"),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_micro()))
-                    .text_color(theme::text_muted())
-                    .child("no example"),
-            )
             .into_any_element()
     }
 
-    /// The grouped list card under the trigger.
+    /// The grouped list card inline under the trigger: a recessed, bordered
+    /// well that scrolls once it reaches its height cap. It has no floating
+    /// shadow or separate anchor: it is part of the composer's own flow, so
+    /// the actions and draft below it move down while it is open.
     fn render_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let anchor = Rc::clone(&self.picker_anchor);
         let panel_selector = format!("{PICKER_PREFIX}-panel");
         let list_selector = format!("{PICKER_PREFIX}-list");
-        let mut card = controls::popover_card()
+        let mut card = div()
             .id(SharedString::from(panel_selector.clone()))
             .debug_selector(move || panel_selector.clone())
             .role(Role::Menu)
@@ -1436,31 +1549,32 @@ impl FlowCompose {
             .test_support()
             .flex()
             .flex_col()
-            .w(px(theme::scaled(420.)))
-            .p(px(4.))
+            .w_full()
+            .min_w_0()
+            .max_h(px(theme::scaled(PICKER_MENU_MAX_HEIGHT)))
+            .overflow_y_scroll()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::well())
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                // A press on the trigger itself is the toggle's own
-                // activation, not a click outside the list.
-                if anchor
-                    .borrow()
-                    .is_some_and(|bounds| bounds.contains(&event.position))
-                {
-                    return;
-                }
-                this.close_picker(cx);
-            }));
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         let mut list = div()
             .id(SharedString::from(list_selector.clone()))
             .debug_selector(move || list_selector.clone())
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .max_h(px(theme::scaled(380.)))
-            .overflow_y_scroll()
-            .child(self.render_none_row(self.active_row == 0, cx));
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .pr(px(4.))
+                    .pb(px(4.))
+                    .child(self.render_none_row(self.active_row == 0, cx)),
+            );
         if self.examples.is_empty() {
             let empty_selector = format!("{PICKER_PREFIX}-empty");
             list = list.child(
@@ -1470,8 +1584,8 @@ impl FlowCompose {
                     .role(Role::Status)
                     .aria_label("No existing workflows are available as examples.")
                     .test_support()
-                    .px(px(8.))
-                    .py(px(8.))
+                    .px(px(10.))
+                    .py(px(10.))
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::text_muted())
                     .whitespace_normal()
@@ -1481,40 +1595,55 @@ impl FlowCompose {
             for (index, (repo, items)) in grouped(&self.examples).into_iter().enumerate() {
                 let group_selector = format!("{PICKER_PREFIX}-group-{index}");
                 let repo_label = repo.clone();
-                list = list.child(
-                    div()
-                        .id(SharedString::from(group_selector.clone()))
-                        .debug_selector(move || group_selector.clone())
-                        .role(Role::Heading)
-                        .aria_label(repo_label.clone())
-                        .test_support()
-                        .px(px(8.))
-                        .pt(px(6.))
-                        .pb(px(2.))
-                        .text_size(px(theme::font_micro()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_muted())
-                        .child(repo_label),
-                );
+                let heading = div()
+                    .id(SharedString::from(group_selector.clone()))
+                    .debug_selector(move || group_selector.clone())
+                    .role(Role::Heading)
+                    .aria_label(repo_label.clone())
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(9.))
+                    .pt(px(7.))
+                    .pb(px(3.))
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_muted())
+                    .child(icon(
+                        "icons/icon-folder.svg",
+                        px(theme::scaled(12.)),
+                        theme::text_muted(),
+                    ))
+                    .child(repo_label);
+                let mut group = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .border_t_1()
+                    .border_color(theme::border_light())
+                    .child(heading);
                 for example in items {
                     let row = index_of_row(&self.examples, example);
-                    list = list.child(self.render_example_row(example, self.active_row == row, cx));
+                    group =
+                        group.child(self.render_example_row(example, self.active_row == row, cx));
                 }
+                list = list.child(group);
             }
         }
         card = card.child(list);
         card.into_any_element()
     }
 
-    /// The collapsed picker control and its transient Based-on summary.
+    /// The **Example workflow** label, the full-width trigger with its flow
+    /// glyph and chevron, and the inline menu directly under it.
     fn render_picker(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let selected_label = self.selected_label();
         let display = selected_label
             .clone()
             .unwrap_or_else(|| PICKER_PLACEHOLDER.to_owned());
         let open = self.picker_open;
-        let was_open = open;
-        let anchor = Rc::clone(&self.picker_anchor);
         let focus = self.focus.clone();
         let trigger_selector = format!("{PICKER_PREFIX}-trigger");
         let trigger = field::boxed(
@@ -1527,10 +1656,8 @@ impl FlowCompose {
         .cursor_pointer()
         .a11y_button(format!("Example workflow: {display}"))
         .aria_expanded(open)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            // The panel's mouse-down-out closes the list before a click on the
-            // trigger lands, so toggle from the state this frame drew.
-            if was_open {
+        .on_click(cx.listener(|this, _, _, cx| {
+            if this.picker_open {
                 this.close_picker(cx);
             } else {
                 this.open_picker(cx);
@@ -1539,6 +1666,11 @@ impl FlowCompose {
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             this.picker_key(event, window, cx);
         }))
+        .child(icon(
+            "icons/icon-flow.svg",
+            px(theme::scaled(13.)),
+            theme::accent_ink(),
+        ))
         .child(
             div()
                 .flex_1()
@@ -1551,63 +1683,47 @@ impl FlowCompose {
         )
         .child(icon(
             if open {
-                "icons/icon-chevron-up.svg"
-            } else {
                 "icons/icon-chevron-down.svg"
+            } else {
+                "icons/icon-chevron-right.svg"
             },
             px(theme::icon_small()),
             theme::text_muted(),
         ));
 
         let label_selector = format!("{PICKER_PREFIX}-label");
-        let row_selector = PICKER_PREFIX.to_owned();
+        let wrapper_selector = PICKER_PREFIX.to_owned();
         let mut picker = div()
-            .id(SharedString::from(row_selector.clone()))
-            .debug_selector(move || row_selector.clone())
+            .id(SharedString::from(wrapper_selector.clone()))
+            .debug_selector(move || wrapper_selector.clone())
             .flex()
-            .items_center()
-            .gap(px(12.))
-            .min_h(shell::field_height())
+            .flex_col()
+            .gap(px(theme::scaled(6.)))
+            .w_full()
+            .min_w_0()
             .child(
                 div()
                     .id(SharedString::from(label_selector.clone()))
                     .debug_selector(move || label_selector.clone())
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_label()))
-                    .text_color(theme::text_dim())
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_muted())
                     .child("Example workflow"),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(px(theme::scaled(440.)))
-                    .on_prepaint(move |bounds, _, _| {
-                        *anchor.borrow_mut() = Some(bounds);
-                    })
-                    .child(trigger),
-            );
-        if let Some(based_on) = self.based_on_label() {
-            let based_selector = format!("{PICKER_PREFIX}-based-on");
-            picker = picker.child(
-                div()
-                    .id(SharedString::from(based_selector.clone()))
-                    .debug_selector(move || based_selector.clone())
-                    .role(Role::Status)
-                    .aria_label(based_on.clone())
-                    .test_support()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
-                    .child(based_on),
-            );
+            .child(trigger);
+        if open {
+            picker = picker.child(self.render_panel(cx));
         }
-        picker.into_any_element()
+        picker
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.close_picker(cx);
+            }))
+            .into_any_element()
     }
 
-    /// The preview modal: caller-supplied header `repo / flow`, **Close**,
-    /// **Use as example**, and the shared read-only Flow detail body.
+    /// The preview dialog: the design's wide modal with a flow-tile header,
+    /// the shared read-only Flow detail body, and a footer hint beside
+    /// **Close** and **Use as example** (or **Selected**).
     fn render_preview(
         &self,
         preview: &PreviewState,
@@ -1615,17 +1731,112 @@ impl FlowCompose {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let label = preview.example.label();
+        let already_selected = self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| selected.id() == preview.example.id());
+        let use_label = if already_selected {
+            "Selected"
+        } else {
+            "Use as example"
+        };
+        let hint = preview
+            .based_on
+            .as_deref()
+            .map(|based_on| format!("Based on {based_on}"))
+            .unwrap_or_else(|| "Example workflow".to_owned());
+
         let header = {
             let title_selector = format!("{PREVIEW_PREFIX}-title");
+            let icon_selector = format!("{PREVIEW_PREFIX}-icon");
             let close_selector = format!("{PREVIEW_PREFIX}-close");
+            let close_button = div()
+                .id(SharedString::from(format!("{close_selector}-button")))
+                .debug_selector(move || close_selector.clone())
+                .role(Role::Button)
+                .aria_label("Close preview")
+                .test_support()
+                .cursor_pointer()
+                .flex_shrink_0()
+                .size(px(theme::scaled(28.)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .hover(|style| style.bg(theme::raised()))
+                .focus_visible(|style| style.bg(theme::raised()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_preview(window, cx);
+                }))
+                .child(icon(
+                    "icons/icon-close.svg",
+                    px(theme::icon_medium()),
+                    theme::text_muted(),
+                ));
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::scaled(8.)))
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .id(SharedString::from(icon_selector.clone()))
+                        .debug_selector(move || icon_selector.clone())
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(theme::scaled(26.)))
+                        .rounded(px(6.))
+                        .bg(theme::window_chrome())
+                        .child(icon(
+                            "icons/icon-flow.svg",
+                            px(theme::icon_small()),
+                            theme::accent_ink(),
+                        )),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(title_selector.clone()))
+                        .debug_selector(move || title_selector.clone())
+                        .role(Role::Heading)
+                        .aria_label(label.clone())
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::font_name()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(label.clone()),
+                )
+                .child(close_button)
+        };
+
+        let footer = {
+            let hint_selector = format!("{PREVIEW_PREFIX}-hint");
+            let close_selector = format!("{PREVIEW_PREFIX}-close-footer");
             let use_selector = format!("{PREVIEW_PREFIX}-use");
-            let close_button = controls::button(
+            let hint = div()
+                .id(SharedString::from(hint_selector.clone()))
+                .debug_selector(move || hint_selector.clone())
+                .role(Role::Status)
+                .aria_label(hint.clone())
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child(hint);
+            let close_button = quiet_button(
                 SharedString::from(format!("{close_selector}-button")),
                 "Close",
-                controls::BtnKind::Chip,
-                theme::accent(),
-                theme::font_control(),
                 true,
+                theme::font_control(),
                 cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     this.close_preview(window, cx);
@@ -1633,7 +1844,7 @@ impl FlowCompose {
             );
             let use_button = controls::button(
                 SharedString::from(format!("{use_selector}-button")),
-                "Use as example",
+                use_label,
                 controls::BtnKind::Primary(theme::on_accent()),
                 theme::accent(),
                 theme::font_control(),
@@ -1646,39 +1857,11 @@ impl FlowCompose {
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(theme::scaled(8.)))
                 .flex_shrink_0()
-                .px(px(theme::scaled(16.)))
-                .py(px(10.))
-                .border_b_1()
-                .border_color(theme::hairline())
-                .child(icon(
-                    "icons/icon-flow.svg",
-                    px(theme::icon_medium()),
-                    theme::text_muted(),
-                ))
-                .child(
-                    div()
-                        .id(SharedString::from(title_selector.clone()))
-                        .debug_selector(move || title_selector.clone())
-                        .role(Role::Heading)
-                        .aria_label(label.clone())
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(theme::font_sub()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(label.clone()),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(theme::font_micro()))
-                        .text_color(theme::text_muted())
-                        .child("Read-only preview"),
-                )
+                .w_full()
+                .min_w_0()
+                .child(hint)
                 .child(
                     div()
                         .debug_selector(move || close_selector.clone())
@@ -1693,6 +1876,13 @@ impl FlowCompose {
                 )
         };
 
+        // The dialog keeps the design's 540 px detail body where the viewport
+        // has room, and shrinks it so the chrome and body stay inside the
+        // 24 px-margin viewport on a short window.
+        let chrome = theme::scaled(14. + 28. + 10. + 10. + 12.) + shell::control_height().as_f32();
+        let available = viewport.height.as_f32() - theme::scaled(24.) - chrome;
+        let body_height =
+            theme::scaled(PREVIEW_BODY_HEIGHT).min(available.max(theme::scaled(240.)));
         let backdrop_selector = format!("{PREVIEW_PREFIX}-backdrop");
         let dialog_selector = PREVIEW_PREFIX.to_owned();
         div()
@@ -1705,7 +1895,7 @@ impl FlowCompose {
             .flex()
             .items_center()
             .justify_center()
-            .p_6()
+            .p(px(theme::scaled(12.)))
             .test_support()
             .track_focus(&self.preview_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -1725,69 +1915,71 @@ impl FlowCompose {
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .w(px(theme::scaled(1120.)))
+                    .w(px(theme::scaled(PREVIEW_WIDTH)))
                     .max_w(relative(1.))
-                    .h(relative(0.92))
+                    .max_h(relative(1.))
                     .flex()
                     .flex_col()
+                    .gap(px(theme::scaled(10.)))
+                    .pt(px(theme::scaled(14.)))
+                    .px(px(theme::scaled(16.)))
+                    .pb(px(theme::scaled(12.)))
                     .rounded(px(10.))
                     .border_1()
                     .border_color(theme::line_strong())
                     .bg(theme::popup())
                     .shadow_lg()
+                    .overflow_hidden()
                     .child(header)
                     .child(
                         div()
-                            .flex_1()
+                            .id("flow-compose-preview-body")
+                            .debug_selector(|| "flow-compose-preview-body".into())
+                            .test_support()
+                            .w_full()
+                            .h(px(body_height))
                             .min_h_0()
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(theme::hairline())
+                            .overflow_hidden()
                             .child(preview.detail.clone()),
-                    ),
+                    )
+                    .child(footer),
             )
             .into_any_element()
     }
 
-    /// The prompt label and the kit textarea. The field starts empty: the
-    /// placeholder is the only thing shown until the person types.
+    /// The kit textarea, with no visible label: its accessible name is
+    /// **Flow description**, the design's placeholder prompts the person, and
+    /// the field starts empty.
     fn render_prompt(&self, window: &Window, cx: &App) -> AnyElement {
         let focus = self.prompt.read(cx).focus_handle(cx);
-        let label_selector = "flow-compose-prompt-label";
         let field_selector = "flow-compose-prompt";
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .w_full()
-            .child(
-                div()
-                    .id(SharedString::from(label_selector))
-                    .debug_selector(|| label_selector.into())
-                    .role(Role::Status)
-                    .aria_label("Flow description")
-                    .test_support()
-                    .text_size(px(theme::font_label()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text_dim())
-                    .child("Describe the flow"),
-            )
-            .child(
-                field::boxed(field_selector, &focus, window, px(theme::scaled(96.)))
-                    .aria_label("Flow description")
-                    .flex_col()
-                    .items_start()
-                    .min_h(px(0.))
-                    .pt(px(theme::scaled(9.)))
-                    .pb(px(theme::scaled(9.)))
-                    .px(px(theme::scaled(6.)))
-                    .child(field::bare_area(&self.prompt).h_full()),
-            )
-            .into_any_element()
+        field::boxed(
+            field_selector,
+            &focus,
+            window,
+            px(theme::scaled(PROMPT_MIN_HEIGHT)),
+        )
+        .test_support()
+        .aria_label("Flow description")
+        .flex_col()
+        .items_start()
+        .min_h(px(0.))
+        .pt(px(theme::scaled(9.)))
+        .pb(px(theme::scaled(9.)))
+        .px(px(theme::scaled(6.)))
+        .child(field::bare_area(&self.prompt).h_full())
+        .into_any_element()
     }
 
-    /// The **Generate with Warp Agent** action. It arms only with a
-    /// non-empty description and while no job or draft owns the card.
+    /// The bottom action row: **Generate with Warp Agent** arms only with a
+    /// non-empty description and while no job or draft owns the card; its
+    /// quiet **Cancel** neighbour sits beside it.
     fn render_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let description = self.prompt_text(cx);
         let can_generate = self.state.can_generate() && !description.trim().is_empty();
@@ -1800,14 +1992,27 @@ impl FlowCompose {
             can_generate,
             cx.listener(|this, _, _window, cx| this.generate(cx)),
         );
+        let cancel_enabled = self.state != ComposeState::Adding;
+        let cancel_button = quiet_button(
+            "flow-compose-cancel-button",
+            "Cancel",
+            cancel_enabled,
+            theme::font_control(),
+            cx.listener(|this, _, _window, cx| this.cancel(cx)),
+        );
         div()
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(theme::scaled(8.)))
             .child(
                 div()
                     .debug_selector(|| "flow-compose-generate".into())
                     .child(button),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "flow-compose-cancel".into())
+                    .child(cancel_button),
             )
             .into_any_element()
     }
@@ -1854,9 +2059,10 @@ impl FlowCompose {
             .into_any_element()
     }
 
-    /// The draft card: facts derived only from the validated graph, the
-    /// transient Based-on label when an example is selected, and the Add /
-    /// Discard actions (disabled while the Add write is in flight).
+    /// The draft card: one head row with the flow glyph, name and transient
+    /// Based-on tag beside the right-aligned counts, the shared chip chain,
+    /// and the primary **Add flow** / quiet **Discard** actions (disabled
+    /// while the Add write is in flight).
     fn render_draft_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(draft) = self.draft.as_ref() else {
             return div().into_any_element();
@@ -1875,35 +2081,119 @@ impl FlowCompose {
                 "gate"
             )
         );
-        let chain = workflow
-            .steps
-            .iter()
-            .map(|step| step.id.clone())
-            .collect::<Vec<_>>()
-            .join(" → ");
         let based_on = self.based_on_label();
         let adding = self.state == ComposeState::Adding;
         let can_act = self.state == ComposeState::DraftReady;
-        let add_label = if adding { "Adding…" } else { "Add flow" };
-        let add_button = controls::button(
-            "flow-compose-add-button",
-            add_label,
-            controls::BtnKind::Primary(theme::on_accent()),
-            theme::accent(),
-            theme::font_control(),
-            can_act,
-            cx.listener(|this, _, _window, cx| this.add_flow(cx)),
-        );
-        let discard_button = controls::button(
+        let add_button: AnyElement = if adding {
+            controls::button(
+                "flow-compose-add-button",
+                "Adding…",
+                controls::BtnKind::Primary(theme::on_accent()),
+                theme::accent(),
+                theme::font_control(),
+                can_act,
+                cx.listener(|this, _, _window, cx| this.add_flow(cx)),
+            )
+        } else {
+            controls::button_with_icon(
+                "flow-compose-add-button",
+                "Add flow",
+                controls::BtnKind::Primary(theme::on_accent()),
+                theme::accent(),
+                theme::font_control(),
+                can_act,
+                controls::ButtonIcon(
+                    icon(
+                        "icons/icon-plus.svg",
+                        px(theme::icon_small()),
+                        theme::on_accent(),
+                    )
+                    .into_any_element(),
+                ),
+                cx.listener(|this, _, _window, cx| this.add_flow(cx)),
+            )
+        };
+        let discard_button = quiet_button(
             "flow-compose-discard-button",
             "Discard",
-            controls::BtnKind::Chip,
-            theme::accent(),
-            theme::font_control(),
             can_act,
+            theme::font_control(),
             cx.listener(|this, _, _window, cx| this.discard(cx)),
         );
-        let id_line = format!("Id: {name}");
+
+        let name_group = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(icon(
+                "icons/icon-flow.svg",
+                px(theme::icon_small()),
+                theme::accent_ink(),
+            ))
+            .child(
+                div()
+                    .id("flow-compose-draft-name")
+                    .debug_selector(|| "flow-compose-draft-name".into())
+                    .role(Role::Heading)
+                    .aria_label(name.clone())
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_label()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(name.clone()),
+            );
+        let mut left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(8.))
+            .gap_y(px(4.))
+            .child(name_group);
+        if let Some(based_on) = based_on {
+            left = left.child(
+                div()
+                    .id("flow-compose-draft-based-on")
+                    .debug_selector(|| "flow-compose-draft-based-on".into())
+                    .role(Role::Status)
+                    .aria_label(based_on.clone())
+                    .test_support()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .h(px(theme::PILL_HEIGHT))
+                    .px(px(theme::scaled(8.)))
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .bg(theme::panel())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_dim())
+                    .child(based_on),
+            );
+        }
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_w_0()
+            .child(left)
+            .child(
+                div()
+                    .id("flow-compose-draft-meta")
+                    .debug_selector(|| "flow-compose-draft-meta".into())
+                    .aria_label(meta.clone())
+                    .test_support()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(meta),
+            );
         let mut card = div()
             .id("flow-compose-draft")
             .debug_selector(|| "flow-compose-draft".into())
@@ -1912,91 +2202,15 @@ impl FlowCompose {
             .test_support()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(theme::scaled(8.)))
             .w_full()
-            .p(px(theme::scaled(12.)))
-            .rounded(px(8.))
+            .p(px(theme::scaled(10.)))
+            .rounded(px(6.))
             .border_1()
-            .border_color(theme::line_strong())
+            .border_color(theme::border_light())
             .bg(theme::well())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon(
-                        "icons/icon-flow.svg",
-                        px(theme::icon_small()),
-                        theme::accent_ink(),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .id("flow-compose-draft-name")
-                                    .debug_selector(|| "flow-compose-draft-name".into())
-                                    .role(Role::Heading)
-                                    .aria_label(name.clone())
-                                    .test_support()
-                                    .truncate()
-                                    .text_size(px(theme::font_sub()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child(name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id("flow-compose-draft-id")
-                                    .debug_selector(|| "flow-compose-draft-id".into())
-                                    .aria_label(id_line.clone())
-                                    .test_support()
-                                    .truncate()
-                                    .font_family(theme::code_font())
-                                    .text_size(px(theme::font_micro()))
-                                    .text_color(theme::text_muted())
-                                    .child(id_line),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("flow-compose-draft-meta")
-                    .debug_selector(|| "flow-compose-draft-meta".into())
-                    .aria_label(meta.clone())
-                    .test_support()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
-                    .child(meta),
-            )
-            .child(
-                div()
-                    .id("flow-compose-draft-chain")
-                    .debug_selector(|| "flow-compose-draft-chain".into())
-                    .aria_label(chain.clone())
-                    .test_support()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
-                    .whitespace_normal()
-                    .child(chain),
-            );
-        if let Some(based_on) = based_on {
-            card = card.child(
-                div()
-                    .id("flow-compose-draft-based-on")
-                    .debug_selector(|| "flow-compose-draft-based-on".into())
-                    .role(Role::Status)
-                    .aria_label(based_on.clone())
-                    .test_support()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
-                    .child(based_on),
-            );
-        }
+            .child(head)
+            .child(render_chain("flow-compose-draft-chain", workflow));
         if adding {
             let text = "Adding the flow to the repository…";
             card = card.child(
@@ -2015,7 +2229,7 @@ impl FlowCompose {
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(theme::scaled(8.)))
                 .child(
                     div()
                         .debug_selector(|| "flow-compose-add".into())
@@ -2091,25 +2305,80 @@ fn snapshot_error(snapshot: &AuthorSnapshot) -> String {
     message
 }
 
-/// The check column a selected row carries, matching the family's options.
-fn check_slot(selected: bool) -> AnyElement {
+/// The design's radio/check slot: a 16 px ring that fills with the check
+/// glyph when the row is selected.
+fn radio_slot(selected: bool) -> AnyElement {
     div()
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .w(px(theme::icon_small()))
-        .child(if selected {
-            icon(
-                "icons/icon-check.svg",
-                px(theme::icon_small()),
-                theme::accent_ink(),
-            )
-            .into_any_element()
+        .size(px(theme::scaled(16.)))
+        .rounded(px(theme::scaled(8.)))
+        .border_1()
+        .border_color(if selected {
+            theme::accent()
         } else {
-            div().into_any_element()
+            theme::line_strong()
+        })
+        .when(selected, |slot| {
+            slot.child(
+                icon(
+                    "icons/icon-check.svg",
+                    px(theme::scaled(12.)),
+                    theme::accent_ink(),
+                )
+                .into_any_element(),
+            )
         })
         .into_any_element()
+}
+
+/// The design's quiet/ghost button: no fill or edge, a `text_dim` label that
+/// lifts to `text` over the raised step on hover. Used for Cancel, Discard
+/// and the preview footer's Close.
+fn quiet_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    text_size: f32,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .test_support()
+        .flex_shrink_0()
+        .h(shell::control_height())
+        .px(px(theme::scaled(12.)))
+        .flex()
+        .items_center()
+        .gap(px(theme::scaled(6.)))
+        .rounded(px(6.))
+        .text_size(px(text_size))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text_dim())
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::raised()).text_color(theme::text()))
+        })
+        .when(!enabled, |button| button.opacity(0.5))
+        .on_click(on_click)
+        .child(label)
+        .into_any_element()
+}
+
+/// The suggested prompt the repository view seeds when it opens the composer:
+/// an implement flow for a repository with none, or a docs flow based on an
+/// existing one when it has a flow.
+fn suggested_prompt(repo_name: &str, flow_name: Option<&str>) -> String {
+    match flow_name {
+        Some(flow) => format!("Add a docs flow based on {flow}, with no build gates."),
+        None => format!("Create an implement flow for {repo_name}."),
+    }
 }
 
 /// The interactive-row index of one example in the data set: row 0 is None,
@@ -2146,49 +2415,26 @@ impl Render for FlowCompose {
             .role(Role::Heading)
             .aria_label("New flow")
             .test_support()
-            .flex_1()
             .min_w_0()
-            .text_size(px(theme::font_heading()))
+            .text_size(px(theme::font_micro()))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::text())
+            .text_color(theme::text_muted())
             .child("New flow");
-        let cancel_enabled = self.state != ComposeState::Adding;
-        let cancel_button = controls::button(
-            "flow-compose-cancel-button",
-            "Cancel",
-            controls::BtnKind::Chip,
-            theme::accent(),
-            theme::font_control(),
-            cancel_enabled,
-            cx.listener(|this, _, _window, cx| this.cancel(cx)),
-        );
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .w_full()
-            .child(title)
-            .child(
-                div()
-                    .debug_selector(|| "flow-compose-cancel".into())
-                    .flex_shrink_0()
-                    .child(cancel_button),
-            );
         let mut root = div()
             .id("flow-compose")
             .debug_selector(|| "flow-compose".into())
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(theme::scaled(10.)))
             .w_full()
-            .p(px(theme::scaled(16.)))
-            .rounded(px(10.))
+            .p(px(theme::scaled(12.)))
+            .rounded(px(8.))
             .border_1()
             .border_color(theme::hairline())
             .bg(theme::panel())
-            .child(header)
-            .child(self.render_picker(&*window, cx))
+            .child(title)
             .child(self.render_prompt(&*window, cx))
+            .child(self.render_picker(&*window, cx))
             .child(self.render_actions(cx));
         if self.error.is_some() {
             root = root.child(self.render_error());
@@ -2202,25 +2448,9 @@ impl Render for FlowCompose {
             root = root.child(self.render_draft_card(cx));
         }
 
-        // The list and the preview are deferred so the card can be embedded in
-        // the repository view without its scroll container or siblings
-        // painting over them.
-        if self.picker_open
-            && let Some(anchor) = *self.picker_anchor.borrow()
-        {
-            root = root.child(
-                deferred(
-                    anchored()
-                        .position(point(
-                            anchor.origin.x,
-                            anchor.origin.y + anchor.size.height + px(4.),
-                        ))
-                        .snap_to_window_with_margin(px(8.))
-                        .child(self.render_panel(cx)),
-                )
-                .with_priority(1),
-            );
-        }
+        // The preview is the only deferred overlay: the picker menu is part
+        // of the card's own flow. The deferred layer keeps the modal above
+        // the repository view's scroll container and siblings.
         if let Some(preview) = self.preview.as_ref() {
             let modal = self.render_preview(preview, viewport, cx);
             root = root.child(
@@ -2232,3 +2462,128 @@ impl Render for FlowCompose {
 }
 
 impl EventEmitter<FlowComposeEvent> for FlowCompose {}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{IntoElement, TestAppContext, VisualTestContext, Window, WindowHandle, div, size};
+
+    use super::*;
+
+    /// An authoring host that is never asked to start in this test: the
+    /// prefill path only edits the prompt and clears a prompt-requirement
+    /// error, and an empty Generate refuses before reaching any host.
+    struct NoopAuthor;
+
+    impl Authoring for NoopAuthor {
+        fn start(&self, _request: AuthorRequest) -> Result<(), AuthorStartError> {
+            Err(AuthorStartError::EmptyDescription)
+        }
+
+        fn cancel(&self, _repo: &Path) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn snapshot(&self, _repo: &Path) -> Option<AuthorSnapshot> {
+            None
+        }
+
+        fn snapshots(&self) -> Vec<AuthorSnapshot> {
+            Vec::new()
+        }
+
+        fn shutdown(&self) {}
+    }
+
+    struct PrefillHost {
+        compose: Entity<FlowCompose>,
+    }
+
+    impl Render for PrefillHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.compose.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn prefill_default_prompt_sets_the_design_prompt_and_clears_a_stale_error(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(theme::apply_kit_theme);
+        let repo = PathBuf::from("/tmp/warpflow-prefill-probe");
+        let handle: WindowHandle<PrefillHost> =
+            cx.open_window(size(px(1200.), px(800.)), move |window, cx| {
+                let compose = cx.new(|cx| {
+                    FlowCompose::new(
+                        "haulpilot",
+                        repo.clone(),
+                        Vec::new(),
+                        Arc::new(NoopAuthor),
+                        window,
+                        cx,
+                    )
+                });
+                PrefillHost { compose }
+            });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.update(|window, _| window.activate_window());
+
+        // An empty Generate arms nothing, asks no host and leaves a stale
+        // prompt-requirement error in the card.
+        handle
+            .update(&mut visual, |host, _window, cx| {
+                host.compose.update(cx, |compose, cx| compose.generate(cx));
+            })
+            .expect("the host window is open");
+        let (state, error) = handle
+            .read_with(&visual, |host, cx| {
+                let compose = host.compose.read(cx);
+                (compose.state(), compose.error().map(str::to_owned))
+            })
+            .expect("the host window is open");
+        assert_eq!(state, ComposeState::Error);
+        assert!(error.is_some());
+
+        // No existing flow: the design's implement prompt, stale error gone.
+        handle
+            .update(&mut visual, |host, window, cx| {
+                host.compose.update(cx, |compose, cx| {
+                    compose.prefill_default_prompt("haulpilot", None, window, cx);
+                });
+            })
+            .expect("the host window is open");
+        let (prompt, state, error) = handle
+            .read_with(&visual, |host, cx| {
+                let compose = host.compose.read(cx);
+                (
+                    compose.prompt_text(cx),
+                    compose.state(),
+                    compose.error().map(str::to_owned),
+                )
+            })
+            .expect("the host window is open");
+        assert_eq!(prompt, "Create an implement flow for haulpilot.");
+        assert_eq!(state, ComposeState::Composing);
+        assert_eq!(error, None);
+
+        // A flow exists: the docs prompt anchored to that flow's name.
+        handle
+            .update(&mut visual, |host, window, cx| {
+                host.compose.update(cx, |compose, cx| {
+                    compose.prefill_default_prompt("haulpilot", Some("implement"), window, cx);
+                });
+            })
+            .expect("the host window is open");
+        let (prompt, state) = handle
+            .read_with(&visual, |host, cx| {
+                let compose = host.compose.read(cx);
+                (compose.prompt_text(cx), compose.state())
+            })
+            .expect("the host window is open");
+        assert_eq!(
+            prompt,
+            "Add a docs flow based on implement, with no build gates."
+        );
+        assert_eq!(state, ComposeState::Composing);
+    }
+}

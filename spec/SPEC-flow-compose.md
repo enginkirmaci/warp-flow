@@ -40,11 +40,20 @@ shows a fake agent response or fixture flow.
 - States: `idle/composing` → `generating` → `draft ready` (or `error`); `adding`
   → `added` (composer closes) / failure (draft kept). Cancel/Discard and
   repository-leave behavior are explicit below.
-- Prompt field: empty by default; placeholder asks for a description (no fake
-  prefill). **Generate with Warp Agent** requires a non-empty description;
-  example selection alone does not generate. The prompt asks for the flow's
-  name naturally; Warp Agent proposes the draft name, which Flow validates as a
-  flow id.
+- Card shape follows the Benim design: a small muted **New flow** label, then
+  the prompt field, the **Example workflow** picker and the action row
+  (**Generate with Warp Agent** + quiet **Cancel**); there is no visible prompt
+  label and no top-right Cancel. The prompt placeholder is "What should this
+  flow do?". The field is focused on open.
+- Prompt seeding (design suggestion, still an ordinary editable prompt): when
+  the view opens the composer, a repository with no flows seeds `Create an
+  implement flow for <repo>.`; a repository with flows seeds `Add a docs flow
+  based on <flow>, with no build gates.` using the default valid flow. The
+  suggestion comes from the repo/flow names (not an Agent response), the caret
+  sits at its end, and the field may be edited or cleared. **Generate with Warp
+  Agent** requires a non-empty description; example selection alone does not
+  generate. The prompt asks for the flow's name naturally; Warp Agent proposes
+  the draft name, which Flow validates as a flow id.
 - While generating: show progress and a working Cancel; disable Generate/New
   flow/Add. The draft card appears only after `agent-author` returns a parsed,
   validated artifact; an invalid/broken artifact is an error, never an Add
@@ -52,15 +61,25 @@ shows a fake agent response or fixture flow.
 
 ### Example workflow picker
 
-- Optional dropdown/select labelled **Example workflow** (or equivalent):
-  collapsed button shows `Choose an existing workflow…` or `repo / flow`. It
-  lists valid workflows from **all configured repositories** from the store,
-  grouped by repository (the current repository first, then others), each row
-  showing the flow name and steps/gates meta, plus a **View** affordance and a
-  **None** choice.
+- Optional inline picker labelled **Example workflow** above a full-width
+  trigger showing `Choose an existing workflow…` or `repo / flow` with a flow
+  glyph and chevron. Its menu expands inline under the trigger (not a floating
+  popover), lists valid workflows from **all configured repositories** from the
+  store, grouped by repository (the current repository first, then others), each
+  row showing a radio/check, flow glyph, flow name and steps/gates meta, plus a
+  **View** link and a **None** choice. None's row and group headings follow the
+  design; the list scrolls at a bounded height.
+- Clicking a flow row (or Enter/Space on the keyboard-active row) selects that
+  example directly, closes the menu, emits `ExampleChanged` and returns focus to
+  the prompt; it does **not** open the preview. The separate **View** link opens
+  the preview. **None** clears the selection.
 - **View** opens a preview using `flow-views`' read-only graph/inspector/legend
-  (modal/panel) with the header `repo / flow`; the preview has Close and **Use
-  as example**. Node selection works in preview; preview never edits or adds.
+  with the header `repo / flow`, an icon-only Close X, and a footer with the
+  quiet hint (`Example workflow`, or a transient based-on label when supplied),
+  **Close**, and **Use as example** (or **Selected** when that example is already
+  chosen). The dialog is about 920 px wide with a bounded body height. Node
+  selection works in preview; preview never edits or adds. Escape and backdrop
+  click close it.
 - Selecting an example sets the transient label shown on the draft card as
   **Based on repo / flow**. `None` clears it. The picker never shows the
   built-in `warp-flow-example-flow` entry, any skill name, or a template
@@ -79,10 +98,12 @@ shows a fake agent response or fixture flow.
   description, optional example and catalog-derived defaults. The UI never
   starts a host or door itself; it asks the authoring host and renders progress.
   If the host is unavailable/old, show the named error and keep the form.
-- Draft card: derived from the validated `Workflow` — flow name/id, steps/gates
-  counts, the step chain/compact graph facts and, if selected, **Based on
-  repo / flow**. It offers **Add flow** and **Discard**. No skill picker or
-  example-flow entry appears.
+- Draft card (design shape): derived only from the validated `Workflow` — one
+  head row with a flow glyph and flow name, an optional **Based on repo / flow**
+  pill, and right-aligned steps/gates counts; then the kind-coloured chip chain
+  from the shared flow-chain helper. The visible `Id:` line is gone; the id may
+  remain in the accessible name. It offers **Add flow** and **Discard**. No skill
+  picker or example-flow entry appears.
 - **Add flow** calls `flow-store`'s create-if-absent operation with the
   validated graph, repository and proposed flow id/name. It writes the legacy
   slot only when the repo has no flows, otherwise a new `.flow/<id>.toml`, at
@@ -139,7 +160,7 @@ tests/flow_compose_probe.rs UI flow with a fake authoring host
 
 `flow-compose` owns the inline composer, picker, preview invocation and draft
 card; it calls `agent-author`, `flow-store` and `flow-views` as modules. It does
-not own repository shell routing, flow cards, the Flow detail screen, door
+not own repository shell routing, flow cards, the flow-scoped editor page, door
 sessions or diagram internals.
 
 ## Code Style
@@ -189,7 +210,7 @@ sessions or diagram internals.
    interaction; prompt is required; states progress/draft/error are honest and
    cancellable; leaving/cancel cleans up and never writes.
 2. The example picker lists valid flows across repositories as `repo / flow`,
-   previews via Flow detail components, supports `Use as example`/None, shows
+   previews via the shared read-only flow body, supports `Use as example`/None, shows
    transient Based on, and never shows a skill/template or built-in example.
 3. Add flow creates a real flow at the right `.flow` path/revision through
    `flow-store`, closes the composer and refreshes cards; collisions/errors keep
@@ -202,5 +223,5 @@ sessions or diagram internals.
 - Editing drafts inline, saving drafts across restart, multiple simultaneous
   drafts, a flow-name field, flow templates/skills pickers, or cloning an
   example without the Agent.
-- Repository flow cards/shell, Flow detail screen and editor, authoring
+- Repository flow cards/shell, flow-scoped editor, authoring
   session/host internals, and run selection.

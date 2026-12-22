@@ -36,8 +36,8 @@ deadline.
   composer's **Generate with Warp Agent** calls `ensure_started`, through
   `src/author_host.rs`, for an external protocol-4 session in an isolated
   temporary draft checkout. The target working tree and its `.flow/` are not
-  written until **Add flow**; catalog reads, Flow detail and example previews
-  never start a host. The core authoring module never calls `ensure_started`.
+  written until **Add flow**; catalog reads, the flow-scoped editor and example
+  previews never start a host. The core authoring module never calls `ensure_started`.
 - Before a session exists, missing companion, spawn failure, an old v3/unknown
   owner, timeout or persistent auth failure stay `Error::DoorUnavailable` and
   the engine keeps `waiting_for: warp-agent` (no attempt, repair or session).

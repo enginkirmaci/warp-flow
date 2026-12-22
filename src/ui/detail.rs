@@ -1,5 +1,7 @@
 //! The detail pane: the run's head and its three tabs, and the repository
-//! detail's head.
+//! detail's wrapper (the flow view draws its own page header; the flow-scoped
+//! editor gets the design's Back to flows / flow-name / repository-counts
+//! head).
 //!
 //! The run's head carries the title at 22/600, the state, the run's own actions
 //! and the ✕ that closes it; the tab strip is the shell's 42 with the 2 px accent
@@ -14,6 +16,7 @@ use warpui_kit_core::{A11y as _, controls, icon, shell};
 
 use crate::store::{self, Run, RunState};
 use crate::theme;
+use crate::ui::plural;
 use crate::ui::runs::{state_hue, state_icon};
 use crate::ui::screens::Screen;
 use crate::ui::view_state::RunTab;
@@ -230,11 +233,11 @@ impl FlowApp {
 
     // ---- the repository ---------------------------------------------------
 
-    /// The repository detail: its head, then the screen it opens — the
-    /// repository flow view by default, or the flow-scoped workflow editor when
-    /// Flow detail or the Run rail's Template action handed off to it. The
-    /// repository head stays above either; Flow detail (which draws its own
-    /// header) renders without this wrapper.
+    /// The repository detail: the repository flow view by default, or the
+    /// flow-scoped workflow editor opened from a flow card or the Run rail's
+    /// Template action. The flow view draws its own page header and strip; the
+    /// editor gets the design's Back to flows / flow-name / repository-counts
+    /// header here.
     pub(crate) fn render_repo_detail(
         &mut self,
         _window: &mut Window,
@@ -243,12 +246,13 @@ impl FlowApp {
         let Some(repo) = self.repo_in_focus() else {
             return self.render_no_run();
         };
-        let name = crate::ui::window::repo_label(&repo);
-        let body = match self.screen {
-            Some(Screen::Workflow) => self.screens.render(Screen::Workflow),
-            _ => self.screens.render(Screen::RepoFlows),
+        let editor = self.screen == Some(Screen::Workflow);
+        let body = if editor {
+            self.screens.render(Screen::Workflow)
+        } else {
+            self.screens.render(Screen::RepoFlows)
         };
-        div()
+        let mut pane = div()
             .id("flow-repo-detail")
             .debug_selector(|| "flow-repo-detail".into())
             .flex()
@@ -257,55 +261,119 @@ impl FlowApp {
             .min_w_0()
             .h_full()
             .min_h_0()
-            .bg(theme::panel())
-            .child(
+            .bg(theme::panel());
+        if editor {
+            let repo_name = crate::ui::window::repo_label(&repo);
+            let route = self.flow_route.clone().filter(|route| route.repo == repo);
+            let flow = route.as_ref().and_then(|route| {
+                self.snapshot
+                    .repo(&repo)?
+                    .flows
+                    .iter()
+                    .find(|flow| flow.path == route.path)
+                    .cloned()
+            });
+            let title = flow
+                .as_ref()
+                .map(store::FlowView::label)
+                .or_else(|| {
+                    route.as_ref().map(|route| {
+                        route
+                            .path
+                            .file_stem()
+                            .map(|stem| stem.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "flow".to_owned())
+                    })
+                })
+                .unwrap_or_else(|| "Flow".to_owned());
+            let (steps, gates) = flow
+                .as_ref()
+                .map(|flow| (flow.steps, flow.gates))
+                .unwrap_or((0, 0));
+            let meta = format!(
+                "{repo_name} · {} · {}",
+                plural(steps, "step"),
+                plural(gates, "gate")
+            );
+            let back = div()
+                .id("flow-repo-back")
+                .debug_selector(|| "flow-repo-back".into())
+                .a11y_button("Back to flows")
+                .test_support()
+                .cursor_pointer()
+                .tab_index(0)
+                .self_start()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .h(px(theme::scaled(24.)))
+                .rounded(px(4.))
+                .text_size(px(theme::font_sub()))
+                .text_color(theme::text_muted())
+                .hover(|style| style.text_color(theme::text()))
+                .focus_visible(|style| style.text_color(theme::text()).bg(theme::raised()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.flow_editor_back(window, cx);
+                }))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        this.flow_editor_back(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(div().flex_shrink_0().child("←"))
+                .child(div().child("Back to flows"));
+            let title_row = div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .id("flow-repo-title")
+                        .debug_selector(|| "flow-repo-title".into())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::font_screen_title()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(title),
+                )
+                .child(
+                    controls::button(
+                        "flow-repo-station",
+                        "Open in Station",
+                        controls::BtnKind::Chip,
+                        theme::accent(),
+                        theme::font_control(),
+                        true,
+                        cx.listener(move |_, _, _, _| {
+                            if let Err(error) = warpui_kit_platform::sibling::open("warp-station") {
+                                tracing::warn!("could not launch warp-station: {error}");
+                            }
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            pane = pane.child(
                 div()
+                    .id("flow-repo-head")
+                    .debug_selector(|| "flow-repo-head".into())
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(5.))
                     .px(px(theme::scaled(shell::DETAIL_PADDING)))
-                    .pt(px(16.))
+                    .pt(px(theme::scaled(14.)))
+                    .pb(px(theme::scaled(12.)))
                     .bg(theme::panel())
                     .border_b_1()
                     .border_color(theme::hairline())
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .debug_selector(|| "flow-repo-title".into())
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(theme::font_screen_title()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child(name),
-                            )
-                            .child(
-                                controls::button(
-                                    "flow-repo-station",
-                                    "Open in Station",
-                                    controls::BtnKind::Chip,
-                                    theme::accent(),
-                                    theme::font_control(),
-                                    true,
-                                    cx.listener(move |_, _, _, _| {
-                                        if let Err(error) =
-                                            warpui_kit_platform::sibling::open("warp-station")
-                                        {
-                                            tracing::warn!(
-                                                "could not launch warp-station: {error}"
-                                            );
-                                        }
-                                    }),
-                                )
-                                .into_any_element(),
-                            ),
-                    )
+                    .child(back)
+                    .child(title_row)
                     .child(
                         div()
                             .debug_selector(|| "flow-repo-path".into())
@@ -319,16 +387,11 @@ impl FlowApp {
                                 px(theme::icon_small()),
                                 theme::text_muted(),
                             ))
-                            .child(
-                                div()
-                                    .font_family(theme::code_font())
-                                    .child(store::display_path(&repo)),
-                            ),
-                    )
-                    .child(div().h(px(1.)).w_full().bg(theme::hairline())),
-            )
-            .child(body)
-            .into_any_element()
+                            .child(meta),
+                    ),
+            );
+        }
+        pane.child(body).into_any_element()
     }
 
     /// The repository the Repos section is looking at: the selected row, or the

@@ -129,13 +129,45 @@ impl WorkflowScreen {
             .flex_col()
             .flex_shrink(1.)
             .w(px(diagram_width))
-            .min_w(px(theme::scaled(DIAGRAM_MIN_WIDTH)))
+            .min_w(px(DIAGRAM_MIN_WIDTH))
             .max_w(relative(DIAGRAM_MAX_SHARE))
             .h_full()
             .min_h_0()
             .bg(theme::surface())
             .border_r_1()
             .border_color(theme::hairline())
+            .when(!self.read_only, |column| {
+                column.child(
+                    div()
+                        .debug_selector(|| "flow-workflow-diagram-head".into())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(theme::scaled(shell::DETAIL_PADDING)))
+                        .pt(px(14.))
+                        .pb(px(6.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-workflow-diagram-title".into())
+                                .flex_shrink_0()
+                                .text_size(px(theme::font_meta()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_dim())
+                                .child("Workflow diagram"),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-workflow-diagram-hint".into())
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(theme::font_meta()))
+                                .text_color(theme::text_muted())
+                                .child("Arrows read downwards; accent arrows loop back"),
+                        ),
+                )
+            })
             .child(head)
             .child(
                 div()

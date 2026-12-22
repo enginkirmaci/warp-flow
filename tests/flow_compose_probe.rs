@@ -39,7 +39,7 @@ use warp_flow::store::{self, FlowSource, FlowView, Snapshot};
 use warp_flow::theme;
 use warp_flow::ui::flow_compose::{
     AUTHOR_POLL_INTERVAL, BUILTIN_EXAMPLE_ID, ComposeState, FlowCompose, FlowComposeEvent,
-    PICKER_PLACEHOLDER, examples_from_pairs, examples_from_snapshot,
+    PICKER_PLACEHOLDER, PROMPT_PLACEHOLDER, examples_from_pairs, examples_from_snapshot,
 };
 use warp_flow_core::author::Draft;
 use warp_flow_core::flows::{FlowRef, flow_path};
@@ -1077,13 +1077,19 @@ fn advance_poll(cx: &mut VisualTestContext) {
     settle(cx);
 }
 
-/// Select `repo / flow` through the real picker and preview.
+/// Select `repo / flow` by clicking its picker row: the row selects directly,
+/// closes the inline menu and never opens the preview.
 fn select_example(handle: WindowHandle<Host>, cx: &mut VisualTestContext, label: &str) {
     click(cx, "flow-compose-example-trigger");
     let key = example_key(handle, cx, label);
-    click(cx, &format!("flow-compose-example-view-{key}"));
-    click(cx, "flow-compose-preview-use");
+    click(cx, &format!("flow-compose-example-row-{key}"));
     assert_eq!(selected_label(handle, cx).as_deref(), Some(label));
+    assert!(
+        !preview_open(handle, cx),
+        "a row click never opens the preview"
+    );
+    assert_no_selector(cx, "flow-compose-example-panel");
+    assert_label(cx, &format!("Example workflow: {label}"));
 }
 
 fn assert_no_skill_or_builtin_labels(cx: &mut VisualTestContext) {
@@ -1114,13 +1120,57 @@ fn the_picker_groups_every_repo_and_views_a_flow_in_the_shared_preview(cx: &mut 
     let scenario = scenario();
     let (handle, mut cx) = open_host(cx, &scenario.snapshot, &scenario.beta);
 
-    // Collapsed: the placeholder, no list and no preview.
+    // Collapsed: the small label heading, the placeholder, no list and no
+    // preview.
     assert_selector(&mut cx, "flow-compose");
     assert_selector(&mut cx, "flow-compose-title");
+    assert_selector(&mut cx, "flow-compose-prompt");
+    assert_selector(&mut cx, "flow-compose-example");
+    assert_selector(&mut cx, "flow-compose-example-label");
+    assert_no_selector(&mut cx, "flow-compose-prompt-label");
+    assert_no_label(&mut cx, "Describe the flow");
     assert_label(&mut cx, &format!("Example workflow: {PICKER_PLACEHOLDER}"));
     assert_no_selector(&mut cx, "flow-compose-example-panel");
     assert_no_selector(&mut cx, "flow-compose-preview");
     assert_eq!(labels(handle, &mut cx).len(), 4);
+
+    // The "New flow" heading is the design's small label, not a screen title.
+    let title_bounds = cx.debug_bounds(selector("flow-compose-title")).unwrap();
+    let prompt_bounds = cx.debug_bounds(selector("flow-compose-prompt")).unwrap();
+    assert!(
+        prompt_bounds.origin.y >= title_bounds.origin.y + title_bounds.size.height,
+        "the prompt sits under the small New flow label"
+    );
+    assert!(
+        title_bounds.size.height < px(24.),
+        "the New flow label is compact, not a screen-title heading"
+    );
+
+    // The trigger is full width (no 440 px cap) and carries the flow glyph and
+    // chevron; the Example workflow label sits above it, not beside it.
+    let trigger_bounds = cx
+        .debug_bounds(selector("flow-compose-example-trigger"))
+        .unwrap();
+    let label_bounds = cx
+        .debug_bounds(selector("flow-compose-example-label"))
+        .unwrap();
+    assert!(
+        trigger_bounds.size.width > px(600.),
+        "the trigger spans the composer width"
+    );
+    assert!(
+        label_bounds.origin.y + label_bounds.size.height <= trigger_bounds.origin.y,
+        "the Example workflow label sits above the trigger"
+    );
+    assert!(
+        prompt_bounds.origin.y + prompt_bounds.size.height <= label_bounds.origin.y,
+        "the prompt comes before the example picker"
+    );
+    assert_eq!(
+        prompt_bounds.size.height,
+        px(theme::scaled(78.)),
+        "the textarea uses the design's ~78 px height"
+    );
 
     // Open: None, three repository groups (current first) and four flow rows.
     click(&mut cx, "flow-compose-example-trigger");
@@ -1137,6 +1187,25 @@ fn the_picker_groups_every_repo_and_views_a_flow_in_the_shared_preview(cx: &mut 
     assert_label(&mut cx, "alpha");
     assert_label(&mut cx, "gamma");
     assert_no_label(&mut cx, "delta");
+
+    // The menu is inline under the trigger: in the card's flow it pushes the
+    // action row down instead of floating over it.
+    let panel_bounds = cx
+        .debug_bounds(selector("flow-compose-example-panel"))
+        .unwrap();
+    let generate_bounds = cx.debug_bounds(selector("flow-compose-generate")).unwrap();
+    assert!(
+        panel_bounds.origin.y >= trigger_bounds.origin.y + trigger_bounds.size.height,
+        "the menu opens directly under the trigger"
+    );
+    assert!(
+        panel_bounds.size.width >= trigger_bounds.size.width - px(1.),
+        "the inline menu spans the trigger's width"
+    );
+    assert!(
+        generate_bounds.origin.y >= panel_bounds.origin.y + panel_bounds.size.height,
+        "the open menu is in flow above the Generate/Cancel row, not a floating popover"
+    );
 
     let group_y = |cx: &mut VisualTestContext, name: &str| {
         cx.debug_bounds(selector(name))
@@ -1167,18 +1236,19 @@ fn the_picker_groups_every_repo_and_views_a_flow_in_the_shared_preview(cx: &mut 
     for (label, key) in &keys {
         assert_selector(&mut cx, &format!("flow-compose-example-row-{key}"));
         assert_selector(&mut cx, &format!("flow-compose-example-view-{key}"));
-        let accessible = handle
+        let accessible_row = handle
             .read_with(&cx, |host, cx| {
                 host.compose
                     .read(cx)
                     .examples()
                     .iter()
                     .find(|example| example.label() == *label)
-                    .map(|example| format!("View {}, {}", example.label(), example.meta()))
+                    .map(|example| format!("Select {}, {}", example.label(), example.meta()))
             })
             .expect("the host window is open")
             .expect("the example row");
-        assert_label(&mut cx, &accessible);
+        assert_label(&mut cx, &accessible_row);
+        assert_label(&mut cx, &format!("View {label}"));
     }
     assert!(
         keys.iter()
@@ -1216,10 +1286,29 @@ fn the_picker_groups_every_repo_and_views_a_flow_in_the_shared_preview(cx: &mut 
     assert_selector(&mut cx, "flow-compose-preview-backdrop");
     assert_selector(&mut cx, "flow-compose-preview");
     assert_selector(&mut cx, "flow-compose-preview-title");
+    assert_selector(&mut cx, "flow-compose-preview-icon");
+    assert_selector(&mut cx, "flow-compose-preview-body");
     assert_selector(&mut cx, "flow-compose-preview-close");
+    assert_selector(&mut cx, "flow-compose-preview-close-footer");
     assert_selector(&mut cx, "flow-compose-preview-use");
+    assert_selector(&mut cx, "flow-compose-preview-hint");
     assert_label(&mut cx, "beta / delivery");
     assert_label(&mut cx, "Example preview: beta / delivery");
+    assert_label(&mut cx, "Example workflow");
+    assert_label(&mut cx, "Close preview");
+    assert_no_label(&mut cx, "Read-only preview");
+
+    // The dialog follows the design's wide proportions: <= 920 px, not the
+    // old 1120 px / 92%-height card.
+    let dialog_bounds = cx.debug_bounds(selector("flow-compose-preview")).unwrap();
+    assert!(
+        dialog_bounds.size.width <= px(theme::scaled(920.)),
+        "the preview dialog is at most 920 px wide"
+    );
+    assert!(
+        dialog_bounds.size.height < px(theme::scaled(900.)),
+        "the preview dialog hugs its content rather than filling the viewport height"
+    );
     assert!(preview_open(handle, &mut cx));
     assert_eq!(
         handle
@@ -1233,19 +1322,28 @@ fn the_picker_groups_every_repo_and_views_a_flow_in_the_shared_preview(cx: &mut 
     // chrome or the editor.
     for name in [
         "flow-example-preview-page",
-        "flow-example-preview-facts-strip",
+        "flow-example-preview-graph-head",
+        "flow-example-preview-graph-title",
+        "flow-example-preview-graph-hint",
         "flow-example-preview-flow-facts",
+        "flow-example-preview-inspector-divider",
         "flow-example-preview-column",
         "flow-example-preview-diagram",
         "flow-example-preview-inspector",
         "flow-example-preview-loops",
+        "flow-example-preview-loops-title",
+        "flow-example-preview-step-kind",
         "flow-example-preview-step-title",
         "flow-example-preview-node-plan",
-        "flow-example-preview-read-only",
     ] {
         assert_selector(&mut cx, name);
     }
     for name in [
+        "flow-example-preview-facts-strip",
+        "flow-example-preview-read-only",
+        "flow-example-preview-header",
+        "flow-example-preview-back",
+        "flow-example-preview-meta",
         "flow-flowdetail-page",
         "flow-flowdetail-header",
         "flow-flowdetail-open-editor",
@@ -1281,6 +1379,7 @@ fn the_picker_groups_every_repo_and_views_a_flow_in_the_shared_preview(cx: &mut 
     assert_no_selector(&mut cx, "flow-example-preview-page");
     assert_eq!(selected_label(handle, &mut cx), None);
     assert_no_selector(&mut cx, "flow-compose-example-based-on");
+    assert_no_selector(&mut cx, "flow-compose-draft-based-on");
     assert_label(&mut cx, &format!("Example workflow: {PICKER_PLACEHOLDER}"));
 }
 
@@ -1307,13 +1406,36 @@ fn use_as_example_sets_the_transient_label_and_none_clears_it(cx: &mut TestAppCo
         Some("beta / delivery")
     );
     assert_label(&mut cx, "Example workflow: beta / delivery");
-    assert_selector(&mut cx, "flow-compose-example-based-on");
-    assert_label(&mut cx, "Based on beta / delivery");
+    assert_no_selector(&mut cx, "flow-compose-example-based-on");
+    assert_no_selector(&mut cx, "flow-compose-draft-based-on");
+    assert_no_label(&mut cx, "Based on beta / delivery");
     assert_eq!(
         events(handle, &mut cx),
         vec![FlowComposeEvent::ExampleChanged(Some(
             "beta / delivery".to_owned()
         ))]
+    );
+
+    // The selected example previews as already selected: the footer names it
+    // **Selected** and its quiet Close leaves the selection alone.
+    click(&mut cx, "flow-compose-example-trigger");
+    click(
+        &mut cx,
+        &format!("flow-compose-example-view-{delivery_key}"),
+    );
+    assert!(preview_open(handle, &mut cx));
+    assert_label(&mut cx, "Example workflow");
+    click(&mut cx, "flow-compose-preview-use");
+    assert!(!preview_open(handle, &mut cx));
+    assert_no_selector(&mut cx, "flow-compose-example-panel");
+    assert_eq!(
+        selected_label(handle, &mut cx).as_deref(),
+        Some("beta / delivery")
+    );
+    assert_eq!(
+        events(handle, &mut cx).len(),
+        1,
+        "the Selected button closes the preview without repeating the selection"
     );
 
     // Task 14's Generate handoff: the label and the example's TOML, reference
@@ -1341,13 +1463,14 @@ fn use_as_example_sets_the_transient_label_and_none_clears_it(cx: &mut TestAppCo
     click(&mut cx, &format!("flow-compose-example-view-{alpha_key}"));
     assert_label(&mut cx, "alpha / alphaflow");
     assert!(preview_open(handle, &mut cx));
-    click(&mut cx, "flow-compose-preview-close");
+    click(&mut cx, "flow-compose-preview-close-footer");
     assert!(!preview_open(handle, &mut cx));
     assert_eq!(
         selected_label(handle, &mut cx).as_deref(),
         Some("beta / delivery")
     );
-    assert_label(&mut cx, "Based on beta / delivery");
+    assert_label(&mut cx, "Example workflow: beta / delivery");
+    assert_no_selector(&mut cx, "flow-compose-draft-based-on");
     assert_eq!(
         events(handle, &mut cx).len(),
         1,
@@ -1359,6 +1482,7 @@ fn use_as_example_sets_the_transient_label_and_none_clears_it(cx: &mut TestAppCo
     click(&mut cx, "flow-compose-example-none");
     assert_eq!(selected_label(handle, &mut cx), None);
     assert_no_selector(&mut cx, "flow-compose-example-based-on");
+    assert_no_selector(&mut cx, "flow-compose-draft-based-on");
     assert_no_label(&mut cx, "Based on beta / delivery");
     assert_label(&mut cx, &format!("Example workflow: {PICKER_PLACEHOLDER}"));
     assert_eq!(
@@ -1397,43 +1521,20 @@ fn the_picker_and_preview_are_keyboard_reachable_and_close_on_outside(cx: &mut T
     assert_selector(&mut cx, "flow-compose-example-panel");
 
     // Down moves from None to the first example (beta / implement); Enter
-    // opens its preview.
+    // selects that example directly, closes the menu, emits ExampleChanged
+    // and never opens the preview.
     cx.simulate_keystrokes("down");
     settle(&mut cx);
     cx.simulate_keystrokes("enter");
     settle(&mut cx);
-    assert!(preview_open(handle, &mut cx));
-    assert_label(&mut cx, "beta / implement");
-    assert_eq!(
-        handle
-            .read_with(&cx, |host, cx| host.compose.read(cx).preview_label())
-            .expect("the host window is open"),
-        Some("beta / implement".to_owned())
-    );
-
-    // Escape in the preview closes it without choosing; focus returns to the
-    // trigger, so Enter opens the picker again.
-    cx.simulate_keystrokes("escape");
-    settle(&mut cx);
     assert!(!preview_open(handle, &mut cx));
-    assert_eq!(selected_label(handle, &mut cx), None);
-    cx.simulate_keystrokes("enter");
-    settle(&mut cx);
-    assert_selector(&mut cx, "flow-compose-example-panel");
-
-    // Down + Enter opens the preview; Enter inside it is Use as example.
-    cx.simulate_keystrokes("down enter");
-    settle(&mut cx);
-    assert!(preview_open(handle, &mut cx));
-    assert_label(&mut cx, "beta / implement");
-    cx.simulate_keystrokes("enter");
-    settle(&mut cx);
-    assert!(!preview_open(handle, &mut cx));
+    assert_no_selector(&mut cx, "flow-compose-preview");
+    assert_no_selector(&mut cx, "flow-compose-example-panel");
     assert_eq!(
         selected_label(handle, &mut cx).as_deref(),
         Some("beta / implement")
     );
-    assert_label(&mut cx, "Based on beta / implement");
+    assert_label(&mut cx, "Example workflow: beta / implement");
     assert_eq!(
         events(handle, &mut cx),
         vec![FlowComposeEvent::ExampleChanged(Some(
@@ -1441,11 +1542,86 @@ fn the_picker_and_preview_are_keyboard_reachable_and_close_on_outside(cx: &mut T
         ))]
     );
 
-    // Enter on the trigger (focus returned after Use) opens the list; a click
-    // outside the picker closes it.
+    // Focus stayed on the trigger: Enter opens the list again. Home moves to
+    // None and Enter clears the selection; Down then Space selects the first
+    // example (the active row), still without a preview.
     cx.simulate_keystrokes("enter");
     settle(&mut cx);
     assert_selector(&mut cx, "flow-compose-example-panel");
+    cx.simulate_keystrokes("home");
+    settle(&mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx);
+    assert_eq!(selected_label(handle, &mut cx), None);
+    assert_no_selector(&mut cx, "flow-compose-example-panel");
+    assert_label(&mut cx, &format!("Example workflow: {PICKER_PLACEHOLDER}"));
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx);
+    assert_selector(&mut cx, "flow-compose-example-panel");
+    cx.simulate_keystrokes("down");
+    settle(&mut cx);
+    cx.simulate_keystrokes("space");
+    settle(&mut cx);
+    assert_eq!(
+        selected_label(handle, &mut cx).as_deref(),
+        Some("beta / implement")
+    );
+    assert_no_selector(&mut cx, "flow-compose-example-panel");
+    assert!(!preview_open(handle, &mut cx));
+    assert_eq!(
+        events(handle, &mut cx),
+        vec![
+            FlowComposeEvent::ExampleChanged(Some("beta / implement".to_owned())),
+            FlowComposeEvent::ExampleChanged(None),
+            FlowComposeEvent::ExampleChanged(Some("beta / implement".to_owned())),
+        ]
+    );
+
+    // The View button still opens the existing preview; Enter inside it is
+    // Use as example (the preview's own default action).
+    click(&mut cx, "flow-compose-example-trigger");
+    let delivery_key = example_key(handle, &mut cx, "beta / delivery");
+    click(
+        &mut cx,
+        &format!("flow-compose-example-view-{delivery_key}"),
+    );
+    assert!(preview_open(handle, &mut cx));
+    assert_label(&mut cx, "beta / delivery");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx);
+    assert!(!preview_open(handle, &mut cx));
+    assert_eq!(
+        selected_label(handle, &mut cx).as_deref(),
+        Some("beta / delivery")
+    );
+    assert_label(&mut cx, "Example workflow: beta / delivery");
+    assert_eq!(
+        events(handle, &mut cx).len(),
+        4,
+        "Use as example from the preview emits one more ExampleChanged"
+    );
+
+    // Escape in the preview closes it without choosing; focus returns to the
+    // trigger, so Enter opens the picker again.
+    click(&mut cx, "flow-compose-example-trigger");
+    let alpha_key = example_key(handle, &mut cx, "alpha / alphaflow");
+    click(&mut cx, &format!("flow-compose-example-view-{alpha_key}"));
+    assert!(preview_open(handle, &mut cx));
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx);
+    assert!(!preview_open(handle, &mut cx));
+    assert_eq!(
+        selected_label(handle, &mut cx).as_deref(),
+        Some("beta / delivery")
+    );
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx);
+    assert_selector(&mut cx, "flow-compose-example-panel");
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx);
+
+    // A click outside the picker closes the inline menu.
+    click(&mut cx, "flow-compose-example-trigger");
     click(&mut cx, "flow-compose-title");
     assert_no_selector(&mut cx, "flow-compose-example-panel");
 
@@ -1513,7 +1689,6 @@ fn a_refresh_keeps_the_selection_and_leaving_the_repo_clears_it(cx: &mut TestApp
         selected_label(handle, &mut cx).as_deref(),
         Some("beta / delivery")
     );
-    assert_label(&mut cx, "Based on beta / delivery");
     assert_label(&mut cx, "Example workflow: beta / delivery");
 
     // Even when the refreshed scan no longer carries that example, the
@@ -1525,12 +1700,13 @@ fn a_refresh_keeps_the_selection_and_leaving_the_repo_clears_it(cx: &mut TestApp
         selected_label(handle, &mut cx).as_deref(),
         Some("beta / delivery")
     );
-    assert_label(&mut cx, "Based on beta / delivery");
+    assert_label(&mut cx, "Example workflow: beta / delivery");
 
     // Leaving for another repository clears the transient selection.
     refresh(handle, &mut cx, &scenario.snapshot, &scenario.alpha);
     assert_eq!(selected_label(handle, &mut cx), None);
     assert_no_selector(&mut cx, "flow-compose-example-based-on");
+    assert_no_selector(&mut cx, "flow-compose-draft-based-on");
     assert_label(&mut cx, &format!("Example workflow: {PICKER_PLACEHOLDER}"));
     assert_eq!(
         events(handle, &mut cx),
@@ -1558,11 +1734,33 @@ fn the_prompt_is_empty_by_default_and_generate_requires_a_description(cx: &mut T
     assert_selector(&mut cx, "flow-compose-prompt");
     assert_selector(&mut cx, "flow-compose-generate");
     assert_selector(&mut cx, "flow-compose-cancel");
+    assert_label(&mut cx, "Flow description");
+    assert_no_selector(&mut cx, "flow-compose-prompt-label");
+    assert_no_label(&mut cx, "Describe the flow");
+    assert_eq!(PROMPT_PLACEHOLDER, "What should this flow do?");
     assert_eq!(prompt_text(handle, &mut cx), "");
     assert_eq!(compose_state(handle, &mut cx), ComposeState::Composing);
     assert_no_selector(&mut cx, "flow-compose-draft");
     assert_no_selector(&mut cx, "flow-compose-add");
     assert_no_selector(&mut cx, "flow-compose-error");
+
+    // Cancel is the quiet neighbour of Generate in the bottom action row, not
+    // a top-right heading control.
+    let generate_bounds = cx.debug_bounds(selector("flow-compose-generate")).unwrap();
+    let cancel_bounds = cx.debug_bounds(selector("flow-compose-cancel")).unwrap();
+    assert!(
+        generate_bounds.origin.y == cancel_bounds.origin.y,
+        "Generate and Cancel share the action row"
+    );
+    assert!(
+        cancel_bounds.origin.x > generate_bounds.origin.x + generate_bounds.size.width,
+        "Cancel sits beside Generate"
+    );
+    let title_bounds = cx.debug_bounds(selector("flow-compose-title")).unwrap();
+    assert!(
+        cancel_bounds.origin.y > title_bounds.origin.y + title_bounds.size.height,
+        "there is no Cancel control in the heading"
+    );
 
     // The empty-prompt Generate button is drawn disabled; pressing it still
     // reaches no host and surfaces the prompt requirement inline.
@@ -1602,6 +1800,7 @@ fn cancel_while_composing_closes_the_card_and_clears_the_form(cx: &mut TestAppCo
     assert_eq!(prompt_text(handle, &mut cx), "");
     assert_eq!(selected_label(handle, &mut cx), None);
     assert_no_selector(&mut cx, "flow-compose-example-based-on");
+    assert_no_selector(&mut cx, "flow-compose-draft-based-on");
     assert_no_selector(&mut cx, "flow-compose-error");
     assert_no_selector(&mut cx, "flow-compose-progress");
     assert_no_selector(&mut cx, "flow-compose-draft");
@@ -1749,7 +1948,7 @@ fn generate_passes_the_example_progresses_and_only_a_validated_draft_is_addable(
     assert_no_selector(&mut cx, "flow-compose-progress");
     assert_selector(&mut cx, "flow-compose-draft");
     assert_selector(&mut cx, "flow-compose-draft-name");
-    assert_selector(&mut cx, "flow-compose-draft-id");
+    assert_no_selector(&mut cx, "flow-compose-draft-id");
     assert_selector(&mut cx, "flow-compose-draft-meta");
     assert_selector(&mut cx, "flow-compose-draft-chain");
     assert_selector(&mut cx, "flow-compose-draft-based-on");
@@ -1758,13 +1957,10 @@ fn generate_passes_the_example_progresses_and_only_a_validated_draft_is_addable(
 
     // The draft card's facts come from the validated graph, not from prose.
     assert_label(&mut cx, "reviewcheck");
-    assert_label(&mut cx, "Id: reviewcheck");
+    assert_no_label(&mut cx, "Id: reviewcheck");
     assert_label(&mut cx, "3 steps · 1 gate");
     assert_label(&mut cx, "plan → test → report");
-    assert!(
-        label_count(&mut cx, "Based on beta / delivery") >= 2,
-        "the picker and the draft card both show the transient Based on label"
-    );
+    assert_label(&mut cx, "Based on beta / delivery");
     assert_eq!(prompt_text(handle, &mut cx), description);
     assert_eq!(
         selected_label(handle, &mut cx).as_deref(),
@@ -1987,7 +2183,9 @@ fn a_name_collision_keeps_the_draft_and_discard_retains_the_prompt_and_example(
         selected_label(handle, &mut cx).as_deref(),
         Some("beta / delivery")
     );
-    assert_selector(&mut cx, "flow-compose-example-based-on");
+    assert_label(&mut cx, "Example workflow: beta / delivery");
+    assert_no_selector(&mut cx, "flow-compose-example-based-on");
+    assert_no_selector(&mut cx, "flow-compose-draft-based-on");
     assert_eq!(tree_fingerprint(&scenario.beta), before);
 }
 

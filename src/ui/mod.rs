@@ -9,6 +9,7 @@ pub mod changes_model;
 pub mod chrome;
 pub mod detail;
 pub mod document;
+pub mod flow_chain;
 pub mod flow_compose;
 pub mod flow_detail;
 pub mod flow_facts;

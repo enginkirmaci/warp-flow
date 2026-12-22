@@ -1,7 +1,9 @@
-//! Headless probe for the repository flow view (Task 15): the facts strip,
-//! real flow cards, inline New flow composer placement, auto-open on a no-flow
-//! repository, composer events, snapshot refresh retention, repository switch
-//! reset, honest broken/empty states and no I/O in render.
+//! Headless probe for the repository flow view (Task 15): its own page header
+//! and Back to repositories route, the compact repository strip, real flow
+//! cards with the shared chip chain, inline New flow composer placement,
+//! auto-open on a no-flow repository, composer events, snapshot refresh
+//! retention, repository switch reset, honest broken/empty states and no I/O
+//! in render.
 //!
 //! The snapshot is built by `store::scan` from real engine files: the shipped
 //! 15-step `.flow/workflow.toml`, a seeded 12-step named flow and an honest
@@ -15,9 +17,11 @@
 //! subscription, closes the composer and exposes the event for the parent's
 //! scan refresh; the new card then appears from the refreshed snapshot.
 //!
-//! The last test opens the whole app to prove the Repos list summary and row
-//! facts count flows from `RepoView::flow_count()`, not the legacy singular
-//! gate count. No router changes are made here (Task 16).
+//! The whole-app tests prove the Repos list summary and row facts count flows
+//! from `RepoView::flow_count()`, not the legacy singular gate count, and that
+//! the repository flow view's Back to repositories link and the Repositories
+//! list's All Repos row land on the Runs board's All Repos scope with one
+//! history entry each (with History Back restoring the previous view).
 
 use std::cell::RefCell;
 use std::fs;
@@ -217,8 +221,8 @@ depends_on = ["check"]
 /// Not a workflow at all: the store keeps it as an honest broken flow entry.
 const BROKEN: &str = "this is not a workflow [\n";
 
-/// A long README: the compact strip's excerpt shows the first lines, the
-/// expanded strip shows the tail marker too.
+/// A long README: the no-flow strip shows its full text including the tail
+/// marker; a repository with flows never shows a README row.
 const LONG_README: &str = "# Probe Repository\n\nFirst paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\nTAIL_MARKER\n";
 
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(1);
@@ -787,6 +791,17 @@ fn normalize(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The card's right-aligned counts, matching the design: a zero-gate flow
+/// says "no gates".
+fn counts_meta(flow: &FlowView) -> String {
+    let gates = if flow.gates == 0 {
+        "no gates".to_owned()
+    } else {
+        plural(flow.gates, "gate")
+    };
+    format!("{} · {gates}", plural(flow.steps, "step"))
+}
+
 fn card_label(flow: &FlowView) -> String {
     let name = flow.label();
     let file = relative_flow_path(&flow.path);
@@ -794,11 +809,7 @@ fn card_label(flow: &FlowView) -> String {
         return format!("Open flow {name}, problem: {problem}, {file}");
     }
     if flow.is_valid() {
-        let meta = format!(
-            "{} · {}",
-            plural(flow.steps, "step"),
-            plural(flow.gates, "gate")
-        );
+        let meta = counts_meta(flow);
         format!("Open flow {name}, {meta}, {file}")
     } else {
         format!("Open flow {name}, unreadable, {file}")
@@ -830,7 +841,7 @@ fn flow_by(flows: &[FlowView], keep: impl Fn(&FlowView) -> bool) -> FlowView {
 // ---- cards, facts and no-I/O render ---------------------------------------
 
 #[gpui_kit::gpui::test]
-fn repository_view_renders_real_cards_facts_and_a_compact_readme(cx: &mut TestAppContext) {
+fn repository_view_renders_real_cards_facts_and_the_design_header(cx: &mut TestAppContext) {
     let scratch = Scratch::new("cards");
     let repo = git_repo(
         &scratch,
@@ -876,6 +887,24 @@ fn repository_view_renders_real_cards_facts_and_a_compact_readme(cx: &mut TestAp
 
     // Loading is honest and the cards never wait on the facts probe.
     assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-flows-header");
+    assert_selector(&mut cx, "flow-repo-flows-back");
+    assert_selector(&mut cx, "flow-repo-flows-title");
+    assert_selector(&mut cx, "flow-repo-flows-meta");
+    assert!(
+        has_label(&mut cx, "repo"),
+        "the page title is the repo name"
+    );
+    assert!(
+        has_label(&mut cx, "3 flows"),
+        "the meta line counts the real flows: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        has_label(&mut cx, "Back to repositories"),
+        "the header carries the Back to repositories link"
+    );
+    assert_no_selector(&mut cx, "flow-repo-flows-head");
     assert_selector(&mut cx, "flow-repo-flows-facts-loading");
     assert_no_selector(&mut cx, "flow-repo-flows-facts-ready");
     assert_selector(&mut cx, "flow-repo-card-implement");
@@ -897,27 +926,32 @@ fn repository_view_renders_real_cards_facts_and_a_compact_readme(cx: &mut TestAp
     assert_no_selector(&mut cx, "flow-repo-flows-facts-loading");
     assert_no_selector(&mut cx, "flow-repo-flows-facts-error");
     assert_no_selector(&mut cx, "flow-repo-flows-non-git");
-    assert_selector(&mut cx, "flow-repo-flows-readme-excerpt");
+    for fact in [
+        "root", "branch", "tree", "sync", "remote", "language", "commit",
+    ] {
+        assert_selector(&mut cx, &format!("flow-repo-flows-fact-{fact}"));
+    }
+    // With flows the strip stays compact: there is no README row at all.
+    assert_no_selector(&mut cx, "flow-repo-flows-readme");
     assert_no_selector(&mut cx, "flow-repo-flows-readme-full");
-    assert_selector(&mut cx, "flow-repo-flows-readme-excerpt-note");
     assert!(
-        any_label_contains(&mut cx, "First paragraph."),
-        "the compact README excerpt shows the real opening lines"
+        !any_label_contains(&mut cx, "First paragraph."),
+        "a repository with flows shows no README row"
     );
     assert!(
         !any_label_contains(&mut cx, "TAIL_MARKER"),
-        "the compact excerpt is bounded and says it is an excerpt"
+        "the README text never reaches the compact strip"
     );
 
-    // Real facts, inline, with no fixture or Warp Station claim.
+    // Real facts, inline, with no fixture or Warp Station claim. The old
+    // "Repository facts" card head is gone; each pill/segment keeps its full
+    // fact in the accessible label.
     for label in [
         "Branch: main",
         "Working tree: Clean",
         "Sync: No upstream",
         "Remote / owner: acme/widget · github.com",
         "Language / build: Rust · Cargo",
-        "Repository facts",
-        "Read from the repository on this computer, never from Warp Station.",
     ] {
         assert!(
             has_label(&mut cx, label),
@@ -926,13 +960,24 @@ fn repository_view_renders_real_cards_facts_and_a_compact_readme(cx: &mut TestAp
         );
     }
     assert!(
+        !has_label(&mut cx, "Repository facts"),
+        "the old big facts card is gone"
+    );
+    assert!(
+        !any_label_contains(&mut cx, "Warp Station"),
+        "the strip never claims its facts came from Warp Station: {:?}",
+        labels(&mut cx)
+    );
+    assert_selector(&mut cx, "flow-repo-station");
+    assert!(
         labels(&mut cx)
             .iter()
             .any(|label| label.starts_with("Last commit: ") && label.contains(" · probe")),
         "the last commit is the real one"
     );
 
-    // Card content: name/id, counts, chain, source file and problem state.
+    // Card content: name/id, counts, chip chain and problem state. The source
+    // file stays in the accessible name, never as a visible row.
     assert!(has_label(&mut cx, &card_label(&implement)));
     assert!(has_label(&mut cx, &card_label(&delivery)));
     assert!(has_label(&mut cx, &card_label(&broken)));
@@ -943,9 +988,13 @@ fn repository_view_renders_real_cards_facts_and_a_compact_readme(cx: &mut TestAp
     assert!(has_label(&mut cx, "12 steps · 4 gates"));
     assert!(has_label(&mut cx, &delivery_chain));
     assert!(has_label(&mut cx, &chain_of(&implement)));
-    assert!(has_label(&mut cx, ".flow/workflow.toml"));
-    assert!(has_label(&mut cx, ".flow/delivery.toml"));
-    assert!(has_label(&mut cx, ".flow/broken.toml"));
+    assert!(any_label_contains(&mut cx, ".flow/workflow.toml"));
+    assert!(any_label_contains(&mut cx, ".flow/delivery.toml"));
+    assert!(any_label_contains(&mut cx, ".flow/broken.toml"));
+    for key in ["implement", "delivery", "broken"] {
+        assert_no_selector(&mut cx, &format!("flow-repo-card-{key}-file"));
+    }
+    assert_selector(&mut cx, "flow-repo-card-delivery-chain");
     let broken_problem = normalize(
         broken
             .problem
@@ -1053,10 +1102,6 @@ fn repository_view_renders_real_cards_facts_and_a_compact_readme(cx: &mut TestAp
     draw(&mut cx);
     assert_selector(&mut cx, "flow-repo-flows-facts-ready");
     assert!(
-        any_label_contains(&mut cx, "First paragraph."),
-        "the strip stays on the loaded facts reading"
-    );
-    assert!(
         !any_label_contains(&mut cx, "ON_DISK_CHANGE_MARKER"),
         "render never reads the README from disk"
     );
@@ -1065,6 +1110,36 @@ fn repository_view_renders_real_cards_facts_and_a_compact_readme(cx: &mut TestAp
         "cards render from the snapshot, not the flow files on disk"
     );
     assert_selector(&mut cx, "flow-repo-card-delivery");
+}
+
+// ---- Back to repositories event -------------------------------------------
+
+#[gpui_kit::gpui::test]
+fn back_to_repositories_emits_its_navigation_event(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("back-event");
+    let repo = git_repo(
+        &scratch,
+        "repo",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+    wait_facts_ready(&mut cx);
+
+    assert_selector(&mut cx, "flow-repo-flows-back");
+    click(&mut cx, "flow-repo-flows-back");
+    assert_eq!(
+        events(handle, &mut cx),
+        vec![RepoFlowsEvent::BackToRepositories],
+        "the header link asks the parent to land on the Runs board"
+    );
+    // The view itself routes nothing and leaves its state alone.
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert_eq!(selected_flow(handle, &mut cx), None);
 }
 
 // ---- empty repository ------------------------------------------------------
@@ -1087,10 +1162,18 @@ fn empty_repository_auto_opens_the_composer_and_expands_the_readme(cx: &mut Test
 
     // Zero flows: the composer starts expanded and focused-ready while the
     // facts are still loading; there is no fabricated card.
+    assert_selector(&mut cx, "flow-repo-flows-header");
+    assert_selector(&mut cx, "flow-repo-flows-back");
+    assert!(
+        has_label(&mut cx, "empty"),
+        "the page title is the repo name"
+    );
+    assert!(has_label(&mut cx, "0 flows"));
     assert_selector(&mut cx, "flow-repo-flows-facts-loading");
     assert_selector(&mut cx, "flow-compose");
     assert_selector(&mut cx, "flow-repo-flows-compose");
     assert_selector(&mut cx, "flow-repo-flows-empty");
+    assert!(has_label(&mut cx, "No flows yet."));
     assert_no_selector(&mut cx, "flow-repo-flows-cards");
     assert_no_selector(&mut cx, "flow-repo-flows-new");
     assert_no_selector(&mut cx, "flow-repo-card-delivery");
@@ -1099,6 +1182,7 @@ fn empty_repository_auto_opens_the_composer_and_expands_the_readme(cx: &mut Test
 
     wait_facts_ready(&mut cx);
     assert_selector(&mut cx, "flow-repo-flows-facts-ready");
+    assert_selector(&mut cx, "flow-repo-flows-readme");
     assert_selector(&mut cx, "flow-repo-flows-readme-full");
     assert_no_selector(&mut cx, "flow-repo-flows-readme-excerpt");
     assert!(
@@ -1111,6 +1195,29 @@ fn empty_repository_auto_opens_the_composer_and_expands_the_readme(cx: &mut Test
     assert_selector(&mut cx, "flow-compose");
     assert_selector(&mut cx, "flow-repo-flows-empty");
     assert_no_selector(&mut cx, "flow-repo-flows-cards");
+    let compose = bounds(&mut cx, "flow-repo-flows-compose").expect("the composer bounds");
+    let empty = bounds(&mut cx, "flow-repo-flows-empty").expect("the no-flow line bounds");
+    assert!(
+        compose.origin.y < empty.origin.y,
+        "the quiet No flows yet line sits under the composer"
+    );
+
+    // Render reads no README from disk: changing it without a facts refresh
+    // leaves the loaded full README on screen.
+    fs::write(
+        repo.join("README.md"),
+        "# Changed on disk\n\nON_DISK_CHANGE_MARKER\n",
+    )
+    .expect("rewrite the readme");
+    draw(&mut cx);
+    assert!(
+        any_label_contains(&mut cx, "TAIL_MARKER"),
+        "the README row stays on the loaded facts reading"
+    );
+    assert!(
+        !any_label_contains(&mut cx, "ON_DISK_CHANGE_MARKER"),
+        "render never reads the README from disk"
+    );
 }
 
 // ---- New flow placement and Cancel ----------------------------------------
@@ -1246,10 +1353,77 @@ fn non_git_folder_reports_the_note_and_only_real_file_facts(cx: &mut TestAppCont
     }
     assert_selector(&mut cx, "flow-repo-flows-fact-language");
     assert!(has_label(&mut cx, "Language / build: Rust · Cargo"));
-    // It has a flow, so the README stays compact and the card is real.
-    assert_selector(&mut cx, "flow-repo-flows-readme-excerpt");
+    // It has a flow, so there is no README row at all; the card is real and
+    // the station action stays reachable in the compact strip.
+    assert_no_selector(&mut cx, "flow-repo-flows-readme");
     assert_no_selector(&mut cx, "flow-repo-flows-readme-full");
+    assert_selector(&mut cx, "flow-repo-station");
     assert_selector(&mut cx, "flow-repo-card-delivery");
+}
+
+// ---- sync pill -------------------------------------------------------------
+
+#[gpui_kit::gpui::test]
+fn sync_pill_shows_meaningful_ahead_or_behind_state_only(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("sync-pill");
+    let in_sync = git_repo(
+        &scratch,
+        "in-sync",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let ahead = git_repo(
+        &scratch,
+        "ahead",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    // A local bare remote: `in-sync` is pushed and tracking, `ahead` has one
+    // more committed file than its upstream.
+    for (repo, bare_name) in [
+        (&in_sync, "in-sync-origin.git"),
+        (&ahead, "ahead-origin.git"),
+    ] {
+        let bare = scratch.root.join(bare_name);
+        fs::create_dir_all(&bare).expect("bare folder");
+        git(&bare, &["init", "--bare", "--quiet"]);
+        git(
+            repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                bare.to_str().expect("the scratch path is UTF-8"),
+            ],
+        );
+        git(repo, &["push", "--quiet", "-u", "origin", "main"]);
+    }
+    fs::write(ahead.join("NOTES.md"), "one commit ahead\n").expect("new file");
+    git(&ahead, &["add", "NOTES.md"]);
+    git(&ahead, &["commit", "--quiet", "-m", "one ahead"]);
+
+    let snapshot = store::scan(&[in_sync.clone(), ahead.clone()]);
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &in_sync, fake);
+    wait_facts_ready(&mut cx);
+    assert!(has_label(&mut cx, "Branch: main"));
+    assert!(has_label(&mut cx, "Working tree: Clean"));
+    assert_no_selector(&mut cx, "flow-repo-flows-fact-sync");
+    assert!(
+        !any_label_contains(&mut cx, "Sync:"),
+        "an in-sync repository has nothing meaningful to report"
+    );
+
+    show_repo(handle, &mut cx, &snapshot, &ahead);
+    wait_facts_ready(&mut cx);
+    assert_selector(&mut cx, "flow-repo-flows-fact-sync");
+    assert!(
+        has_label(&mut cx, "Sync: Ahead 1 commit"),
+        "the ahead count is the real local tracking state: {:?}",
+        labels(&mut cx)
+    );
 }
 
 // ---- composer Added / Closed ----------------------------------------------
@@ -1326,7 +1500,9 @@ fn added_event_closes_the_composer_and_the_parent_refresh_shows_the_new_card(
     assert_selector(&mut cx, "flow-repo-card-reviewcheck");
     assert!(has_label(&mut cx, "3 steps · 1 gate"));
     assert!(has_label(&mut cx, "plan → check → report"));
-    assert!(has_label(&mut cx, ".flow/reviewcheck.toml"));
+    assert!(any_label_contains(&mut cx, ".flow/reviewcheck.toml"));
+    assert_no_selector(&mut cx, "flow-repo-card-reviewcheck-file");
+    assert_selector(&mut cx, "flow-repo-card-reviewcheck-chain");
     assert_no_selector(&mut cx, "flow-compose");
     assert_selector(&mut cx, "flow-repo-card-delivery");
 }
@@ -1396,10 +1572,14 @@ fn snapshot_refresh_keeps_the_composer_prompt_and_example_and_cancel_resets_them
     assert_eq!(composer_selected_label(handle, &mut cx), None);
     assert_eq!(prompt_text(handle, &mut cx), "");
 
-    // Reopening starts clean, never with the old prompt or example.
+    // Reopening clears the old prompt and example and seeds the design's
+    // suggested prompt for the repository's existing flow.
     click(&mut cx, "flow-repo-flows-new");
     assert_selector(&mut cx, "flow-compose");
-    assert_eq!(prompt_text(handle, &mut cx), "");
+    assert_eq!(
+        prompt_text(handle, &mut cx),
+        "Add a docs flow based on implement, with no build gates."
+    );
     assert_eq!(example_label(handle, &mut cx), None);
     assert_selector(&mut cx, "flow-repo-card-broken");
 }
@@ -1458,8 +1638,8 @@ fn switching_repositories_resets_and_auto_opens_for_a_no_flow_repository(cx: &mu
     assert_no_selector(&mut cx, "flow-repo-flows-cards");
     assert_eq!(
         prompt_text(handle, &mut cx),
-        "",
-        "the old prompt is dropped"
+        "Create an implement flow for empty.",
+        "the old prompt is dropped and the design suggestion for a first flow is seeded"
     );
     assert_eq!(example_label(handle, &mut cx), None);
     assert_eq!(selected_flow(handle, &mut cx), None);
@@ -1784,56 +1964,14 @@ fn repos_default_is_the_flow_view_and_a_named_card_opens_detail_editor_and_back(
         "opening Repos renders the flow view without starting an agent"
     );
 
-    // A named flow card opens read-only Flow detail for that exact flow,
-    // without a duplicate repository head above it.
+    // A named flow card opens the flow-scoped editor directly for that exact
+    // flow; Flow detail is no longer a separate stop in the chain.
     click(&mut cx, "flow-repo-card-delivery");
-    assert_selector(&mut cx, "flow-flowdetail-page");
-    assert_no_selector(&mut cx, "flow-repo-detail");
-    assert_selector(&mut cx, "flow-flowdetail-node-plan");
-    assert_selector(&mut cx, "flow-flowdetail-inspector");
-    assert_selector(&mut cx, "flow-flowdetail-loops");
-    assert!(any_label_contains(&mut cx, "delivery"));
-    assert!(any_label_contains(&mut cx, ".flow/delivery.toml"));
-    assert_no_selector(&mut cx, "flow-flowdetail-save");
-    assert_no_selector(&mut cx, "flow-workflow-add");
-    handle
-        .read_with(&cx, |app, _| {
-            assert_eq!(app.screen_for_probe(), Some(Screen::FlowDetail));
-            assert_eq!(
-                app.flow_route_for_probe(),
-                Some((
-                    repo.clone(),
-                    Some(FlowRef::Named("delivery".to_owned())),
-                    delivery_path.clone()
-                )),
-                "Flow detail keeps the repository and the exact flow slot"
-            );
-            assert_eq!(app.history_len_for_probe(), 2);
-        })
-        .expect("the window is open");
-    let selected_card = handle
-        .read_with(&cx, |app, cx| {
-            app.screens_for_probe()
-                .repo_flows_for_probe()
-                .expect("the flow view exists")
-                .read(cx)
-                .selected_flow()
-                .map(Path::to_path_buf)
-        })
-        .expect("the window is open");
-    assert_eq!(
-        selected_card.as_deref(),
-        Some(delivery_path.as_path()),
-        "the card is selected behind Flow detail"
-    );
-
-    // Open in workflow editor hands off to the flow-scoped editor for the
-    // named file, under the repository head.
-    click(&mut cx, "flow-flowdetail-open-editor");
     assert_selector(&mut cx, "flow-workflow-column");
     assert_selector(&mut cx, "flow-workflow-flow");
     assert_selector(&mut cx, "flow-workflow-add");
     assert_selector(&mut cx, "flow-repo-detail");
+    assert_selector(&mut cx, "flow-repo-back");
     assert_no_selector(&mut cx, "flow-flowdetail-page");
     let (edited_flow, edited_path, edited_identity) = handle
         .read_with(&cx, |app, cx| {
@@ -1863,12 +2001,12 @@ fn repos_default_is_the_flow_view_and_a_named_card_opens_detail_editor_and_back(
                     Some(FlowRef::Named("delivery".to_owned())),
                     delivery_path.clone()
                 )),
-                "the editor is scoped to the flow Flow detail showed"
+                "the editor keeps the repository and the exact flow slot"
             );
-            assert_eq!(app.history_len_for_probe(), 3);
+            assert_eq!(app.history_len_for_probe(), 2);
         })
         .expect("the window is open");
-    let edited = handle
+    let selected_card = handle
         .read_with(&cx, |app, cx| {
             app.screens_for_probe()
                 .repo_flows_for_probe()
@@ -1878,23 +2016,15 @@ fn repos_default_is_the_flow_view_and_a_named_card_opens_detail_editor_and_back(
                 .map(Path::to_path_buf)
         })
         .expect("the window is open");
-    assert_eq!(edited.as_deref(), Some(delivery_path.as_path()));
+    assert_eq!(
+        selected_card.as_deref(),
+        Some(delivery_path.as_path()),
+        "the card is selected behind the editor"
+    );
 
-    // Back from the editor restores Flow detail with its selected step.
+    // Back from the editor returns to the repository flow view with the card
+    // still selected; the pushed entry is consumed.
     click(&mut cx, "flow-back");
-    assert_selector(&mut cx, "flow-flowdetail-page");
-    assert_selector(&mut cx, "flow-flowdetail-selected-plan");
-    assert_no_selector(&mut cx, "flow-repo-detail");
-    handle
-        .read_with(&cx, |app, _| {
-            assert_eq!(app.screen_for_probe(), Some(Screen::FlowDetail));
-            assert_eq!(app.history_len_for_probe(), 2);
-        })
-        .expect("the window is open");
-
-    // Flow detail's own Back returns to the repository flow view, card still
-    // selected, and an empty stack disables the title-bar Back.
-    click(&mut cx, "flow-flowdetail-back");
     assert_selector(&mut cx, "flow-repo-detail");
     assert_selector(&mut cx, "flow-repo-flows");
     assert_selector(&mut cx, "flow-repo-card-delivery");
@@ -1932,7 +2062,7 @@ fn repos_default_is_the_flow_view_and_a_named_card_opens_detail_editor_and_back(
         .expect("the window is open");
     assert!(
         fake.attempts().is_empty(),
-        "card, detail, editor and Back start no agent"
+        "card, editor and Back start no agent"
     );
 }
 
@@ -1970,24 +2100,14 @@ fn broken_and_deleted_flows_show_honest_detail_errors_and_refresh_on_scans(
     click(&mut cx, "flow-rail-repos");
     assert_selector(&mut cx, "flow-repo-card-broken");
 
-    // A broken flow opens an honest error, never a fabricated graph or facts.
+    // A broken flow opens the editor's honest unreadable state directly,
+    // never a fabricated graph or an edit control that could overwrite it.
     click(&mut cx, "flow-repo-card-broken");
-    assert_selector(&mut cx, "flow-flowdetail-error");
-    assert_selector(&mut cx, "flow-flowdetail-error-title");
-    assert_selector(&mut cx, "flow-flowdetail-error-path");
-    assert_selector(&mut cx, "flow-flowdetail-error-message");
-    assert!(has_label(&mut cx, "This flow could not be shown"));
-    assert!(has_label(&mut cx, ".flow/broken.toml"));
-    for absent in [
-        "flow-flowdetail-diagram",
-        "flow-flowdetail-inspector",
-        "flow-flowdetail-loops",
-        "flow-flowdetail-flow-facts",
-        "flow-flowdetail-save",
-    ] {
-        assert_no_selector(&mut cx, absent);
-    }
-    assert_eq!(app_screen(handle, &mut cx), Some(Screen::FlowDetail));
+    assert_selector(&mut cx, "flow-workflow-unreadable");
+    assert_no_selector(&mut cx, "flow-workflow-add");
+    assert_no_selector(&mut cx, "flow-workflow-save");
+    assert_no_selector(&mut cx, "flow-flowdetail-page");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
     assert_eq!(
         handle
             .read_with(&cx, |app, _| app.flow_route_for_probe())
@@ -1999,26 +2119,14 @@ fn broken_and_deleted_flows_show_honest_detail_errors_and_refresh_on_scans(
         )),
         "the broken flow still keeps its exact slot identity"
     );
-
-    // The editor shows its own unreadable state for the broken named file and
-    // offers no edit control that could overwrite it.
-    click(&mut cx, "flow-flowdetail-open-editor");
-    assert_selector(&mut cx, "flow-workflow-unreadable");
-    assert_no_selector(&mut cx, "flow-workflow-add");
-    assert_no_selector(&mut cx, "flow-workflow-save");
-    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
     click(&mut cx, "flow-back");
-    assert_selector(&mut cx, "flow-flowdetail-error");
-    assert_eq!(app_screen(handle, &mut cx), Some(Screen::FlowDetail));
-    click(&mut cx, "flow-flowdetail-back");
     assert_selector(&mut cx, "flow-repo-flows");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::RepoFlows));
 
     // A valid flow whose file is deleted while its scoped editor is open
     // degrades to the editor's honest unreadable state, never the previous
     // graph or a control that could overwrite the missing file.
     click(&mut cx, "flow-repo-card-delivery");
-    assert_selector(&mut cx, "flow-flowdetail-node-plan");
-    click(&mut cx, "flow-flowdetail-open-editor");
     assert_selector(&mut cx, "flow-workflow-column");
     assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
     fs::remove_file(&delivery_path).expect("remove the named flow file");
@@ -2052,34 +2160,9 @@ fn broken_and_deleted_flows_show_honest_detail_errors_and_refresh_on_scans(
         "the editor route keeps the deleted flow's identity"
     );
 
-    // Back restores Flow detail; the scan's current store reading shows the
-    // same honest missing-flow error there, never the previous graph.
-    click(&mut cx, "flow-back");
-    assert_selector(&mut cx, "flow-flowdetail-error");
-    assert!(has_label(&mut cx, "This flow could not be shown"));
-    assert!(any_label_contains(&mut cx, "no longer in the repository"));
-    assert!(any_label_contains(&mut cx, ".flow/delivery.toml"));
-    assert_no_selector(&mut cx, "flow-flowdetail-diagram");
-    assert_no_selector(&mut cx, "flow-flowdetail-node-plan");
-    assert_no_selector(&mut cx, "flow-flowdetail-flow-facts");
-    handle
-        .read_with(&cx, |app, _| {
-            assert_eq!(app.screen_for_probe(), Some(Screen::FlowDetail));
-            assert_eq!(
-                app.flow_route_for_probe(),
-                Some((
-                    repo.clone(),
-                    Some(FlowRef::Named("delivery".to_owned())),
-                    delivery_path.clone()
-                )),
-                "the route keeps the flow identity while the error is shown"
-            );
-        })
-        .expect("the window is open");
-
     // Back returns to the flow view, whose scan-updated cards no longer include
     // the deleted flow.
-    click(&mut cx, "flow-flowdetail-back");
+    click(&mut cx, "flow-back");
     assert_selector(&mut cx, "flow-repo-flows");
     assert_no_selector(&mut cx, "flow-repo-card-delivery");
     assert_selector(&mut cx, "flow-repo-card-implement");
@@ -2274,7 +2357,8 @@ fn flow_added_triggers_a_prompt_scan_so_the_new_card_appears(cx: &mut TestAppCon
     );
     assert_selector(&mut cx, "flow-repo-card-delivery");
     assert!(has_label(&mut cx, "3 steps · 1 gate"));
-    assert!(has_label(&mut cx, ".flow/reviewcheck.toml"));
+    assert!(any_label_contains(&mut cx, ".flow/reviewcheck.toml"));
+    assert_no_selector(&mut cx, "flow-repo-card-reviewcheck-file");
     assert!(
         fake.attempts().is_empty(),
         "the parent's prompt scan started no authoring session"
@@ -2314,11 +2398,11 @@ fn scan_refresh_preserves_the_open_composer_prompt_example_draft_and_selection(
     click(&mut cx, "flow-repo-repo-a");
     assert_selector(&mut cx, "flow-repo-card-delivery");
 
-    // "New flow" opens the composer above the cards and focuses the prompt.
+    // "New flow" opens the composer above the cards and focuses the prompt;
+    // the design's suggestion is seeded. Replacing it simulates the person
+    // selecting/replacing the suggestion with their own request.
     click(&mut cx, "flow-repo-flows-new");
     assert_selector(&mut cx, "flow-compose");
-    cx.simulate_input("Draft a release flow");
-    draw(&mut cx);
     let compose = handle
         .update(&mut cx, |app, _window, cx| {
             app.screens_for_probe()
@@ -2329,6 +2413,20 @@ fn scan_refresh_preserves_the_open_composer_prompt_example_draft_and_selection(
                 .clone()
         })
         .expect("the window is open");
+    assert_eq!(
+        handle
+            .read_with(&cx, |_, cx| compose.read(cx).prompt_text(cx))
+            .expect("the window is open"),
+        "Add a docs flow based on implement, with no build gates."
+    );
+    handle
+        .update(&mut cx, |_app, window, cx| {
+            compose.update(cx, |compose, cx| {
+                compose.set_prompt("Draft a release flow", window, cx)
+            });
+        })
+        .expect("the window is open");
+    draw(&mut cx);
     assert_eq!(
         handle
             .read_with(&cx, |_, cx| compose.read(cx).prompt_text(cx))
@@ -2437,7 +2535,7 @@ fn scan_refresh_preserves_the_open_composer_prompt_example_draft_and_selection(
 }
 
 #[gpui_kit::gpui::test]
-fn flow_detail_selection_route_and_card_selection_survive_a_scan_refresh(cx: &mut TestAppContext) {
+fn flow_editor_route_and_card_selection_survive_a_scan_refresh(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let scratch = Scratch::new("routes-detail-refresh");
     let home = scratch.root.join("home");
@@ -2466,12 +2564,10 @@ fn flow_detail_selection_route_and_card_selection_survive_a_scan_refresh(cx: &mu
     wait_for_repo_count(handle, &mut cx, 1);
     click(&mut cx, "flow-rail-repos");
     click(&mut cx, "flow-repo-card-delivery");
-    assert_selector(&mut cx, "flow-flowdetail-node-code");
+    assert_selector(&mut cx, "flow-workflow-column");
 
-    // Select a non-default node, then change the store with a real scan while
-    // the detail stays open.
-    click(&mut cx, "flow-flowdetail-node-code");
-    assert_selector(&mut cx, "flow-flowdetail-selected-code");
+    // Change the store with a real scan while the flow-scoped editor stays
+    // open: the route and the selected card behind it must survive.
     let extra_ref = FlowRef::Named("extra".to_owned());
     write_flow_file(
         &repo,
@@ -2501,10 +2597,9 @@ fn flow_detail_selection_route_and_card_selection_survive_a_scan_refresh(cx: &mu
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    assert_selector(&mut cx, "flow-flowdetail-page");
-    assert_selector(&mut cx, "flow-flowdetail-selected-code");
-    assert!(has_label(&mut cx, "delivery"));
-    assert_eq!(app_screen(handle, &mut cx), Some(Screen::FlowDetail));
+    assert_selector(&mut cx, "flow-workflow-column");
+    assert_selector(&mut cx, "flow-repo-back");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
     assert_eq!(
         handle
             .read_with(&cx, |app, _| app.flow_route_for_probe())
@@ -2519,7 +2614,7 @@ fn flow_detail_selection_route_and_card_selection_survive_a_scan_refresh(cx: &mu
 
     // Back returns to the flow view with the old card still selected and the
     // new card present from the same scan.
-    click(&mut cx, "flow-flowdetail-back");
+    click(&mut cx, "flow-back");
     assert_selector(&mut cx, "flow-repo-card-extra");
     let selected = handle
         .read_with(&cx, |app, cx| {
@@ -2537,4 +2632,127 @@ fn flow_detail_selection_route_and_card_selection_survive_a_scan_refresh(cx: &mu
         "the selected card survives the scan"
     );
     assert!(fake.attempts().is_empty());
+}
+
+#[gpui_kit::gpui::test]
+fn back_to_repositories_and_all_repos_open_the_runs_board_and_back_restores(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("routes-back-board");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = git_repo(
+        &scratch,
+        "repo-a",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let repo_b = git_repo(
+        &scratch,
+        "repo-b",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo_a.clone(), repo_b.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 2);
+
+    // Enter Repos and select one repository: the repository flow view shows.
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-repo-a");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Repos);
+            assert_eq!(app.screen_for_probe(), Some(Screen::RepoFlows));
+            assert_eq!(app.selected_repo_for_probe(), Some(repo_a.as_path()));
+            assert_eq!(app.history_len_for_probe(), 1);
+        })
+        .expect("the window is open");
+
+    // Back to repositories in the view's own header lands on the Runs board
+    // with All Repos scope and pushes the view it leaves once.
+    click(&mut cx, "flow-repo-flows-back");
+    assert_selector(&mut cx, "flow-board");
+    assert_selector(&mut cx, "flow-runs-all");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Runs);
+            assert_eq!(app.screen_for_probe(), None);
+            assert_eq!(app.selected_run_for_probe(), None);
+            assert_eq!(app.selected_repo_for_probe(), None);
+            assert_eq!(app.flow_route_for_probe(), None);
+            assert_eq!(app.history_len_for_probe(), 2);
+        })
+        .expect("the window is open");
+
+    // The title-bar Back restores the repository flow view and its card.
+    click(&mut cx, "flow-back");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Repos);
+            assert_eq!(app.screen_for_probe(), Some(Screen::RepoFlows));
+            assert_eq!(app.selected_repo_for_probe(), Some(repo_a.as_path()));
+            assert_eq!(app.history_len_for_probe(), 1);
+        })
+        .expect("the window is open");
+
+    // The Repositories list's All Repos row is the same door.
+    click(&mut cx, "flow-repo-all");
+    assert_selector(&mut cx, "flow-board");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Runs);
+            assert_eq!(app.screen_for_probe(), None);
+            assert_eq!(app.selected_run_for_probe(), None);
+            assert_eq!(app.selected_repo_for_probe(), None);
+            assert_eq!(app.history_len_for_probe(), 2);
+        })
+        .expect("the window is open");
+    click(&mut cx, "flow-back");
+    assert_selector(&mut cx, "flow-repo-flows");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Repos);
+            assert_eq!(app.screen_for_probe(), Some(Screen::RepoFlows));
+            assert_eq!(app.selected_repo_for_probe(), Some(repo_a.as_path()));
+            assert_eq!(app.history_len_for_probe(), 1);
+        })
+        .expect("the window is open");
+
+    // The Runs list's own All Repos row keeps its existing behavior: it only
+    // changes the board scope, putting no extra entry on the Back stack.
+    click(&mut cx, "flow-rail-runs");
+    assert_selector(&mut cx, "flow-board");
+    let before = handle
+        .read_with(&cx, |app, _| app.history_len_for_probe())
+        .expect("the window is open");
+    click(&mut cx, "flow-runs-all");
+    assert_selector(&mut cx, "flow-board");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Runs);
+            assert_eq!(app.screen_for_probe(), None);
+            assert_eq!(app.selected_repo_for_probe(), None);
+            assert_eq!(app.history_len_for_probe(), before);
+        })
+        .expect("the window is open");
+    assert!(
+        fake.attempts().is_empty(),
+        "the navigation probes started no authoring session"
+    );
 }

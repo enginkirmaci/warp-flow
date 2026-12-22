@@ -1,36 +1,46 @@
-//! The repository flow view: the body under the repository head — the
-//! repository facts strip, the inline **New flow** composer and the flow cards.
+//! The repository flow view: its own page header, the compact repository
+//! strip, the inline **New flow** composer and the flow cards.
 //!
 //! The view is a standalone GPUI entity composed for Task 16's repository
-//! route. It owns the repository's `RepoView` snapshot, the facts panel and
-//! the composer's open/closed placement; it never routes, never edits a flow
-//! file, never scans the repository and never reads the filesystem, git or a
-//! README inside render:
+//! route. It owns the repository's `RepoView` snapshot, the facts strip and
+//! the composer's open/closed placement; it never routes (it emits events for
+//! the integration), never edits a flow file, never scans the repository and
+//! never reads the filesystem, git or a README inside render:
 //!
-//! - The **facts strip** renders the selected repository's real
+//! - The **page header** carries a plain **Back to repositories** link, the
+//!   repository name as the title, a flow-icon count line and, only while the
+//!   composer is closed, the primary **New flow** button. Back emits
+//!   [`RepoFlowsEvent::BackToRepositories`]; the integration lands on the Runs
+//!   board with All Repos scope and pushes the view it leaves.
+//!
+//! - The **repository strip** renders the selected repository's real
 //!   [`crate::repo_facts`] reading. The blocking probe runs on the background
 //!   executor behind [`FactsProvider`]'s generation guard, after the
 //!   deterministic [`FACTS_SETTLE_DELAY`] window; a headless probe advances the
 //!   executor clock by that delay and then pumps until the reading settles.
-//!   Loading, ready and error are honest states. With flows the strip stays
-//!   compact and shows a bounded README excerpt; with no flows it expands and
-//!   shows the whole README. A non-git folder reports the same note as the Add
-//!   page and only its real file facts (language/build and README).
+//!   Loading, ready and error are honest states. The ready strip has one row
+//!   with the folder path, branch, working-tree and (when meaningful) sync
+//!   pills and the **Open in Station** action, and a second row with
+//!   owner/repo, language/build and last commit. Only a repository with no
+//!   flows shows the README row (the whole README, never an excerpt). A
+//!   non-git folder reports the same note as the Add page and only its real
+//!   file facts (language/build and README).
 //! - The **flow cards** come from the scanned [`RepoView::flows`] and are
 //!   rendered from that snapshot only. A card shows the flow's name/id,
-//!   steps/gates, the compact step chain derived from its valid graph, its
-//!   source file (`.flow/...`) and an honest problem state for a broken or
-//!   unreadable flow. Cards are keyboard-reachable buttons with stable
-//!   `flow-repo-card-*` selectors and an accessible name; clicking or pressing
-//!   Enter/Space selects the card and emits [`RepoFlowsEvent::OpenFlow`]. There
-//!   are no edit or save controls.
-//! - The **New flow** action appears in the Flows head while the composer is
-//!   closed. Opening it embeds the [`FlowCompose`] entity above the cards. This
-//!   view owns one `FlowCompose` entity and builds it in
+//!   steps/gates, the chip chain derived from its valid graph and an honest
+//!   problem state for a broken or unreadable flow. The `.flow/...` source
+//!   file stays in the accessible name, never painted as a separate row.
+//!   Cards are keyboard-reachable buttons with stable `flow-repo-card-*`
+//!   selectors; clicking or pressing Enter/Space selects the card and emits
+//!   [`RepoFlowsEvent::OpenFlow`]. There are no edit or save controls.
+//! - The **New flow** action sits at the right of the page header while the
+//!   composer is closed. Opening it embeds the [`FlowCompose`] entity above
+//!   the cards. This view owns one `FlowCompose` entity and builds it in
 //!   [`RepoFlowsView::new`] from the same snapshot and the injected
 //!   `Arc<dyn Authoring>`. With zero flows the composer starts expanded and
 //!   the prompt takes focus. The cards remain rendered while the composer is
-//!   composing, generating, showing a draft or reporting an error.
+//!   composing, generating, showing a draft or reporting an error. With no
+//!   flows the quiet "No flows yet." line sits under the composer.
 //! - The view subscribes to [`FlowComposeEvent`]:
 //!   - `Added` closes the composer, clears its transient state and emits
 //!     [`RepoFlowsEvent::FlowAdded`] with the engine's slot identity and path.
@@ -57,6 +67,10 @@
 //! .detach();
 //! ```
 //!
+//! `BackToRepositories` is the third event: the parent lands on the Runs
+//! board with All Repos scope through `FlowApp::open_runs_board_all_repos`,
+//! pushing the view being left once so the title-bar Back restores it.
+//!
 //! - `new` builds the view for the selected repository, auto-opening the
 //!   composer when it has no flows and focusing the prompt.
 //! - [`RepoFlowsView::set_snapshot`] is the scan-refresh seam for the same
@@ -75,31 +89,30 @@
 //!   [`RepoFlowsView::select_flow`] let the integration mirror its own actions;
 //!   [`RepoFlowsView::composer_open`] is the guard for Ctrl-K focus rules (the
 //!   composer owns the prompt field while open).
-//! - The parent wraps the view under the repository head (`render_repo_detail`
-//!   keeps the name/path/Open in Station head); the view renders only the
-//!   body.
+//! - The parent keeps the `flow-repo-detail` wrapper but wraps only the
+//!   flow-scoped editor under the old repository head; the repository flow
+//!   view draws its own header. Flow detail draws its own too.
 //!
 //! # Stable debug selectors
 //!
-//! - `flow-repo-flows` (root), `flow-repo-flows-scroll`,
+//! - `flow-repo-flows` (root), `flow-repo-flows-header`,
+//!   `flow-repo-flows-back`, `flow-repo-flows-title`, `flow-repo-flows-meta`,
+//!   `flow-repo-flows-count`, `flow-repo-flows-new`, `flow-repo-flows-scroll`,
 //!   `flow-repo-flows-missing`
-//! - `flow-repo-flows-facts`, `flow-repo-flows-facts-title`,
-//!   `flow-repo-flows-facts-source`, `flow-repo-flows-facts-loading`,
+//! - `flow-repo-flows-facts`, `flow-repo-flows-facts-loading`,
 //!   `flow-repo-flows-facts-ready`, `flow-repo-flows-facts-error`,
 //!   `flow-repo-flows-facts-idle`, `flow-repo-flows-non-git`,
-//!   `flow-repo-flows-fact-<key>` (`root`, `branch`, `tree`, `sync`, `remote`,
-//!   `language`, `commit`), `flow-repo-flows-readme`,
-//!   `flow-repo-flows-readme-path`, `flow-repo-flows-readme-full`,
-//!   `flow-repo-flows-readme-excerpt`, `flow-repo-flows-readme-excerpt-note`,
-//!   `flow-repo-flows-readme-missing`, `flow-repo-flows-readme-empty`,
+//!   `flow-repo-station`, `flow-repo-flows-fact-<key>` (`root`, `branch`,
+//!   `tree`, `sync`, `remote`, `language`, `commit`),
+//!   `flow-repo-flows-readme`,
+//!   `flow-repo-flows-readme-full`, `flow-repo-flows-readme-missing`,
+//!   `flow-repo-flows-readme-empty`,
 //!   `flow-repo-flows-readme-unavailable`
-//! - `flow-repo-flows-head`, `flow-repo-flows-title`, `flow-repo-flows-count`,
-//!   `flow-repo-flows-new`, `flow-repo-flows-problem`,
-//!   `flow-repo-flows-empty`, `flow-repo-flows-compose`,
-//!   `flow-repo-flows-cards`
+//! - `flow-repo-flows-problem`, `flow-repo-flows-empty`,
+//!   `flow-repo-flows-compose`, `flow-repo-flows-cards`
 //! - `flow-repo-card-<key>` (a flow id, else its file stem, slugged; a
 //!   duplicate gets `-2`, `-3`, …), with `-name`, `-meta`, `-chain`,
-//!   `-problem` and `-file` children
+//!   and `-problem` children
 //! - the embedded composer keeps its own `flow-compose-*` selectors
 //!
 //! A card's accessible name is `Open flow <name>, <steps/gates or problem>,
@@ -127,6 +140,7 @@ use crate::repo_facts::{
 };
 use crate::store::{self, FlowView, RepoView, Snapshot};
 use crate::theme;
+use crate::ui::flow_chain::render_chain;
 use crate::ui::flow_compose::{FlowCompose, FlowComposeEvent};
 use crate::ui::flow_facts::relative_flow_path;
 use crate::ui::plural;
@@ -141,14 +155,18 @@ use crate::ui::repos_add::facts_note;
 /// waiting for it.
 pub const FACTS_SETTLE_DELAY: Duration = Duration::from_millis(200);
 
-/// How much of a README the compact strip shows before saying it is an excerpt.
-const COMPACT_README_LINES: usize = 3;
-const COMPACT_README_CHARS: usize = 280;
+/// The widest the composer and the cards grow inside the scroll area, matching
+/// the design's flow column; the header and the strip stay full width.
+const CONTENT_MAX_WIDTH: f32 = 860.;
 
 /// What the repository flow view asks its parent to do; the view itself routes
 /// nothing and writes nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepoFlowsEvent {
+    /// **Back to repositories** was pressed. The parent lands on the Runs
+    /// board with All Repos scope and one history entry, so the title-bar
+    /// Back returns to this repository view.
+    BackToRepositories,
     /// A flow card was activated. `repo` is the configured repository path the
     /// view is showing; `flow` is the engine slot identity (the legacy slot or
     /// the named id) when the store knows it; `path` is the flow file the store
@@ -244,10 +262,31 @@ impl RepoFlowsView {
         };
         view.request_facts(cx);
         if compose_open {
+            view.seed_default_prompt(window, cx);
             let compose = view.compose.clone();
             compose.update(cx, |compose, cx| compose.focus_prompt(window, cx));
         }
         view
+    }
+
+    /// Seed the design's suggested prompt for this repository: a first flow
+    /// names the repository, an existing flow names the flow to build on. A
+    /// missing repository seeds nothing.
+    fn seed_default_prompt(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.snapshot.repo(&self.repo_path) else {
+            return;
+        };
+        let repo_name = crate::ui::window::repo_label(&self.repo_path);
+        let flow_name = repo
+            .flows
+            .iter()
+            .find(|flow| flow.is_valid())
+            .or_else(|| repo.flows.first())
+            .map(FlowView::label);
+        let compose = self.compose.clone();
+        compose.update(cx, |compose, cx| {
+            compose.prefill_default_prompt(&repo_name, flow_name.as_deref(), window, cx);
+        });
     }
 
     /// The configured path of the repository this view shows.
@@ -307,6 +346,7 @@ impl RepoFlowsView {
             return;
         }
         self.compose_open = true;
+        self.seed_default_prompt(window, cx);
         let compose = self.compose.clone();
         compose.update(cx, |compose, cx| compose.focus_prompt(window, cx));
         cx.notify();
@@ -381,6 +421,7 @@ impl RepoFlowsView {
         }
         self.request_facts(cx);
         if changed && self.compose_open {
+            self.seed_default_prompt(window, cx);
             let compose = self.compose.clone();
             compose.update(cx, |compose, cx| compose.focus_prompt(window, cx));
         }
@@ -507,80 +548,19 @@ impl RepoFlowsView {
 
     // ---- rendering --------------------------------------------------------
 
-    /// The facts strip: a real reading, or an honest loading/error/missing
-    /// state. It never performs I/O and the cards below never wait on it.
-    fn render_facts(&self, repo: &RepoView) -> AnyElement {
-        let has_flows = repo.flow_count() > 0;
-        let mut card = div()
-            .id("flow-repo-flows-facts")
-            .debug_selector(|| "flow-repo-flows-facts".into())
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .w_full()
-            .min_w_0()
-            .p(px(theme::scaled(14.)))
-            .rounded(px(theme::scaled(10.)))
-            .border_1()
-            .border_color(theme::hairline())
-            .bg(theme::panel())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .id("flow-repo-flows-facts-title")
-                            .debug_selector(|| "flow-repo-flows-facts-title".into())
-                            .role(Role::Heading)
-                            .aria_label("Repository facts")
-                            .test_support()
-                            .text_size(px(theme::font_heading()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child("Repository facts"),
-                    )
-                    .child(
-                        div()
-                            .id("flow-repo-flows-facts-source")
-                            .debug_selector(|| "flow-repo-flows-facts-source".into())
-                            .role(Role::Group)
-                            .aria_label(
-                                "Read from the repository on this computer, never from Warp \
-                                 Station.",
-                            )
-                            .test_support()
-                            .text_size(px(theme::font_sub()))
-                            .text_color(theme::text_muted())
-                            .child(
-                                "Read from the repository on this computer, never from Warp \
-                                 Station.",
-                            ),
-                    ),
-            );
-        let state = match self.facts.state() {
-            None => facts_idle(),
-            Some(FactsState::Loading { path }) => facts_loading(path),
-            Some(FactsState::Ready(facts)) => facts_ready(facts, !has_flows),
-            Some(FactsState::Error { path, message }) => facts_error(path, message),
-        };
-        card = card.child(state);
-        card.into_any_element()
-    }
-
-    /// The repository flow section: the head with the New flow action while the
-    /// composer is closed, the composer when open, any discovery problem and
-    /// the flow cards (or the honest empty state). Cards are always rendered
-    /// independently of the composer's state.
-    fn render_flows(&self, repo: &RepoView, cx: &mut Context<Self>) -> AnyElement {
-        let count = repo.flow_count();
-        let mut head = div()
-            .debug_selector(|| "flow-repo-flows-head".into())
+    /// The page header: the **Back to repositories** link, the repository name
+    /// and count line, and the primary **New flow** action while the composer
+    /// is closed. The parent no longer draws a head above this view.
+    fn render_header(
+        &self,
+        title: String,
+        count: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut title_row = div()
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(10.))
             .w_full()
             .min_w_0()
             .child(
@@ -588,54 +568,87 @@ impl RepoFlowsView {
                     .id("flow-repo-flows-title")
                     .debug_selector(|| "flow-repo-flows-title".into())
                     .role(Role::Heading)
-                    .aria_label("Flows")
+                    .aria_label(title.clone())
                     .test_support()
-                    .text_size(px(theme::font_heading()))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_screen_title()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .child("Flows"),
-            )
-            .child(
-                div()
-                    .id("flow-repo-flows-count")
-                    .debug_selector(|| "flow-repo-flows-count".into())
-                    .role(Role::Status)
-                    .aria_label(plural(count, "flow"))
-                    .test_support()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child(plural(count, "flow")),
-            )
-            .child(div().flex_1());
-        if !self.compose_open {
-            head = head.child(
-                div()
-                    .debug_selector(|| "flow-repo-flows-new".into())
-                    .flex_shrink_0()
-                    .child(controls::button(
-                        "flow-repo-flows-new-button",
-                        "New flow",
-                        controls::BtnKind::Chip,
-                        theme::accent(),
-                        theme::font_control(),
-                        true,
-                        cx.listener(|this, _, window, cx| this.open_composer(window, cx)),
-                    )),
+                    .child(title),
             );
+        if !self.compose_open && count.is_some() {
+            title_row = title_row.child(new_flow_button(cx));
         }
-
-        let mut section = div()
+        let mut header = div()
+            .id("flow-repo-flows-header")
+            .debug_selector(|| "flow-repo-flows-header".into())
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(5.))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .pt(px(theme::scaled(14.)))
+            .pb(px(theme::scaled(12.)))
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(back_link(cx))
+            .child(title_row);
+        if let Some(count) = count {
+            header = header.child(meta_line(count));
+        }
+        header.into_any_element()
+    }
+
+    /// The compact repository strip: the real [`crate::repo_facts`] reading,
+    /// or an honest loading/idle/error row. It never performs I/O and the
+    /// cards below never wait on it.
+    fn render_facts(&self, repo: &RepoView, cx: &mut Context<Self>) -> AnyElement {
+        let has_flows = repo.flow_count() > 0;
+        let path_display = store::display_path(&self.repo_path);
+        let state = match self.facts.state() {
+            None => facts_idle(&path_display, cx),
+            Some(FactsState::Loading { path }) => facts_loading(path, cx),
+            Some(FactsState::Ready(facts)) => facts_ready(facts, !has_flows, cx),
+            Some(FactsState::Error { path, message }) => facts_error(path, message, cx),
+        };
+        div()
+            .id("flow-repo-flows-facts")
+            .debug_selector(|| "flow-repo-flows-facts".into())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
             .w_full()
             .min_w_0()
-            .child(head);
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(theme::scaled(10.)))
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(state)
+            .into_any_element()
+    }
+
+    /// The composer and the cards directly under the strip: no Flows heading
+    /// and no separate New flow row. A discovery problem stays honest; a
+    /// no-flow repository shows the quiet "No flows yet." line under the
+    /// composer.
+    fn render_flows(&self, repo: &RepoView, cx: &mut Context<Self>) -> AnyElement {
+        let count = repo.flow_count();
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .max_w(px(theme::scaled(CONTENT_MAX_WIDTH)))
+            .min_w_0();
         if let Some(problem) = &repo.flows_problem {
-            section = section.child(flows_problem(problem));
+            column = column.child(flows_problem(problem));
         }
         if self.compose_open {
-            section = section.child(
+            column = column.child(
                 div()
                     .debug_selector(|| "flow-repo-flows-compose".into())
                     .w_full()
@@ -645,12 +658,12 @@ impl RepoFlowsView {
         }
         if count == 0 {
             if repo.flows_problem.is_none() {
-                section = section.child(flows_empty());
+                column = column.child(flows_empty());
             }
         } else {
-            section = section.child(self.render_cards(repo, cx));
+            column = column.child(self.render_cards(repo, cx));
         }
-        section.into_any_element()
+        column.into_any_element()
     }
 
     /// The flow cards from the snapshot, in store order (legacy slot first,
@@ -662,7 +675,7 @@ impl RepoFlowsView {
             .debug_selector(|| "flow-repo-flows-cards".into())
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(8.))
             .w_full()
             .min_w_0();
         for (flow, key) in repo.flows.iter().zip(keys.iter()) {
@@ -671,40 +684,26 @@ impl RepoFlowsView {
         cards.into_any_element()
     }
 
-    /// One flow card: name/id, counts, chain or problem, source file. Clicking
-    /// or Enter/Space selects the card and emits `OpenFlow`; there is no edit
-    /// or save affordance.
+    /// One flow card in the design's shape: a head row with the flow glyph,
+    /// the name, the right-aligned step/gate counts and a chevron, then the
+    /// kind-coloured chip chain (or the honest problem for an invalid flow).
+    /// Clicking or Enter/Space selects the card and emits `OpenFlow`; there is
+    /// no edit or save affordance.
     fn render_flow_card(&self, key: &str, flow: &FlowView, cx: &mut Context<Self>) -> AnyElement {
         let base = format!("flow-repo-card-{key}");
         let name_selector = format!("{base}-name");
         let meta_selector = format!("{base}-meta");
         let chain_selector = format!("{base}-chain");
         let problem_selector = format!("{base}-problem");
-        let file_selector = format!("{base}-file");
         let label = flow.label();
         let file = relative_flow_path(&flow.path);
         let valid = flow.is_valid();
-        let meta = format!(
-            "{} · {}",
-            plural(flow.steps, "step"),
-            plural(flow.gates, "gate")
-        );
-        let problem = flow.problem.as_deref().map(one_line);
-        let chain = if valid {
-            flow.graph
-                .as_ref()
-                .map(|graph| {
-                    graph
-                        .steps
-                        .iter()
-                        .map(|step| step.id.clone())
-                        .collect::<Vec<_>>()
-                        .join(" → ")
-                })
-                .unwrap_or_default()
+        let meta = if valid {
+            flow_counts_meta(flow)
         } else {
             String::new()
         };
+        let problem = flow.problem.as_deref().map(one_line);
         let selected = self.selected_flow.as_deref() == Some(flow.path.as_path());
         let mut accessible = match (&problem, valid) {
             (Some(problem), _) => {
@@ -730,22 +729,19 @@ impl RepoFlowsView {
             .tab_index(0)
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(8.))
             .w_full()
             .min_w_0()
-            .p(px(theme::scaled(14.)))
-            .rounded(px(theme::scaled(10.)))
+            .px(px(theme::scaled(14.)))
+            .py(px(theme::scaled(12.)))
+            .rounded(px(theme::scaled(2.)))
             .border_1()
             .border_color(if selected {
                 theme::accent()
             } else {
                 theme::hairline()
             })
-            .bg(if selected {
-                theme::raised()
-            } else {
-                theme::panel()
-            })
+            .bg(theme::panel())
             .hover(|style| style.bg(theme::raised()))
             .focus_visible(|style| style.border_color(theme::accent()))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -757,83 +753,67 @@ impl RepoFlowsView {
                     cx.stop_propagation();
                 }
             }));
-        let name_id = name_selector.clone();
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .w_full()
-                .min_w_0()
-                .child(icon(
-                    "icons/icon-flow.svg",
-                    px(theme::icon_small()),
-                    if valid {
-                        theme::accent_ink()
-                    } else {
-                        theme::DANGER
-                    },
-                ))
-                .child(
-                    div()
-                        .id(SharedString::from(name_selector))
-                        .debug_selector(move || name_id.clone())
-                        .role(Role::Heading)
-                        .aria_label(label.clone())
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(theme::font_name()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(file_selector.clone()))
-                        .debug_selector(move || file_selector.clone())
-                        .role(Role::Group)
-                        .aria_label(file.clone())
-                        .test_support()
-                        .flex_shrink_0()
-                        .font_family(theme::code_font())
-                        .text_size(px(theme::font_micro()))
-                        .text_color(theme::text_muted())
-                        .child(file),
-                ),
-        );
-        if valid {
-            let meta_id = meta_selector.clone();
-            card = card.child(
+        let mut head = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_w_0()
+            .child(icon(
+                "icons/icon-flow.svg",
+                px(theme::scaled(15.)),
+                if valid {
+                    theme::accent_ink()
+                } else {
+                    theme::DANGER
+                },
+            ))
+            .child(
                 div()
-                    .id(SharedString::from(meta_selector))
-                    .debug_selector(move || meta_id.clone())
+                    .id(SharedString::from(name_selector.clone()))
+                    .debug_selector({
+                        let name_selector = name_selector.clone();
+                        move || name_selector.clone()
+                    })
+                    .role(Role::Heading)
+                    .aria_label(label.clone())
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_name()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(label),
+            );
+        if valid {
+            head = head.child(
+                div()
+                    .id(SharedString::from(meta_selector.clone()))
+                    .debug_selector({
+                        let meta_selector = meta_selector.clone();
+                        move || meta_selector.clone()
+                    })
                     .role(Role::Group)
                     .aria_label(meta.clone())
                     .test_support()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
                     .child(meta.clone()),
             );
-            let chain_text = if chain.is_empty() {
-                "No steps declared.".to_owned()
-            } else {
-                chain
-            };
-            let chain_id = chain_selector.clone();
-            card = card.child(
-                div()
-                    .id(SharedString::from(chain_selector))
-                    .debug_selector(move || chain_id.clone())
-                    .role(Role::Group)
-                    .aria_label(chain_text.clone())
-                    .test_support()
-                    .whitespace_normal()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
-                    .child(chain_text),
-            );
+        }
+        head = head.child(icon(
+            "icons/icon-chevron-right.svg",
+            px(theme::scaled(14.)),
+            theme::text_muted(),
+        ));
+        card = card.child(head);
+        if valid {
+            if let Some(graph) = flow.graph.as_ref() {
+                card = card.child(render_chain(chain_selector, graph));
+            }
         } else {
             let problem_text =
                 problem.unwrap_or_else(|| "the flow has no readable graph".to_owned());
@@ -871,7 +851,11 @@ impl Render for RepoFlowsView {
             .min_h_0()
             .bg(theme::surface());
         let Some(repo) = self.snapshot.repo(&self.repo_path) else {
-            return root.child(
+            let title = self.repo_path.file_name().map_or_else(
+                || store::display_path(&self.repo_path),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            return root.child(self.render_header(title, None, cx)).child(
                 div()
                     .id("flow-repo-flows-scroll")
                     .debug_selector(|| "flow-repo-flows-scroll".into())
@@ -905,14 +889,17 @@ impl Render for RepoFlowsView {
                             )
                             .child(div().text_color(theme::text_dim()).child(
                                 "This repository is no longer in the list. Select a \
-                                         repository or add one from the list pane.",
+                                     repository or add one from the list pane.",
                             )),
                     ),
             );
         };
-        let facts = self.render_facts(repo);
+        let title = repo.name.clone();
+        let count = repo.flow_count();
+        let header = self.render_header(title, Some(count), cx);
+        let facts = self.render_facts(repo, cx);
         let flows = self.render_flows(repo, cx);
-        root.child(
+        root.child(header).child(facts).child(
             div()
                 .id("flow-repo-flows-scroll")
                 .debug_selector(|| "flow-repo-flows-scroll".into())
@@ -922,33 +909,181 @@ impl Render for RepoFlowsView {
                 .min_h_0()
                 .overflow_y_scroll()
                 .px(px(theme::scaled(shell::DETAIL_PADDING)))
-                .py(px(16.))
-                .gap(px(14.))
-                .child(facts)
+                .pt(px(theme::scaled(18.)))
+                .pb(px(theme::scaled(28.)))
                 .child(flows),
         )
     }
 }
 
-// ---- facts strip -----------------------------------------------------------
+// ---- page header pieces ----------------------------------------------------
+
+/// The plain **Back to repositories** link at the top of the page header.
+fn back_link(cx: &mut Context<RepoFlowsView>) -> AnyElement {
+    div()
+        .id("flow-repo-flows-back")
+        .debug_selector(|| "flow-repo-flows-back".into())
+        .a11y_button("Back to repositories")
+        .test_support()
+        .cursor_pointer()
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .h(px(theme::scaled(24.)))
+        .px(px(theme::scaled(4.)))
+        .ml(px(-4.))
+        .rounded(px(6.))
+        .text_size(px(theme::font_sub()))
+        .text_color(theme::text_muted())
+        .hover(|style| style.text_color(theme::text()))
+        .focus_visible(|style| style.bg(theme::raised()))
+        .on_click(cx.listener(|_this, _, _, cx| {
+            cx.emit(RepoFlowsEvent::BackToRepositories);
+        }))
+        .on_key_down(cx.listener(|_this, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                cx.emit(RepoFlowsEvent::BackToRepositories);
+                cx.stop_propagation();
+            }
+        }))
+        .child(icon(
+            "icons/icon-arrow-left.svg",
+            px(theme::icon_tiny()),
+            theme::text_muted(),
+        ))
+        .child("Back to repositories")
+        .into_any_element()
+}
+
+/// The primary **New flow** button in the page header. It is drawn only while
+/// the composer is closed.
+fn new_flow_button(cx: &mut Context<RepoFlowsView>) -> AnyElement {
+    div()
+        .debug_selector(|| "flow-repo-flows-new".into())
+        .flex_shrink_0()
+        .child(controls::button_with_icon(
+            "flow-repo-flows-new-button",
+            "New flow",
+            controls::BtnKind::Primary(theme::on_accent()),
+            theme::accent(),
+            theme::font_control(),
+            true,
+            controls::ButtonIcon(
+                icon(
+                    "icons/icon-plus.svg",
+                    px(theme::scaled(15.)),
+                    theme::on_accent(),
+                )
+                .into_any_element(),
+            ),
+            cx.listener(|this, _, window, cx| this.open_composer(window, cx)),
+        ))
+        .into_any_element()
+}
+
+/// The flow-icon count line under the repository title.
+fn meta_line(count: usize) -> AnyElement {
+    let label = plural(count, "flow");
+    div()
+        .id("flow-repo-flows-meta")
+        .debug_selector(|| "flow-repo-flows-meta".into())
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(icon(
+            "icons/icon-flow.svg",
+            px(theme::scaled(14.)),
+            theme::text_muted(),
+        ))
+        .child(
+            div()
+                .id("flow-repo-flows-count")
+                .debug_selector(|| "flow-repo-flows-count".into())
+                .role(Role::Status)
+                .aria_label(label.clone())
+                .test_support()
+                .text_size(px(theme::font_sub()))
+                .text_color(theme::text_muted())
+                .child(label),
+        )
+        .into_any_element()
+}
+
+/// The **Open in Station** action in the strip's first row. It launches the
+/// sibling app for a person and is never part of any run or facts path.
+fn station_action(cx: &mut Context<RepoFlowsView>) -> AnyElement {
+    div()
+        .id("flow-repo-station")
+        .debug_selector(|| "flow-repo-station".into())
+        .a11y_button("Open in Station")
+        .test_support()
+        .cursor_pointer()
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .h(px(theme::scaled(24.)))
+        .px(px(theme::scaled(4.)))
+        .rounded(px(6.))
+        .text_size(px(theme::font_micro()))
+        .text_color(theme::text_muted())
+        .hover(|style| style.text_color(theme::text()))
+        .focus_visible(|style| style.bg(theme::raised()))
+        .on_click(cx.listener(|_this, _, _, _| open_station()))
+        .on_key_down(cx.listener(|_this, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                open_station();
+                cx.stop_propagation();
+            }
+        }))
+        .child(icon(
+            "icons/icon-external.svg",
+            px(theme::scaled(12.)),
+            theme::text_muted(),
+        ))
+        .child("Open in Station")
+        .into_any_element()
+}
+
+fn open_station() {
+    if let Err(error) = warpui_kit_platform::sibling::open("warp-station") {
+        tracing::warn!("could not launch warp-station: {error}");
+    }
+}
+
+// ---- repository strip ------------------------------------------------------
 
 /// The quiet state before a reading exists (the view normally requests one at
 /// construction).
-fn facts_idle() -> AnyElement {
+fn facts_idle(path_display: &str, cx: &mut Context<RepoFlowsView>) -> AnyElement {
+    let label = "Repository details have not been loaded.";
     div()
         .id("flow-repo-flows-facts-idle")
         .debug_selector(|| "flow-repo-flows-facts-idle".into())
         .role(Role::Status)
-        .aria_label("Repository details have not been loaded.")
+        .aria_label(label)
         .test_support()
-        .text_size(px(theme::font_sub()))
-        .text_color(theme::text_dim())
-        .child("Repository details have not been loaded.")
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .w_full()
+        .min_w_0()
+        .child(path_fact(path_display.to_owned()))
+        .child(
+            div()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child(label),
+        )
+        .child(div().flex_1())
+        .child(station_action(cx))
         .into_any_element()
 }
 
 /// The loading state for `path`, shown while the background probe runs.
-fn facts_loading(path: &Path) -> AnyElement {
+fn facts_loading(path: &Path, cx: &mut Context<RepoFlowsView>) -> AnyElement {
     let display = store::display_path(path);
     let label = format!("Reading repository details from {display}");
     div()
@@ -959,15 +1094,24 @@ fn facts_loading(path: &Path) -> AnyElement {
         .test_support()
         .flex()
         .items_center()
+        .flex_wrap()
         .gap(px(8.))
-        .text_size(px(theme::font_sub()))
-        .text_color(theme::text_dim())
-        .child(format!("Reading repository details from {display}…"))
+        .w_full()
+        .min_w_0()
+        .child(path_fact(display))
+        .child(
+            div()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child("Reading repository details…"),
+        )
+        .child(div().flex_1())
+        .child(station_action(cx))
         .into_any_element()
 }
 
-/// The honest failure state. The flow cards and New flow never depend on it.
-fn facts_error(path: &Path, message: &str) -> AnyElement {
+/// The honest failure state, compact. The cards and New flow never depend on it.
+fn facts_error(path: &Path, message: &str, cx: &mut Context<RepoFlowsView>) -> AnyElement {
     let display = store::display_path(path);
     let summary = format!("Repository details could not be read for {display}.");
     let label = format!("{summary} {message}");
@@ -980,108 +1124,326 @@ fn facts_error(path: &Path, message: &str) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(4.))
-        .rounded(px(6.))
-        .bg(theme::well())
-        .border_1()
-        .border_color(theme::hairline())
-        .px(px(10.))
-        .py(px(8.))
-        .text_size(px(theme::font_sub()))
-        .line_height(relative(1.35))
+        .w_full()
+        .min_w_0()
         .child(
             div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.))
+                .w_full()
+                .min_w_0()
+                .child(path_fact(display))
+                .child(div().flex_1())
+                .child(station_action(cx)),
+        )
+        .child(
+            div()
+                .text_size(px(theme::font_micro()))
+                .line_height(relative(1.35))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::DANGER)
                 .child(summary),
         )
         .child(
             div()
-                .text_color(theme::text_dim())
-                .child(message.to_owned()),
-        )
-        .child(
-            div()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(px(theme::font_micro()))
+                .line_height(relative(1.35))
                 .text_color(theme::text_muted())
-                .child("The flow list and New flow do not wait for repository details."),
+                .child(message.to_owned()),
         )
         .into_any_element()
 }
 
-/// The ready reading: git facts for a checkout, only the real file facts and
-/// the same non-git note as the Add page for a plain folder, and the README
-/// either compact (with flows) or expanded (without).
-fn facts_ready(facts: &RepoFacts, expanded: bool) -> AnyElement {
-    let compact = !expanded;
-    let mut panel = div()
+/// The ready reading: the design's two rows and, only for a repository with no
+/// flows, the full README row.
+fn facts_ready(
+    facts: &RepoFacts,
+    include_readme: bool,
+    cx: &mut Context<RepoFlowsView>,
+) -> AnyElement {
+    let mut strip = div()
         .debug_selector(|| "flow-repo-flows-facts-ready".into())
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .min_w_0();
+        .gap(px(5.))
+        .w_full()
+        .min_w_0()
+        .child(facts_row_one(facts, cx));
     if let Some(note) = facts_note(facts) {
-        panel = panel.child(facts_banner(&note));
+        strip = strip.child(facts_banner(&note));
     }
-    let mut rows = div().flex().flex_wrap().gap(px(12.)).w_full().min_w_0();
+    strip = strip.child(facts_row_two(facts));
+    if include_readme {
+        strip = strip.child(render_readme(&facts.readme));
+    }
+    strip.into_any_element()
+}
+
+/// The strip's first row: folder path, branch, working-tree and (when
+/// meaningful) sync pills, then the **Open in Station** action at the right.
+fn facts_row_one(facts: &RepoFacts, cx: &mut Context<RepoFlowsView>) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_x(px(8.))
+        .gap_y(px(4.))
+        .w_full()
+        .min_w_0()
+        .child(icon(
+            "icons/icon-folder.svg",
+            px(theme::scaled(14.)),
+            theme::accent_ink(),
+        ))
+        .child(path_fact(facts.display_path.clone()));
     if facts.is_git {
-        if let Some(root) = &facts.root
-            && root != &facts.path
-        {
-            rows = rows.child(fact_cell(
-                "root",
-                "Git root",
-                store::display_path(root),
-                compact,
+        row = row
+            .child(branch_pill(&facts.branch))
+            .child(tree_pill(facts.working_tree));
+        if let Some((text, aria)) = sync_pill_text(facts.sync) {
+            row = row.child(fact_pill(
+                "flow-repo-flows-fact-sync",
+                aria,
+                theme::text_dim(),
+                vec![div().child(text).into_any_element()],
             ));
         }
-        rows = rows
-            .child(fact_cell(
-                "branch",
-                "Branch",
-                branch_words(&facts.branch),
-                compact,
-            ))
-            .child(fact_cell(
-                "tree",
-                "Working tree",
-                working_tree_words(facts.working_tree),
-                compact,
-            ))
-            .child(fact_cell("sync", "Sync", sync_words(facts.sync), compact))
-            .child(fact_cell(
-                "remote",
-                "Remote / owner",
-                remote_words(facts.origin.as_ref()),
-                compact,
-            ))
-            .child(fact_cell(
-                "language",
-                "Language / build",
-                language_build_words(facts.language_build.as_ref()),
-                compact,
-            ))
-            .child(fact_cell(
-                "commit",
-                "Last commit",
-                last_commit_words(facts.last_commit.as_ref()),
-                compact,
-            ));
-    } else {
-        // A non-git folder has no branch, tree, sync, remote or commit to
-        // report. Its root manifest and README are still real files.
-        rows = rows.child(fact_cell(
-            "language",
-            "Language / build",
-            language_build_words(facts.language_build.as_ref()),
-            compact,
+    }
+    row = row.child(div().flex_1()).child(station_action(cx));
+    row.into_any_element()
+}
+
+/// The strip's second row: owner/repo, language/build and the last commit
+/// (hash, subject, age), separated by the design's dot. A non-git folder only
+/// carries its real file facts (language/build).
+fn facts_row_two(facts: &RepoFacts) -> AnyElement {
+    let mut segments: Vec<AnyElement> = Vec::new();
+    if facts.is_git {
+        let aria = format!("Remote / owner: {}", remote_words(facts.origin.as_ref()));
+        let display = remote_display(facts.origin.as_ref());
+        segments.push(fact_segment(
+            "flow-repo-flows-fact-remote",
+            aria,
+            vec![div().child(display).into_any_element()],
         ));
     }
-    panel
-        .child(rows)
-        .child(render_readme(&facts.readme, expanded))
+    let language = language_build_words(facts.language_build.as_ref());
+    segments.push(fact_segment(
+        "flow-repo-flows-fact-language",
+        format!("Language / build: {language}"),
+        vec![div().child(language).into_any_element()],
+    ));
+    if facts.is_git {
+        segments.push(commit_segment(facts.last_commit.as_ref()));
+    }
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_x(px(8.))
+        .gap_y(px(2.))
+        .w_full()
+        .min_w_0();
+    let mut first = true;
+    for segment in segments {
+        if !first {
+            row = row.child(
+                div()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::line_strong())
+                    .child("·"),
+            );
+        }
+        row = row.child(segment);
+        first = false;
+    }
+    row.into_any_element()
+}
+
+/// The visible owner/repo form of the origin remote; an unparseable remote
+/// keeps its honest URL/host form and no remote says so.
+fn remote_display(origin: Option<&Remote>) -> String {
+    match origin {
+        Some(Remote {
+            owner_repo: Some(owner_repo),
+            ..
+        }) => format!("{} / {}", owner_repo.owner, owner_repo.repo),
+        Some(remote) => remote_words(Some(remote)),
+        None => remote_words(None),
+    }
+}
+
+fn commit_segment(commit: Option<&LastCommit>) -> AnyElement {
+    let aria = format!("Last commit: {}", last_commit_words(commit));
+    let mut children: Vec<AnyElement> = Vec::new();
+    if let Some(commit) = commit {
+        children.push(
+            div()
+                .font_family(theme::code_font())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_dim())
+                .child(commit.short_hash.clone())
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .min_w_0()
+                .max_w(px(theme::scaled(360.)))
+                .truncate()
+                .child(commit.subject.clone())
+                .into_any_element(),
+        );
+        if let Some(age) = commit_age(commit) {
+            children.push(
+                div()
+                    .flex_shrink_0()
+                    .text_color(theme::text_muted())
+                    .child(format!("· {age}"))
+                    .into_any_element(),
+            );
+        }
+    } else {
+        children.push(div().child("No commits yet").into_any_element());
+    }
+    fact_segment("flow-repo-flows-fact-commit", aria, children)
+}
+
+/// One compact fact segment, with its full name in the accessible label.
+fn fact_segment(selector: &'static str, aria: String, children: Vec<AnyElement>) -> AnyElement {
+    let mut segment = div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .role(Role::Group)
+        .aria_label(aria)
+        .test_support()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .min_w_0()
+        .text_size(px(theme::font_micro()))
+        .text_color(theme::text_dim());
+    for child in children {
+        segment = segment.child(child);
+    }
+    segment.into_any_element()
+}
+
+/// The folder path on the strip's first row, monospaced and truncated with the
+/// whole path in its tooltip and accessible label.
+fn path_fact(display: String) -> AnyElement {
+    let tooltip = display.clone();
+    let aria = format!("Repository path: {display}");
+    div()
+        .id("flow-repo-flows-fact-root")
+        .debug_selector(|| "flow-repo-flows-fact-root".into())
+        .role(Role::Group)
+        .aria_label(aria)
+        .test_support()
+        .font_family(theme::code_font())
+        .text_size(px(theme::font_micro()))
+        .text_color(theme::text_dim())
+        .min_w_0()
+        .max_w(px(theme::scaled(520.)))
+        .truncate()
+        .tooltip(tooltip_text(tooltip))
+        .child(display)
         .into_any_element()
 }
 
-/// The non-git note banner inside the facts strip.
+fn branch_pill(branch: &Branch) -> AnyElement {
+    let words = branch_words(branch);
+    fact_pill(
+        "flow-repo-flows-fact-branch",
+        format!("Branch: {words}"),
+        theme::text_dim(),
+        vec![
+            icon(
+                "icons/icon-branch.svg",
+                px(theme::scaled(12.)),
+                theme::BRANCH,
+            )
+            .into_any_element(),
+            div().child(words).into_any_element(),
+        ],
+    )
+}
+
+fn tree_pill(tree: WorkingTree) -> AnyElement {
+    let words = working_tree_words(tree);
+    let color = match tree {
+        WorkingTree::Clean => theme::OK,
+        WorkingTree::Uncommitted(_) => theme::CHANGES,
+        WorkingTree::Unknown => theme::text_muted(),
+    };
+    fact_pill(
+        "flow-repo-flows-fact-tree",
+        format!("Working tree: {words}"),
+        color,
+        vec![
+            div()
+                .flex_shrink_0()
+                .w(px(theme::scaled(6.)))
+                .h(px(theme::scaled(6.)))
+                .rounded(px(999.))
+                .bg(color)
+                .into_any_element(),
+            div().child(words).into_any_element(),
+        ],
+    )
+}
+
+/// The visible and accessible wording of the sync pill, or `None` when there
+/// is nothing meaningful to say (an in-sync or unknown tracking state).
+fn sync_pill_text(sync: Sync) -> Option<(String, String)> {
+    let visible = match sync {
+        Sync::InSync => return None,
+        Sync::Ahead(ahead) => format!("ahead {ahead}"),
+        Sync::Behind(behind) => format!("behind {behind}"),
+        Sync::Diverged { ahead, behind } => format!("ahead {ahead}, behind {behind}"),
+        Sync::NoUpstream => "no upstream".to_owned(),
+        Sync::NoRemote => "no remote".to_owned(),
+        Sync::Unknown => return None,
+    };
+    Some((visible, format!("Sync: {}", sync_words(sync))))
+}
+
+/// One pill on the strip's first row, with its full fact in the accessible
+/// label.
+fn fact_pill(
+    selector: &'static str,
+    aria: String,
+    color: gpui::Rgba,
+    children: Vec<AnyElement>,
+) -> AnyElement {
+    let mut pill = div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .role(Role::Group)
+        .aria_label(aria)
+        .test_support()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .h(px(theme::scaled(20.)))
+        .px(px(theme::scaled(7.)))
+        .rounded(px(999.))
+        .border_1()
+        .border_color(theme::border_light())
+        .bg(theme::well())
+        .text_size(px(theme::font_micro()))
+        .text_color(color)
+        .min_w_0();
+    for child in children {
+        pill = pill.child(child);
+    }
+    pill.into_any_element()
+}
+
+/// The non-git note inside the strip: the same wording as the Add page.
 fn facts_banner(note: &str) -> AnyElement {
     div()
         .id("flow-repo-flows-non-git")
@@ -1090,93 +1452,44 @@ fn facts_banner(note: &str) -> AnyElement {
         .aria_label(note.to_owned())
         .test_support()
         .flex()
-        .items_start()
-        .gap(px(8.))
-        .rounded(px(6.))
-        .bg(theme::well())
-        .border_1()
-        .border_color(theme::hairline())
-        .px(px(10.))
-        .py(px(8.))
-        .text_size(px(theme::font_sub()))
-        .line_height(relative(1.35))
-        .text_color(theme::text_dim())
+        .items_center()
+        .gap(px(6.))
+        .w_full()
+        .min_w_0()
+        .text_size(px(theme::font_micro()))
+        .text_color(theme::text_muted())
         .child(icon(
             "icons/icon-info.svg",
-            px(theme::icon_tiny()),
+            px(theme::scaled(12.)),
             theme::text_muted(),
         ))
-        .child(div().flex_1().min_w_0().child(note.to_owned()))
-        .into_any_element()
-}
-
-/// One labelled fact in the strip, with the full value available as a tooltip
-/// when the row truncates it.
-fn fact_cell(key: &'static str, label: &'static str, value: String, compact: bool) -> AnyElement {
-    let selector = format!("flow-repo-flows-fact-{key}");
-    let value_selector = format!("{selector}-value");
-    let aria_label = format!("{label}: {value}");
-    let tooltip = value.clone();
-    let max_width = if compact { 240. } else { 420. };
-    div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .role(Role::Group)
-        .aria_label(aria_label)
-        .test_support()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .min_w(px(theme::scaled(120.)))
-        .max_w(px(theme::scaled(max_width)))
         .child(
             div()
-                .text_size(px(theme::font_label()))
-                .text_color(theme::text_muted())
-                .child(label),
-        )
-        .child(
-            div()
-                .id(SharedString::from(value_selector))
+                .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(px(theme::font_sub()))
-                .text_color(theme::text_dim())
-                .tooltip(tooltip_text(tooltip))
-                .child(value),
+                .whitespace_normal()
+                .child(note.to_owned()),
         )
         .into_any_element()
 }
 
-/// The README block: the whole text when the repository has no flows (the
-/// expanded strip), a bounded excerpt otherwise, and honest missing/unavailable
-/// wording. Its content comes only from the ready facts reading.
-fn render_readme(readme: &Readme, expanded: bool) -> AnyElement {
-    let mut block = div()
-        .id("flow-repo-flows-readme")
-        .debug_selector(|| "flow-repo-flows-readme".into())
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .min_w_0()
-        .child(
-            div()
-                .text_size(px(theme::font_label()))
-                .text_color(theme::text_muted())
-                .child("README"),
-        );
+/// The README row, drawn only for a repository with no flows: the design's
+/// whole README under the strip, with honest missing/empty/unavailable
+/// wording.
+fn render_readme(readme: &Readme) -> AnyElement {
+    let mut content = div().flex().flex_col().gap(px(2.)).flex_1().min_w_0();
     match readme {
         Readme::Missing => {
             let text = "No README found at the repository root.";
-            block = block.child(
+            content = content.child(
                 div()
                     .id("flow-repo-flows-readme-missing")
                     .debug_selector(|| "flow-repo-flows-readme-missing".into())
                     .role(Role::Status)
                     .aria_label(text)
                     .test_support()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
                     .child(text),
             );
         }
@@ -1184,41 +1497,24 @@ fn render_readme(readme: &Readme, expanded: bool) -> AnyElement {
             let file_name = store::display_path(path);
             if text.trim().is_empty() {
                 let words = format!("{file_name} is empty.");
-                block = block.child(
+                content = content.child(
                     div()
                         .id("flow-repo-flows-readme-empty")
                         .debug_selector(|| "flow-repo-flows-readme-empty".into())
                         .role(Role::Status)
                         .aria_label(words.clone())
                         .test_support()
-                        .text_size(px(theme::font_sub()))
-                        .text_color(theme::text_dim())
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
                         .child(words),
                 );
             } else {
-                block = block
-                    .child(
-                        div()
-                            .id("flow-repo-flows-readme-path")
-                            .debug_selector(|| "flow-repo-flows-readme-path".into())
-                            .role(Role::Group)
-                            .aria_label(format!("README file: {file_name}"))
-                            .test_support()
-                            .font_family(theme::code_font())
-                            .text_size(px(theme::font_mono_meta()))
-                            .text_color(theme::text_muted())
-                            .child(file_name.clone()),
-                    )
-                    .child(if expanded {
-                        full_readme(text)
-                    } else {
-                        excerpt_readme(text, &file_name)
-                    });
+                content = content.child(full_readme(text));
             }
         }
         Readme::Unavailable { path, problem } => {
             let words = readme_problem_text(path, problem);
-            block = block.child(
+            content = content.child(
                 div()
                     .id("flow-repo-flows-readme-unavailable")
                     .debug_selector(|| "flow-repo-flows-readme-unavailable".into())
@@ -1226,17 +1522,38 @@ fn render_readme(readme: &Readme, expanded: bool) -> AnyElement {
                     .aria_label(words.clone())
                     .test_support()
                     .whitespace_normal()
-                    .text_size(px(theme::font_sub()))
+                    .text_size(px(theme::font_micro()))
                     .line_height(relative(1.35))
-                    .text_color(theme::text_dim())
+                    .text_color(theme::text_muted())
                     .child(words),
             );
         }
     }
-    block.into_any_element()
+    div()
+        .id("flow-repo-flows-readme")
+        .debug_selector(|| "flow-repo-flows-readme".into())
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .w_full()
+        .min_w_0()
+        .pt(px(theme::scaled(7.)))
+        .border_t_1()
+        .border_color(theme::border_light())
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_dim())
+                .child("README"),
+        )
+        .child(content)
+        .into_any_element()
 }
 
-/// The expanded README: the whole text from the bounded facts reading.
+/// The whole README: its real text from the bounded facts reading, as the
+/// design's quiet strip row (never a card of its own).
 fn full_readme(text: &str) -> AnyElement {
     div()
         .id("flow-repo-flows-readme-full")
@@ -1244,53 +1561,13 @@ fn full_readme(text: &str) -> AnyElement {
         .role(Role::Group)
         .aria_label(text.to_owned())
         .test_support()
-        .rounded(px(6.))
-        .bg(theme::well())
-        .border_1()
-        .border_color(theme::hairline())
-        .px(px(10.))
-        .py(px(8.))
-        .text_size(px(theme::font_sub()))
-        .line_height(relative(1.4))
-        .text_color(theme::text_dim())
+        .min_w_0()
         .whitespace_normal()
+        .line_height(relative(1.4))
+        .text_size(px(theme::font_micro()))
+        .text_color(theme::text_dim())
         .child(text.to_owned())
         .into_any_element()
-}
-
-/// The compact README: a bounded excerpt, saying so only when it really is
-/// one.
-fn excerpt_readme(text: &str, file_name: &str) -> AnyElement {
-    let (excerpt, truncated) = readme_excerpt(text, COMPACT_README_LINES, COMPACT_README_CHARS);
-    let mut block = div().flex().flex_col().gap(px(4.)).min_w_0().child(
-        div()
-            .id("flow-repo-flows-readme-excerpt")
-            .debug_selector(|| "flow-repo-flows-readme-excerpt".into())
-            .role(Role::Group)
-            .aria_label(excerpt.clone())
-            .test_support()
-            .rounded(px(6.))
-            .bg(theme::well())
-            .border_1()
-            .border_color(theme::hairline())
-            .px(px(10.))
-            .py(px(8.))
-            .text_size(px(theme::font_sub()))
-            .line_height(relative(1.4))
-            .text_color(theme::text_dim())
-            .whitespace_normal()
-            .child(excerpt),
-    );
-    if truncated {
-        block = block.child(
-            div()
-                .debug_selector(|| "flow-repo-flows-readme-excerpt-note".into())
-                .text_size(px(theme::font_sub()))
-                .text_color(theme::text_muted())
-                .child(format!("Showing an excerpt of {file_name}.")),
-        );
-    }
-    block.into_any_element()
 }
 
 // ---- flows section ---------------------------------------------------------
@@ -1334,39 +1611,37 @@ fn flows_problem(message: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// The honest no-flow state. The composer above it is how the first flow is
-/// added; the repository view never fabricates a card.
+/// The honest no-flow state: the design's quiet "No flows yet." line under
+/// the composer. The repository view never fabricates a card.
 fn flows_empty() -> AnyElement {
     div()
         .id("flow-repo-flows-empty")
         .debug_selector(|| "flow-repo-flows-empty".into())
         .role(Role::Status)
-        .aria_label("No flows yet. Describe the first flow above to add it.")
+        .aria_label("No flows yet.")
         .test_support()
         .flex()
-        .flex_col()
-        .gap(px(4.))
+        .items_center()
         .w_full()
         .min_w_0()
-        .p(px(theme::scaled(14.)))
-        .rounded(px(theme::scaled(10.)))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(theme::panel())
-        .child(
-            div()
-                .text_size(px(theme::font_sub()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child("No flows yet"),
-        )
-        .child(
-            div()
-                .text_size(px(theme::font_sub()))
-                .text_color(theme::text_dim())
-                .child("Describe the first flow above and add it to this repository."),
-        )
+        .px(px(theme::scaled(4.)))
+        .py(px(theme::scaled(16.)))
+        .text_size(px(theme::font_sub()))
+        .line_height(relative(1.45))
+        .text_color(theme::text_muted())
+        .child("No flows yet.")
         .into_any_element()
+}
+
+/// The card's right-aligned counts: `N steps · M gates`, or `N steps · no
+/// gates` when the flow declares none, matching the design.
+fn flow_counts_meta(flow: &FlowView) -> String {
+    let gates = if flow.gates == 0 {
+        "no gates".to_owned()
+    } else {
+        plural(flow.gates, "gate")
+    };
+    format!("{} · {gates}", plural(flow.steps, "step"))
 }
 
 /// The stable selector token of every card, in store order. A flow's id (or,
@@ -1530,30 +1805,4 @@ fn readme_problem_text(path: &Path, problem: &ReadmeProblem) -> String {
         ),
         ReadmeProblem::Unreadable(reason) => format!("{name} could not be read: {reason}"),
     }
-}
-
-/// The first `max_lines` lines / `max_chars` characters of a README, and
-/// whether anything was left out. A README that fits reports `false`, so the
-/// strip only says "excerpt" when it really is one.
-fn readme_excerpt(text: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
-    let mut out = String::new();
-    for (lines_taken, line) in text.lines().enumerate() {
-        if lines_taken >= max_lines {
-            return (out, true);
-        }
-        let remaining = max_chars.saturating_sub(out.chars().count());
-        if remaining == 0 {
-            return (out, true);
-        }
-        if lines_taken > 0 {
-            out.push('\n');
-        }
-        let line_chars = line.chars().count();
-        if line_chars > remaining {
-            out.extend(line.chars().take(remaining));
-            return (out, true);
-        }
-        out.push_str(line);
-    }
-    (out, false)
 }

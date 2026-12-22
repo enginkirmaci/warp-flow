@@ -338,8 +338,10 @@ fn a_press_anywhere_else_disarms_a_forget(cx: &mut TestAppContext) {
         "the first press armed the row"
     );
 
-    // a press anywhere else takes the arm back without removing anything
-    click(cx, "flow-repo-all");
+    // a press elsewhere in the repository view takes the arm back without
+    // removing anything or navigating away (the All Repos row now opens the
+    // Runs board, which would replace this list)
+    click(cx, "flow-repo-flows-facts");
     assert!(
         cx.debug_bounds("flow-list-forget-armed-0").is_none(),
         "the press elsewhere disarmed the row"

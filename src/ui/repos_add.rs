@@ -12,7 +12,9 @@
 //!   subscribes to the page and performs the settings update, scan, adoption
 //!   and navigation. A facts failure never blocks this event; the add decision
 //!   is the folder's existence and the duplicate rule alone.
-//! - [`ReposAddEvent::Cancel`] comes from Cancel, Back and Escape. The page
+//! - [`ReposAddEvent::Cancel`] comes from Cancel and Escape;
+//!   [`ReposAddEvent::BackToRepositories`] comes from the Back to repositories
+//!   breadcrumb. Both clear the form. The page
 //!   has already cleared its field and invalidated any in-flight facts probe;
 //!   the integration restores the view and history entry it replaced.
 //!
@@ -40,15 +42,32 @@
 //! scheduler only fires a timer when its clock moves); the loading state is
 //! visible before that.
 //!
+//! The layout follows the OpenDesign Add repository page: a banded header with
+//! the **Back to repositories** link, the **Add repository** title and the
+//! Cancel/Add actions; then a scrollable two-column grid (max 920, gap 16,
+//! collapsing to one column on narrow windows). The left column is a bordered
+//! **Folder** card with the monospaced path field, its inline validation error
+//! and a resolved status line (folder name, then `· git repository · branch
+//! <branch>` or `· not a git repository`), followed by the honest helper copy.
+//! The right column is the bordered **Repository details** card: the identity
+//! (repository name and branch/sync/working-tree pills), divided Owner,
+//! Remote, Language, Build and Last commit rows, and a README section. A
+//! non-git folder shows only its real file facts (language, build, README).
+//! There is no Warp Station claim anywhere on this page: every fact is read
+//! from the folder and its local git.
+//!
 //! Stable debug selectors (owned here for the integration probe):
 //! `flow-add-repo-page`, `flow-add-repo-title`, `flow-add-repo-back`,
-//! `flow-add-repo-path`, `flow-add-repo-cancel`, `flow-add-repo-submit`,
-//! `flow-add-repo-error`, `flow-add-repo-note`, `flow-add-repo-facts`,
+//! `flow-add-repo-path`, `flow-add-repo-path-label`, `flow-add-repo-cancel`,
+//! `flow-add-repo-submit`, `flow-add-repo-error`, `flow-add-repo-resolved`,
+//! `flow-add-repo-note`, `flow-add-repo-folder-card`, `flow-add-repo-grid`,
+//! `flow-add-repo-facts`, `flow-add-repo-facts-title`,
+//! `flow-add-repo-facts-source`, `flow-add-repo-facts-name`,
 //! `flow-add-repo-facts-empty`, `flow-add-repo-loading`,
 //! `flow-add-repo-facts-ready`, `flow-add-repo-facts-error`,
-//! `flow-add-repo-non-git`, and `flow-add-repo-fact-<key>` for each row
-//! (`root`, `branch`, `tree`, `sync`, `remote`, `language`, `commit`,
-//! `readme`).
+//! `flow-add-repo-non-git`, and `flow-add-repo-fact-<key>` for each pill and
+//! row (`branch`, `tree`, `sync`, `owner`, `remote`, `language`, `build`,
+//! `commit`, `readme`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -58,23 +77,40 @@ use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, Focusable, FontWeight, KeyDownEvent, Render,
     SharedString, Window, div, px, relative,
 };
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
-use warpui_kit_core::tooltip::tooltip_text;
-use warpui_kit_core::{controls, field, icon, shell};
+use warpui_kit_core::a11y::A11y;
+use warpui_kit_core::{controls, field, icon, icon_data, shell};
 
 use crate::repo_facts::{
-    self, Branch, FactsProvider, FactsRequest, FactsState, LanguageBuild, LastCommit, Readme,
-    ReadmeProblem, Remote, RepoFacts, Sync, WorkingTree,
+    self, Branch, FactsProvider, FactsRequest, FactsState, LastCommit, Readme, ReadmeProblem,
+    Remote, RepoFacts, Sync, WorkingTree,
 };
 use crate::store;
 use crate::theme;
 
 const PAGE_TITLE: &str = "Add repository";
-const PAGE_SUBTITLE: &str = "Add a folder to Warp Flow. Repository details are read from the \
-                            repository on this computer, not from Warp Station.";
 const PATH_PLACEHOLDER: &str = "~/code/project";
-const FOLDER_NOTE: &str =
-    "A folder that is not a git repository is still accepted; a run there has no branch to merge.";
+const FOLDER_HELPER: &str = "A git repository on this computer; the folder is not copied.";
+const FACTS_HELPER: &str = "The facts on the right are read from the repository folder and its \
+                            local git. Flows are created on this page after adding.";
+/// The quiet source hint on the details card. The facts are a local probe, so
+/// the hint names the folder, never Warp Station.
+const FACTS_SOURCE: &str = "from this folder";
+
+/// The content grid's design metrics: the 920 px column pair, its 360 px form
+/// column, and the viewport width below which the pair folds into one column.
+/// These are window-pixel layout measures (like the prototype's CSS), not
+/// text-scaled type: at 1500 px the design keeps two columns even when the
+/// desktop text scale is large.
+const ADD_GRID_MAX_WIDTH: f32 = 920.;
+const ADD_FORM_WIDTH: f32 = 360.;
+const ADD_GRID_BREAKPOINT: f32 = 1250.;
+
+/// The glyphs the page needs that the app's icon set does not ship, drawn in
+/// the same 24-box stroke style as the assets so they take the theme colour.
+const ICON_BACK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>"#;
+const ICON_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"#;
 
 /// How long the path field must stay unchanged before the blocking facts
 /// probe starts. Loading is shown as soon as the typed folder exists; only the
@@ -127,9 +163,12 @@ pub enum ReposAddEvent {
         /// never canonicalized here).
         path: PathBuf,
     },
-    /// Cancel, Back or Escape: restore the view and history entry the page
+    /// Cancel or Escape: restore the view and history entry the page
     /// replaced and drop the form.
     Cancel,
+    /// The header's **Back to repositories**: leave the page and land on the
+    /// Runs board with All Repos scope, dropping the form.
+    BackToRepositories,
 }
 
 /// The add path rules, in one place: trim, resolve (`store::resolve_path`,
@@ -378,9 +417,8 @@ impl ReposAddPage {
         self.submit(cx);
     }
 
-    /// Cancel, Back or Escape: clear the unsaved form, invalidate any in-flight
-    /// facts probe and ask the integration to restore the prior view.
-    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Drop the unsaved form and any in-flight facts probe without emitting.
+    fn discard_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.error = None;
@@ -388,7 +426,20 @@ impl ReposAddPage {
         self.settle = self.settle.wrapping_add(1);
         self.last_input.clear();
         cx.notify();
+    }
+
+    /// Cancel or Escape: clear the unsaved form, invalidate any in-flight
+    /// facts probe and ask the integration to restore the prior view.
+    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_form(window, cx);
         cx.emit(ReposAddEvent::Cancel);
+    }
+
+    /// The Back to repositories breadcrumb: clear the form and ask the
+    /// integration to land on the Runs board with All Repos scope.
+    pub fn back_to_repositories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_form(window, cx);
+        cx.emit(ReposAddEvent::BackToRepositories);
     }
 
     /// The typed path, for the headless probe.
@@ -476,27 +527,44 @@ fn remote_words(origin: Option<&Remote>) -> String {
     let Some(remote) = origin else {
         return "No origin remote".to_owned();
     };
-    match (&remote.owner_repo, &remote.host) {
-        (Some(owner_repo), Some(host)) => {
-            format!("{}/{} · {host}", owner_repo.owner, owner_repo.repo)
+    match (&remote.host, &remote.owner_repo) {
+        (Some(host), Some(owner_repo)) => {
+            format!("{host}/{}/{}", owner_repo.owner, owner_repo.repo)
         }
-        (Some(owner_repo), None) => format!("{}/{}", owner_repo.owner, owner_repo.repo),
+        (Some(host), None) => match &remote.path {
+            Some(path) => format!("{host}/{path}"),
+            None => remote.url.clone(),
+        },
         (None, _) => remote.url.clone(),
     }
 }
 
-fn language_build_words(language_build: Option<&LanguageBuild>) -> String {
-    match language_build {
-        Some(LanguageBuild {
-            language,
-            build: Some(build),
-        }) => format!("{language} · {build}"),
-        Some(LanguageBuild {
-            language,
-            build: None,
-        }) => language.clone(),
-        None => "Unknown".to_owned(),
+/// The name the page uses for a folder: its own last segment, falling back to
+/// the displayed path when there is none (a filesystem root).
+fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| store::display_path(path))
+}
+
+/// The resolved status fragments after the folder name: the git reality for a
+/// checkout, or the plain "not a git repository" for a folder that is not one.
+fn resolved_words(facts: &RepoFacts) -> String {
+    if facts.is_git {
+        format!("git repository · branch {}", branch_words(&facts.branch))
+    } else {
+        "not a git repository".to_owned()
     }
+}
+
+/// The "Owner" row value: the `owner` of an `owner/repo` origin, or the
+/// design's explicit empty mark when the local remote does not name one.
+fn owner_words(origin: Option<&Remote>) -> String {
+    origin
+        .and_then(Remote::owner)
+        .map(str::to_owned)
+        .unwrap_or_else(|| "—".to_owned())
 }
 
 fn commit_age(commit: &LastCommit) -> Option<String> {
@@ -560,114 +628,157 @@ fn readme_excerpt(text: &str, max_lines: usize, max_chars: usize) -> (String, bo
 }
 
 impl ReposAddPage {
+    /// The header band: the **Back to repositories** link above the title on
+    /// the left, the Cancel and primary Add actions on the right. There is no
+    /// header subtitle in the design.
+    fn render_header(&self, can_submit: bool, cx: &mut Context<Self>) -> AnyElement {
+        let back = div()
+            .id("flow-add-repo-back")
+            .debug_selector(|| "flow-add-repo-back".into())
+            .a11y_button("Back to repositories")
+            .test_support()
+            .tab_index(0)
+            .cursor_pointer()
+            .h(px(theme::scaled(24.)))
+            .flex()
+            .items_center()
+            .gap(px(theme::scaled(4.)))
+            .rounded(px(6.))
+            .text_size(px(theme::font_sub()))
+            .text_color(theme::text_muted())
+            .hover(|style| style.text_color(theme::text()))
+            .focus_visible(|style| style.bg(theme::raised()))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.back_to_repositories(window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.back_to_repositories(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(icon_data(
+                ICON_BACK_SVG,
+                px(theme::icon_tiny()),
+                theme::text_muted(),
+            ))
+            .child("Back to repositories");
+        let title = div()
+            .id("flow-add-repo-title")
+            .debug_selector(|| "flow-add-repo-title".into())
+            .role(gpui::Role::Heading)
+            .aria_label(PAGE_TITLE)
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(theme::font_screen_title()))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text())
+            .child(PAGE_TITLE);
+        let headmain = div()
+            .flex()
+            .flex_col()
+            .gap(px(theme::scaled(2.)))
+            .flex_1()
+            .min_w_0()
+            .child(back)
+            .child(title);
+        let cancel = div()
+            .debug_selector(|| "flow-add-repo-cancel".into())
+            .flex_shrink_0()
+            .child(controls::button(
+                "flow-add-repo-cancel-btn",
+                "Cancel",
+                controls::BtnKind::Chip,
+                theme::accent(),
+                theme::font_control(),
+                true,
+                cx.listener(|this, _, window, cx| this.cancel(window, cx)),
+            ));
+        let submit = div()
+            .debug_selector(|| "flow-add-repo-submit".into())
+            .flex_shrink_0()
+            .child(controls::button_with_icon(
+                "flow-add-repo-submit-btn",
+                "Add repository",
+                controls::BtnKind::Primary(theme::on_accent()),
+                theme::accent(),
+                theme::font_control(),
+                can_submit,
+                controls::ButtonIcon(
+                    div()
+                        .text_size(px(theme::font_control()))
+                        .text_color(theme::on_accent())
+                        .child("+")
+                        .into_any_element(),
+                ),
+                cx.listener(|this, _, _, cx| this.submit_from_button(cx)),
+            ));
+        let actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(theme::scaled(8.)))
+            .pb(px(theme::scaled(2.)))
+            .child(cancel)
+            .child(submit);
+        div()
+            .debug_selector(|| "flow-add-repo-head".into())
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_end()
+            .gap(px(theme::scaled(24.)))
+            .px(px(theme::scaled(22.)))
+            .pt(px(theme::scaled(14.)))
+            .pb(px(theme::scaled(16.)))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .bg(theme::window_chrome())
+            .child(headmain)
+            .child(actions)
+            .into_any_element()
+    }
+
     fn render_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let path_text = self.input.read(cx).value().to_string();
         let can_submit = !path_text.trim().is_empty();
         let focus = self.input.read(cx).focus_handle(cx);
         let error = self.error.clone();
+        let facts_state = self.facts.state().cloned();
+        let wide = window.viewport_size().width >= px(ADD_GRID_BREAKPOINT);
 
-        let header = div()
-            .debug_selector(|| "flow-add-repo-head".into())
-            .flex_shrink_0()
+        let mut folder_card = div()
+            .id("flow-add-repo-folder-card")
+            .debug_selector(|| "flow-add-repo-folder-card".into())
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .px(px(theme::scaled(shell::DETAIL_PADDING)))
-            .pt(px(16.))
-            .pb(px(12.))
-            .border_b_1()
+            .gap(px(theme::scaled(10.)))
+            .p(px(theme::scaled(14.)))
+            .rounded(px(8.))
+            .border_1()
             .border_color(theme::hairline())
             .bg(theme::panel())
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(div().debug_selector(|| "flow-add-repo-back".into()).child(
-                        controls::button(
-                            "flow-add-repo-back-btn",
-                            "Back to repositories",
-                            controls::BtnKind::Chip,
-                            theme::accent(),
-                            theme::font_control(),
-                            true,
-                            cx.listener(|this, _, window, cx| this.cancel(window, cx)),
-                        ),
-                    ))
-                    .child(
-                        div()
-                            .id("flow-add-repo-title")
-                            .debug_selector(|| "flow-add-repo-title".into())
-                            .role(gpui::Role::Heading)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(theme::font_screen_title()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child(PAGE_TITLE),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "flow-add-repo-cancel".into())
-                            .child(controls::button(
-                                "flow-add-repo-cancel-btn",
-                                "Cancel",
-                                controls::BtnKind::Chip,
-                                theme::accent(),
-                                theme::font_control(),
-                                true,
-                                cx.listener(|this, _, window, cx| this.cancel(window, cx)),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "flow-add-repo-submit".into())
-                            .child(controls::button(
-                                "flow-add-repo-submit-btn",
-                                "Add repository",
-                                controls::BtnKind::Primary(theme::on_accent()),
-                                theme::accent(),
-                                theme::font_control(),
-                                can_submit,
-                                cx.listener(|this, _, _, cx| this.submit_from_button(cx)),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "flow-add-repo-subtitle".into())
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child(PAGE_SUBTITLE),
-            );
-
-        let mut left = div()
-            .id("flow-add-repo-form")
-            .debug_selector(|| "flow-add-repo-form".into())
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(theme::scaled(shell::DETAIL_PADDING)))
-            .child(
-                div()
                     .debug_selector(|| "flow-add-repo-path-label".into())
-                    .text_size(px(theme::font_label()))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_dim())
-                    .child("Folder path"),
+                    .child("Folder"),
             )
             .child(
                 field::boxed("flow-add-repo-path", &focus, window, shell::field_height())
+                    .child(icon(
+                        "icons/icon-repos.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    ))
                     .child(field::mono_input(&self.input).aria_label("Folder path")),
             );
         if let Some(error) = error {
-            left = left.child(
+            folder_card = folder_card.child(
                 div()
                     .id("flow-add-repo-error")
                     .debug_selector(|| "flow-add-repo-error".into())
@@ -679,28 +790,59 @@ impl ReposAddPage {
                     .child(error),
             );
         }
-        left = left.child(
-            div()
-                .debug_selector(|| "flow-add-repo-note".into())
-                .flex()
-                .items_start()
-                .gap(px(8.))
-                .rounded(px(6.))
-                .bg(theme::well())
-                .border_1()
-                .border_color(theme::hairline())
-                .px(px(10.))
-                .py(px(8.))
-                .text_size(px(theme::font_sub()))
-                .line_height(relative(1.35))
-                .text_color(theme::text_dim())
-                .child(icon(
-                    "icons/icon-info.svg",
-                    px(theme::icon_tiny()),
-                    theme::text_muted(),
-                ))
-                .child(div().flex_1().min_w_0().child(FOLDER_NOTE)),
-        );
+        if let Some(resolved) = resolved_line(facts_state.as_ref()) {
+            folder_card = folder_card.child(resolved);
+        }
+
+        let notes = div()
+            .debug_selector(|| "flow-add-repo-note".into())
+            .flex()
+            .flex_col()
+            .gap(px(theme::scaled(10.)))
+            .text_size(px(theme::font_micro()))
+            .line_height(relative(1.42))
+            .text_color(theme::text_muted())
+            .child(FOLDER_HELPER)
+            .child(FACTS_HELPER);
+
+        let form = div()
+            .id("flow-add-repo-form")
+            .debug_selector(|| "flow-add-repo-form".into())
+            .flex()
+            .flex_col()
+            .gap(px(theme::scaled(10.)))
+            .min_w_0()
+            .when(wide, |column| column.w(px(ADD_FORM_WIDTH)).flex_none())
+            .when(!wide, |column| column.w_full())
+            .child(folder_card)
+            .child(notes);
+
+        let grid = div()
+            .id("flow-add-repo-grid")
+            .debug_selector(|| "flow-add-repo-grid".into())
+            .w_full()
+            .max_w(px(ADD_GRID_MAX_WIDTH))
+            .flex()
+            .gap(px(16.))
+            .items_start()
+            .when(wide, |grid| grid.flex_row())
+            .when(!wide, |grid| grid.flex_col())
+            .child(form)
+            .child(self.render_facts(wide));
+
+        let body = div()
+            .id("flow-add-repo-body")
+            .debug_selector(|| "flow-add-repo-body".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(theme::well())
+            .px(px(24.))
+            .pt(px(18.))
+            .pb(px(28.))
+            .child(grid);
 
         div()
             .id("flow-add-repo-page")
@@ -711,78 +853,147 @@ impl ReposAddPage {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(theme::panel())
+            .bg(theme::well())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     this.cancel(window, cx);
                     cx.stop_propagation();
                 }
             }))
-            .child(header)
-            .child(
-                div()
-                    .id("flow-add-repo-body")
-                    .debug_selector(|| "flow-add-repo-body".into())
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h_0()
-                    .child(left)
-                    .child(self.render_facts()),
-            )
+            .child(self.render_header(can_submit, cx))
+            .child(body)
             .into_any_element()
     }
 
-    /// The Repository details panel: one container that always exists, with
-    /// the current provider state inside it.
-    fn render_facts(&self) -> AnyElement {
+    /// The Repository details card: one bordered card that always exists, with
+    /// the current provider state inside it. Its title row carries a small
+    /// mark, the card title and a quiet local source hint.
+    fn render_facts(&self, wide: bool) -> AnyElement {
+        let head = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(theme::scaled(8.)))
+            .min_w_0()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(theme::scaled(24.)))
+                    .rounded(px(6.))
+                    .bg(theme::well())
+                    .child(icon(
+                        "icons/icon-repos.svg",
+                        px(theme::icon_tiny()),
+                        theme::accent_ink(),
+                    )),
+            )
+            .child(
+                div()
+                    .id("flow-add-repo-facts-title")
+                    .debug_selector(|| "flow-add-repo-facts-title".into())
+                    .role(gpui::Role::Heading)
+                    .aria_label("Repository details")
+                    .test_support()
+                    .flex_none()
+                    .text_size(px(theme::font_label()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child("Repository details"),
+            )
+            .child(
+                div()
+                    .id("flow-add-repo-facts-source")
+                    .debug_selector(|| "flow-add-repo-facts-source".into())
+                    .aria_label("Repository details read from the local folder")
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(FACTS_SOURCE),
+            );
+        let content = match self.facts.state() {
+            None => facts_idle(),
+            Some(FactsState::Loading { path }) => facts_loading(path),
+            Some(FactsState::Ready(facts)) => facts_ready(facts),
+            Some(FactsState::Error { path, message }) => facts_error(path, message),
+        };
         div()
             .id("flow-add-repo-facts")
             .debug_selector(|| "flow-add-repo-facts".into())
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .flex_1()
+            .gap(px(theme::scaled(10.)))
             .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .border_l_1()
+            .rounded(px(8.))
+            .border_1()
             .border_color(theme::hairline())
             .bg(theme::panel())
-            .p(px(theme::scaled(shell::DETAIL_PADDING)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .id("flow-add-repo-facts-title")
-                            .debug_selector(|| "flow-add-repo-facts-title".into())
-                            .role(gpui::Role::Heading)
-                            .text_size(px(theme::font_heading()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child("Repository details"),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "flow-add-repo-facts-source".into())
-                            .text_size(px(theme::font_sub()))
-                            .text_color(theme::text_muted())
-                            .child(
-                                "Read from the repository on this computer, never from Warp Station.",
-                            ),
-                    ),
-            )
-            .child(match self.facts.state() {
-                None => facts_idle(),
-                Some(FactsState::Loading { path }) => facts_loading(path),
-                Some(FactsState::Ready(facts)) => facts_ready(facts),
-                Some(FactsState::Error { path, message }) => facts_error(path, message),
-            })
+            .px(px(theme::scaled(16.)))
+            .py(px(theme::scaled(14.)))
+            .when(wide, |card| card.flex_1())
+            .when(!wide, |card| card.w_full())
+            .child(head)
+            .child(content)
             .into_any_element()
     }
+}
+
+/// The resolved status line under the path field: the folder's name, then what
+/// the local reading says about it. A ready reading carries the check mark;
+/// loading says so plainly; a failed probe names the failure without inventing
+/// a repository. There is no line before the typed folder resolves.
+fn resolved_line(state: Option<&FactsState>) -> Option<AnyElement> {
+    let state = state?;
+    let (path, words, ready) = match state {
+        FactsState::Loading { path } => (path, "reading…".to_owned(), false),
+        FactsState::Ready(facts) => (&facts.path, resolved_words(facts), true),
+        FactsState::Error { path, .. } => (path, "details could not be read".to_owned(), false),
+    };
+    let name = folder_name(path);
+    let aria_label = format!("{name} · {words}");
+    let mut line = div()
+        .id("flow-add-repo-resolved")
+        .debug_selector(|| "flow-add-repo-resolved".into())
+        .role(gpui::Role::Status)
+        .aria_label(aria_label)
+        .test_support()
+        .flex()
+        .items_center()
+        .gap(px(theme::scaled(6.)))
+        .min_w_0()
+        .text_size(px(theme::font_micro()))
+        .line_height(relative(1.35))
+        .text_color(theme::text_dim());
+    if ready {
+        line = line.child(icon_data(ICON_CHECK_SVG, px(theme::icon_tiny()), theme::OK));
+    } else if matches!(state, FactsState::Error { .. }) {
+        line = line.child(icon(
+            "icons/icon-info.svg",
+            px(theme::icon_tiny()),
+            theme::text_muted(),
+        ));
+    }
+    Some(
+        line.child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_dim())
+                .child(name),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(theme::text_muted())
+                .child(format!("· {words}")),
+        )
+        .into_any_element(),
+    )
 }
 
 /// The quiet state before a candidate folder is entered.
@@ -862,89 +1073,307 @@ fn facts_error(path: &Path, message: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// The ready reading: git facts for a checkout, only the real file facts and
-/// the not-a-git note for a plain folder, the README either way.
+/// The ready reading: the repository name and, for a checkout, its branch,
+/// sync and working-tree pills, then divided label/value rows and a README
+/// section. A plain folder gets only its real file facts (language, build,
+/// README) and the non-git note.
 fn facts_ready(facts: &RepoFacts) -> AnyElement {
+    let name = folder_name(&facts.path);
+    let mut identity = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(theme::scaled(8.)))
+        .min_w_0()
+        .child(
+            div()
+                .id("flow-add-repo-facts-name")
+                .debug_selector(|| "flow-add-repo-facts-name".into())
+                .role(gpui::Role::Heading)
+                .aria_label(name.clone())
+                .test_support()
+                .min_w_0()
+                .truncate()
+                .text_size(px(theme::font_list_title()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text())
+                .child(name),
+        );
+    if facts.is_git {
+        identity = identity.child(fact_pill(
+            "flow-add-repo-fact-branch",
+            branch_words(&facts.branch),
+            Some(
+                icon(
+                    "icons/icon-branch.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                )
+                .into_any_element(),
+            ),
+            false,
+        ));
+        if !matches!(facts.sync, Sync::Unknown) {
+            identity = identity.child(fact_pill(
+                "flow-add-repo-fact-sync",
+                sync_words(facts.sync),
+                None,
+                false,
+            ));
+        }
+        let clean = matches!(facts.working_tree, WorkingTree::Clean);
+        identity = identity.child(fact_pill(
+            "flow-add-repo-fact-tree",
+            working_tree_words(facts.working_tree),
+            clean.then(|| {
+                div()
+                    .size(px(theme::scaled(6.)))
+                    .rounded_full()
+                    .bg(theme::OK)
+                    .into_any_element()
+            }),
+            clean,
+        ));
+    }
     let mut panel = div()
         .debug_selector(|| "flow-add-repo-facts-ready".into())
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(theme::scaled(10.)))
         .min_w_0()
-        .child(
-            div()
-                .debug_selector(|| "flow-add-repo-facts-path".into())
-                .font_family(theme::code_font())
-                .text_size(px(theme::font_mono_meta()))
-                .text_color(theme::text_muted())
-                .child(facts.display_path.clone()),
-        );
-
+        .child(identity);
     if let Some(note) = facts_note(facts) {
-        panel = panel.child(facts_banner(&note));
+        panel = panel.child(facts_note_line(&note));
     }
-    if facts.is_git {
-        if let Some(root) = &facts.root
-            && root != &facts.path
-        {
-            panel = panel.child(fact_row("root", "Git root", store::display_path(root)));
-        }
-        panel = panel
-            .child(fact_row("branch", "Branch", branch_words(&facts.branch)))
-            .child(fact_row(
-                "tree",
-                "Working tree",
-                working_tree_words(facts.working_tree),
-            ))
-            .child(fact_row("sync", "Sync", sync_words(facts.sync)))
-            .child(fact_row(
-                "remote",
-                "Remote / owner",
-                remote_words(facts.origin.as_ref()),
-            ))
-            .child(fact_row(
-                "language",
-                "Language / build",
-                language_build_words(facts.language_build.as_ref()),
-            ))
-            .child(fact_row(
-                "commit",
-                "Last commit",
-                last_commit_words(facts.last_commit.as_ref()),
-            ));
+    panel = panel.child(if facts.is_git {
+        git_rows(facts)
     } else {
-        // A non-git folder has no branch, tree, sync, remote or commit to
-        // report. Its root manifests and README are still real files, so those
-        // two facts are shown and everything git-derived is left out.
-        panel = panel.child(fact_row(
-            "language",
-            "Language / build",
-            language_build_words(facts.language_build.as_ref()),
-        ));
-    }
-    panel = panel.child(readme_fact(&facts.readme));
-    panel.into_any_element()
+        file_rows(facts)
+    });
+    panel.child(readme_fact(&facts.readme)).into_any_element()
 }
 
-/// The non-git note banner inside the facts panel.
-fn facts_banner(note: &str) -> AnyElement {
+/// One pill in the identity row (branch, sync, working tree). The clean
+/// working tree is the pill that takes the success colour and a dot.
+fn fact_pill(
+    selector: &'static str,
+    label: String,
+    leading: Option<AnyElement>,
+    ok: bool,
+) -> AnyElement {
+    let mut pill = div()
+        .id(selector)
+        .debug_selector(move || selector.to_owned())
+        .role(gpui::Role::Status)
+        .aria_label(label.clone())
+        .test_support()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(theme::scaled(5.)))
+        .h(px(theme::scaled(theme::PILL_HEIGHT)))
+        .px(px(theme::scaled(8.)))
+        .rounded(px(theme::scaled(11.)))
+        .border_1()
+        .border_color(theme::hairline())
+        .bg(theme::panel())
+        .text_size(px(theme::font_micro()))
+        .text_color(if ok { theme::OK } else { theme::text_dim() });
+    if let Some(leading) = leading {
+        pill = pill.child(leading);
+    }
+    pill.child(label).into_any_element()
+}
+
+/// One divided label/value row in the details card's grid.
+fn fact_row_with(
+    key: &'static str,
+    label: &'static str,
+    aria_value: String,
+    value: AnyElement,
+    first: bool,
+) -> AnyElement {
+    let selector = format!("flow-add-repo-fact-{key}");
+    let aria_label = format!("{label}: {aria_value}");
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .aria_label(aria_label)
+        .test_support()
+        .flex()
+        .items_start()
+        .gap(px(theme::scaled(10.)))
+        .py(px(theme::scaled(7.)))
+        .min_w_0()
+        .when(!first, |row| {
+            row.border_t_1().border_color(theme::border_light())
+        })
+        .child(
+            div()
+                .flex_none()
+                .w(px(theme::scaled(88.)))
+                .text_size(px(theme::font_micro()))
+                .line_height(relative(1.45))
+                .text_color(theme::text_muted())
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(value))
+        .into_any_element()
+}
+
+fn fact_row(key: &'static str, label: &'static str, value: String, first: bool) -> AnyElement {
+    let aria_value = value.clone();
+    let value_element = div()
+        .min_w_0()
+        .whitespace_normal()
+        .text_size(px(theme::font_sub()))
+        .line_height(relative(1.4))
+        .text_color(theme::text_dim())
+        .child(value)
+        .into_any_element();
+    fact_row_with(key, label, aria_value, value_element, first)
+}
+
+/// The last commit: the short hash in mono, the subject and the relative age,
+/// or the honest "No commits yet" (a repository can be ready with none).
+fn commit_row(facts: &RepoFacts, first: bool) -> AnyElement {
+    let aria_value = last_commit_words(facts.last_commit.as_ref());
+    let value = match &facts.last_commit {
+        Some(commit) => {
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_baseline()
+                .gap(px(theme::scaled(6.)))
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text_dim())
+                        .child(commit.short_hash.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(theme::font_sub()))
+                        .line_height(relative(1.4))
+                        .text_color(theme::text_dim())
+                        .child(commit.subject.clone()),
+                );
+            if let Some(age) = commit_age(commit) {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(format!("· {age}")),
+                );
+            }
+            row.into_any_element()
+        }
+        None => div()
+            .text_size(px(theme::font_sub()))
+            .text_color(theme::text_dim())
+            .child("No commits yet")
+            .into_any_element(),
+    };
+    fact_row_with("commit", "Last commit", aria_value, value, first)
+}
+
+/// The git facts shown as divided rows: Owner, Remote, Language, Build and
+/// Last commit. Only real reading fields populate them; an absent field is the
+/// design's explicit empty mark, never a guess.
+fn git_rows(facts: &RepoFacts) -> AnyElement {
+    let remote = remote_words(facts.origin.as_ref());
+    let remote_value = div()
+        .min_w_0()
+        .whitespace_normal()
+        .font_family(theme::code_font())
+        .text_size(px(theme::font_mono_meta()))
+        .line_height(relative(1.4))
+        .text_color(theme::text_dim())
+        .child(remote.clone())
+        .into_any_element();
+    let language = facts
+        .language_build
+        .as_ref()
+        .map(|value| value.language.clone())
+        .unwrap_or_else(|| "—".to_owned());
+    let build = facts
+        .language_build
+        .as_ref()
+        .and_then(|value| value.build.clone())
+        .unwrap_or_else(|| "—".to_owned());
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .border_t_1()
+        .border_color(theme::border_light())
+        .child(fact_row(
+            "owner",
+            "Owner",
+            owner_words(facts.origin.as_ref()),
+            true,
+        ))
+        .child(fact_row_with(
+            "remote",
+            "Remote",
+            remote,
+            remote_value,
+            false,
+        ))
+        .child(fact_row("language", "Language", language, false))
+        .child(fact_row("build", "Build", build, false))
+        .child(commit_row(facts, false))
+        .into_any_element()
+}
+
+/// A plain folder has no branch, tree, sync, remote or commit to report. Its
+/// root manifests are still real files, so only language and build are shown.
+fn file_rows(facts: &RepoFacts) -> AnyElement {
+    let language = facts
+        .language_build
+        .as_ref()
+        .map(|value| value.language.clone())
+        .unwrap_or_else(|| "—".to_owned());
+    let build = facts
+        .language_build
+        .as_ref()
+        .and_then(|value| value.build.clone())
+        .unwrap_or_else(|| "—".to_owned());
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .border_t_1()
+        .border_color(theme::border_light())
+        .child(fact_row("language", "Language", language, true))
+        .child(fact_row("build", "Build", build, false))
+        .into_any_element()
+}
+
+/// The quiet non-git note inside the details card; it is only built for a
+/// reading whose folder is not a checkout.
+fn facts_note_line(note: &str) -> AnyElement {
     div()
         .id("flow-add-repo-non-git")
         .debug_selector(|| "flow-add-repo-non-git".into())
         .role(gpui::Role::Status)
         .aria_label(note.to_owned())
+        .test_support()
         .flex()
         .items_start()
-        .gap(px(8.))
-        .rounded(px(6.))
-        .bg(theme::well())
-        .border_1()
-        .border_color(theme::hairline())
-        .px(px(10.))
-        .py(px(8.))
-        .text_size(px(theme::font_sub()))
+        .gap(px(theme::scaled(6.)))
+        .min_w_0()
+        .text_size(px(theme::font_micro()))
         .line_height(relative(1.35))
-        .text_color(theme::text_dim())
+        .text_color(theme::text_muted())
         .child(icon(
             "icons/icon-info.svg",
             px(theme::icon_tiny()),
@@ -954,55 +1383,24 @@ fn facts_banner(note: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// One labelled fact, with the full value available as a tooltip when the
-/// panel has to truncate it.
-fn fact_row(key: &'static str, label: &'static str, value: String) -> AnyElement {
-    let selector = format!("flow-add-repo-fact-{key}");
-    let aria_label = format!("{label}: {value}");
-    let tooltip = value.clone();
-    div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .aria_label(aria_label)
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .min_w_0()
-        .child(
-            div()
-                .text_size(px(theme::font_label()))
-                .text_color(theme::text_muted())
-                .child(label),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!(
-                    "flow-add-repo-fact-{key}-value"
-                )))
-                .min_w_0()
-                .truncate()
-                .text_size(px(theme::font_sub()))
-                .text_color(theme::text_dim())
-                .tooltip(tooltip_text(tooltip))
-                .child(value),
-        )
-        .into_any_element()
-}
-
-/// The README fact: an honest missing/unavailable line, or the candidate file
-/// and a bounded excerpt of its real text.
+/// The README section: an honest missing/unavailable line, or a bounded
+/// excerpt of the real text (never the whole file silently truncated).
 fn readme_fact(readme: &Readme) -> AnyElement {
     let mut block = div()
         .id("flow-add-repo-fact-readme")
         .debug_selector(|| "flow-add-repo-fact-readme".into())
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(theme::scaled(4.)))
         .min_w_0()
+        .border_t_1()
+        .border_color(theme::border_light())
+        .pt(px(theme::scaled(10.)))
         .child(
             div()
-                .text_size(px(theme::font_label()))
-                .text_color(theme::text_muted())
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_dim())
                 .child("README"),
         );
     match readme {
@@ -1010,7 +1408,8 @@ fn readme_fact(readme: &Readme) -> AnyElement {
             block = block.child(
                 div()
                     .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
+                    .line_height(relative(1.4))
+                    .text_color(theme::text_muted())
                     .child("No README found at the repository root."),
             );
         }
@@ -1019,38 +1418,25 @@ fn readme_fact(readme: &Readme) -> AnyElement {
                 block = block.child(
                     div()
                         .text_size(px(theme::font_sub()))
-                        .text_color(theme::text_dim())
+                        .text_color(theme::text_muted())
                         .child(format!("{} is empty.", path.display())),
                 );
             } else {
                 let (excerpt, truncated) =
                     readme_excerpt(text, README_EXCERPT_LINES, README_EXCERPT_CHARS);
-                block = block
-                    .child(
-                        div()
-                            .font_family(theme::code_font())
-                            .text_size(px(theme::font_mono_meta()))
-                            .text_color(theme::text_muted())
-                            .child(path.display().to_string()),
-                    )
-                    .child(
-                        div()
-                            .rounded(px(6.))
-                            .bg(theme::well())
-                            .border_1()
-                            .border_color(theme::hairline())
-                            .px(px(10.))
-                            .py(px(8.))
-                            .text_size(px(theme::font_sub()))
-                            .line_height(relative(1.4))
-                            .text_color(theme::text_dim())
-                            .whitespace_normal()
-                            .child(excerpt),
-                    );
+                block = block.child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(theme::font_sub()))
+                        .line_height(relative(1.45))
+                        .text_color(theme::text_dim())
+                        .child(excerpt),
+                );
                 if truncated {
                     block = block.child(
                         div()
-                            .text_size(px(theme::font_sub()))
+                            .text_size(px(theme::font_micro()))
                             .text_color(theme::text_muted())
                             .child(format!("Showing the first part of {}.", path.display())),
                     );
@@ -1060,6 +1446,8 @@ fn readme_fact(readme: &Readme) -> AnyElement {
         Readme::Unavailable { path, problem } => {
             block = block.child(
                 div()
+                    .min_w_0()
+                    .whitespace_normal()
                     .text_size(px(theme::font_sub()))
                     .line_height(relative(1.35))
                     .text_color(theme::text_dim())
@@ -1377,10 +1765,17 @@ mod tests {
         let note = facts_note(&facts).expect("a non-git reading carries the note");
         assert!(note.contains("not a git repository"), "{note}");
         assert!(note.contains(&store::display_path(&plain)), "{note}");
+        assert_eq!(resolved_words(&facts), "not a git repository");
 
         let mut git_facts = facts.clone();
         git_facts.is_git = true;
         assert_eq!(facts_note(&git_facts), None, "a checkout has no note");
+        git_facts.branch = Branch::Named("main".into());
+        assert_eq!(
+            resolved_words(&git_facts),
+            "git repository · branch main",
+            "a checkout's resolved line names its branch"
+        );
     }
 
     #[test]
@@ -1426,25 +1821,15 @@ mod tests {
 
         assert_eq!(remote_words(None), "No origin remote");
         let owned = crate::repo_facts::parse_remote("git@github.com:acme/widget.git");
-        assert_eq!(remote_words(Some(&owned)), "acme/widget · github.com");
+        assert_eq!(remote_words(Some(&owned)), "github.com/acme/widget");
+        assert_eq!(owner_words(Some(&owned)), "acme");
         let host_only = crate::repo_facts::parse_remote("https://github.com/acme");
-        assert_eq!(remote_words(Some(&host_only)), "https://github.com/acme");
+        assert_eq!(remote_words(Some(&host_only)), "github.com/acme");
+        assert_eq!(owner_words(Some(&host_only)), "—");
+        assert_eq!(owner_words(None), "—");
 
-        assert_eq!(
-            language_build_words(Some(&LanguageBuild {
-                language: "Rust".into(),
-                build: Some("Cargo".into())
-            })),
-            "Rust · Cargo"
-        );
-        assert_eq!(
-            language_build_words(Some(&LanguageBuild {
-                language: "JavaScript/TypeScript".into(),
-                build: None
-            })),
-            "JavaScript/TypeScript"
-        );
-        assert_eq!(language_build_words(None), "Unknown");
+        assert_eq!(folder_name(Path::new("/tmp/project")), "project");
+        assert_eq!(folder_name(Path::new("/")), "/");
 
         assert_eq!(last_commit_words(None), "No commits yet");
         let commit = LastCommit {
@@ -1505,9 +1890,10 @@ mod tests {
         for name in [
             "flow-add-repo-page",
             "flow-add-repo-title",
-            "flow-add-repo-subtitle",
             "flow-add-repo-back",
             "flow-add-repo-path",
+            "flow-add-repo-path-label",
+            "flow-add-repo-folder-card",
             "flow-add-repo-cancel",
             "flow-add-repo-submit",
             "flow-add-repo-note",
@@ -1536,14 +1922,26 @@ mod tests {
         settle(&mut cx);
         assert!(bounds(&mut cx, "flow-add-repo-facts-ready").is_some());
         assert!(bounds(&mut cx, "flow-add-repo-loading").is_none());
+        assert!(
+            bounds(&mut cx, "flow-add-repo-resolved").is_some(),
+            "a ready reading resolves the folder under the path field"
+        );
+        assert!(
+            bounds(&mut cx, "flow-add-repo-non-git").is_none(),
+            "a valid git repository never shows the non-git note"
+        );
         for name in [
             "flow-add-repo-fact-branch",
             "flow-add-repo-fact-tree",
             "flow-add-repo-fact-sync",
+            "flow-add-repo-fact-owner",
             "flow-add-repo-fact-remote",
             "flow-add-repo-fact-language",
+            "flow-add-repo-fact-build",
             "flow-add-repo-fact-commit",
             "flow-add-repo-fact-readme",
+            "flow-add-repo-facts-name",
+            "flow-add-repo-facts-source",
         ] {
             assert!(
                 bounds(&mut cx, name).is_some(),
@@ -1732,8 +2130,20 @@ mod tests {
         settle(&mut cx);
         assert!(bounds(&mut cx, "flow-add-repo-non-git").is_some());
         assert!(
+            bounds(&mut cx, "flow-add-repo-resolved").is_some(),
+            "a plain folder still resolves under the path field"
+        );
+        assert!(
             bounds(&mut cx, "flow-add-repo-fact-branch").is_none(),
             "a non-git folder invents no git facts"
+        );
+        assert!(
+            bounds(&mut cx, "flow-add-repo-fact-owner").is_none(),
+            "a non-git folder invents no owner"
+        );
+        assert!(
+            bounds(&mut cx, "flow-add-repo-fact-remote").is_none(),
+            "a non-git folder invents no remote"
         );
         assert!(
             bounds(&mut cx, "flow-add-repo-fact-commit").is_none(),
@@ -1814,7 +2224,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn escape_back_and_cancel_emit_cancel_and_discard_the_form(cx: &mut TestAppContext) {
+    fn escape_cancel_and_back_emit_their_events_and_discard_the_form(cx: &mut TestAppContext) {
         let scratch = Scratch::new("cancel");
         let repo = scratch.git_repo("repo");
         let (handle, mut cx) = open(Vec::new(), cx);
@@ -1834,7 +2244,8 @@ mod tests {
         );
         assert_eq!(error(handle, &mut cx), None);
 
-        // Cancel and Back are the same event with the same clearing.
+        // Cancel and Back both clear the form, but the Back breadcrumb emits
+        // its own event so the integration can land on the repositories board.
         set_path(handle, &mut cx, &repo.to_string_lossy());
         settle(&mut cx);
         click(&mut cx, "flow-add-repo-cancel");
@@ -1844,15 +2255,18 @@ mod tests {
         );
         assert_eq!(typed_path(handle, &mut cx), "");
 
+        set_path(handle, &mut cx, &repo.to_string_lossy());
+        settle(&mut cx);
         click(&mut cx, "flow-add-repo-back");
         assert_eq!(
             events(handle, &mut cx),
             vec![
                 ReposAddEvent::Cancel,
                 ReposAddEvent::Cancel,
-                ReposAddEvent::Cancel
+                ReposAddEvent::BackToRepositories
             ]
         );
+        assert_eq!(typed_path(handle, &mut cx), "");
     }
 
     #[gpui::test]

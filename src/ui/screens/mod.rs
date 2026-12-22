@@ -8,7 +8,7 @@
 //! [`write_artifact`], the only way any of them writes a run's files.
 //!
 //! The repository flow view ([`RepoFlowsView`]) and read-only Flow detail
-//! ([`FlowDetail`]) are held here too; `ui::window` owns their routing,
+//! are held here too; `ui::window` owns their routing,
 //! history and the store snapshot each refresh hands them.
 //!
 //! The engine owns the issue folder while it drives a run, so a screen that
@@ -30,7 +30,6 @@ use crate::author_host::Authoring;
 use crate::host::Host;
 use crate::store;
 use crate::theme;
-use crate::ui::flow_detail::FlowDetail;
 use crate::ui::repo_flows::RepoFlowsView;
 use crate::ui::view_state::RunTab;
 use crate::ui::window::FlowApp;
@@ -59,8 +58,6 @@ pub enum Screen {
     Documents,
     /// The repository's flow view: facts strip, inline composer and flow cards.
     RepoFlows,
-    /// The read-only Flow detail for the selected repository flow.
-    FlowDetail,
     /// The repository's workflow template editor.
     Workflow,
     /// This app's settings.
@@ -83,7 +80,7 @@ impl RunTab {
             Screen::Run => Some(Self::Run),
             Screen::Changes => Some(Self::Changes),
             Screen::Documents => Some(Self::Documents),
-            Screen::RepoFlows | Screen::FlowDetail | Screen::Workflow | Screen::Settings => None,
+            Screen::RepoFlows | Screen::Workflow | Screen::Settings => None,
         }
     }
 }
@@ -141,14 +138,11 @@ pub struct Screens {
     workflow: Entity<WorkflowScreen>,
     settings: Entity<SettingsScreen>,
     /// The repository flow view, built on the first visit to a repository and
-    /// kept alive while the window shows its Flow detail or flow-scoped editor,
+    /// kept alive while the window shows its flow-scoped editor,
     /// so a Back returns to the same composer/draft/card selection. It is
     /// created by [`Screens::show_repo_flows`] because it needs a window to
     /// focus the composer prompt.
     repo_flows: Option<Entity<RepoFlowsView>>,
-    /// The read-only Flow detail entity, created on the first card open and
-    /// pointed at the store's current summary on every refresh.
-    flow_detail: Option<Entity<FlowDetail>>,
 }
 
 impl Screens {
@@ -178,7 +172,6 @@ impl Screens {
             workflow: cx.new(WorkflowScreen::new),
             settings: cx.new(|cx| SettingsScreen::new(settings, cx)),
             repo_flows: None,
-            flow_detail: None,
         }
     }
 
@@ -327,31 +320,6 @@ impl Screens {
         }
     }
 
-    /// Point Flow detail at `repo_name`'s `flow`, building it on first use.
-    /// The bool in the reply is whether this call created the entity, so the
-    /// window knows when to subscribe to its events.
-    pub fn show_flow_detail(
-        &mut self,
-        repo_name: impl Into<String>,
-        flow: store::FlowView,
-        cx: &mut App,
-    ) -> (Entity<FlowDetail>, bool) {
-        let repo_name = repo_name.into();
-        if let Some(detail) = self.flow_detail.clone() {
-            detail.update(cx, |detail, cx| detail.show(repo_name, flow, cx));
-            return (detail, false);
-        }
-        let detail = cx.new(move |_| FlowDetail::new(repo_name, flow));
-        self.flow_detail = Some(detail.clone());
-        (detail, true)
-    }
-
-    /// The Flow detail entity, for a probe that reads its selected step.
-    #[doc(hidden)]
-    pub fn flow_detail_for_probe(&self) -> Option<Entity<FlowDetail>> {
-        self.flow_detail.clone()
-    }
-
     /// Show Changes with the run's stored task/file selection.
     pub fn show_changes(
         &mut self,
@@ -416,11 +384,6 @@ impl Screens {
                 .as_ref()
                 .map(|view| view.clone().into_any_element())
                 .unwrap_or_else(|| placeholder("repo-flows")),
-            Screen::FlowDetail => self
-                .flow_detail
-                .as_ref()
-                .map(|detail| detail.clone().into_any_element())
-                .unwrap_or_else(|| placeholder("flowdetail")),
             Screen::Workflow => self.workflow.clone().into_any_element(),
             Screen::Settings => self.settings.clone().into_any_element(),
         }
