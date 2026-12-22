@@ -611,8 +611,8 @@ impl FlowApp {
             .child(
                 div()
                     .w_full()
-                    .text_size(px(13.5))
-                    .line_height(relative(18.0 / 13.5))
+                    .text_size(px(theme::font_control()))
+                    .line_height(relative(1.3))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
                     .line_clamp(5)
@@ -1110,17 +1110,13 @@ fn menu_option(
         .items_center()
         .gap(px(10.))
         .h(px(theme::scaled(MENU_ROW_HEIGHT)))
-        .px(px(10.))
+        .px_3()
         .rounded(px(6.))
         .text_size(px(theme::font_control()))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(if selected {
-            theme::text()
-        } else {
-            theme::text_dim()
-        })
+        .text_color(theme::text())
         .when(selected, |row| row.bg(theme::accent_soft()))
-        .hover(|style| style.bg(theme::line_strong()))
+        .hover(|style| style.bg(theme::HOVER))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
         .child(

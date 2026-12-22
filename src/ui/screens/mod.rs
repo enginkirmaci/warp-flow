@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, Pixels, Point, ScrollHandle, SharedString,
-    WeakEntity, Window, div, px,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, Pixels, Point, ScrollHandle,
+    SharedString, WeakEntity, Window, div, px,
 };
 
 use crate::author_host::Authoring;
@@ -402,8 +402,9 @@ pub(crate) fn placeholder(key: &'static str) -> AnyElement {
         .items_center()
         .justify_center()
         .p(px(24.))
-        .text_size(px(theme::font_sub()))
-        .text_color(theme::text_muted())
+        .text_size(px(theme::font_heading()))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text())
         .child("Nothing here yet.")
         .into_any_element()
 }

@@ -785,7 +785,7 @@ impl ReposAddPage {
                     .role(gpui::Role::Alert)
                     .aria_label(error.clone())
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.35))
+                    .line_height(relative(1.3))
                     .text_color(theme::DANGER)
                     .child(error),
             );
@@ -800,7 +800,7 @@ impl ReposAddPage {
             .flex_col()
             .gap(px(theme::scaled(10.)))
             .text_size(px(theme::font_micro()))
-            .line_height(relative(1.42))
+            .line_height(relative(1.45))
             .text_color(theme::text_muted())
             .child(FOLDER_HELPER)
             .child(FACTS_HELPER);
@@ -966,7 +966,7 @@ fn resolved_line(state: Option<&FactsState>) -> Option<AnyElement> {
         .gap(px(theme::scaled(6.)))
         .min_w_0()
         .text_size(px(theme::font_micro()))
-        .line_height(relative(1.35))
+        .line_height(relative(1.3))
         .text_color(theme::text_dim());
     if ready {
         line = line.child(icon_data(ICON_CHECK_SVG, px(theme::icon_tiny()), theme::OK));
@@ -1006,7 +1006,7 @@ fn facts_idle() -> AnyElement {
         .flex_col()
         .gap(px(6.))
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_color(theme::text_dim())
         .child("Enter an existing folder to preview its repository details.")
         .child(div().text_color(theme::text_muted()).child(
@@ -1053,7 +1053,7 @@ fn facts_error(path: &Path, message: &str) -> AnyElement {
         .px(px(10.))
         .py(px(8.))
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.35))
+        .line_height(relative(1.3))
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
@@ -1228,7 +1228,7 @@ fn fact_row(key: &'static str, label: &'static str, value: String, first: bool) 
         .min_w_0()
         .whitespace_normal()
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_color(theme::text_dim())
         .child(value)
         .into_any_element();
@@ -1261,7 +1261,7 @@ fn commit_row(facts: &RepoFacts, first: bool) -> AnyElement {
                         .min_w_0()
                         .whitespace_normal()
                         .text_size(px(theme::font_sub()))
-                        .line_height(relative(1.4))
+                        .line_height(relative(1.45))
                         .text_color(theme::text_dim())
                         .child(commit.subject.clone()),
                 );
@@ -1295,7 +1295,7 @@ fn git_rows(facts: &RepoFacts) -> AnyElement {
         .whitespace_normal()
         .font_family(theme::code_font())
         .text_size(px(theme::font_mono_meta()))
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_color(theme::text_dim())
         .child(remote.clone())
         .into_any_element();
@@ -1372,7 +1372,7 @@ fn facts_note_line(note: &str) -> AnyElement {
         .gap(px(theme::scaled(6.)))
         .min_w_0()
         .text_size(px(theme::font_micro()))
-        .line_height(relative(1.35))
+        .line_height(relative(1.3))
         .text_color(theme::text_muted())
         .child(icon(
             "icons/icon-info.svg",
@@ -1408,7 +1408,7 @@ fn readme_fact(readme: &Readme) -> AnyElement {
             block = block.child(
                 div()
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.4))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_muted())
                     .child("No README found at the repository root."),
             );
@@ -1449,7 +1449,7 @@ fn readme_fact(readme: &Readme) -> AnyElement {
                     .min_w_0()
                     .whitespace_normal()
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.35))
+                    .line_height(relative(1.3))
                     .text_color(theme::text_dim())
                     .child(readme_problem_text(path, problem)),
             );

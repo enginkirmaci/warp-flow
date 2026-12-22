@@ -386,12 +386,12 @@ impl Render for SettingsScreen {
             .border_b_1()
             .border_color(theme::hairline())
             .px(px(shell::DETAIL_PADDING))
-            .py(px(18.))
+            .py_4()
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(2.))
                     .child(
                         div()
                             .debug_selector(|| "flow-screen-settings".into())

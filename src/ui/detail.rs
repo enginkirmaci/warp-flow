@@ -125,7 +125,7 @@ impl FlowApp {
                         .bg(theme::well())
                         .child(icon(
                             "icons/icon-chart.svg",
-                            px(theme::scaled(13.)),
+                            px(theme::icon_tiny()),
                             theme::BRANCH,
                         ))
                         .child(
@@ -210,7 +210,7 @@ impl FlowApp {
                             .line_clamp(2)
                             .text_size(px(theme::font_screen_title()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.27))
+                            .line_height(relative(1.3))
                             .text_color(theme::text())
                             .child(run.title.clone()),
                     )
@@ -453,7 +453,7 @@ fn state_pill(run: &Run, driving: bool) -> AnyElement {
         .gap(px(5.))
         .h(px(theme::scaled(theme::PILL_HEIGHT)))
         .px(px(8.))
-        .rounded(px(999.))
+        .rounded_full()
         .bg(theme::tint(hue))
         .text_color(hue)
         .text_size(px(theme::font_meta()))

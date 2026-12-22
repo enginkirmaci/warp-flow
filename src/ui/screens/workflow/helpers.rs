@@ -152,7 +152,7 @@ pub(super) fn mode_chip(
         .cursor_pointer()
         .px(px(8.))
         .py(px(3.))
-        .rounded(px(5.))
+        .rounded(px(6.))
         .border_1()
         .border_color(if selected {
             theme::accent()
@@ -222,7 +222,7 @@ pub(super) fn step_chip(
         .cursor_pointer()
         .px(px(8.))
         .py(px(3.))
-        .rounded(px(5.))
+        .rounded(px(6.))
         .border_1()
         .border_color(if selected {
             theme::accent()
@@ -495,7 +495,7 @@ pub(super) fn state_pill(state: StepState, step: &str) -> AnyElement {
         .gap(px(5.))
         .h(px(theme::CHIP_HEIGHT))
         .px(px(8.))
-        .rounded(px(999.))
+        .rounded_full()
         .text_size(px(theme::font_meta()))
         .font_weight(FontWeight::MEDIUM)
         .text_color(hue);
@@ -527,7 +527,7 @@ pub(super) fn quiet_word(text: &str) -> AnyElement {
         .items_center()
         .h(px(theme::CHIP_HEIGHT))
         .px(px(8.))
-        .rounded(px(999.))
+        .rounded_full()
         .bg(theme::raised())
         .text_size(px(theme::font_meta()))
         .text_color(theme::text_muted())
@@ -643,7 +643,7 @@ pub(super) fn icon_action(
         button.opacity(0.5).cursor_default()
     };
     button
-        .child(icon(glyph, px(theme::icon_medium()), theme::text_muted()))
+        .child(icon(glyph, px(theme::icon_small()), theme::text_muted()))
         .into_any_element()
 }
 

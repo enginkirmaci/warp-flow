@@ -127,7 +127,7 @@ impl FlowApp {
                             }))
                             .child(icon(
                                 "icons/icon-plus.svg",
-                                px(theme::icon_medium()),
+                                px(theme::icon_small()),
                                 theme::text_muted(),
                             )),
                     ),

@@ -83,7 +83,7 @@ impl FlowApp {
             .gap(px(10.))
             .h(px(theme::scaled(STATUS_HEIGHT)))
             .px(px(10.))
-            .rounded(px(14.))
+            .rounded_full()
             .bg(if open {
                 theme::raised()
             } else {

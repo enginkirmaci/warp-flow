@@ -737,7 +737,11 @@ fn disabled_explain_menu_row(label: &str, reason: &str) -> gpui::AnyElement {
                 .justify_center()
                 .w(px(16.))
                 .h(px(16.))
-                .child(icon("icons/icon-send.svg", px(16.), theme::text_dim())),
+                .child(icon(
+                    "icons/icon-send.svg",
+                    px(theme::icon_small()),
+                    theme::text_dim(),
+                )),
         )
         .child(div().min_w_0().flex_1().truncate().child(label.to_owned()));
     if !reason.is_empty() {

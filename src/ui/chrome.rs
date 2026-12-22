@@ -146,7 +146,7 @@ impl FlowApp {
                     .gap(px(6.))
                     .h(px(24.))
                     .px(px(10.))
-                    .rounded(px(999.))
+                    .rounded_full()
                     .bg(theme::raised())
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_dim())
@@ -252,7 +252,11 @@ impl FlowApp {
             px(theme::icon_small()),
             theme::text_muted(),
         ))
-        .child(field::input(&self.search_field).aria_label(self.search_placeholder()))
+        .child(
+            field::input(&self.search_field)
+                .cleanable(true)
+                .aria_label(self.search_placeholder()),
+        )
         .child(field::kbd("Ctrl K"));
         Some(field.into_any_element())
     }
@@ -289,8 +293,8 @@ impl FlowApp {
             .test_support()
             .occlude()
             .flex_shrink_0()
-            .w(px(30.))
-            .h(px(30.))
+            .w(px(34.))
+            .h(px(32.))
             .flex()
             .items_center()
             .justify_center()
@@ -402,8 +406,8 @@ fn title_icon(
         .cursor_pointer()
         .occlude()
         .flex_shrink_0()
-        .w(px(30.))
-        .h(px(30.))
+        .w(px(34.))
+        .h(px(32.))
         .flex()
         .items_center()
         .justify_center()

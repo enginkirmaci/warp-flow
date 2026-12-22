@@ -438,7 +438,7 @@ impl FlowApp {
                                     .truncate()
                                     .text_size(px(theme::font_screen_title()))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .line_height(relative(1.2))
+                                    .line_height(relative(1.3))
                                     .text_color(theme::text())
                                     .child(step.id.clone()),
                             )
@@ -447,7 +447,7 @@ impl FlowApp {
                                     .debug_selector(|| "flow-selected-step-outcome-line".into())
                                     .truncate()
                                     .text_size(px(theme::font_sub()))
-                                    .line_height(relative(1.4))
+                                    .line_height(relative(1.45))
                                     .text_color(theme::text_dim())
                                     .child(outcome),
                             )
@@ -572,7 +572,7 @@ impl FlowApp {
                             .role(Role::Status)
                             .aria_label(intent.clone())
                             .test_support()
-                            .line_height(relative(1.43))
+                            .line_height(relative(1.45))
                             .text_size(px(theme::font_sub()))
                             .text_color(theme::text_muted())
                             .child(intent),
@@ -772,7 +772,7 @@ impl FlowApp {
                         .test_support()
                         .flex_shrink_0()
                         .self_start()
-                        .rounded(px(999.))
+                        .rounded_full()
                         .bg(theme::raised())
                         .px(px(8.))
                         .py(px(2.))
@@ -1001,7 +1001,7 @@ impl FlowApp {
                                 .pb(px(theme::scaled(8.)))
                                 .font_family(theme::code_font())
                                 .text_size(px(theme::font_mono_meta()))
-                                .line_height(relative(1.55))
+                                .line_height(relative(1.6))
                                 .text_color(theme::text_dim())
                                 .child(text),
                         ),
@@ -1541,7 +1541,7 @@ impl FlowApp {
                         .aria_label(summary.clone())
                         .test_support()
                         .text_size(px(theme::font_meta()))
-                        .line_height(relative(1.43))
+                        .line_height(relative(1.45))
                         .text_color(theme::text_muted())
                         .child(summary),
                 );
@@ -2277,7 +2277,7 @@ fn record_status(selector: &'static str, text: String, visible: String) -> AnyEl
         .test_support()
         .flex_shrink_0()
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.43))
+        .line_height(relative(1.45))
         .text_color(theme::text_dim())
         .child(visible)
         .into_any_element()
@@ -2292,7 +2292,7 @@ fn record_meta(selector: &'static str, accessible: String, visible: String) -> A
         .test_support()
         .flex_shrink_0()
         .text_size(px(theme::font_micro()))
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_color(theme::text_muted())
         .child(visible)
         .into_any_element()
@@ -2315,7 +2315,7 @@ fn status_text(selector: String, text: String) -> AnyElement {
         .aria_label(text.clone())
         .test_support()
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.43))
+        .line_height(relative(1.45))
         .text_color(theme::text_dim())
         .child(text)
         .into_any_element()

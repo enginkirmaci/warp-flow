@@ -24,7 +24,7 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::controls;
-use warpui_kit_core::{icon, shell};
+use warpui_kit_core::shell;
 
 use crate::host::{ApproveHeldResultEligibility, ReviewEligibility};
 use crate::store::RunKey;
@@ -410,54 +410,24 @@ impl FlowApp {
             }
         });
 
-        let header = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(theme::scaled(18.)))
-            .py(px(theme::scaled(12.)))
-            .border_b_1()
-            .border_color(theme::hairline())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .id("flow-review-title")
-                            .debug_selector(|| "flow-review-title".into())
-                            .role(Role::Heading)
-                            .aria_label(format!("{title} confirmation"))
-                            .test_support()
-                            .text_size(px(theme::font_heading()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child(title.clone()),
-                    )
-                    .when_some(content.helper.clone(), |head, helper| {
-                        head.child(
-                            div()
-                                .id("flow-review-modal-helper")
-                                .role(Role::Status)
-                                .aria_label(helper.clone())
-                                .test_support()
-                                .text_size(px(theme::font_sub()))
-                                .text_color(theme::text_muted())
-                                .child(helper),
-                        )
-                    }),
-            )
-            .child(
-                controls::icon_button("flow-review-x-button", "Close the confirmation")
-                    .debug_selector(|| "flow-review-x".into())
-                    .on_click(close_x)
-                    .child(icon(
-                        "icons/icon-close.svg",
-                        px(theme::icon_small()),
-                        theme::text_muted(),
-                    )),
-            );
+        let title_el = div().flex_1().min_w_0().flex().flex_col().child(
+            div()
+                .id("flow-review-title")
+                .debug_selector(|| "flow-review-title".into())
+                .role(Role::Heading)
+                .aria_label(format!("{title} confirmation"))
+                .test_support()
+                .text_size(px(theme::font_brand()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text())
+                .child(title.clone()),
+        );
+        let header = shell::dialog_header_element(
+            title_el,
+            controls::quiet_close("flow-review-x-button", "Close the confirmation")
+                .debug_selector(|| "flow-review-x".into())
+                .on_click(close_x),
+        );
 
         let mut body = div()
             .id("flow-review-body")
@@ -468,8 +438,20 @@ impl FlowApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(theme::scaled(18.)))
+            .px(px(theme::scaled(16.)))
             .py(px(theme::scaled(14.)));
+        if let Some(helper) = content.helper.clone() {
+            body = body.child(
+                div()
+                    .id("flow-review-modal-helper")
+                    .role(Role::Status)
+                    .aria_label(helper.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(helper),
+            );
+        }
 
         let mut table = div()
             .id("flow-review-table")
@@ -518,7 +500,7 @@ impl FlowApp {
                     .aria_label(error.clone())
                     .test_support()
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.43))
+                    .line_height(relative(1.45))
                     .text_color(theme::DANGER)
                     .child(error.clone()),
             );
@@ -553,43 +535,33 @@ impl FlowApp {
         if content.destructive {
             confirm = confirm.debug_selector(|| "flow-review-destructive".into());
         }
-        let footer = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(theme::scaled(18.)))
-            .py(px(theme::scaled(12.)))
-            .border_t_1()
-            .border_color(theme::hairline())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child("Nothing is sent until you confirm."),
-            )
-            .child(cancel)
-            .child(confirm);
+        let footer = shell::dialog_footer(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_muted())
+                        .child("Nothing is sent until you confirm."),
+                )
+                .child(cancel)
+                .child(confirm),
+        );
 
-        div()
+        shell::dialog_scrim()
             .id("flow-review-modal")
             .debug_selector(|| "flow-review-modal".into())
             .role(Role::Dialog)
             .aria_label(title)
             .on_key_down(escape)
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(theme::SCRIM)
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
             .on_click(close_scrim)
             .child(
-                div()
+                shell::dialog_card()
                     .id("flow-review-card")
                     .debug_selector(|| "flow-review-card".into())
                     .track_focus(&self.review_modal_focus)
@@ -599,13 +571,6 @@ impl FlowApp {
                     .w(px(theme::scaled(640.)))
                     .max_w(relative(1.))
                     .max_h(relative(0.92))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(theme::line_strong())
-                    .bg(theme::popup())
-                    .shadow_lg()
                     .child(header)
                     .child(body)
                     .child(footer),
@@ -650,7 +615,7 @@ fn confirm_row(row: &ConfirmRow) -> AnyElement {
                 .flex_1()
                 .min_w(px(0.))
                 .text_size(px(theme::font_meta()))
-                .line_height(relative(1.43))
+                .line_height(relative(1.45))
                 .text_color(theme::text())
                 .child(value),
         )

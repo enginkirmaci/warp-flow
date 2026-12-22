@@ -761,7 +761,7 @@ impl RepoFlowsView {
             .min_w_0()
             .child(icon(
                 "icons/icon-flow.svg",
-                px(theme::scaled(15.)),
+                px(theme::icon_small()),
                 if valid {
                     theme::accent_ink()
                 } else {
@@ -827,7 +827,7 @@ impl RepoFlowsView {
                     .test_support()
                     .whitespace_normal()
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.35))
+                    .line_height(relative(1.3))
                     .text_color(theme::DANGER)
                     .child(problem_text),
             );
@@ -972,7 +972,7 @@ fn new_flow_button(cx: &mut Context<RepoFlowsView>) -> AnyElement {
             controls::ButtonIcon(
                 icon(
                     "icons/icon-plus.svg",
-                    px(theme::scaled(15.)),
+                    px(theme::icon_small()),
                     theme::on_accent(),
                 )
                 .into_any_element(),
@@ -1141,7 +1141,7 @@ fn facts_error(path: &Path, message: &str, cx: &mut Context<RepoFlowsView>) -> A
         .child(
             div()
                 .text_size(px(theme::font_micro()))
-                .line_height(relative(1.35))
+                .line_height(relative(1.3))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::DANGER)
                 .child(summary),
@@ -1151,7 +1151,7 @@ fn facts_error(path: &Path, message: &str, cx: &mut Context<RepoFlowsView>) -> A
                 .min_w_0()
                 .whitespace_normal()
                 .text_size(px(theme::font_micro()))
-                .line_height(relative(1.35))
+                .line_height(relative(1.3))
                 .text_color(theme::text_muted())
                 .child(message.to_owned()),
         )
@@ -1388,7 +1388,7 @@ fn tree_pill(tree: WorkingTree) -> AnyElement {
                 .flex_shrink_0()
                 .w(px(theme::scaled(6.)))
                 .h(px(theme::scaled(6.)))
-                .rounded(px(999.))
+                .rounded_full()
                 .bg(color)
                 .into_any_element(),
             div().child(words).into_any_element(),
@@ -1430,7 +1430,7 @@ fn fact_pill(
         .gap(px(4.))
         .h(px(theme::scaled(20.)))
         .px(px(theme::scaled(7.)))
-        .rounded(px(999.))
+        .rounded_full()
         .border_1()
         .border_color(theme::border_light())
         .bg(theme::well())
@@ -1523,7 +1523,7 @@ fn render_readme(readme: &Readme) -> AnyElement {
                     .test_support()
                     .whitespace_normal()
                     .text_size(px(theme::font_micro()))
-                    .line_height(relative(1.35))
+                    .line_height(relative(1.3))
                     .text_color(theme::text_muted())
                     .child(words),
             );
@@ -1563,7 +1563,7 @@ fn full_readme(text: &str) -> AnyElement {
         .test_support()
         .min_w_0()
         .whitespace_normal()
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_size(px(theme::font_micro()))
         .text_color(theme::text_dim())
         .child(text.to_owned())
@@ -1594,7 +1594,7 @@ fn flows_problem(message: &str) -> AnyElement {
         .px(px(10.))
         .py(px(8.))
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.35))
+        .line_height(relative(1.3))
         .child(icon(
             "icons/icon-info.svg",
             px(theme::icon_tiny()),

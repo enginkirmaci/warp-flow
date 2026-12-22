@@ -24,6 +24,7 @@ use gpui::{
     ScrollHandle, SharedString, Window, div, px, relative,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
+use warpui_kit_core::A11y as _;
 use warpui_kit_core::list_nav::ListKey;
 use warpui_kit_core::pane_nav::PaneNav;
 use warpui_kit_core::shell;
@@ -2616,7 +2617,7 @@ impl FlowApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .rounded(px(10.))
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(theme::hairline())
                     .bg(theme::panel())
@@ -3260,6 +3261,13 @@ impl FlowApp {
                             .id(SharedString::from(format!("flow-notice-close-{id}")))
                             .debug_selector(move || format!("flow-notice-close-{id}"))
                             .cursor_pointer()
+                            .a11y_button("Dismiss notification")
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|style| style.bg(theme::HOVER))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.dismiss_notice(id, cx);
@@ -3275,14 +3283,14 @@ impl FlowApp {
                 div()
                     .text_size(px(theme::font_body()))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(relative(1.35))
+                    .line_height(relative(1.3))
                     .text_color(theme::text())
                     .child(notice.title.clone()),
             )
             .child(
                 div()
                     .text_size(px(theme::font_meta()))
-                    .line_height(relative(1.43))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_muted())
                     .child(notice.body.clone()),
             )

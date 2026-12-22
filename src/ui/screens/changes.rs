@@ -950,7 +950,7 @@ impl ChangesScreen {
                     .flex_1()
                     .min_w(px(0.))
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.35))
+                    .line_height(relative(1.3))
                     .text_color(theme::text_muted())
                     .line_clamp(2)
                     .child(intent),
@@ -1115,7 +1115,7 @@ impl ChangesScreen {
                     .aria_label(bar.helper.clone())
                     .test_support()
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.43))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_muted())
                     .child(bar.helper.clone()),
             );
@@ -1140,7 +1140,7 @@ impl ChangesScreen {
                     .aria_label(reason.clone())
                     .test_support()
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.43))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_dim())
                     .child(reason),
             );
@@ -1250,7 +1250,7 @@ impl ChangesScreen {
                         .px(px(10.))
                         .pb(px(6.))
                         .text_size(px(theme::font_sub()))
-                        .line_height(relative(1.43))
+                        .line_height(relative(1.45))
                         .text_color(theme::text_muted())
                         .child(reason_text),
                 );
@@ -1495,7 +1495,7 @@ impl ChangesScreen {
                     .truncate()
                     .text_size(px(theme::font_screen_title()))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(relative(1.2))
+                    .line_height(relative(1.3))
                     .text_color(theme::text())
                     .child(title),
             );
@@ -2307,7 +2307,7 @@ fn state_pill(status: Status) -> AnyElement {
         .gap(px(5.))
         .h(px(theme::scaled(theme::PILL_HEIGHT)))
         .px(px(8.))
-        .rounded(px(999.))
+        .rounded_full()
         .bg(theme::tint(hue))
         .text_color(hue)
         .text_size(px(theme::font_meta()))

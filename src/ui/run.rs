@@ -698,7 +698,7 @@ impl FlowApp {
                     .aria_label(paragraph.clone())
                     .test_support()
                     .text_size(px(theme::font_body()))
-                    .line_height(relative(1.43))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_dim())
                     .child(paragraph),
             );
@@ -1249,7 +1249,7 @@ impl FlowApp {
                     .mt(px(8.))
                     .text_size(px(theme::font_body()))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(relative(1.43))
+                    .line_height(relative(1.45))
                     .text_color(theme::text())
                     .child(headline),
             )
@@ -1257,7 +1257,7 @@ impl FlowApp {
                 div()
                     .mt(px(6.))
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.43))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_muted())
                     .child(why),
             );
@@ -1408,7 +1408,7 @@ impl FlowApp {
                     .test_support()
                     .mt(px(8.))
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.43))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_dim())
                     .child(reason),
             );
@@ -1454,7 +1454,7 @@ impl FlowApp {
                 .test_support()
                 .mt(px(8.))
                 .text_size(px(theme::font_meta()))
-                .line_height(relative(1.43))
+                .line_height(relative(1.45))
                 .text_color(theme::text_muted())
                 .child("Approving starts cleanup; nothing has been removed yet."),
         )
@@ -1782,7 +1782,7 @@ fn quiet_pill(icon_path: &str, word: &str) -> AnyElement {
         .gap(px(5.))
         .h(px(theme::scaled(theme::PILL_HEIGHT)))
         .px(px(8.))
-        .rounded(px(999.))
+        .rounded_full()
         .bg(theme::raised())
         .text_size(px(theme::font_meta()))
         .font_weight(FontWeight::MEDIUM)
@@ -1829,7 +1829,7 @@ fn mono_sentence(lead: &str, mono: &str, tail: &str) -> AnyElement {
         .flex_wrap()
         .items_center()
         .text_size(px(theme::font_meta()))
-        .line_height(relative(1.43))
+        .line_height(relative(1.45))
         .text_color(theme::text_muted())
         .child(lead.to_owned())
         .child(
@@ -2281,7 +2281,7 @@ fn workflow_note_row(note: &str) -> AnyElement {
         .px(px(12.))
         .py(px(8.))
         .text_size(px(theme::font_meta()))
-        .line_height(relative(1.43))
+        .line_height(relative(1.45))
         .text_color(theme::text_dim())
         .child(icon(
             "icons/icon-help.svg",

@@ -387,7 +387,7 @@ impl FlowDetail {
             .mt(px(4.))
             .min_w_0()
             .text_size(px(theme::font_micro()))
-            .line_height(relative(1.4))
+            .line_height(relative(1.45))
             .text_color(theme::text_muted())
             .child(icon(
                 "icons/icon-repos.svg",
@@ -721,7 +721,7 @@ fn render_loops(prefix: &str, loops: &[EdgeFact]) -> AnyElement {
         .gap_x(px(10.))
         .gap_y(px(2.))
         .text_size(px(theme::font_micro()))
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_color(theme::text_muted())
         .child(
             div()
@@ -807,7 +807,7 @@ fn inspector_fact_row(selector: &str, fact: &Fact, separated: bool) -> AnyElemen
                 .flex_shrink_0()
                 .w(px(theme::scaled(LABEL_WIDTH)))
                 .text_size(px(theme::font_micro()))
-                .line_height(relative(1.4))
+                .line_height(relative(1.45))
                 .text_color(theme::text_muted())
                 .child(fact.label.clone()),
         )
@@ -816,7 +816,7 @@ fn inspector_fact_row(selector: &str, fact: &Fact, separated: bool) -> AnyElemen
                 .flex_1()
                 .min_w_0()
                 .whitespace_normal()
-                .line_height(relative(1.4))
+                .line_height(relative(1.45))
                 .text_size(px(theme::font_label()))
                 .text_color(theme::text_dim())
                 .when(fact.mono, |value| {
@@ -1081,7 +1081,7 @@ fn render_error_panel(prefix: &str, repo: &str, relative_path: &str, message: &s
                 .max_w(px(640.))
                 .whitespace_normal()
                 .text_size(px(theme::font_sub()))
-                .line_height(relative(1.4))
+                .line_height(relative(1.45))
                 .text_color(theme::text_dim())
                 .child(message.to_owned()),
         )

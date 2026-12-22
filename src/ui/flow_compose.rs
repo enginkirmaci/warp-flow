@@ -1407,7 +1407,7 @@ impl FlowCompose {
             .gap(px(8.))
             .min_h(px(theme::scaled(32.)))
             .px(px(8.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .when(active || selected, |row| row.bg(theme::raised()))
             .hover(|style| style.bg(theme::raised()))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1417,7 +1417,7 @@ impl FlowCompose {
             .child(radio_slot(selected))
             .child(icon(
                 "icons/icon-flow.svg",
-                px(theme::scaled(13.)),
+                px(theme::icon_tiny()),
                 theme::accent_ink(),
             ))
             .child(
@@ -1515,7 +1515,7 @@ impl FlowCompose {
             .min_h(px(theme::scaled(32.)))
             .w_full()
             .px(px(8.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .when(active || selected, |row| row.bg(theme::raised()))
             .hover(|style| style.bg(theme::raised()))
             .on_click(cx.listener(|this, _, window, cx| {
@@ -1668,7 +1668,7 @@ impl FlowCompose {
         }))
         .child(icon(
             "icons/icon-flow.svg",
-            px(theme::scaled(13.)),
+            px(theme::icon_tiny()),
             theme::accent_ink(),
         ))
         .child(
@@ -2029,7 +2029,7 @@ impl FlowCompose {
             .test_support()
             .w_full()
             .text_size(px(theme::font_sub()))
-            .line_height(relative(1.35))
+            .line_height(relative(1.3))
             .text_color(theme::DANGER)
             .whitespace_normal()
             .child(error)
@@ -2166,7 +2166,7 @@ impl FlowCompose {
                     .items_center()
                     .h(px(theme::PILL_HEIGHT))
                     .px(px(theme::scaled(8.)))
-                    .rounded(px(11.))
+                    .rounded_full()
                     .border_1()
                     .border_color(theme::hairline())
                     .bg(theme::panel())

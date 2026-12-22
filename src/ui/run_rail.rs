@@ -373,7 +373,11 @@ fn rail_icon_button(
         .rounded(px(4.))
         .hover(|style| style.bg(theme::raised()))
         .on_click(on_click)
-        .child(icon(icon_path, px(theme::scaled(15.)), theme::text_muted()))
+        .child(icon(
+            icon_path,
+            px(theme::icon_small()),
+            theme::text_muted(),
+        ))
         .into_any_element()
 }
 
@@ -642,7 +646,7 @@ impl FlowApp {
                     div()
                         .text_size(px(theme::font_control()))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .line_height(relative(1.28))
+                        .line_height(relative(1.3))
                         .text_color(theme::text())
                         .child("Steps"),
                 )
@@ -727,7 +731,7 @@ impl FlowApp {
                     div()
                         .text_size(px(theme::font_control()))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .line_height(relative(1.28))
+                        .line_height(relative(1.3))
                         .text_color(theme::text())
                         .child("Workflow"),
                 )
@@ -821,7 +825,7 @@ impl FlowApp {
                         } else {
                             "icons/icon-chevron-right.svg"
                         },
-                        px(theme::scaled(13.)),
+                        px(theme::icon_tiny()),
                         theme::text_muted(),
                     ))
                     .child(
@@ -954,7 +958,7 @@ impl FlowApp {
                 .flex_wrap()
                 .w_full()
                 .text_size(px(theme::font_micro()))
-                .line_height(relative(1.4))
+                .line_height(relative(1.45))
                 .text_color(theme::text_muted())
                 .child(if summary.is_empty() {
                     "The run has not started.".to_owned()
@@ -985,7 +989,7 @@ impl FlowApp {
                     .gap(px(6.))
                     .w_full()
                     .text_size(px(theme::font_micro()))
-                    .line_height(relative(1.4))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_muted())
                     .child(icon(
                         "icons/icon-refresh.svg",

@@ -403,7 +403,7 @@ impl WorkflowScreen {
                             .truncate()
                             .text_size(px(theme::font_screen_title()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.27))
+                            .line_height(relative(1.3))
                             .text_color(theme::text())
                             .child(if step.id.trim().is_empty() {
                                 "A step with no id".to_owned()
@@ -702,7 +702,7 @@ impl WorkflowScreen {
                             .truncate()
                             .text_size(px(theme::font_screen_title()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.27))
+                            .line_height(relative(1.3))
                             .text_color(theme::text())
                             .child(step.id.clone()),
                     )
@@ -730,7 +730,7 @@ impl WorkflowScreen {
                             .truncate()
                             .text_size(px(theme::font_screen_title()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.27))
+                            .line_height(relative(1.3))
                             .text_color(theme::text())
                             .child("No steps"),
                     ),

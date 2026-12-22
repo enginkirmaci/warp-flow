@@ -1822,7 +1822,7 @@ fn flow_message(selector: &'static str, text: String, color: gpui::Rgba) -> AnyE
     div()
         .debug_selector(move || selector.into())
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_color(color)
         .child(text)
         .into_any_element()

@@ -442,7 +442,7 @@ impl FlowApp {
             .border_color(theme::border_light())
             .child(icon(
                 "icons/icon-shield.svg",
-                px(theme::scaled(15.)),
+                px(theme::icon_small()),
                 theme::CHANGES,
             ))
             .child(
@@ -688,7 +688,7 @@ impl FlowApp {
                     .mt(px(3.))
                     .text_size(px(theme::font_heading()))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(relative(1.35))
+                    .line_height(relative(1.3))
                     .text_color(theme::text())
                     .child(question.title.clone()),
             );
@@ -725,7 +725,7 @@ impl FlowApp {
                     .mt(px(6.))
                     .max_w(px(theme::scaled(710.)))
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.5))
+                    .line_height(relative(1.6))
                     .text_color(theme::text_dim())
                     .child(warpui_kit_core::text_menu::attach(
                         "flow-run-question-menu",
@@ -1256,7 +1256,7 @@ impl FlowApp {
         else {
             return div().into_any_element();
         };
-        let (title, provenance, content, open_target) = {
+        let (title, content, open_target) = {
             let Some(brief) = self.run_ui.brief.as_mut() else {
                 return div().into_any_element();
             };
@@ -1276,8 +1276,19 @@ impl FlowApp {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(px(theme::scaled(18.)))
+                .px(px(theme::scaled(16.)))
                 .py(px(theme::scaled(14.)));
+            body = body.child(
+                div()
+                    .id("flow-brief-provenance")
+                    .debug_selector(|| "flow-brief-provenance".into())
+                    .role(Role::Status)
+                    .aria_label(provenance.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(provenance.clone()),
+            );
             if let Some(error) = &brief.error {
                 body = body.child(brief_line(
                     "flow-brief-error".to_owned(),
@@ -1414,7 +1425,7 @@ impl FlowApp {
                 body = body.child(brief_line(format!("flow-brief-note-{index}"), note.clone()));
             }
             let target = brief.open_target.clone();
-            (title, provenance, body, target)
+            (title, body, target)
         };
 
         let close_button_click = cx.listener(|this, _, window, cx| {
@@ -1430,93 +1441,65 @@ impl FlowApp {
             this.open_brief_document(window, cx);
         });
 
-        let header = div()
-            .flex_shrink_0()
+        let title_el = div()
+            .flex_1()
+            .min_w_0()
             .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(theme::scaled(18.)))
-            .py(px(theme::scaled(12.)))
-            .border_b_1()
-            .border_color(theme::hairline())
+            .flex_col()
+            .gap(px(2.))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .id("flow-brief-title")
-                            .debug_selector(|| "flow-brief-title".into())
-                            .role(Role::Heading)
-                            .aria_label(title.clone())
-                            .test_support()
-                            .text_size(px(theme::font_heading()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child(title.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("flow-brief-provenance")
-                            .debug_selector(|| "flow-brief-provenance".into())
-                            .role(Role::Status)
-                            .aria_label(provenance.clone())
-                            .test_support()
-                            .text_size(px(theme::font_sub()))
-                            .text_color(theme::text_muted())
-                            .child(provenance),
-                    ),
-            )
-            .child(
-                warpui_kit_core::controls::icon_button("flow-brief-x-button", "Close the brief")
-                    .debug_selector(|| "flow-brief-x".into())
-                    .on_click(close_x_click)
-                    .child(icon(
-                        "icons/icon-close.svg",
-                        px(theme::icon_small()),
-                        theme::text_muted(),
-                    )),
+                    .id("flow-brief-title")
+                    .debug_selector(|| "flow-brief-title".into())
+                    .role(Role::Heading)
+                    .aria_label(title.clone())
+                    .test_support()
+                    .text_size(px(theme::font_brand()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(title.clone()),
             );
+        let header = shell::dialog_header_element(
+            title_el,
+            warpui_kit_core::controls::quiet_close("flow-brief-x-button", "Close the brief")
+                .debug_selector(|| "flow-brief-x".into())
+                .on_click(close_x_click),
+        );
 
-        let footer = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(theme::scaled(18.)))
-            .py(px(theme::scaled(12.)))
-            .border_t_1()
-            .border_color(theme::hairline())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child("Read-only · answers stay on the card"),
-            )
-            .child(ghost_button(
-                "flow-brief-close".to_owned(),
-                "Close",
-                None,
-                false,
-                close_button_click,
-            ))
-            .child(probed(
-                "flow-brief-open-documents",
-                primary_button(
-                    "flow-brief-open-documents-button".to_owned(),
-                    "Open in Documents",
+        let footer = shell::dialog_footer(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_muted())
+                        .child("Read-only · answers stay on the card"),
+                )
+                .child(ghost_button(
+                    "flow-brief-close".to_owned(),
+                    "Close",
                     None,
-                    open_target.is_some(),
-                    open_click,
-                ),
-            ));
+                    false,
+                    close_button_click,
+                ))
+                .child(probed(
+                    "flow-brief-open-documents",
+                    primary_button(
+                        "flow-brief-open-documents-button".to_owned(),
+                        "Open in Documents",
+                        None,
+                        open_target.is_some(),
+                        open_click,
+                    ),
+                )),
+        );
 
-        div()
+        shell::dialog_scrim()
             .id("flow-brief")
             .debug_selector(|| "flow-brief".into())
             .role(Role::Dialog)
@@ -1527,20 +1510,12 @@ impl FlowApp {
                     this.close_brief(window, cx);
                 }
             }))
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(theme::SCRIM)
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
             .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.close_brief(window, cx);
             }))
             .child(
-                div()
+                shell::dialog_card()
                     .id("flow-brief-card")
                     .debug_selector(|| "flow-brief-card".into())
                     .track_focus(&self.brief_focus)
@@ -1549,13 +1524,6 @@ impl FlowApp {
                     .w(px(theme::scaled(820.)))
                     .max_w(relative(1.))
                     .max_h(relative(0.92))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(theme::line_strong())
-                    .bg(theme::popup())
-                    .shadow_lg()
                     .child(header)
                     .child(content)
                     .child(footer),
@@ -1624,7 +1592,7 @@ fn option_row(
                 .flex_1()
                 .min_w_0()
                 .pt(px(theme::scaled(1.)))
-                .line_height(relative(1.4))
+                .line_height(relative(1.45))
                 .child(label.to_owned()),
         );
     let row = if multi {
@@ -1802,7 +1770,7 @@ fn brief_line(selector: String, text: String) -> AnyElement {
         .aria_label(text.clone())
         .test_support()
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.43))
+        .line_height(relative(1.45))
         .text_color(theme::text_muted())
         .child(text)
         .into_any_element()

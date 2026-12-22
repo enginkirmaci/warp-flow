@@ -372,9 +372,9 @@ fn option_row(
         .flex()
         .items_center()
         .gap(px(8.))
-        .rounded(px(5.))
+        .rounded(px(6.))
         .cursor_pointer()
-        .hover(|style| style.bg(theme::raised()))
+        .hover(|style| style.bg(theme::HOVER))
         .on_click(on_click)
         .child(
             div()
