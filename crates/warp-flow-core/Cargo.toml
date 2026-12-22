@@ -1,6 +1,6 @@
 [package]
 name = "warp-flow-core"
-version = "0.1.175"
+version = "0.1.176"
 edition = "2024"
 description = "The warp-flow engine: issue folder protocol, workflow graph, scheduler, gates"
 license = "GPL-3.0"
@@ -11,8 +11,8 @@ publish = false
 # kit line: pinned by tag, patched to kits/ by warp-suite's local build
 # `default-features = false`: the core is headless and takes the shared
 # companion-CLI helper and door contract without the kit's gpui/assets half
-warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.222", package = "warpui-kit-platform", default-features = false }
-warpui-kit-worktree = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.222", package = "warpui-kit-worktree" }
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.224", package = "warpui-kit-platform", default-features = false }
+warpui-kit-worktree = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.224", package = "warpui-kit-worktree" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
