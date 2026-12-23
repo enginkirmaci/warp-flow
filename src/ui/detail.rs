@@ -448,6 +448,11 @@ impl FlowApp {
             .bg(theme::panel());
         if editor {
             let repo_name = crate::ui::window::repo_label(&repo);
+            let station_path = self
+                .snapshot
+                .repo(&repo)
+                .map(|view| view.root.clone().unwrap_or_else(|| view.path.clone()))
+                .unwrap_or_else(|| repo.clone());
             let route = self.flow_route.clone().filter(|route| route.repo == repo);
             let flow = route.as_ref().and_then(|route| {
                 self.snapshot
@@ -535,9 +540,7 @@ impl FlowApp {
                         theme::font_control(),
                         true,
                         cx.listener(move |_, _, _, _| {
-                            if let Err(error) = warpui_kit_platform::sibling::open("warp-station") {
-                                tracing::warn!("could not launch warp-station: {error}");
-                            }
+                            crate::ui::repos::open_station_repo(&station_path);
                         }),
                     )
                     .into_any_element(),

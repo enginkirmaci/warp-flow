@@ -1,11 +1,12 @@
-//! The Repos section's list pane: the repositories under the triage summary,
-//! filter chips and sort menu, with the Favorites band first and the matching
-//! band for the rest. It has no All Repos row; that scope door belongs to the
-//! Runs list.
+//! The Repos section's list pane: the repositories under a compact header,
+//! contextual filter chips and a compact sort trigger, with Favorites first
+//! and the rest after; band headers appear only when both groups are present.
+//! It has no All Repos row; that scope door belongs to the Runs list.
 //!
-//! A repository row shows the star, the name, the newest age and a signal line
-//! of real warp-flow facts: waiting/blocked counts, flow count and whether the
-//! tree is clean or uncommitted. The list is where a repository is added,
+//! A repository row shows the star, the name, the newest age and a focused
+//! signal line of actionable warp-flow facts: waiting/blocked counts, flow
+//! count and `uncommitted` only when the tree is dirty. A clean tree draws
+//! nothing. The list is where a repository is added,
 //! starred, archived or forgotten. A right-click or Menu key opens the row
 //! menu; the existing hover Open in Station and Forget affordances stay. Forget
 //! takes two presses (the first arms the row) and never touches the folder on
@@ -43,8 +44,8 @@ use crate::ui::window::FlowApp;
 const ROW_GROUP: &str = "flow-repo-row";
 
 impl FlowApp {
-    /// The Repos section's list pane: the head, the filter chips, the sort
-    /// control and the visible repository rows.
+    /// The Repos section's list pane: the compact head, the useful filter
+    /// chips, the sort icon and the visible repository rows.
     pub(crate) fn render_list_pane(
         &mut self,
         window: &Window,
@@ -55,13 +56,25 @@ impl FlowApp {
         let rows = self.repo_visible_rows();
         let (favorites, rest) = self.repo_bands(&rows);
         let totals = self.repo_totals();
-        let summary = format!(
-            "{} of {} need attention · {} dirty · {}",
-            totals.attention,
-            totals.active,
-            totals.dirty,
-            plural(totals.flows, "flow")
-        );
+        // Band headers exist to tell two groups apart. A repository list with
+        // only Favorites or only the rest draws its rows directly under the
+        // chips instead of repeating a heading.
+        let split_bands = !favorites.is_empty() && !rest.is_empty();
+        // Only categories with something to show appear; the selected chip
+        // stays visible even when its count drops to zero so it can be exited.
+        let filters: Vec<(store::RepoFilter, usize)> = store::RepoFilter::ALL
+            .into_iter()
+            .filter_map(|filter| {
+                let count = match filter {
+                    store::RepoFilter::All => totals.active,
+                    store::RepoFilter::Attention => totals.attention,
+                    store::RepoFilter::Favorites => totals.favorites,
+                    store::RepoFilter::Archive => totals.archived,
+                };
+                (filter == store::RepoFilter::All || count > 0 || self.repo_filter == filter)
+                    .then_some((filter, count))
+            })
+            .collect();
         let targets = self.repo_targets_for(&rows);
         let cursor = self
             .repo_cursor
@@ -85,26 +98,27 @@ impl FlowApp {
             .track_scroll(&self.rail_scroll);
 
         if !favorites.is_empty() {
-            list = list
-                .child(band(
+            if split_bands {
+                list = list.child(band(
                     "Favorites",
                     favorites.len(),
                     "flow-list-band-favorites",
-                ))
-                .children(
-                    favorites
-                        .iter()
-                        .map(|repo| self.render_repo_row(repo, focused, cursor.as_deref(), cx)),
-                );
+                ));
+            }
+            for repo in &favorites {
+                list = list.child(self.render_repo_row(repo, focused, cursor.as_deref(), cx));
+            }
         }
         if !rest.is_empty() {
-            let (label, selector) = match self.repo_filter {
-                store::RepoFilter::All => ("Repositories", "flow-list-band-repositories"),
-                store::RepoFilter::Attention => ("Needs attention", "flow-list-band-attention"),
-                store::RepoFilter::Favorites => ("Favorites", "flow-list-band-favorites"),
-                store::RepoFilter::Archive => ("Archive", "flow-list-band-archive"),
-            };
-            list = list.child(band(label, rest.len(), selector));
+            if split_bands {
+                let (label, selector) = match self.repo_filter {
+                    store::RepoFilter::All => ("Repositories", "flow-list-band-repositories"),
+                    store::RepoFilter::Attention => ("Needs attention", "flow-list-band-attention"),
+                    store::RepoFilter::Favorites => ("Favorites", "flow-list-band-favorites"),
+                    store::RepoFilter::Archive => ("Archive", "flow-list-band-archive"),
+                };
+                list = list.child(band(label, rest.len(), selector));
+            }
             for repo in &rest {
                 list = list.child(self.render_repo_row(repo, focused, cursor.as_deref(), cx));
             }
@@ -139,7 +153,7 @@ impl FlowApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(8.))
             .px(px(16.))
             .pt(px(15.))
             .pb(px(11.))
@@ -149,7 +163,7 @@ impl FlowApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(4.))
                     .child(
                         div()
                             .debug_selector(|| "flow-list-title".into())
@@ -172,25 +186,6 @@ impl FlowApp {
                                 px(theme::icon_small()),
                                 theme::text_muted(),
                             )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("flow-list-summary")
-                            .debug_selector(|| "flow-list-summary".into())
-                            .role(gpui::Role::Status)
-                            .aria_label(summary.clone())
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(theme::font_sub()))
-                            .text_color(theme::text_muted())
-                            .child(summary),
                     )
                     .child(
                         controls::icon_button("flow-list-refresh", "Refresh repositories")
@@ -208,28 +203,20 @@ impl FlowApp {
                     .debug_selector(|| "flow-list-filters".into())
                     .flex()
                     .items_center()
-                    .flex_wrap()
                     .gap(px(4.))
-                    .children(store::RepoFilter::ALL.map(|filter| {
-                        let count = match filter {
-                            store::RepoFilter::All => totals.active,
-                            store::RepoFilter::Attention => totals.attention,
-                            store::RepoFilter::Favorites => totals.favorites,
-                            store::RepoFilter::Archive => totals.archived,
-                        };
-                        self.repo_filter_chip(filter, count, "flow-list-", cx)
-                    })),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "flow-list-sort-row".into())
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(theme::font_row_meta()))
-                    .text_color(theme::text_muted())
-                    .child("Sort:")
-                    .child(self.repo_sort_trigger("flow-list-", cx)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .children(filters.into_iter().map(|(filter, count)| {
+                                self.repo_filter_chip(filter, count, "flow-list-", cx)
+                            })),
+                    )
+                    .child(self.repo_sort_trigger("flow-list-", true, cx)),
             );
         head = head.child(div().debug_selector(|| "flow-list-head-end".into()));
 
@@ -299,8 +286,6 @@ impl FlowApp {
         ));
         if repo.dirty {
             label.push_str(", uncommitted changes");
-        } else {
-            label.push_str(", clean");
         }
         if archived {
             label.push_str(", archived");
@@ -515,7 +500,6 @@ impl FlowApp {
             active: active.len(),
             attention: active.iter().filter(|repo| repo.wants_attention()).count(),
             dirty: active.iter().filter(|repo| repo.dirty).count(),
-            flows: active.iter().map(|repo| repo.flow_count()).sum(),
             favorites: active
                 .iter()
                 .filter(|repo| self.settings.is_favorite(&repo.path))
@@ -573,22 +557,25 @@ impl FlowApp {
             .into_any_element()
     }
 
-    pub(crate) fn repo_sort_trigger(&self, prefix: &str, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn repo_sort_trigger(
+        &self,
+        prefix: &str,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let anchor = Rc::clone(&self.repo_sort_anchor);
         let open = self.repo_sort_open;
         let label = self.repo_sort.label().to_owned();
         let aria = format!("Sort repositories: {label}");
         let selector = format!("{prefix}sort-trigger");
-        div()
+        let mut trigger = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
             .a11y_button(aria)
             .test_support()
             .flex()
             .items_center()
-            .gap(px(4.))
             .h(px(theme::scaled(24.)))
-            .px(px(theme::scaled(7.)))
             .rounded(px(theme::scaled(6.)))
             .cursor_pointer()
             .tab_index(0)
@@ -603,14 +590,35 @@ impl FlowApp {
                 this.repo_sort_open = !open;
                 this.repo_menu = None;
                 cx.notify();
-            }))
-            .child(label)
-            .child(icon(
-                "icons/icon-chevron-down.svg",
-                px(theme::icon_small()),
-                theme::text_muted(),
-            ))
-            .into_any_element()
+            }));
+        if compact {
+            trigger = trigger
+                .justify_center()
+                .gap(px(2.))
+                .w(px(theme::scaled(24.)))
+                .tooltip(tooltip_text(format!("Sort: {label}")))
+                .child(icon(
+                    "icons/icon-list.svg",
+                    px(theme::icon_small()),
+                    theme::text_muted(),
+                ))
+                .child(icon(
+                    "icons/icon-chevron-down.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ));
+        } else {
+            trigger = trigger
+                .gap(px(4.))
+                .px(px(theme::scaled(7.)))
+                .child(label)
+                .child(icon(
+                    "icons/icon-chevron-down.svg",
+                    px(theme::icon_small()),
+                    theme::text_muted(),
+                ));
+        }
+        trigger.into_any_element()
     }
 
     /// The sort menu's card: one checked row per order.
@@ -702,22 +710,18 @@ impl FlowApp {
     fn repo_child_index(&self, target: &Path) -> usize {
         let rows = self.repo_visible_rows();
         let (favorites, rest) = self.repo_bands(&rows);
-        let mut index = 0;
-        if !favorites.is_empty() {
-            if let Some(position) = favorites
-                .iter()
-                .position(|repo| repo.path.as_path() == target)
-            {
-                return index + 1 + position;
-            }
-            index += 1 + favorites.len();
-        }
-        if !rest.is_empty()
-            && let Some(position) = rest.iter().position(|repo| repo.path.as_path() == target)
+        let split_bands = !favorites.is_empty() && !rest.is_empty();
+        if let Some(position) = favorites
+            .iter()
+            .position(|repo| repo.path.as_path() == target)
         {
-            return index + 1 + position;
+            return usize::from(split_bands) + position;
         }
-        index
+        if let Some(position) = rest.iter().position(|repo| repo.path.as_path() == target) {
+            let offset = if split_bands { 2 + favorites.len() } else { 0 };
+            return offset + position;
+        }
+        0
     }
 
     fn handle_repo_list_key(
@@ -993,14 +997,13 @@ pub(crate) struct RepoTotals {
     pub(crate) active: usize,
     pub(crate) attention: usize,
     pub(crate) dirty: usize,
-    pub(crate) flows: usize,
     pub(crate) favorites: usize,
     pub(crate) archived: usize,
 }
 
 /// Open a repository in Warp Station, selecting it in the running window when
 /// one exists (the new door verb) or starting Station with `--repo`.
-fn open_station_repo(path: &Path) {
+pub(crate) fn open_station_repo(path: &Path) {
     if let Err(error) = warpui_kit_platform::sibling::open_with_args(
         "warp-station",
         &[OsStr::new("--repo"), path.as_os_str()],
@@ -1054,9 +1057,9 @@ fn repo_row_frame(id: impl Into<gpui::ElementId>, selected: bool) -> gpui::State
         .border_color(theme::hairline())
 }
 
-/// The Repos section's signal line: the real warp-flow facts instead of
-/// warp-station's git metrics — waiting/blocked runs, the flow count and
-/// whether the working tree is uncommitted or clean.
+/// The Repos section's signal line: the actionable warp-flow facts — the
+/// waiting/blocked run counts, the flow count and an `uncommitted` mark only
+/// when the tree is dirty. A clean tree is the quiet default and draws nothing.
 fn repo_signal_line(repo: &store::RepoView) -> AnyElement {
     let waiting = repo
         .runs
@@ -1077,11 +1080,9 @@ fn repo_signal_line(repo: &store::RepoView) -> AnyElement {
         signal.push(format!("{blocked} blocked"));
     }
     signal.push(plural(flows, "flow"));
-    signal.push(if repo.dirty {
-        "uncommitted".to_owned()
-    } else {
-        "clean".to_owned()
-    });
+    if repo.dirty {
+        signal.push("uncommitted".to_owned());
+    }
     let mut line = div()
         .id(format!("flow-repo-signals-{}", repo.name))
         .debug_selector({
@@ -1145,20 +1146,6 @@ fn repo_signal_line(repo: &store::RepoView) -> AnyElement {
                 .text_color(hue)
                 .child(icon("icons/icon-alert.svg", px(theme::icon_tiny()), hue))
                 .child("uncommitted"),
-        );
-    } else {
-        line = line.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_color(theme::OK)
-                .child(icon(
-                    "icons/icon-check.svg",
-                    px(theme::icon_tiny()),
-                    theme::OK,
-                ))
-                .child("clean"),
         );
     }
     line.into_any_element()

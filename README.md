@@ -72,15 +72,20 @@ Flow detail page; the example preview reuses its read-only graph/inspector
 body). **Back to repositories** opens the Runs board with All Repos scope; the
 Repositories list itself has no All Repos row. The list is also where a
 repository is added (on an **Add repository** page), starred, archived,
-removed and opened in Warp Station. Its header summarises `A of M need attention · D dirty
-· F flows`; `All`, `Needs attention`, `Favorites` and `Archive` chips plus an
-`Attention first / Updated / Name` sort narrow the rows, whose signal line names
-waiting/blocked runs, flows and whether the tree is clean. A right-click or the
-Menu key opens the row menu (Open in Warp Station — deep-linked to the
-repository — Open flows, Copy folder path, Archive/Restore, Remove from
-repositories), and the arrow keys walk the visible rows. Branch, changes,
-ahead/behind and issue counts are deliberately not shown: warp-flow does not
-scan them here.
+removed and opened in Warp Station. Its compact header holds the title, Add and
+Refresh; there is no aggregate summary line or separate Sort row. Filter chips
+appear only for categories that have something to show (`All` always,
+`Needs attention`, `Favorites`, `Archive` when non-empty or selected), with a
+small sort icon for `Attention first / Updated / Name`. Band headers appear
+only when the list has both Favorites and other repositories. A row's signal
+line names waiting/blocked runs, its flow count and `uncommitted` only when the
+tree is dirty, never a repeated `clean`. A right-click or the Menu key opens
+the row menu (Open in Warp Station — deep-linked to the repository — Open
+flows, Copy folder path, Archive/Restore, Remove from repositories), and the
+arrow keys walk the visible rows. Every Open in Station action — the row menu,
+row hover, repository strip and flow-editor header — hands warp-station the
+repository path; warp-station resolves path aliases before selecting it. Branch, changes, ahead/behind and issue
+counts are deliberately not shown: warp-flow does not scan them here.
 
 `Runs` is the repository scope list beside the seven-lane board. It is headed
 by Runs, Refresh and the one filled **New run**, then the real `A of M need

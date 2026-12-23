@@ -450,12 +450,13 @@ fn the_repository_list_filters_by_attention_favorites_and_archive(cx: &mut TestA
     open_repos(cx);
 
     assert!(
-        has_label(cx, "2 of 3 need attention · 1 dirty · 0 flows"),
-        "the summary counts active repos, attention, dirty and flows"
+        !has_label(cx, "2 of 3 need attention · 1 dirty · 0 flows"),
+        "the Repos list no longer repeats aggregates in a summary line"
     );
     for label in ["All 3", "Needs attention 2", "Favorites 1", "Archive 1"] {
         assert!(has_label(cx, label), "the chip {label:?} is on screen");
     }
+    assert!(has_label(cx, "Sort repositories: Attention first"));
     assert!(cx.debug_bounds("flow-repo-repo-waiting").is_some());
     assert!(cx.debug_bounds("flow-repo-repo-clean").is_some());
     assert!(cx.debug_bounds("flow-repo-repo-dirty").is_some());

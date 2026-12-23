@@ -152,7 +152,7 @@ impl FlowApp {
                     .text_size(px(theme::font_row_meta()))
                     .text_color(theme::text_muted())
                     .child("Sort:")
-                    .child(self.repo_sort_trigger("flow-runs-", cx)),
+                    .child(self.repo_sort_trigger("flow-runs-", false, cx)),
             );
 
         let empty = favorites.is_empty() && rest.is_empty();

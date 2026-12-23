@@ -1792,24 +1792,35 @@ fn repos_list_summary_and_rows_count_flows_not_the_legacy_gate_count(cx: &mut Te
         "the legacy gate count differs from the flow count, so the assertion is real"
     );
 
-    // The header summary reads real counts: no repository needs attention,
-    // nothing is dirty, and the flow total is 3 — never the legacy 5 gates.
+    // The focused Repos sidebar has no aggregate summary, no zero-count
+    // filter categories and no redundant Repositories band header.
     assert!(
-        has_label(&mut cx, "0 of 3 need attention · 0 dirty · 3 flows"),
-        "the list summary counts flows and attention: {:?}",
+        cx.debug_bounds("flow-list-summary").is_none(),
+        "the Repos list has no summary line"
+    );
+    assert!(
+        has_label(&mut cx, "All 3"),
+        "All keeps the active repository count: {:?}",
         labels(&mut cx)
     );
+    for absent in ["Needs attention 0", "Favorites 0", "Archive 0"] {
+        assert!(
+            !has_label(&mut cx, absent),
+            "the zero-count chip {absent:?} is hidden"
+        );
+    }
     assert!(
-        !has_label(&mut cx, "0 of 3 need attention · 0 dirty · 5 flows"),
-        "the list summary no longer counts the singular legacy gates"
+        cx.debug_bounds("flow-list-band-repositories").is_none(),
+        "the Repositories band header is omitted when it is the only band"
     );
+    assert!(has_label(&mut cx, "Sort repositories: Attention first"));
 
     // Each row's signal line reads the flow count from RepoView::flow_count(),
-    // not the legacy gate count.
+    // not the legacy gate count, and does not repeat "clean" on every row.
     let expected: Vec<String> = snapshot
         .repos
         .iter()
-        .map(|repo| format!("{} · clean", plural(repo.flow_count(), "flow")))
+        .map(|repo| plural(repo.flow_count(), "flow"))
         .collect();
     for label in &expected {
         assert!(

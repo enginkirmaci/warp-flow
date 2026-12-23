@@ -36,33 +36,44 @@ selection; existing Runs/Template hand-offs keep working.
 
 ### Repositories list and empty state
 
-- The left list stays the repository list with the triage surface; it has **no
-  All Repos row**. The Runs list keeps its own All Repos scope row unchanged.
-  Search narrows the repository rows by name or path; header counts stay
-  unfiltered totals.
-- Header summary reads real counts: `A of M need attention · D dirty · F flows`
-  over active (non-archived) repositories. Filter chips are `All`, `Needs
-  attention`, `Favorites` and `Archive` with their counts; a sort menu offers
-  `Attention first`, `Updated` and `Name`. There is no Tag control.
+- The left list stays the repository list; it has **no All Repos row** and no
+  triage summary line. The Runs list keeps its own All Repos scope row and
+  summary unchanged. Search narrows the repository rows by name or path; chip
+  counts stay unfiltered totals.
+- The header is compact and focused: title `Repositories` with Add and Refresh
+  icons on one row, then a filter row with only useful categories. `All` is
+  always present; `Needs attention`, `Favorites` and `Archive` appear when
+  their count is non-zero or that filter is selected (so a selected empty
+  category can still be left). A compact icon trigger at the end of that row
+  opens the sort menu with `Attention first`, `Updated` and `Name`; there is no
+  visible `Sort:` label row and no Tag control.
 - Attention means a waiting/blocked run or a dirty working tree. Archived
-  repositories are still scanned but leave All, the summary and attention, and
-  appear only under the Archive chip. Archive is a persisted, reversible marker
+  repositories are still scanned but leave All, attention and the chip/row
+  totals, and appear only under the Archive chip. Archive is a persisted, reversible marker
   in settings, distinct from Remove from repositories. It is global: the same
   marker also hides the repository from the Runs scope list and removes its runs
   from the All Repos board and run counts; both lists share the filter/sort
   state and the row menu. The Runs sidebar spec is
   [`SPEC-runs-shell`](SPEC-runs-shell.md).
 - A row keeps its star, name and newest age; its second line is warp-flow's
-  signal line — waiting/blocked counts, flow count, and `uncommitted` or
-  `clean`. Branch, changes, ahead/behind and issue counts are not shown; those
-  are not scanned here. `Favorites` and `Repositories` bands stay; no folder
-  grouping.
+  actionable signal line — waiting/blocked counts, the flow count, and
+  `uncommitted` only when the tree is dirty. A clean tree draws nothing: there
+  is no repeated `clean` word or green check. Branch, changes, ahead/behind and
+  issue counts are not shown; those are not scanned here. Favorites stay above
+  the rest; the `Favorites` and `Repositories` band headers appear only when
+  both groups are present, and a single-band list draws its rows directly under
+  the chips. No folder grouping.
 - Right-click or the Menu key opens the row context menu at the pointer:
   `Open in Warp Station`, `Open flows`, `Copy folder path`, `Archive` / `Restore`
-  and the two-step `Remove from repositories`. Open in Warp Station deep-links
-  the repository through warp-station's `open_repo` door command (or a cold
-  launch with `--repo`); it never adds an unknown path silently. The existing
-  row-hover Open in Station / Forget affordances stay.
+  and the two-step `Remove from repositories`. Every **Open in Station**
+  affordance in this module — the repository strip action, the flow-editor
+  header action, the row-hover action and the row menu's Open in Warp Station —
+  deep-links the repository through warp-station's `open_repo` door command (or
+  a cold launch with `--repo`); it never adds an unknown path silently.
+  Warp-station resolves path aliases (for example a symlinked parent folder)
+  before selecting, so the running window opens the matching repository even
+  when the two apps spell the path differently. The existing row-hover
+  Open in Station / Forget affordances stay.
 - The list is focusable: Up/Down/Home/End/PageUp/PageDown move a cursor over
   the visible repository rows (starting at the first when there is no cursor),
   Enter opens the repository's flows, and the Menu key opens that row's

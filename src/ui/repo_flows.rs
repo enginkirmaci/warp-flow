@@ -602,11 +602,18 @@ impl RepoFlowsView {
     /// cards below never wait on it.
     fn render_facts(&self, cx: &mut Context<Self>) -> AnyElement {
         let path_display = store::display_path(&self.repo_path);
+        let station_path = self
+            .snapshot
+            .repo(&self.repo_path)
+            .map(|repo| repo.root.clone().unwrap_or_else(|| repo.path.clone()))
+            .unwrap_or_else(|| self.repo_path.clone());
         let state = match self.facts.state() {
-            None => facts_idle(&path_display, cx),
-            Some(FactsState::Loading { path }) => facts_loading(path, cx),
-            Some(FactsState::Ready(facts)) => facts_ready(facts, cx),
-            Some(FactsState::Error { path, message }) => facts_error(path, message, cx),
+            None => facts_idle(&path_display, &station_path, cx),
+            Some(FactsState::Loading { path }) => facts_loading(path, &station_path, cx),
+            Some(FactsState::Ready(facts)) => facts_ready(facts, &station_path, cx),
+            Some(FactsState::Error { path, message }) => {
+                facts_error(path, message, &station_path, cx)
+            }
         };
         div()
             .id("flow-repo-flows-facts")
@@ -1004,9 +1011,12 @@ fn meta_line(count: usize) -> AnyElement {
         .into_any_element()
 }
 
-/// The **Open in Station** action in the strip's first row. It launches the
-/// sibling app for a person and is never part of any run or facts path.
-fn station_action(cx: &mut Context<RepoFlowsView>) -> AnyElement {
+/// The **Open in Station** action in the strip's first row. It deep-links the
+/// current repository to the sibling app for a person and is never part of any
+/// run or facts path.
+fn station_action(station_path: &Path, cx: &mut Context<RepoFlowsView>) -> AnyElement {
+    let click_path = station_path.to_path_buf();
+    let key_path = station_path.to_path_buf();
     div()
         .id("flow-repo-station")
         .debug_selector(|| "flow-repo-station".into())
@@ -1024,10 +1034,12 @@ fn station_action(cx: &mut Context<RepoFlowsView>) -> AnyElement {
         .text_color(theme::text_muted())
         .hover(|style| style.text_color(theme::text()))
         .focus_visible(|style| style.bg(theme::raised()))
-        .on_click(cx.listener(|_this, _, _, _| open_station()))
-        .on_key_down(cx.listener(|_this, event: &KeyDownEvent, _, cx| {
+        .on_click(cx.listener(move |_this, _, _, _| {
+            crate::ui::repos::open_station_repo(&click_path);
+        }))
+        .on_key_down(cx.listener(move |_this, event: &KeyDownEvent, _, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                open_station();
+                crate::ui::repos::open_station_repo(&key_path);
                 cx.stop_propagation();
             }
         }))
@@ -1040,17 +1052,15 @@ fn station_action(cx: &mut Context<RepoFlowsView>) -> AnyElement {
         .into_any_element()
 }
 
-fn open_station() {
-    if let Err(error) = warpui_kit_platform::sibling::open("warp-station") {
-        tracing::warn!("could not launch warp-station: {error}");
-    }
-}
-
 // ---- repository strip ------------------------------------------------------
 
 /// The quiet state before a reading exists (the view normally requests one at
 /// construction).
-fn facts_idle(path_display: &str, cx: &mut Context<RepoFlowsView>) -> AnyElement {
+fn facts_idle(
+    path_display: &str,
+    station_path: &Path,
+    cx: &mut Context<RepoFlowsView>,
+) -> AnyElement {
     let label = "Repository details have not been loaded.";
     div()
         .id("flow-repo-flows-facts-idle")
@@ -1072,12 +1082,12 @@ fn facts_idle(path_display: &str, cx: &mut Context<RepoFlowsView>) -> AnyElement
                 .child(label),
         )
         .child(div().flex_1())
-        .child(station_action(cx))
+        .child(station_action(station_path, cx))
         .into_any_element()
 }
 
 /// The loading state for `path`, shown while the background probe runs.
-fn facts_loading(path: &Path, cx: &mut Context<RepoFlowsView>) -> AnyElement {
+fn facts_loading(path: &Path, station_path: &Path, cx: &mut Context<RepoFlowsView>) -> AnyElement {
     let display = store::display_path(path);
     let label = format!("Reading repository details from {display}");
     div()
@@ -1100,12 +1110,17 @@ fn facts_loading(path: &Path, cx: &mut Context<RepoFlowsView>) -> AnyElement {
                 .child("Reading repository details…"),
         )
         .child(div().flex_1())
-        .child(station_action(cx))
+        .child(station_action(station_path, cx))
         .into_any_element()
 }
 
 /// The honest failure state, compact. The cards and New flow never depend on it.
-fn facts_error(path: &Path, message: &str, cx: &mut Context<RepoFlowsView>) -> AnyElement {
+fn facts_error(
+    path: &Path,
+    message: &str,
+    station_path: &Path,
+    cx: &mut Context<RepoFlowsView>,
+) -> AnyElement {
     let display = store::display_path(path);
     let summary = format!("Repository details could not be read for {display}.");
     let label = format!("{summary} {message}");
@@ -1130,7 +1145,7 @@ fn facts_error(path: &Path, message: &str, cx: &mut Context<RepoFlowsView>) -> A
                 .min_w_0()
                 .child(path_fact(display))
                 .child(div().flex_1())
-                .child(station_action(cx)),
+                .child(station_action(station_path, cx)),
         )
         .child(
             div()
@@ -1153,7 +1168,11 @@ fn facts_error(path: &Path, message: &str, cx: &mut Context<RepoFlowsView>) -> A
 }
 
 /// The ready reading: the design's two rows under the head.
-fn facts_ready(facts: &RepoFacts, cx: &mut Context<RepoFlowsView>) -> AnyElement {
+fn facts_ready(
+    facts: &RepoFacts,
+    station_path: &Path,
+    cx: &mut Context<RepoFlowsView>,
+) -> AnyElement {
     let mut strip = div()
         .debug_selector(|| "flow-repo-flows-facts-ready".into())
         .flex()
@@ -1161,7 +1180,7 @@ fn facts_ready(facts: &RepoFacts, cx: &mut Context<RepoFlowsView>) -> AnyElement
         .gap(px(5.))
         .w_full()
         .min_w_0()
-        .child(facts_row_one(facts, cx));
+        .child(facts_row_one(facts, station_path, cx));
     if let Some(note) = facts_note(facts) {
         strip = strip.child(facts_banner(&note));
     }
@@ -1171,7 +1190,11 @@ fn facts_ready(facts: &RepoFacts, cx: &mut Context<RepoFlowsView>) -> AnyElement
 
 /// The strip's first row: folder path, branch, working-tree and (when
 /// meaningful) sync pills, then the **Open in Station** action at the right.
-fn facts_row_one(facts: &RepoFacts, cx: &mut Context<RepoFlowsView>) -> AnyElement {
+fn facts_row_one(
+    facts: &RepoFacts,
+    station_path: &Path,
+    cx: &mut Context<RepoFlowsView>,
+) -> AnyElement {
     let mut row = div()
         .flex()
         .items_center()
@@ -1199,7 +1222,9 @@ fn facts_row_one(facts: &RepoFacts, cx: &mut Context<RepoFlowsView>) -> AnyEleme
             ));
         }
     }
-    row = row.child(div().flex_1()).child(station_action(cx));
+    row = row
+        .child(div().flex_1())
+        .child(station_action(station_path, cx));
     row.into_any_element()
 }
 
