@@ -20,8 +20,9 @@ are cached, and never change the repository or settings.
 ## Current behavior
 
 - Warp Flow's store knows only repository path/name, git root, a raw dirty
-  boolean, a note, a gate count and runs. Neither the Add popover nor the
-  repository detail shows owner, branch, sync, language/build, commit or README.
+  boolean, a note, a gate count and runs. The repository detail shows owner,
+  branch, sync, language/build and commit but no README; the Add page shows the
+  README fact before adding the repository.
 - Warp Station computes similar facts with `git2`, `gh` and README reads, but it
   is a separate app; its headless crate is not a shared kit, its door has only
   `focus`, and its cache is partial/stale. Warp Flow does not depend on it.
@@ -89,8 +90,8 @@ No field may be populated from prototype fixtures or Warp Station's cache.
 
 - `repos-add`: candidate facts panel on the Add page (loading→ready/error) and
   the facts after adding.
-- `repos-flows`: repository strip above the flow cards (compact; README excerpt
-  or expanded README when the repository has no flows).
+- `repos-flows`: repository strip above the flow cards (compact, no README row;
+  the README is not painted in that view).
 - Formatting stays in the UI; the provider returns data, not painted rows. The
   read-only markdown reader may render a README when the design calls for it.
 

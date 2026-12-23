@@ -221,8 +221,8 @@ depends_on = ["check"]
 /// Not a workflow at all: the store keeps it as an honest broken flow entry.
 const BROKEN: &str = "this is not a workflow [\n";
 
-/// A long README: the no-flow strip shows its full text including the tail
-/// marker; a repository with flows never shows a README row.
+/// A real README in the scratch repository. The repository flow view never
+/// paints it; this marker proves none of its text reaches that page.
 const LONG_README: &str = "# Probe Repository\n\nFirst paragraph.\n\nSecond paragraph.\n\nThird paragraph.\n\nTAIL_MARKER\n";
 
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(1);
@@ -1145,7 +1145,7 @@ fn back_to_repositories_emits_its_navigation_event(cx: &mut TestAppContext) {
 // ---- empty repository ------------------------------------------------------
 
 #[gpui_kit::gpui::test]
-fn empty_repository_auto_opens_the_composer_and_expands_the_readme(cx: &mut TestAppContext) {
+fn empty_repository_auto_opens_the_composer_without_a_readme_section(cx: &mut TestAppContext) {
     let scratch = Scratch::new("empty");
     let repo = git_repo(&scratch, "empty", &[], LONG_README, None);
     let snapshot = store::scan(std::slice::from_ref(&repo));
@@ -1182,14 +1182,13 @@ fn empty_repository_auto_opens_the_composer_and_expands_the_readme(cx: &mut Test
 
     wait_facts_ready(&mut cx);
     assert_selector(&mut cx, "flow-repo-flows-facts-ready");
-    assert_selector(&mut cx, "flow-repo-flows-readme");
-    assert_selector(&mut cx, "flow-repo-flows-readme-full");
-    assert_no_selector(&mut cx, "flow-repo-flows-readme-excerpt");
+    assert_no_selector(&mut cx, "flow-repo-flows-readme");
+    assert_no_selector(&mut cx, "flow-repo-flows-readme-full");
     assert!(
-        any_label_contains(&mut cx, "TAIL_MARKER"),
-        "the expanded README shows the whole text"
+        !any_label_contains(&mut cx, "TAIL_MARKER"),
+        "no README text reaches the repository flow view"
     );
-    assert!(any_label_contains(&mut cx, "First paragraph."));
+    assert!(!any_label_contains(&mut cx, "First paragraph."));
     assert!(has_label(&mut cx, "Branch: main"));
     // The composer stays open and the empty state stays honest.
     assert_selector(&mut cx, "flow-compose");
@@ -1201,22 +1200,36 @@ fn empty_repository_auto_opens_the_composer_and_expands_the_readme(cx: &mut Test
         compose.origin.y < empty.origin.y,
         "the quiet No flows yet line sits under the composer"
     );
+}
 
-    // Render reads no README from disk: changing it without a facts refresh
-    // leaves the loaded full README on screen.
-    fs::write(
-        repo.join("README.md"),
-        "# Changed on disk\n\nON_DISK_CHANGE_MARKER\n",
-    )
-    .expect("rewrite the readme");
-    draw(&mut cx);
+#[gpui_kit::gpui::test]
+fn a_huge_readme_is_not_shown_and_leaves_the_composer_visible(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("huge-readme");
+    let huge = (0..120)
+        .map(|index| {
+            format!(
+                "## Section {index}\n\nThis paragraph has **bold** and `code`.\n\n\
+                 - item {index}\n- item {}\n\n",
+                index + 1
+            )
+        })
+        .collect::<String>();
+    let repo = git_repo(&scratch, "big-readme", &[], &huge, None);
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (_handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+    wait_facts_ready(&mut cx);
+
+    assert_no_selector(&mut cx, "flow-repo-flows-readme");
+    assert_no_selector(&mut cx, "flow-repo-flows-readme-full");
     assert!(
-        any_label_contains(&mut cx, "TAIL_MARKER"),
-        "the README row stays on the loaded facts reading"
+        !any_label_contains(&mut cx, "Section 0"),
+        "even a huge README is not painted in the repository view"
     );
+    let compose = bounds(&mut cx, "flow-repo-flows-compose").expect("composer bounds");
     assert!(
-        !any_label_contains(&mut cx, "ON_DISK_CHANGE_MARKER"),
-        "render never reads the README from disk"
+        compose.origin.y + compose.size.height <= px(1200.),
+        "the New flow composer stays in the viewport: {compose:?}"
     );
 }
 
@@ -1651,10 +1664,11 @@ fn switching_repositories_resets_and_auto_opens_for_a_no_flow_repository(cx: &mu
         "the new repository's facts load from scratch"
     );
     wait_facts_ready(&mut cx);
-    assert_selector(&mut cx, "flow-repo-flows-readme-full");
+    assert_no_selector(&mut cx, "flow-repo-flows-readme");
+    assert_no_selector(&mut cx, "flow-repo-flows-readme-full");
     assert!(
-        any_label_contains(&mut cx, "EMPTY_MARKER"),
-        "the facts now read the new repository's README"
+        !any_label_contains(&mut cx, "EMPTY_MARKER"),
+        "the README is not painted in the repository view"
     );
     assert_selector(&mut cx, "flow-repo-flows-empty");
 

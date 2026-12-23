@@ -21,10 +21,9 @@
 //!   Loading, ready and error are honest states. The ready strip has one row
 //!   with the folder path, branch, working-tree and (when meaningful) sync
 //!   pills and the **Open in Station** action, and a second row with
-//!   owner/repo, language/build and last commit. Only a repository with no
-//!   flows shows the README row (the whole README, never an excerpt). A
-//!   non-git folder reports the same note as the Add page and only its real
-//!   file facts (language/build and README).
+//!   owner/repo, language/build and last commit. The README is not painted in
+//!   this view at all; a non-git folder reports the same note as the Add page
+//!   and only its real file facts (language/build).
 //! - The **flow cards** come from the scanned [`RepoView::flows`] and are
 //!   rendered from that snapshot only. A card shows the flow's name/id,
 //!   steps/gates, the chip chain derived from its valid graph and an honest
@@ -103,11 +102,7 @@
 //!   `flow-repo-flows-facts-ready`, `flow-repo-flows-facts-error`,
 //!   `flow-repo-flows-facts-idle`, `flow-repo-flows-non-git`,
 //!   `flow-repo-station`, `flow-repo-flows-fact-<key>` (`root`, `branch`,
-//!   `tree`, `sync`, `remote`, `language`, `commit`),
-//!   `flow-repo-flows-readme`,
-//!   `flow-repo-flows-readme-full`, `flow-repo-flows-readme-missing`,
-//!   `flow-repo-flows-readme-empty`,
-//!   `flow-repo-flows-readme-unavailable`
+//!   `tree`, `sync`, `remote`, `language`, `commit`)
 //! - `flow-repo-flows-problem`, `flow-repo-flows-empty`,
 //!   `flow-repo-flows-compose`, `flow-repo-flows-cards`
 //! - `flow-repo-card-<key>` (a flow id, else its file stem, slugged; a
@@ -135,8 +130,8 @@ use warpui_kit_core::{A11y as _, controls, icon, shell};
 
 use crate::author_host::Authoring;
 use crate::repo_facts::{
-    self, Branch, FactsProvider, FactsRequest, FactsState, LanguageBuild, LastCommit, Readme,
-    ReadmeProblem, Remote, RepoFacts, Sync, WorkingTree,
+    self, Branch, FactsProvider, FactsRequest, FactsState, LanguageBuild, LastCommit, Remote,
+    RepoFacts, Sync, WorkingTree,
 };
 use crate::store::{self, FlowView, RepoView, Snapshot};
 use crate::theme;
@@ -605,13 +600,12 @@ impl RepoFlowsView {
     /// The compact repository strip: the real [`crate::repo_facts`] reading,
     /// or an honest loading/idle/error row. It never performs I/O and the
     /// cards below never wait on it.
-    fn render_facts(&self, repo: &RepoView, cx: &mut Context<Self>) -> AnyElement {
-        let has_flows = repo.flow_count() > 0;
+    fn render_facts(&self, cx: &mut Context<Self>) -> AnyElement {
         let path_display = store::display_path(&self.repo_path);
         let state = match self.facts.state() {
             None => facts_idle(&path_display, cx),
             Some(FactsState::Loading { path }) => facts_loading(path, cx),
-            Some(FactsState::Ready(facts)) => facts_ready(facts, !has_flows, cx),
+            Some(FactsState::Ready(facts)) => facts_ready(facts, cx),
             Some(FactsState::Error { path, message }) => facts_error(path, message, cx),
         };
         div()
@@ -897,7 +891,7 @@ impl Render for RepoFlowsView {
         let title = repo.name.clone();
         let count = repo.flow_count();
         let header = self.render_header(title, Some(count), cx);
-        let facts = self.render_facts(repo, cx);
+        let facts = self.render_facts(cx);
         let flows = self.render_flows(repo, cx);
         root.child(header).child(facts).child(
             div()
@@ -1158,13 +1152,8 @@ fn facts_error(path: &Path, message: &str, cx: &mut Context<RepoFlowsView>) -> A
         .into_any_element()
 }
 
-/// The ready reading: the design's two rows and, only for a repository with no
-/// flows, the full README row.
-fn facts_ready(
-    facts: &RepoFacts,
-    include_readme: bool,
-    cx: &mut Context<RepoFlowsView>,
-) -> AnyElement {
+/// The ready reading: the design's two rows under the head.
+fn facts_ready(facts: &RepoFacts, cx: &mut Context<RepoFlowsView>) -> AnyElement {
     let mut strip = div()
         .debug_selector(|| "flow-repo-flows-facts-ready".into())
         .flex()
@@ -1177,9 +1166,6 @@ fn facts_ready(
         strip = strip.child(facts_banner(&note));
     }
     strip = strip.child(facts_row_two(facts));
-    if include_readme {
-        strip = strip.child(render_readme(&facts.readme));
-    }
     strip.into_any_element()
 }
 
@@ -1473,103 +1459,6 @@ fn facts_banner(note: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// The README row, drawn only for a repository with no flows: the design's
-/// whole README under the strip, with honest missing/empty/unavailable
-/// wording.
-fn render_readme(readme: &Readme) -> AnyElement {
-    let mut content = div().flex().flex_col().gap(px(2.)).flex_1().min_w_0();
-    match readme {
-        Readme::Missing => {
-            let text = "No README found at the repository root.";
-            content = content.child(
-                div()
-                    .id("flow-repo-flows-readme-missing")
-                    .debug_selector(|| "flow-repo-flows-readme-missing".into())
-                    .role(Role::Status)
-                    .aria_label(text)
-                    .test_support()
-                    .text_size(px(theme::font_micro()))
-                    .text_color(theme::text_muted())
-                    .child(text),
-            );
-        }
-        Readme::Ready { path, text } => {
-            let file_name = store::display_path(path);
-            if text.trim().is_empty() {
-                let words = format!("{file_name} is empty.");
-                content = content.child(
-                    div()
-                        .id("flow-repo-flows-readme-empty")
-                        .debug_selector(|| "flow-repo-flows-readme-empty".into())
-                        .role(Role::Status)
-                        .aria_label(words.clone())
-                        .test_support()
-                        .text_size(px(theme::font_micro()))
-                        .text_color(theme::text_muted())
-                        .child(words),
-                );
-            } else {
-                content = content.child(full_readme(text));
-            }
-        }
-        Readme::Unavailable { path, problem } => {
-            let words = readme_problem_text(path, problem);
-            content = content.child(
-                div()
-                    .id("flow-repo-flows-readme-unavailable")
-                    .debug_selector(|| "flow-repo-flows-readme-unavailable".into())
-                    .role(Role::Status)
-                    .aria_label(words.clone())
-                    .test_support()
-                    .whitespace_normal()
-                    .text_size(px(theme::font_micro()))
-                    .line_height(relative(1.3))
-                    .text_color(theme::text_muted())
-                    .child(words),
-            );
-        }
-    }
-    div()
-        .id("flow-repo-flows-readme")
-        .debug_selector(|| "flow-repo-flows-readme".into())
-        .flex()
-        .items_start()
-        .gap(px(10.))
-        .w_full()
-        .min_w_0()
-        .pt(px(theme::scaled(7.)))
-        .border_t_1()
-        .border_color(theme::border_light())
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(theme::font_micro()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_dim())
-                .child("README"),
-        )
-        .child(content)
-        .into_any_element()
-}
-
-/// The whole README: its real text from the bounded facts reading, as the
-/// design's quiet strip row (never a card of its own).
-fn full_readme(text: &str) -> AnyElement {
-    div()
-        .id("flow-repo-flows-readme-full")
-        .debug_selector(|| "flow-repo-flows-readme-full".into())
-        .role(Role::Group)
-        .aria_label(text.to_owned())
-        .test_support()
-        .min_w_0()
-        .whitespace_normal()
-        .line_height(relative(1.45))
-        .text_size(px(theme::font_micro()))
-        .text_color(theme::text_dim())
-        .child(text.to_owned())
-        .into_any_element()
-}
-
 // ---- flows section ---------------------------------------------------------
 
 /// The honest discovery problem banner: the flow set could not be discovered
@@ -1792,17 +1681,4 @@ fn last_commit_words(commit: Option<&LastCommit>) -> String {
         words.push_str(&age);
     }
     words
-}
-
-fn readme_problem_text(path: &Path, problem: &ReadmeProblem) -> String {
-    let name = store::display_path(path);
-    match problem {
-        ReadmeProblem::NotUtf8 => {
-            format!("{name} is not valid UTF-8, so its text cannot be shown.")
-        }
-        ReadmeProblem::TooLarge { bytes, limit } => format!(
-            "{name} is {bytes} bytes, over the {limit}-byte limit, so its text is not shown."
-        ),
-        ReadmeProblem::Unreadable(reason) => format!("{name} could not be read: {reason}"),
-    }
 }

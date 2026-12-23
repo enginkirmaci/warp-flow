@@ -292,8 +292,10 @@ history and restores the selection and scroll on Back.
 empty state open an **Add repository** page: typing a folder reads its real
 facts — branch, working tree, sync, remote/owner, language/build, last commit
 and README — before it is added, and the repository view keeps a compact facts
-strip above the flow cards (expanded with the README while the repository has no
-flows). **New flow** opens an inline composer above the cards with a suggested
+strip above the flow cards. The repository flow view does not paint the README
+itself, whether or not the repository has flows; the New flow composer and
+cards stay reachable below the strip. **New flow**
+opens an inline composer above the cards with a suggested
 first-flow or docs prompt that can be edited; a description asks Warp Agent for
 a draft, optionally with an existing workflow from any repository as the example
 (`repo / flow`, previewable). Choosing an example row selects it; **View** opens

@@ -88,9 +88,13 @@ selection; existing Runs/Template hand-offs keep working.
   titled "Repository facts" card): row one has the folder glyph and path, branch,
   working-tree and meaningful sync pills, and **Open in Station** at the right;
   row two has owner/repo, language/build and the short commit hash with
-  subject/age. Only a repository with no flows expands the strip to show its
-  README; with flows there is no README row. Facts loading/error/idle/non-git
-  states stay honest and compact; the flow list never waits on facts.
+  subject/age. The repository flow view does **not** paint the README at all:
+  not as an excerpt, not as raw Markdown and not as an expanded row, with or
+  without flows. The README remains a real `repo-facts` reading consumed by the
+  Add repository page. The main content below the strip scrolls vertically, so
+  the New flow composer and flow cards stay reachable. Facts
+  loading/error/idle/non-git states stay honest and compact; the flow list
+  never waits on facts.
 - Flow cards below the strip, one per `flow-store` flow, in the Benim shape: a
   head row with flow glyph and name, right-aligned `N steps · M gates` (or
   `no gates`) and a chevron; then the kind-coloured chip chain with one chip per
@@ -191,7 +195,8 @@ add their files and module-owned changes, not shared router edits.
 ## Code Style
 
 - The flow view renders from the store snapshot and module state; it never
-  reads `.flow`, git or README in render. Transient composer/draft state lives
+  reads `.flow`, git or README in render and never paints a README row.
+  Transient composer/draft state lives
   in the flow view/compose state, not the store.
 - Use existing page head/detail card/list primitives and theme tokens; keep
   selector prefixes distinct (`flow-repo-flows-*`, `flow-repo-card-*`,
@@ -246,9 +251,9 @@ add their files and module-owned changes, not shared router edits.
    and empty state reach the Add page; adding lands on the new repository's
    flow view with the composer open.
 2. Flow cards render real flows and counts, open the editor, and update after
-   Add/scan; the facts strip shows real repository facts and README rules;
-   broken flows are honest; composer/draft and selection survive unrelated
-   refreshes.
+   Add/scan; the facts strip shows real repository facts and never paints a
+   README; broken flows are honest; composer/draft and selection survive
+   unrelated refreshes.
 3. Routing/history works for Add, flow view and flow-scoped editor;
    board navigation opens the flow view; Run rail Template still opens and
    returns correctly; Ctrl-K focus, list search and empty states behave.
