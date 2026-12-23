@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Needs triage — prototype B — Brief first</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  /* B: the brief is the screen; the decision lives in a footer bar. */
+  .main-col { display: flex; flex-direction: column; }
+  .doc-scroll { flex: 1; min-height: 0; overflow: hidden; padding: 17px 22px 0; background: var(--surface); }
+  .doc-kicker {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 500;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .doc-kicker .state { color: var(--amber); }
+  .doc-kicker .dot { color: var(--faint); }
+  .doc-kicker .spacer { flex: 1; }
+  .doc-kicker .file {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    letter-spacing: 0.01em;
+    text-transform: none;
+    color: var(--muted);
+  }
+  .doc-kicker .file .ico { color: var(--faint); }
+
+  .doc { padding-top: 16px; max-width: 600px; }
+  .doc h2 {
+    margin: 0;
+    font-size: 21px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: -0.005em;
+    color: var(--text);
+  }
+  .doc-byline {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 7px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .doc-byline .sep { color: var(--faint); }
+  .doc-byline .mono { font-family: var(--mono); font-size: 10.5px; color: var(--dim); }
+  .doc p {
+    margin: 17px 0 0;
+    font-size: 14px;
+    line-height: 1.65;
+    color: var(--dim);
+  }
+  .doc p + p { margin-top: 12px; }
+  .doc .doc-note {
+    margin-top: 22px;
+    padding-top: 12px;
+    border-top: 1px solid var(--hairline);
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--faint);
+  }
+
+  .decide-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 22px;
+    background: var(--panel);
+    border-top: 1px solid var(--hairline);
+  }
+  .decide-bar .plan {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .decide-bar .plan .ico { color: var(--amber); }
+  .decide-bar .plan strong {
+    font-weight: 600;
+    color: var(--dim);
+  }
+  .decide-bar .spacer { flex: 1; }
+  .decide-bar .btn-quiet { height: 34px; }
+  .decide-bar .btn-primary { height: 34px; }
+
+  .rail { padding: 11px 18px; }
+  .rail-head { margin-bottom: 7px; }
+  .rail .progress { margin-bottom: 7px; }
+  .rail .group-head { padding: 4px 0 3px; }
+  .rail .step { padding: 0 0 4px; }
+</style>
+</head>
+<body>
+<div class="frame">
+  <header class="run-head">
+    <div class="back">
+      <span class="ico dim"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></span>
+      Runs
+    </div>
+    <div class="title-row">
+      <h1>Copy a rendered Markdown image as an image</h1>
+      <span class="state-pill">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.6 2.6 0 1 1 3.7 2.4c-.8.4-1.3.9-1.3 1.8"/><circle cx="12" cy="17" r="0.9" fill="currentColor" stroke="none"/></svg>
+        Needs triage
+      </span>
+      <span class="icon-btn">⋯</span>
+    </div>
+
+    <div class="meta-stack">
+      <div class="meta-row">
+        <div class="fact">
+          <span class="f-value repo">warp-notes</span>
+        </div>
+        <div class="fact pending" title="The engine creates the branch when the run starts.">
+          <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 7v10M6 12c6 0 12 0 12-3"/></svg></span>
+          <span class="f-value">branch on start</span>
+        </div>
+        <div class="fact pending" title="The engine creates the worktree when the run starts.">
+          <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="8" width="12" height="10" rx="2"/><path d="M8 8V6a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-4"/></svg></span>
+          <span class="f-value">worktree on start</span>
+        </div>
+        <div class="age">Updated 3h ago</div>
+      </div>
+      <div class="meta-row">
+        <div class="fact run-id" title="copy-markdown-image-as-image-1">
+          <span class="ico dim"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 9h14M5 15h14M10 4 8 20M16 4l-2 16"/></svg></span>
+          <span class="f-value mono truncate run-id">copy-markdown-image-as-image-1</span>
+          <span class="copy"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="9" width="10" height="10" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg></span>
+        </div>
+        <div class="fact flow">
+          <span class="ico dim"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="6" height="6" rx="1.5"/><rect x="15" y="14" width="6" height="6" rx="1.5"/><path d="M9 7h4a2 2 0 0 1 2 2v5"/></svg></span>
+          <span class="f-value mono">implement@2</span>
+        </div>
+      </div>
+    </div>
+
+    <nav class="tabs">
+      <span class="tab active">Run</span>
+      <span class="tab">Changes</span>
+      <span class="tab">Documents</span>
+    </nav>
+  </header>
+
+  <div class="workspace">
+    <main class="main-col">
+      <div class="doc-scroll">
+        <div class="doc-kicker">
+          <span class="ico amber"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.6 2.6 0 1 1 3.7 2.4c-.8.4-1.3.9-1.3 1.8"/><circle cx="12" cy="17" r="0.9" fill="currentColor" stroke="none"/></svg></span>
+          <span class="state">Needs triage</span>
+          <span class="dot">·</span>
+          <span>Not started</span>
+          <span class="spacer"></span>
+          <span class="file">
+            <span class="ico"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/><path d="M9 12h6M9 16h4"/></svg></span>
+            spec.md
+          </span>
+        </div>
+
+        <article class="doc">
+          <h2>Copy a rendered Markdown image as an image</h2>
+          <div class="doc-byline">
+            <span>The brief</span><span class="sep">·</span><span>warp-notes</span><span class="sep">·</span><span class="mono">spec.md</span>
+          </div>
+          <p>Markdown'da görüntülenen imajı kopyalamak istediğimde imajın Markdown hâlini kopyalıyor. Aslında context menu'de buna bir de "copy as image" ya da diğer desteklenen formatlarda da kopyalama yapmasını sağlatmamız lazım.</p>
+          <p class="doc-note">This is the brief <span class="mono">analyze</span> starts from. Edit <span class="mono">spec.md</span> in Documents before starting if it needs narrowing.</p>
+        </article>
+      </div>
+
+      <div class="decide-bar">
+        <div class="plan">
+          <span class="ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 5v14l12-7z"/></svg></span>
+          <span><strong>Start</strong> runs <span class="mono">analyze</span> first</span>
+        </div>
+        <span class="spacer"></span>
+        <button class="btn-quiet">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg>
+          Open spec
+        </button>
+        <button class="btn-primary">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 5v14l12-7z"/></svg>
+          Start run
+        </button>
+      </div>
+    </main>
+
+    <aside class="rail">
+      <div class="rail-head">
+        <span class="rail-title">Steps</span>
+        <span class="rail-count">0 / 15 done</span>
+        <span class="rail-icons">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M8 6h8M7 8l4 8M17 8l-4 8"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M9 5v14"/></svg>
+        </span>
+      </div>
+      <div class="progress">
+        <span></span><span></span><span></span><span></span><span></span>
+        <span></span><span></span><span></span><span></span><span></span>
+        <span></span><span></span><span></span><span></span><span></span>
+      </div>
+
+      <div class="group-head"><span class="chev">⌄</span> PLAN <span class="count">2</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">analyze</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">approve-plan</span></span></div>
+      <div class="group-head"><span class="chev">⌄</span> BUILD <span class="count">1</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">code</span></span></div>
+      <div class="group-head"><span class="chev">⌄</span> VERIFY <span class="count">6</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">version</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">fmt</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">clippy</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">test</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">review</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">bump</span></span></div>
+      <div class="group-head"><span class="chev">⌄</span> MERGE <span class="count">3</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">merge</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">resolve-conflict</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">fix-gates</span></span></div>
+      <div class="group-head"><span class="chev">⌄</span> SHIP <span class="count">3</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">summary</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">approve-result</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">cleanup</span></span></div>
+    </aside>
+  </div>
+</div>
+</body>
+</html>

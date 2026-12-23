@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Needs triage — prototype A — Triage card</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  /* A: same grammar as the Waiting on you card, one action. */
+  .triage-card .card-abandon { position: absolute; top: 17px; right: 22px; }
+  .triage-card .q-body { max-width: 576px; }
+  .triage-card .evidence { margin-top: 14px; }
+  .triage-card .fineprint { margin-top: 8px; }
+  .rail { padding: 11px 18px; }
+  .rail-head { margin-bottom: 7px; }
+  .rail .progress { margin-bottom: 7px; }
+  .rail .group-head { padding: 4px 0 3px; }
+  .rail .step { padding: 0 0 4px; }
+  .triage-card .spec-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: var(--dim);
+  }
+</style>
+</head>
+<body>
+<div class="frame">
+  <header class="run-head">
+    <div class="back">
+      <span class="ico dim"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></span>
+      Runs
+    </div>
+    <div class="title-row">
+      <h1>Copy a rendered Markdown image as an image</h1>
+      <span class="state-pill">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.6 2.6 0 1 1 3.7 2.4c-.8.4-1.3.9-1.3 1.8"/><circle cx="12" cy="17" r="0.9" fill="currentColor" stroke="none"/></svg>
+        Needs triage
+      </span>
+      <span class="icon-btn">⋯</span>
+    </div>
+
+    <div class="meta-stack">
+      <div class="meta-row">
+        <div class="fact">
+          <span class="f-value repo">warp-notes</span>
+        </div>
+        <div class="fact pending" title="The engine creates the branch when the run starts.">
+          <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 7v10M6 12c6 0 12 0 12-3"/></svg></span>
+          <span class="f-value">branch on start</span>
+        </div>
+        <div class="fact pending" title="The engine creates the worktree when the run starts.">
+          <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="8" width="12" height="10" rx="2"/><path d="M8 8V6a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-4"/></svg></span>
+          <span class="f-value">worktree on start</span>
+        </div>
+        <div class="age">Updated 3h ago</div>
+      </div>
+      <div class="meta-row">
+        <div class="fact run-id" title="copy-markdown-image-as-image-1">
+          <span class="ico dim"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 9h14M5 15h14M10 4 8 20M16 4l-2 16"/></svg></span>
+          <span class="f-value mono truncate run-id">copy-markdown-image-as-image-1</span>
+          <span class="copy"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="9" width="10" height="10" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg></span>
+        </div>
+        <div class="fact flow">
+          <span class="ico dim"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="6" height="6" rx="1.5"/><rect x="15" y="14" width="6" height="6" rx="1.5"/><path d="M9 7h4a2 2 0 0 1 2 2v5"/></svg></span>
+          <span class="f-value mono">implement@2</span>
+        </div>
+      </div>
+    </div>
+
+    <nav class="tabs">
+      <span class="tab active">Run</span>
+      <span class="tab">Changes</span>
+      <span class="tab">Documents</span>
+    </nav>
+  </header>
+
+  <div class="workspace">
+    <main class="main-col">
+      <section class="question-card triage-card">
+        <div class="kicker">
+          <span class="ico amber"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.6 2.6 0 1 1 3.7 2.4c-.8.4-1.3.9-1.3 1.8"/><circle cx="12" cy="17" r="0.9" fill="currentColor" stroke="none"/></svg></span>
+          <span class="state">Needs triage</span>
+          <span class="dot">·</span>
+          <span>Not started</span>
+        </div>
+        <h2 class="q-title">Review the brief, then start</h2>
+        <p class="q-body">Markdown'da görüntülenen imajı kopyalamak istediğimde imajın Markdown hâlini kopyalıyor. Aslında context menu'de buna bir de "copy as image" ya da diğer desteklenen formatlarda da kopyalama yapmasını sağlatmamız lazım.</p>
+
+        <div class="evidence">
+          <span class="ico dim"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/><path d="M9 12h6M9 16h4"/></svg></span>
+          <span class="spec-label">SPEC</span>
+          <span>spec.md</span>
+          <span class="spacer"></span>
+          <button class="brief-btn">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg>
+            Open spec
+          </button>
+        </div>
+
+        <div class="action-row">
+          <button class="btn-primary">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 5v14l12-7z"/></svg>
+            Start run
+          </button>
+          <span class="action-note">Starts at analyze and creates the branch and worktree.</span>
+        </div>
+        <div class="fineprint">15 steps planned · nothing runs until you press Start.</div>
+      </section>
+
+      <section class="empty-record">
+        <span class="ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h5"/></svg></span>
+        <span><strong>No run record yet</strong>Starting writes run.md, creates the first task's branch and worktree, and dispatches analyze.</span>
+      </section>
+    </main>
+
+    <aside class="rail">
+      <div class="rail-head">
+        <span class="rail-title">Steps</span>
+        <span class="rail-count">0 / 15 done</span>
+        <span class="rail-icons">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M8 6h8M7 8l4 8M17 8l-4 8"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M9 5v14"/></svg>
+        </span>
+      </div>
+      <div class="progress">
+        <span></span><span></span><span></span><span></span><span></span>
+        <span></span><span></span><span></span><span></span><span></span>
+        <span></span><span></span><span></span><span></span><span></span>
+      </div>
+
+      <div class="group-head"><span class="chev">⌄</span> PLAN <span class="count">2</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">analyze</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">approve-plan</span></span></div>
+      <div class="group-head"><span class="chev">⌄</span> BUILD <span class="count">1</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">code</span></span></div>
+      <div class="group-head"><span class="chev">⌄</span> VERIFY <span class="count">6</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">version</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">fmt</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">clippy</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">test</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">review</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">bump</span></span></div>
+      <div class="group-head"><span class="chev">⌄</span> MERGE <span class="count">3</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">merge</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">resolve-conflict</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">fix-gates</span></span></div>
+      <div class="group-head"><span class="chev">⌄</span> SHIP <span class="count">3</span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">summary</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">approve-result</span></span></div>
+      <div class="step pending"><span class="check">○</span><span><span class="step-name">cleanup</span></span></div>
+    </aside>
+  </div>
+</div>
+</body>
+</html>

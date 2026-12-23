@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Triage area — prototype C — Markdown source beside live preview</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  /* C: the triage card is A's; the analyze record edits the spec as markdown
+     source beside its live preview, so the edit is explicit and reviewable. */
+
+  .split-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 28px;
+    padding: 2px;
+    border: 1px solid var(--hairline);
+    border-radius: 7px;
+    background: var(--well);
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0;
+    text-transform: none;
+  }
+  .split-tabs .on {
+    height: 22px;
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 5px;
+    background: var(--overlay);
+    color: var(--text);
+  }
+  .split-tabs .off {
+    height: 22px;
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    color: var(--muted);
+  }
+
+  .split {
+    display: flex;
+    align-items: stretch;
+    border-top: 0;
+    background: var(--chrome);
+  }
+  .pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .pane.source {
+    flex: 0 0 50%;
+    border-right: 1px solid var(--hairline);
+    box-shadow: inset 0 0 0 1px var(--accent), inset 0 0 0 4px rgba(147, 161, 174, 0.1);
+  }
+  .pane.preview { flex: 1; }
+
+  .pane-bar {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 46px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--hairline);
+    background: var(--panel);
+  }
+  .pane-bar .pane-label {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .pane-bar .right {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--faint);
+  }
+  .pane-bar .tool { height: 28px; min-width: 28px; }
+
+  .src-body {
+    flex: 1;
+    padding: 16px 16px 22px 12px;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.75;
+  }
+  .src-line { display: flex; gap: 12px; }
+  .src-line .ln {
+    flex: 0 0 20px;
+    text-align: right;
+    color: var(--faint);
+    user-select: none;
+    font-size: 11px;
+  }
+  .src-line .txt {
+    flex: 1;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--dim);
+  }
+  .src-line.heading .txt { color: var(--text); font-weight: 600; }
+  .src-line.heading .mark { color: var(--faint); font-weight: 400; }
+  .src-line.h2 .txt { color: var(--text); font-weight: 600; }
+  .src-line.h2 .mark { color: var(--faint); font-weight: 400; }
+  .src-line.image .txt { color: var(--accent-ink); }
+
+  .preview-body {
+    flex: 1;
+    padding: 20px 22px 24px;
+    background: var(--chrome);
+  }
+  .preview-body .doc-title { font-size: 24px; line-height: 1.3; }
+  .preview-body .doc-text { margin-top: 13px; font-size: 14.5px; line-height: 1.6; }
+  .preview-body .doc-h2 { margin-top: 22px; font-size: 19px; }
+  .preview-body .attachment { width: 100%; margin-top: 10px; }
+  .preview-body .attachment img { width: 100%; }
+  .preview-body .add-attachment { height: 34px; font-size: 12.5px; }
+
+  .editor-status .change {
+    color: var(--accent-ink);
+    font-size: 12.5px;
+  }
+</style>
+</head>
+<body>
+<div class="area">
+
+  <!-- ===== triage band: A's grammar, quiet colour ===== -->
+  <section class="triage">
+    <div class="kicker">
+      <span class="ico dim"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.6 2.6 0 1 1 3.7 2.4c-.8.4-1.3.9-1.3 1.8"/><circle cx="12" cy="17" r="0.9" fill="currentColor" stroke="none"/></svg></span>
+      <span class="state">Needs triage</span>
+      <span class="dot">·</span>
+      <span>Not started</span>
+    </div>
+    <h2 class="q-title">Review the brief, then start</h2>
+    <p class="q-body">Markdown'da görüntülenen imajı kopyalamak istediğimde imajın Markdown hâlini kopyalıyor. Aslında context menu'de buna bir de "copy as image" ya da diğer desteklenen formatlarda da kopyalama yapmasını sağlatmamız lazım.</p>
+
+    <div class="facts">
+      <span class="ico" style="color:var(--muted)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/><path d="M9 12h6M9 16h4"/></svg></span>
+      <span class="label">SPEC</span>
+      <span>spec.md · 1 attachment</span>
+      <span class="spacer"></span>
+      <button class="btn-quiet">
+        <span class="ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg></span>
+        Open in Documents
+      </button>
+    </div>
+
+    <div class="action-row">
+      <button class="btn-primary">
+        <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 5v14l12-7z"/></svg></span>
+        Start run
+      </button>
+      <span class="action-note">Starts at analyze and creates the branch and worktree.</span>
+    </div>
+    <div class="fineprint">15 steps planned · spec.md is editable below until the run starts.</div>
+  </section>
+
+  <!-- ===== analyze record: editable spec, source + preview ===== -->
+  <section class="analyze">
+    <div class="analyze-head">
+      <span class="tile">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      </span>
+      <div>
+        <div class="step-title">analyze</div>
+        <div class="step-sub">not run yet</div>
+        <div class="step-meta">harness · revision 2</div>
+      </div>
+      <span class="spacer"></span>
+      <span class="badge" style="background:var(--accent-soft);color:var(--accent-ink)">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 20h4l10-10-4-4L4 16z"/><path d="m14 6 4 4"/></svg>
+        Editing spec
+      </span>
+    </div>
+
+    <div class="doc-head">
+      <span>Specification · spec.md</span>
+      <span class="spacer"></span>
+      <span class="split-tabs">
+        <span class="on">Source</span><span class="off">Rendered</span>
+      </span>
+      <span class="file" style="margin-left:10px">markdown</span>
+    </div>
+
+    <div class="editor" style="margin:16px 22px 22px;">
+      <div class="split">
+        <div class="pane source">
+          <div class="pane-bar">
+            <span class="tool">B</span>
+            <span class="tool" style="font-style:italic">I</span>
+            <span class="tool sep"></span>
+            <span class="tool">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.5 1.5"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5"/></svg>
+            </span>
+            <span class="tool">H1</span>
+            <span class="tool">H2</span>
+            <span class="tool">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1" fill="currentColor" stroke="none"/></svg>
+            </span>
+            <span class="tool">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></svg>
+            </span>
+            <span class="tool">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 18 5-5 3 3 3-3 5 5"/></svg>
+            </span>
+          </div>
+          <div class="src-body">
+            <div class="src-line heading"><span class="ln">1</span><span class="txt"><span class="mark"># </span>Markdown'da görüntülenen imajı kopyalamak istediğimde imajın Markdown hâlini kopyalıyor</span></div>
+            <div class="src-line"><span class="ln">2</span><span class="txt"></span></div>
+            <div class="src-line"><span class="ln">3</span><span class="txt">Markdown'da görüntülenen imajı kopyalamak istediğimde imajın Markdown hâlini kopyalıyor. Aslında context menu'de buna bir de "copy as image" ya da diğer desteklenen formatlarda da kopyalama yapmasını sağlatmamız lazım.<span class="caret"></span></span></div>
+            <div class="src-line"><span class="ln">4</span><span class="txt"></span></div>
+            <div class="src-line h2"><span class="ln">5</span><span class="txt"><span class="mark">## </span>Attachments</span></div>
+            <div class="src-line"><span class="ln">6</span><span class="txt"></span></div>
+            <div class="src-line image"><span class="ln">7</span><span class="txt">![](attachments/todo.png)</span></div>
+          </div>
+        </div>
+
+        <div class="pane preview">
+          <div class="pane-bar">
+            <span class="pane-label">Preview</span>
+            <span class="right">live</span>
+          </div>
+          <div class="preview-body">
+            <h1 class="doc-title">Markdown'da görüntülenen imajı kopyalamak istediğimde imajın Markdown hâlini kopyalıyor</h1>
+            <p class="doc-text">Markdown'da görüntülenen imajı kopyalamak istediğimde imajın Markdown hâlini kopyalıyor. Aslında context menu'de buna bir de "copy as image" ya da diğer desteklenen formatlarda da kopyalama yapmasını sağlatmamız lazım.</p>
+            <h2 class="doc-h2">Attachments</h2>
+            <figure class="attachment">
+              <img src="attachments/todo.png" alt="Attached screenshot of the note with the same request">
+              <button class="remove" aria-label="Remove attachment">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 6 12 12M18 6 6 18"/></svg>
+              </button>
+              <span class="grab">todo.png</span>
+            </figure>
+            <div class="add-attachment">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14"/></svg>
+              Add attachment
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="editor-status">
+        <span class="ico faint"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span>
+        <span>Saved · just now</span>
+        <span class="dot">·</span>
+        <span class="file">spec.md</span>
+        <span class="spacer"></span>
+        <span class="change">1 attachment · markdown</span>
+        <button class="btn-ghost small" style="margin-left:8px">Done</button>
+      </div>
+    </div>
+  </section>
+
+  <span id="end" style="display:block;height:2px;background:#ff00ff"></span>
+</div>
+</body>
+</html>

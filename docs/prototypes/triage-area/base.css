@@ -1,0 +1,456 @@
+/* Triage-area prototypes — shared neutral base.
+   Gray palette from warpui-kit-core: triage is quiet, so the state carries no
+   hue and the one filled action uses the palette's own accent (steel). */
+
+:root {
+  --well: #121314;
+  --chrome: #161718;
+  --base: #1a1b1c;
+  --panel: #1f2021;
+  --raised: #272829;
+  --overlay: #2e2f30;
+  --line-soft: #242526;
+  --hairline: #2e2f30;
+  --line-strong: #404142;
+
+  --text: #f2f1ef;
+  --dim: #cfcecb;
+  --muted: #a8a7a4;
+  --faint: #7d7c79;
+
+  --accent: #93a1ae;
+  --accent-hover: #a3b1be;
+  --accent-ink: #b9c6d2;
+  --accent-soft: #252d34;
+  --on-accent: #0e1418;
+
+  --ok: #7fd69b;
+  --ok-soft: rgba(127, 214, 155, 0.12);
+  --danger: #f88c86;
+
+  --sans: "Noto Sans", "Liberation Sans", sans-serif;
+  --mono: "JetBrains Mono", "Noto Sans Mono", monospace;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 990px;
+  background: var(--base);
+}
+
+body {
+  font-family: var(--sans);
+  font-size: 16.5px;
+  line-height: 1.5;
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+.area {
+  width: 990px;
+  display: flex;
+  flex-direction: column;
+  background: var(--base);
+}
+
+.mono { font-family: var(--mono); }
+.spacer { flex: 1; }
+.ico { display: inline-flex; flex-shrink: 0; }
+.ico svg { display: block; }
+.ico.dim { color: var(--muted); }
+.ico.faint { color: var(--faint); }
+.ico.ok { color: var(--ok); }
+
+/* ---------- triage band (option A's grammar, quiet colour) ---------- */
+
+.triage {
+  padding: 18px 22px 16px;
+  background: var(--base);
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.kicker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.kicker .state { color: var(--text); }
+.kicker .dot { color: var(--faint); }
+.kicker .step { color: var(--muted); }
+
+.q-title {
+  margin: 7px 0 0;
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+  color: var(--text);
+}
+
+.q-body {
+  margin: 12px 0 0;
+  max-width: 900px;
+  font-size: 16.5px;
+  line-height: 1.6;
+  color: var(--dim);
+}
+
+.facts {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 14px;
+  padding: 10px 0;
+  border-top: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  color: var(--muted);
+}
+.facts .label {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  color: var(--dim);
+}
+
+.action-row {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  margin-top: 14px;
+}
+.action-note {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.fineprint {
+  margin-top: 9px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--faint);
+}
+
+/* ---------- buttons ---------- */
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-family: var(--sans);
+  font-size: 14.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.btn-primary .ico { color: var(--on-accent); }
+
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dim);
+  font-family: var(--sans);
+  font-size: 13.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.btn-ghost.small { height: 32px; padding: 0 11px; font-size: 12.5px; }
+
+.btn-quiet {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.btn-quiet .ico { color: var(--faint); }
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+}
+
+/* ---------- analyze record ---------- */
+
+.analyze-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 19px 22px 17px;
+  background: var(--base);
+}
+
+.tile {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--muted);
+}
+
+.step-title {
+  font-size: 27px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.005em;
+  color: var(--text);
+}
+.step-sub {
+  margin-top: 5px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.step-meta {
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--faint);
+}
+
+/* document header row: SPECIFICATION · SPEC.MD ......... markdown */
+.doc-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 11px 22px;
+  border-top: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--chrome);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.doc-head .file { color: var(--muted); letter-spacing: 0.02em; text-transform: none; }
+.doc-head .edit-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.doc-body {
+  padding: 22px 22px 26px;
+  background: var(--chrome);
+}
+
+.doc-title {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.doc-text {
+  margin: 18px 0 0;
+  font-size: 16.5px;
+  line-height: 1.6;
+  color: var(--dim);
+}
+
+.doc-h2 {
+  margin: 30px 0 0;
+  font-size: 25px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+  color: var(--text);
+}
+
+.caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.06em;
+  margin-left: 1px;
+  vertical-align: -0.17em;
+  background: var(--text);
+}
+
+/* ---------- editor frame ---------- */
+
+.editor {
+  margin: 16px 22px 22px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--chrome);
+  box-shadow: 0 0 0 3px rgba(147, 161, 174, 0.13);
+  overflow: hidden;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--panel);
+}
+.tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 600;
+}
+.tool.sep {
+  width: 1px;
+  min-width: 1px;
+  padding: 0;
+  height: 18px;
+  margin: 0 5px;
+  background: var(--hairline);
+}
+
+.editor .doc-body {
+  padding: 20px 22px 24px;
+  background: var(--chrome);
+}
+
+.editor-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--hairline);
+  background: var(--panel);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.editor-status .file {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.editor-status .dot { color: var(--faint); }
+
+/* ---------- attachment in the document ---------- */
+
+.attachment {
+  position: relative;
+  width: 730px;
+  max-width: 100%;
+  margin-top: 12px;
+}
+.attachment img {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+}
+.attachment .remove {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 7px;
+  background: rgba(18, 19, 20, 0.82);
+  color: var(--dim);
+}
+.attachment .grab {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: rgba(18, 19, 20, 0.82);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+.add-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 12px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* ---------- generic flags ---------- */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 11.5px;
+}

@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Triage area — prototype B — One draft, start at the end</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  /* B: triage band, analyze step, editable brief and Start are one continuous
+     band. The request paragraph lives once, in the editor; Start follows the
+     draft, so reading/editing and committing are one flow. */
+  .draft { padding-bottom: 0; }
+
+  .draft-step {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    margin: 16px -22px 0;
+    padding: 15px 22px;
+    border-top: 1px solid var(--hairline);
+    background: var(--panel);
+  }
+  .draft-step .tile { width: 40px; height: 40px; border-radius: 8px; background: var(--raised); }
+  .draft-step .step-title { font-size: 22px; }
+  .draft-step .step-sub { margin-top: 2px; }
+  .draft-step .step-meta { margin-top: 0; }
+
+  .draft .doc-head {
+    margin: 0 -22px;
+    padding: 11px 22px;
+    background: var(--chrome);
+    border-top: 0;
+  }
+
+  .draft .editor {
+    margin: 0 -22px;
+    border: 0;
+    border-radius: 0;
+    box-shadow: inset 0 0 0 1px var(--accent), inset 0 0 0 4px rgba(147, 161, 174, 0.12);
+  }
+  .draft .toolbar { padding: 8px 20px; }
+  .draft .doc-body { padding: 22px 22px 26px; }
+  .draft .editor-status { padding: 10px 22px; }
+
+  .start-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 18px -22px 0;
+    padding: 14px 22px;
+    border-top: 1px solid var(--hairline);
+    background: var(--panel);
+  }
+  .start-bar .ready {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .start-bar .ready .dot { color: var(--faint); }
+  .start-bar .plan {
+    font-size: 13px;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<div class="area">
+
+  <section class="triage draft">
+    <div class="kicker">
+      <span class="ico dim"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.6 2.6 0 1 1 3.7 2.4c-.8.4-1.3.9-1.3 1.8"/><circle cx="12" cy="17" r="0.9" fill="currentColor" stroke="none"/></svg></span>
+      <span class="state">Needs triage</span>
+      <span class="dot">·</span>
+      <span>Not started</span>
+    </div>
+    <h2 class="q-title">Review the brief, then start</h2>
+    <p class="q-body">Nothing has run yet. Edit the brief below — it is what <span class="mono" style="font-size:15px;color:var(--dim)">analyze</span> reads — and start when it is ready.</p>
+
+    <div class="draft-step">
+      <span class="tile">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      </span>
+      <div>
+        <div class="step-title">analyze</div>
+        <div class="step-sub">not run yet</div>
+        <div class="step-meta">harness · revision 2</div>
+      </div>
+      <span class="spacer"></span>
+      <span class="badge" style="background:var(--accent-soft);color:var(--accent-ink)">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 20h4l10-10-4-4L4 16z"/><path d="m14 6 4 4"/></svg>
+        Editing spec
+      </span>
+    </div>
+
+    <div class="doc-head">
+      <span>Specification · spec.md</span>
+      <span class="spacer"></span>
+      <span class="file">markdown</span>
+    </div>
+
+    <div class="editor">
+      <div class="toolbar">
+        <span class="tool">B</span>
+        <span class="tool" style="font-style:italic">I</span>
+        <span class="tool sep"></span>
+        <span class="tool">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.5 1.5"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5"/></svg>
+        </span>
+        <span class="tool sep"></span>
+        <span class="tool">H1</span>
+        <span class="tool">H2</span>
+        <span class="tool">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1" fill="currentColor" stroke="none"/></svg>
+        </span>
+        <span class="tool">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></svg>
+        </span>
+        <span class="tool sep"></span>
+        <span class="tool">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 18 5-5 3 3 3-3 5 5"/></svg>
+        </span>
+      </div>
+
+      <div class="doc-body">
+        <h1 class="doc-title">Markdown'da görüntülenen imajı kopyalamak istediğimde imajın Markdown hâlini kopyalıyor</h1>
+        <p class="doc-text">Markdown'da görüntülenen imajı kopyalamak istediğimde imajın Markdown hâlini kopyalıyor. Aslında context menu'de buna bir de "copy as image" ya da diğer desteklenen formatlarda da kopyalama yapmasını sağlatmamız lazım.<span class="caret"></span></p>
+
+        <h2 class="doc-h2">Attachments</h2>
+        <figure class="attachment" style="margin:12px 0 0;">
+          <img src="attachments/todo.png" alt="Attached screenshot of the note with the same request">
+          <button class="remove" aria-label="Remove attachment">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 6 12 12M18 6 6 18"/></svg>
+          </button>
+          <span class="grab">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 18 5-5 3 3 3-3 5 5"/></svg>
+            todo.png · 730×714
+          </span>
+        </figure>
+        <div class="add-attachment">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14"/></svg>
+          Add attachment
+        </div>
+      </div>
+
+      <div class="editor-status">
+        <span class="ico faint"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span>
+        <span>Saved · just now</span>
+        <span class="dot">·</span>
+        <span class="file">spec.md</span>
+        <span class="spacer"></span>
+        <button class="btn-ghost small">Done</button>
+      </div>
+    </div>
+
+    <div class="start-bar">
+      <span class="plan">15 steps planned · starts at analyze · the branch and worktree are created on Start</span>
+      <span class="spacer"></span>
+      <button class="btn-quiet">
+        <span class="ico"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg></span>
+        Open in Documents
+      </button>
+      <button class="btn-primary">
+        <span class="ico"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 5v14l12-7z"/></svg></span>
+        Start run
+      </button>
+    </div>
+  </section>
+
+  <span id="end" style="display:block;height:2px;background:#ff00ff"></span>
+</div>
+</body>
+</html>
