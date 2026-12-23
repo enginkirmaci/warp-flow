@@ -1,21 +1,26 @@
 //! The Runs section's list pane: the real repository scope list.
 //!
-//! The pane carries the section's header — "Runs", Refresh, the one filled
-//! primary New run — and the real "N runs across M repositories" line. Below
-//! it the default All Repos row shows the unfiltered total and the attention-
-//! first state summary in words; then the Favorites and Repositories bands of
-//! the configured repositories. A repository row carries its star, name with
-//! the latest age, and states as icon + full word + count; a repository with no
-//! runs still appears with "No runs yet", and a repository that did not scan
-//! keeps its row with the note. Starring toggles the persisted favorites
-//! setting; clicking a repository narrows the board and names it; clicking All
-//! Repos clears the scope. The Runs list keeps every repository under a filter
-//! or query, while its summaries stay unfiltered totals.
+//! The pane carries "Runs", Refresh and the one filled primary New run, then
+//! the triage summary `A of M need attention · R runs · D dirty`, the shared
+//! repository filter chips and the sort menu. Below it the default All Repos
+//! row shows the active total and the attention-first state summary; Favorites
+//! and the rest band follow in the shared filter/sort order. A repository row
+//! carries its star, name with the latest age, states as icon + full word +
+//! count and an uncommitted mark on a dirty tree; a repository with no runs
+//! still appears with "No runs yet", and one that did not scan keeps its row
+//! with the note. Starring toggles the persisted favorites setting; clicking a
+//! repository narrows the board and names it; clicking All Repos clears the
+//! scope.
+//!
+//! Archived repositories are excluded from All, attention and the summary, and
+//! the same archive marker removes their runs from the All Repos board and the
+//! global run counts. Search keeps every repository here while it narrows the
+//! cards; the list summaries count the active scan.
 //!
 //! The list owns its keyboard cursor: Up/Down walk the scope rows (All Repos
-//! included), Home/End go to the ends and Enter activates the row. Tab and
-//! Shift+Tab hand the focus to the board; the board's arrows stay with the
-//! cards.
+//! included), Home/End go to the ends, Enter activates the row and Menu opens
+//! its context menu. Tab and Shift+Tab hand the focus to the board; the board's
+//! arrows stay with the cards.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -309,7 +314,7 @@ impl FlowApp {
                             .child(plural(total, "run")),
                     ),
             )
-            .child(stats_line(&counts, false));
+            .child(stats_line(&counts, false, None));
         row.into_any_element()
     }
 
@@ -336,25 +341,26 @@ impl FlowApp {
             format!("Add {} to favorites", repo.name)
         };
         let counts = repo.state_counts();
+        let dirty_selector = format!("flow-runs-repo-dirty-{}", repo.name);
         let states = if counts.is_empty() {
             "No runs yet".to_owned()
         } else {
             state_phrase(&counts)
         };
         let mut label = format!(
-            "{}, {}, {}, {}",
+            "{}, {}, {}",
             repo.name,
             plural(repo.runs.len(), "run"),
-            states,
-            if starred {
-                "favorite"
-            } else {
-                "not a favorite"
-            }
+            states
         );
         if repo.dirty {
             label.push_str(", uncommitted");
         }
+        label.push_str(if starred {
+            ", favorite"
+        } else {
+            ", not a favorite"
+        });
         if let Some(note) = &repo.note {
             label.push_str(", ");
             label.push_str(note);
@@ -474,7 +480,7 @@ impl FlowApp {
                     .child("No runs yet"),
             );
         } else {
-            row = row.child(stats_line(&counts, repo.dirty));
+            row = row.child(stats_line(&counts, repo.dirty, Some(dirty_selector)));
         }
         if let Some(note) = &repo.note {
             row = row.child(
@@ -636,7 +642,11 @@ fn state_phrase(counts: &[(Column, usize)]) -> String {
 /// and count in the lane's hue, or the one quiet line when there is no work;
 /// an uncommitted tree sits at the end so a dirty repository is not counted as
 /// needing attention without a visible reason.
-fn stats_line(counts: &[(Column, usize)], dirty: bool) -> AnyElement {
+fn stats_line(
+    counts: &[(Column, usize)],
+    dirty: bool,
+    dirty_selector: Option<String>,
+) -> AnyElement {
     let mut line = div()
         .flex()
         .flex_wrap()
@@ -662,15 +672,17 @@ fn stats_line(counts: &[(Column, usize)], dirty: bool) -> AnyElement {
     }
     if dirty {
         let hue = theme::CHANGES;
-        line = line.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_color(hue)
-                .child(icon("icons/icon-alert.svg", px(theme::icon_tiny()), hue))
-                .child("uncommitted"),
-        );
+        let mut badge = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_color(hue)
+            .child(icon("icons/icon-alert.svg", px(theme::icon_tiny()), hue))
+            .child("uncommitted");
+        if let Some(selector) = dirty_selector {
+            badge = badge.debug_selector(move || selector.clone());
+        }
+        line = line.child(badge);
     }
     line.into_any_element()
 }

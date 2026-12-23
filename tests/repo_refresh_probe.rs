@@ -719,3 +719,271 @@ fn the_repository_list_is_reachable_from_the_detail_pane(cx: &mut TestAppContext
         Some(repo)
     );
 }
+
+#[gpui_kit::gpui::test]
+fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("runs-triage");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let waiting = seed_repo(&home, "repo-waiting", "waiting-run");
+    mark_waiting(&waiting, "waiting-run");
+    let clean = seed_repo(&home, "repo-clean", "clean-run");
+    let archived = seed_repo(&home, "repo-archived", "archived-run");
+    let dirty = seed_repo(&home, "repo-dirty", "dirty-run");
+    std::fs::write(dirty.join("dirty.txt"), "not committed").expect("dirty file");
+    save_settings(vec![clean.clone()], vec![archived.clone()]);
+
+    let handle = open_app(
+        cx,
+        vec![
+            waiting.clone(),
+            clean.clone(),
+            archived.clone(),
+            dirty.clone(),
+        ],
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert!(
+        has_label(cx, "2 of 3 need attention · 3 runs · 1 dirty"),
+        "the Runs summary counts active repos, attention, runs and dirty"
+    );
+    for label in ["All 3", "Needs attention 2", "Favorites 1", "Archive 1"] {
+        assert!(has_label(cx, label), "the Runs chip {label:?} is on screen");
+    }
+    assert!(
+        has_label(cx, "All Repos, 3 runs, 1 waiting on you, 2 ready"),
+        "All Repos counts only active runs"
+    );
+    assert!(
+        has_label(
+            cx,
+            "Run statuses: 2 ready, 1 waiting on you. Open the list."
+        ),
+        "the titlebar status excludes the archived repository"
+    );
+    assert!(
+        cx.debug_bounds("flow-card-repo-waiting-waiting-run")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("flow-card-repo-archived-archived-run")
+            .is_none(),
+        "an archived repository contributes no card to All Repos"
+    );
+    assert!(cx.debug_bounds("flow-runs-repo-repo-archived").is_none());
+    assert!(cx.debug_bounds("flow-runs-repo-dirty-repo-dirty").is_some());
+    assert!(
+        cx.debug_bounds("flow-runs-repo-dirty-repo-clean").is_none(),
+        "the dirty marker appears only on an uncommitted tree"
+    );
+    assert!(
+        has_label(
+            cx,
+            "repo-dirty, 1 run, 1 ready, uncommitted, not a favorite"
+        ),
+        "the dirty row names its reason"
+    );
+
+    click(cx, "flow-runs-filter-attention");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-waiting").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-dirty").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-clean").is_none());
+    click(cx, "flow-runs-filter-archive");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-archived").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-waiting").is_none());
+    click(cx, "flow-runs-filter-favorites");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-clean").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-dirty").is_none());
+
+    click(cx, "flow-runs-sort-trigger");
+    assert!(cx.debug_bounds("flow-runs-sort-menu").is_some());
+    assert!(has_label(cx, "Sort repositories: Attention first"));
+    click(cx, "flow-runs-sort-name");
+    assert!(has_label(cx, "Sort repositories: Name"));
+
+    // The filter and sort are shared with Repositories.
+    open_repos(cx);
+    assert!(cx.debug_bounds("flow-repo-repo-clean").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-dirty").is_none());
+    assert!(has_label(cx, "Sort repositories: Name"));
+    click(cx, "flow-list-filter-all");
+    click(cx, "flow-rail-runs");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-waiting").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-archived").is_none());
+}
+
+#[gpui_kit::gpui::test]
+fn the_runs_sidebar_sorts_attention_first_and_by_name(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("runs-triage-sort");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let clean = seed_repo(&home, "aaa-clean", "clean-run");
+    let waiting = seed_repo(&home, "bbb-waiting", "waiting-run");
+    mark_waiting(&waiting, "waiting-run");
+
+    let handle = open_app(cx, vec![clean.clone(), waiting.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert!(
+        bounds(cx, "flow-runs-repo-bbb-waiting").origin.y
+            < bounds(cx, "flow-runs-repo-aaa-clean").origin.y,
+        "attention first puts the waiting repo above the clean one"
+    );
+    click(cx, "flow-runs-sort-trigger");
+    click(cx, "flow-runs-sort-name");
+    assert!(
+        bounds(cx, "flow-runs-repo-aaa-clean").origin.y
+            < bounds(cx, "flow-runs-repo-bbb-waiting").origin.y,
+        "name order puts the clean repo above the waiting one"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn a_runs_row_menu_archives_globally_and_opens_flows(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("runs-triage-menu");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let waiting = seed_repo(&home, "repo-a", "waiting-run");
+    mark_waiting(&waiting, "waiting-run");
+    let clean = seed_repo(&home, "repo-b", "beta-run");
+
+    let handle = open_app(cx, vec![waiting.clone(), clean.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert!(has_label(
+        cx,
+        "Run statuses: 1 ready, 1 waiting on you. Open the list."
+    ));
+    assert!(cx.debug_bounds("flow-card-repo-a-waiting-run").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-beta-run").is_some());
+
+    right_click(cx, "flow-runs-repo-repo-a");
+    assert!(cx.debug_bounds("flow-repo-menu").is_some());
+    for selector in [
+        "flow-repo-menu-open-station",
+        "flow-repo-menu-open-flows",
+        "flow-repo-menu-copy-path",
+        "flow-repo-menu-archive",
+        "flow-repo-menu-remove",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "the Runs row menu offers {selector}"
+        );
+    }
+    click(cx, "flow-repo-menu-archive");
+    assert_eq!(
+        store::Settings::load().archived,
+        vec![waiting.clone()],
+        "the Runs row menu writes the same persisted archive"
+    );
+    assert!(
+        cx.debug_bounds("flow-runs-repo-repo-a").is_none(),
+        "the archived row leaves All"
+    );
+    assert!(
+        cx.debug_bounds("flow-card-repo-a-waiting-run").is_none(),
+        "the archived repository leaves the All Repos board"
+    );
+    assert!(cx.debug_bounds("flow-card-repo-b-beta-run").is_some());
+    assert!(has_label(cx, "All Repos, 1 run, 1 ready"));
+    assert!(has_label(cx, "Run statuses: 1 ready. Open the list."));
+
+    click(cx, "flow-runs-filter-archive");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-a").is_some());
+    click(cx, "flow-runs-repo-repo-a");
+    assert!(
+        cx.debug_bounds("flow-card-repo-a-waiting-run").is_some(),
+        "selecting an archived repository from Archive still scopes the board to its runs"
+    );
+    right_click(cx, "flow-runs-repo-repo-a");
+    click(cx, "flow-repo-menu-archive");
+    assert!(
+        store::Settings::load().archived.is_empty(),
+        "Restore removes the archive marker"
+    );
+    assert!(
+        cx.debug_bounds("flow-runs-repo-repo-a").is_none(),
+        "the restored row leaves the Archive filter"
+    );
+    click(cx, "flow-runs-filter-all");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-a").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-a-waiting-run").is_some());
+    assert!(has_label(
+        cx,
+        "Run statuses: 1 ready, 1 waiting on you. Open the list."
+    ));
+
+    right_click(cx, "flow-runs-repo-repo-a");
+    click(cx, "flow-repo-menu-open-flows");
+    assert!(
+        cx.debug_bounds("flow-repo-flows").is_some(),
+        "Open flows from the Runs row lands on the repository flow view"
+    );
+    assert_eq!(
+        handle
+            .read_with(cx, |app, _| app
+                .selected_repo_for_probe()
+                .map(Path::to_path_buf))
+            .expect("window open"),
+        Some(waiting),
+        "Open flows selects the row's repository"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn the_runs_sidebar_takes_the_menu_key_and_escape(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("runs-triage-keys");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let waiting = seed_repo(&home, "repo-a", "waiting-run");
+    mark_waiting(&waiting, "waiting-run");
+    let clean = seed_repo(&home, "repo-b", "beta-run");
+
+    let handle = open_app(cx, vec![waiting.clone(), clean.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let focus = handle
+        .read_with(cx, |app, _| app.runs_list_focus_handle())
+        .expect("window open");
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    cx.simulate_keystrokes("menu");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-repo-menu").is_some(),
+        "the Menu key opens the Runs row's context menu"
+    );
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-repo-menu").is_none());
+
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("home");
+    settle(cx);
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(
+        handle
+            .read_with(cx, |app, _| app
+                .selected_repo_for_probe()
+                .map(Path::to_path_buf))
+            .expect("window open"),
+        Some(waiting),
+        "Enter selects the waiting repository sorted first"
+    );
+}

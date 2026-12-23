@@ -48,7 +48,11 @@ selection; existing Runs/Template hand-offs keep working.
 - Attention means a waiting/blocked run or a dirty working tree. Archived
   repositories are still scanned but leave All, the summary and attention, and
   appear only under the Archive chip. Archive is a persisted, reversible marker
-  in settings, distinct from Remove from repositories.
+  in settings, distinct from Remove from repositories. It is global: the same
+  marker also hides the repository from the Runs scope list and removes its runs
+  from the All Repos board and run counts; both lists share the filter/sort
+  state and the row menu. The Runs sidebar spec is
+  [`SPEC-runs-shell`](SPEC-runs-shell.md).
 - A row keeps its star, name and newest age; its second line is warp-flow's
   signal line — waiting/blocked counts, flow count, and `uncommitted` or
   `clean`. Branch, changes, ahead/behind and issue counts are not shown; those

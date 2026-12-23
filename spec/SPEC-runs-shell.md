@@ -33,18 +33,20 @@ not auto-folded below 1180 px.
   that has runs, in **workflow order** Triage → Landed — no labels and no
   individual backgrounds. Icons use the lane hues; Running spins respecting
   reduced motion; Waiting/Blocked/Landed use their attention/live/done hues.
-- Counts come from the full scan and are global on every section, independent
-  of scope, filter, query, focused section or open run. A run leaving a lane
-  updates the group on the next scan.
+- Counts come from the active (non-archived) repositories and are global on
+  every section, independent of scope, filter, query, focused section or open
+  run. A run leaving a lane, or a repository being archived, updates the group
+  on the next frame/scan. A scope that names an archived repository still
+  shows its runs on the board but contributes nothing to this global group.
 - Accessible name announces the counts (e.g., "Run statuses: 3 waiting on you,
   …"). Activating the group opens one popover, anchored under it, with a header
   ("Run statuses", total runs and repositories), a section per non-empty lane
   in workflow order, and each lane's runs (title, `repo · step · task` or state
   fallback, age). Selecting a run opens it with the Runs list retained.
 - Close the popover with ×, Esc, a second activation, or clicking outside;
-  moving to another run/section closes it. The group is hidden when no runs
-  exist. The detail uses the existing popover/anchored overlay pattern, not a
-  new window.
+  moving to another run/section closes it. The group is hidden when no active
+  runs exist. The detail uses the existing popover/anchored overlay pattern, not
+  a new window.
 
 ### Search (Ctrl K)
 
@@ -81,22 +83,41 @@ not auto-folded below 1180 px.
 ### Repository scope list (Runs list pane)
 
 - List pane header: "Runs", Refresh and the one filled primary **New run**, then
-  a summary "N runs across M repositories". The default width is 360 px on Runs
-  (432 elsewhere until a manual resize override is set; the existing resizer
-  and persisted override remain).
-- All Repos is the default scope row: total runs at the right and the state
+  the triage summary `A of M need attention · R runs · D dirty`, the repository
+  filter chips `All / Needs attention / Favorites / Archive` with counts, and
+  the `Sort: Attention first / Updated / Name` control. The filter and sort
+  state is shared with the Repositories list; the default is Attention first.
+  The default width is 360 px on Runs (432 elsewhere until a manual resize
+  override is set; the existing resizer and persisted override remain).
+- All Repos is the default scope row: active runs at the right and the state
   summary in words beneath (attention-first summary order, non-zero lanes).
-  Favorites and Repositories bands follow, using real configured repositories
-  and favorites order. A repository row shows its star, name with latest age,
-  and states as icon + full word + count (e.g., `1 running`, `1 triage`).
-  Repositories with no runs still appear with their "No runs yet" state; a
-  repository scan error shows its note rather than disappearing.
+  Favorites and Repositories bands follow, using active repositories in the
+  active filter/sort order; a filter without favorites uses `Needs attention`
+  or `Archive` as the rest band. A repository row shows its star, name with
+  latest age, and states as icon + full word + count (e.g., `1 running`,
+  `1 triage`); a dirty tree adds an `uncommitted` mark and label. Repositories
+  with no runs still appear with their "No runs yet" state; a repository scan
+  error shows its note rather than disappearing. Archived repositories are
+  excluded from All, attention and the summary, and appear only under the
+  Archive chip.
+- Attention means a waiting/blocked run or a dirty tree. Archive is the same
+  persisted, reversible marker as in the Repositories list and is global:
+  archived repositories leave both lists, the All Repos board and all run
+  counts; the Archive chip shows them and selecting one scopes the board to
+  its runs. Remove from repositories remains a two-step destructive action,
+  separate from Archive.
+- A right-click on a row, or the Menu key on the scope cursor, opens the shared
+  context menu: Open in Warp Station, Open flows (from Runs this moves to the
+  Repositories section and opens that repository's flow view), Copy folder
+  path, Archive / Restore and Remove from repositories. Escape closes the menu
+  or the sort menu first.
 - Clicking All Repos clears the scope; clicking a repository narrows the board
   to that one row and titles it with the repository name. Clicking a star
   toggles favorite through the existing persisted favorites setting and keeps
   the list/board state; clicking a repository name on the **board row** opens
-  that repository in Repos. The Runs list keeps all repositories under
-  search/filter; summaries in the list are unfiltered totals.
+  that repository in Repos. Search keeps every repository in the Runs list
+  and narrows the board cards instead; the list summaries count the active
+  scan and are not narrowed by the run filter, query or repository chips.
 - Below 1180 px the Runs list folds away automatically (effective visibility
   off) without destroying the person's width/preference; the board still shows
   all seven lanes and scrolls horizontally, with lanes never compressed below

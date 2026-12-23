@@ -978,4 +978,32 @@ mod tests {
             "the filter leaves a run, then the query removes it"
         );
     }
+
+    #[test]
+    fn archived_repositories_leave_all_repos_but_remain_reachable_by_scope() {
+        let alpha = repo_path("alpha");
+        let beta = repo_path("beta");
+        let snap = snapshot(vec![
+            repo(
+                "alpha",
+                vec![run(&alpha, "a", "Alpha run", RunState::Running, "")],
+            ),
+            repo(
+                "beta",
+                vec![run(&beta, "b", "Beta run", RunState::Waiting, "")],
+            ),
+        ]);
+        let archived = [beta.clone()];
+
+        let all = board_active(&snap, None, RunFilter::All, "", &archived);
+        assert_eq!(all.rows.len(), 1);
+        assert_eq!(all_ids(&all), vec!["a"]);
+        assert_eq!(all.visible, 1);
+        assert_eq!(all.summary, vec![(Column::Running, 1)]);
+
+        let scoped = board_active(&snap, Some(beta.as_path()), RunFilter::All, "", &archived);
+        assert_eq!(all_ids(&scoped), vec!["b"]);
+        assert_eq!(scoped.visible, 1);
+        assert_eq!(scoped.summary, vec![(Column::Waiting, 1)]);
+    }
 }

@@ -369,7 +369,9 @@ fn runs_search_filters_cards_header_and_counts_while_the_repository_list_stays_c
             Some(Role::Status)
         );
         assert_eq!(
-            window.find_by_label("3 runs across 3 repositories").role(),
+            window
+                .find_by_label("2 of 3 need attention · 3 runs · 2 dirty")
+                .role(),
             Some(Role::Status)
         );
     });
@@ -406,7 +408,9 @@ fn runs_search_filters_cards_header_and_counts_while_the_repository_list_stays_c
             Some(Role::Status)
         );
         assert_eq!(
-            window.find_by_label("3 runs across 3 repositories").role(),
+            window
+                .find_by_label("2 of 3 need attention · 3 runs · 2 dirty")
+                .role(),
             Some(Role::Status),
             "the Runs list summary stays the unfiltered total"
         );

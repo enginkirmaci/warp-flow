@@ -322,7 +322,9 @@ fn the_board_draws_seven_ordered_lanes_and_repository_rows_with_cards(cx: &mut T
             Some(Role::Heading)
         );
         assert_eq!(
-            window.find_by_label("4 runs across 3 repositories").role(),
+            window
+                .find_by_label("2 of 3 need attention · 4 runs · 2 dirty")
+                .role(),
             Some(Role::Status)
         );
         assert_eq!(
@@ -449,7 +451,7 @@ fn the_runs_list_shows_real_repositories_favorites_ages_states_and_notes(cx: &mu
 
     // The real header line counts the whole scan, unfiltered.
     cx.update(|window, _| {
-        let summary = window.find_by_label("3 runs across 3 repositories");
+        let summary = window.find_by_label("1 of 3 need attention · 3 runs · 1 dirty");
         assert_eq!(summary.role(), Some(Role::Status));
     });
 
@@ -459,7 +461,7 @@ fn the_runs_list_shows_real_repositories_favorites_ages_states_and_notes(cx: &mu
         assert_eq!(
             window
                 .find_by_label(
-                    "repo-a, 3 runs, 1 waiting on you, 1 running, 1 landed, not a favorite"
+                    "repo-a, 3 runs, 1 waiting on you, 1 running, 1 landed, uncommitted, not a favorite"
                 )
                 .role(),
             Some(Role::Button)
@@ -571,7 +573,11 @@ fn the_scope_list_cursor_selects_a_repository_from_the_keyboard(cx: &mut TestApp
     cx.simulate_keystrokes("enter");
     settle(cx);
     page.read_with(cx, |page, _| {
-        assert_eq!(page.selected_repo_for_probe(), Some(repo_a.as_path()));
+        assert_eq!(
+            page.selected_repo_for_probe(),
+            Some(repo_b.as_path()),
+            "Attention first puts the newer seed's run (repo-b) first"
+        );
     });
 
     // The list keeps its keyboard path for the next choice.
@@ -582,7 +588,7 @@ fn the_scope_list_cursor_selects_a_repository_from_the_keyboard(cx: &mut TestApp
     cx.simulate_keystrokes("enter");
     settle(cx);
     page.read_with(cx, |page, _| {
-        assert_eq!(page.selected_repo_for_probe(), Some(repo_b.as_path()));
+        assert_eq!(page.selected_repo_for_probe(), Some(repo_a.as_path()));
     });
 
     // Home returns to All Repos and Enter clears the scope.

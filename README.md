@@ -52,9 +52,9 @@ tab, scope, filter, query, list visibility, per-run selections and scroll
 offsets when popped — the section's search field (`Ctrl+K`: "Search runs,
 repos, gates…" on Runs, "Search repositories…" on Repos, and no search in
 Settings or About), and — when the scan has runs — one compact lane-status
-group with an icon and count per non-empty lane. Those counts are the whole
-scan's, the same on every section and independent of scope, filter, search or
-open run; activating the group opens a `Run statuses` popover listing each
+group with an icon and count per non-empty lane. Those counts are the active
+(non-archived) scan's, the same on every section and independent of scope,
+filter, search or open run; activating the group opens a `Run statuses` popover listing each
 non-empty lane's runs, and choosing one opens it with the Runs list retained.
 Opening a run, switching section or Run tab, selecting a
 step/task/file/document, opening the New run page or an overlay, or changing
@@ -62,7 +62,7 @@ scope while a run is open each leaves one view on the stack; closing an overlay
 consumes that entry, and a filter change, search typing or scroll pushes none.
 Typing in the search field filters the board's cards by title, id,
 repository, lane word, current step and task (the Runs list keeps every
-repository and its unfiltered totals); on Repos it narrows the repository list
+repository under a query and its unfiltered totals); on Repos it narrows the repository list
 by name or path. Clearing the query restores every match, and Back restores the
 query and the filtered view. `Repos` lists the repositories and opens the
 selected one's flows: a **Back to repositories** head, the compact repository
@@ -82,13 +82,20 @@ repositories), and the arrow keys walk the visible rows. Branch, changes,
 ahead/behind and issue counts are deliberately not shown: warp-flow does not
 scan them here.
 
-`Runs` is the repository scope list beside the seven-lane board. The list is
-headed by Runs, Refresh and the one filled **New run**, then the real "N runs
-across M repositories" line: an All Repos row, then Favorites and Repositories
-bands with every configured repository — one with no runs says so, one whose
-scan failed shows its note — its star, latest age and state counts in words.
-Clicking All Repos clears the scope; clicking a repository narrows the board to
-that one row and titles it with the repository name. Below 1180 px the Runs list
+`Runs` is the repository scope list beside the seven-lane board. It is headed
+by Runs, Refresh and the one filled **New run**, then the real `A of M need
+attention · R runs · D dirty` line, the same `All / Needs attention / Favorites /
+Archive` chips and `Attention first / Updated / Name` sort as the Repositories
+list (the two lists share that filter and sort state). An All Repos row, then
+Favorites and Repositories bands hold the active repositories — one with no
+runs says so, one whose scan failed shows its note — with its star, latest age
+and state counts in words; a dirty repository adds `⚠ uncommitted`. Clicking
+All Repos clears the scope; clicking a repository narrows the board to that one
+row and titles it with the repository name. A right-click or the Menu key opens
+the same row menu, whose **Open flows** moves to the Repositories section;
+Archive is shared with Repositories and global: an archived repository leaves
+both lists, the All Repos board and every run count, while the Archive chip
+keeps it reachable and scopes the board to it. Below 1180 px the Runs list
 folds away automatically without losing the stored visibility or width, and
 returns when the window widens; the board keeps all seven lanes and scrolls
 horizontally.

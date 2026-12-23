@@ -3,9 +3,9 @@
 //! One compact control after the search area shows an icon and count for every
 //! non-empty lane in workflow order, with no lane labels and no individual
 //! backgrounds. The icons take their lane hues and Running spins under the
-//! family's reduced-motion rule. The counts are `Snapshot::lane_counts`, the
-//! full scan's counts: they are the same on every section and independent of
-//! the chosen scope, filter, query or open run. Zero runs hide the group.
+//! family's reduced-motion rule. The counts are the active (non-archived)
+//! scanned runs: they are the same on every section and independent of the
+//! chosen scope, filter, query or open run. Zero active runs hide the group.
 //!
 //! Activating the group opens one anchored popover, not a second window or
 //! overlay component: a titled header with the total runs and repositories,

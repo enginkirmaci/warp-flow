@@ -1,15 +1,16 @@
 //! The Repos section's list pane: the repositories, All Repos first, then the
-//! Favorites band and the rest.
+//! Favorites band and the rest, under the triage summary, filter chips and
+//! sort menu.
 //!
-//! A repository row is the design's 64: the star, the name at 15/600, and the
-//! age of its newest run; the second line names the repository's path and how
-//! many flows it has in its `.flow/` folder, which is what the section's detail
-//! lists. Hover gives Open in Station and Forget — this list is the one place
-//! a repository is added or forgotten, so forgetting one starts here. Forget
+//! A repository row shows the star, the name, the newest age and a signal line
+//! of real warp-flow facts: waiting/blocked counts, flow count and whether the
+//! tree is clean or uncommitted. The list is where a repository is added,
+//! starred, archived or forgotten. A right-click or Menu key opens the row
+//! menu; the existing hover Open in Station and Forget affordances stay. Forget
 //! takes two presses (the first arms the row) and never touches the folder on
 //! disk. The row selects the repository, which is what the repository flow
-//! view reads. The Runs section picks a repository from its own scope menu; it
-//! has one list, the runs.
+//! view reads. The Runs section has its own scope list sharing the same filter,
+//! sort, archive and row menu.
 //!
 //! The pane's frame, its resize bar and its `+` Add-repository entry are the
 //! family's list pane, shared with the runs list ([`crate::ui::runs`]).
