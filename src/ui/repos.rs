@@ -1,6 +1,7 @@
-//! The Repos section's list pane: the repositories, All Repos first, then the
-//! Favorites band and the rest, under the triage summary, filter chips and
-//! sort menu.
+//! The Repos section's list pane: the repositories under the triage summary,
+//! filter chips and sort menu, with the Favorites band first and the matching
+//! band for the rest. It has no All Repos row; that scope door belongs to the
+//! Runs list.
 //!
 //! A repository row shows the star, the name, the newest age and a signal line
 //! of real warp-flow facts: waiting/blocked counts, flow count and whether the
@@ -33,9 +34,8 @@ use warpui_kit_core::{A11y as _, controls, icon, shell};
 use crate::store::{self, Column};
 use crate::theme;
 use crate::ui::board::menu_option;
-use crate::ui::board_model::state_summary;
 use crate::ui::plural;
-use crate::ui::runs::{state_hue, state_icon};
+
 use crate::ui::search;
 use crate::ui::window::FlowApp;
 
@@ -44,7 +44,7 @@ const ROW_GROUP: &str = "flow-repo-row";
 
 impl FlowApp {
     /// The Repos section's list pane: the head, the filter chips, the sort
-    /// control, the All Repos door and the visible repository rows.
+    /// control and the visible repository rows.
     pub(crate) fn render_list_pane(
         &mut self,
         window: &Window,
@@ -66,12 +66,13 @@ impl FlowApp {
         let cursor = self
             .repo_cursor
             .clone()
-            .filter(|path| targets.contains(&Some(path.clone())))
+            .filter(|path| targets.contains(path))
             .or_else(|| {
                 self.selected_repo
                     .clone()
-                    .filter(|path| targets.contains(&Some(path.clone())))
-            });
+                    .filter(|path| targets.contains(path))
+            })
+            .or_else(|| targets.first().cloned());
 
         let mut list = div()
             .id("flow-list-scroll")
@@ -81,8 +82,7 @@ impl FlowApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .track_scroll(&self.rail_scroll)
-            .child(self.render_all_repos_row(focused, cursor.as_deref(), cx));
+            .track_scroll(&self.rail_scroll);
 
         if !favorites.is_empty() {
             list = list
@@ -245,67 +245,6 @@ impl FlowApp {
             .child(list)
             .child(resize_bar(cx))
             .into_any_element()
-    }
-
-    /// The list's first row: every run at once, the default scope.
-    fn render_all_repos_row(
-        &self,
-        focused: bool,
-        cursor: Option<&Path>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selected = self.selected_repo.is_none();
-        let total = self.active_run_count();
-        let summary = state_summary(self.active_runs());
-        let is_cursor = focused && cursor.is_none();
-
-        let mut row = repo_row_frame("flow-repo-all", selected)
-            .debug_selector(|| "flow-repo-all".into())
-            .a11y_button(format!("All Repos, {}", plural(total, "run")))
-            .group(ROW_GROUP)
-            .when(is_cursor && !selected, |row| row.bg(theme::raised()))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.select_repo(None, window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(22.))
-                            .child(icon(
-                                "icons/icon-repos.svg",
-                                px(theme::icon_medium()),
-                                theme::text_muted(),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(theme::font_name()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child("All Repos"),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(theme::font_row_meta()))
-                            .text_color(theme::text_muted())
-                            .child(plural(total, "run")),
-                    ),
-            )
-            .child(stats_line(summary));
-        row = row.child(hover_station("flow-repo-all-station", None, cx));
-        row.into_any_element()
     }
 
     /// One repository row. `favorite` only decides which band it sits in; the
@@ -742,44 +681,39 @@ impl FlowApp {
         self.repo_menu = None;
         let targets = self.repo_targets();
         if let Some(cursor) = self.repo_cursor.clone()
-            && !targets.contains(&Some(cursor))
+            && !targets.contains(&cursor)
         {
             self.repo_cursor = None;
         }
         cx.notify();
     }
 
-    fn repo_targets_for(&self, rows: &[&store::RepoView]) -> Vec<Option<PathBuf>> {
-        let mut targets = vec![None];
-        targets.extend(rows.iter().map(|repo| Some(repo.path.clone())));
-        targets
+    fn repo_targets_for(&self, rows: &[&store::RepoView]) -> Vec<PathBuf> {
+        rows.iter().map(|repo| repo.path.clone()).collect()
     }
 
-    fn repo_targets(&self) -> Vec<Option<PathBuf>> {
+    fn repo_targets(&self) -> Vec<PathBuf> {
         let rows = self.repo_visible_rows();
         self.repo_targets_for(&rows)
     }
 
-    fn repo_child_index(&self, target: &Option<PathBuf>) -> usize {
-        let Some(path) = target else {
-            return 0;
-        };
+    /// The index of a repository target among the scroll container's direct
+    /// children (bands and rows), so the list can reveal it.
+    fn repo_child_index(&self, target: &Path) -> usize {
         let rows = self.repo_visible_rows();
         let (favorites, rest) = self.repo_bands(&rows);
-        let mut index = 1;
+        let mut index = 0;
         if !favorites.is_empty() {
             if let Some(position) = favorites
                 .iter()
-                .position(|repo| repo.path.as_path() == path.as_path())
+                .position(|repo| repo.path.as_path() == target)
             {
                 return index + 1 + position;
             }
             index += 1 + favorites.len();
         }
         if !rest.is_empty()
-            && let Some(position) = rest
-                .iter()
-                .position(|repo| repo.path.as_path() == path.as_path())
+            && let Some(position) = rest.iter().position(|repo| repo.path.as_path() == target)
         {
             return index + 1 + position;
         }
@@ -829,33 +763,35 @@ impl FlowApp {
         let current = self
             .repo_cursor
             .clone()
-            .filter(|path| targets.contains(&Some(path.clone())))
+            .filter(|path| targets.contains(path))
             .or_else(|| {
                 self.selected_repo
                     .clone()
-                    .filter(|path| targets.contains(&Some(path.clone())))
+                    .filter(|path| targets.contains(path))
             });
-        let index = targets
-            .iter()
-            .position(|target| *target == current)
-            .unwrap_or(0);
+        let index = current
+            .as_ref()
+            .and_then(|target| targets.iter().position(|path| path == target));
         match key {
             ListKey::Enter => {
-                self.select_repo(current, window, cx);
+                let Some(target) = current.or_else(|| targets.first().cloned()) else {
+                    return false;
+                };
+                self.select_repo(Some(target), window, cx);
                 true
             }
             ListKey::Menu => {
-                let Some(Some(path)) = targets.get(index).cloned() else {
+                let Some(target) = current.or_else(|| targets.first().cloned()) else {
                     return false;
                 };
                 let at = self
                     .repo_row_bounds
                     .borrow()
                     .iter()
-                    .find(|(known, _)| known == &path)
+                    .find(|(known, _)| known == &target)
                     .map(|(_, bounds)| bounds.origin)
                     .unwrap_or_else(|| point(px(24.), px(120.)));
-                self.open_repo_menu(path, at, window, cx);
+                self.open_repo_menu(target, at, window, cx);
                 true
             }
             ListKey::Up
@@ -864,13 +800,12 @@ impl FlowApp {
             | ListKey::PageDown
             | ListKey::Home
             | ListKey::End => {
-                let Some(next) =
-                    list_nav::step(Some(index), targets.len(), key, crate::ui::window::PAGE)
+                let Some(next) = list_nav::step(index, targets.len(), key, crate::ui::window::PAGE)
                 else {
                     return false;
                 };
                 let target = targets[next].clone();
-                self.repo_cursor = target.clone();
+                self.repo_cursor = Some(target.clone());
                 let child = self.repo_child_index(&target);
                 self.rail_scroll.scroll_to_item(child);
                 cx.notify();
@@ -1224,34 +1159,6 @@ fn repo_signal_line(repo: &store::RepoView) -> AnyElement {
                     theme::OK,
                 ))
                 .child("clean"),
-        );
-    }
-    line.into_any_element()
-}
-
-/// The second line: at most three states with their counts, waiting and blocked
-/// first, each in its hue and with its icon, or the one quiet line.
-fn stats_line(counts: Vec<(Column, usize)>) -> AnyElement {
-    let mut line = div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .pl(px(28.))
-        .text_size(px(theme::font_row_meta()))
-        .text_color(theme::text_muted());
-    if counts.is_empty() {
-        return line.child("No runs yet").into_any_element();
-    }
-    for (column, count) in counts {
-        let hue = state_hue(column);
-        line = line.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_color(hue)
-                .child(icon(state_icon(column), px(theme::icon_tiny()), hue))
-                .child(format!("{count} {}", column.state_word())),
         );
     }
     line.into_any_element()

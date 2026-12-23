@@ -19,9 +19,9 @@
 //!
 //! The whole-app tests prove the Repos list summary and row facts count flows
 //! from `RepoView::flow_count()`, not the legacy singular gate count, and that
-//! the repository flow view's Back to repositories link and the Repositories
-//! list's All Repos row land on the Runs board's All Repos scope with one
-//! history entry each (with History Back restoring the previous view).
+//! the repository flow view's Back to repositories link lands on the Runs
+//! board's All Repos scope with one history entry (with History Back restoring
+//! the previous view). The Repositories list has no All Repos row of its own.
 
 use std::cell::RefCell;
 use std::fs;
@@ -2672,6 +2672,10 @@ fn back_to_repositories_and_all_repos_open_the_runs_board_and_back_restores(
 
     // Enter Repos and select one repository: the repository flow view shows.
     click(&mut cx, "flow-rail-repos");
+    assert!(
+        cx.debug_bounds("flow-repo-all").is_none(),
+        "the Repositories list has no All Repos row"
+    );
     click(&mut cx, "flow-repo-repo-a");
     assert_selector(&mut cx, "flow-repo-flows");
     assert_selector(&mut cx, "flow-repo-card-delivery");
@@ -2704,29 +2708,6 @@ fn back_to_repositories_and_all_repos_open_the_runs_board_and_back_restores(
     click(&mut cx, "flow-back");
     assert_selector(&mut cx, "flow-repo-flows");
     assert_selector(&mut cx, "flow-repo-card-delivery");
-    handle
-        .read_with(&cx, |app, _| {
-            assert_eq!(app.section_for_probe(), Section::Repos);
-            assert_eq!(app.screen_for_probe(), Some(Screen::RepoFlows));
-            assert_eq!(app.selected_repo_for_probe(), Some(repo_a.as_path()));
-            assert_eq!(app.history_len_for_probe(), 1);
-        })
-        .expect("the window is open");
-
-    // The Repositories list's All Repos row is the same door.
-    click(&mut cx, "flow-repo-all");
-    assert_selector(&mut cx, "flow-board");
-    handle
-        .read_with(&cx, |app, _| {
-            assert_eq!(app.section_for_probe(), Section::Runs);
-            assert_eq!(app.screen_for_probe(), None);
-            assert_eq!(app.selected_run_for_probe(), None);
-            assert_eq!(app.selected_repo_for_probe(), None);
-            assert_eq!(app.history_len_for_probe(), 2);
-        })
-        .expect("the window is open");
-    click(&mut cx, "flow-back");
-    assert_selector(&mut cx, "flow-repo-flows");
     handle
         .read_with(&cx, |app, _| {
             assert_eq!(app.section_for_probe(), Section::Repos);

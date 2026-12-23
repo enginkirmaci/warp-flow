@@ -405,8 +405,7 @@ fn a_press_anywhere_else_disarms_a_forget(cx: &mut TestAppContext) {
     );
 
     // a press elsewhere in the repository view takes the arm back without
-    // removing anything or navigating away (the All Repos row now opens the
-    // Runs board, which would replace this list)
+    // removing anything or navigating away
     click(cx, "flow-repo-flows-facts");
     assert!(
         cx.debug_bounds("flow-list-forget-armed-0").is_none(),
@@ -663,8 +662,6 @@ fn the_repository_list_takes_keys_and_opens_the_row_menu(cx: &mut TestAppContext
     cx.update(|window, cx| window.focus(&focus, cx));
     settle(cx);
     cx.simulate_keystrokes("home");
-    settle(cx);
-    cx.simulate_keystrokes("down");
     settle(cx);
     cx.simulate_keystrokes("enter");
     settle(cx);

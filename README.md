@@ -69,10 +69,10 @@ selected one's flows: a **Back to repositories** head, the compact repository
 strip, flow cards with a chip chain and an inline **New flow** composer; a card
 opens the flow-scoped workflow editor directly (there is no separate read-only
 Flow detail page; the example preview reuses its read-only graph/inspector
-body). **Back to repositories** and the list's **All Repos** row open the Runs
-board with All Repos scope. The list is also where a repository
-is added (on an **Add repository** page), starred, archived, removed and
-opened in Warp Station. Its header summarises `A of M need attention · D dirty
+body). **Back to repositories** opens the Runs board with All Repos scope; the
+Repositories list itself has no All Repos row. The list is also where a
+repository is added (on an **Add repository** page), starred, archived,
+removed and opened in Warp Station. Its header summarises `A of M need attention · D dirty
 · F flows`; `All`, `Needs attention`, `Favorites` and `Archive` chips plus an
 `Attention first / Updated / Name` sort narrow the rows, whose signal line names
 waiting/blocked runs, flows and whether the tree is clean. A right-click or the

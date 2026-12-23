@@ -36,11 +36,10 @@ selection; existing Runs/Template hand-offs keep working.
 
 ### Repositories list and empty state
 
-- The left list stays the repository list: All Repos plus the triage surface. In
-  the Repos section the **All Repos** row opens the Runs board with All Repos
-  scope (one history push), matching the prototype's "All Repos opens the board
-  on Runs"; the Runs list's own All Repos selection is unchanged. Search narrows
-  the rows by name or path; header counts stay unfiltered totals.
+- The left list stays the repository list with the triage surface; it has **no
+  All Repos row**. The Runs list keeps its own All Repos scope row unchanged.
+  Search narrows the repository rows by name or path; header counts stay
+  unfiltered totals.
 - Header summary reads real counts: `A of M need attention · D dirty · F flows`
   over active (non-archived) repositories. Filter chips are `All`, `Needs
   attention`, `Favorites` and `Archive` with their counts; a sort menu offers
@@ -65,8 +64,9 @@ selection; existing Runs/Template hand-offs keep working.
   launch with `--repo`); it never adds an unknown path silently. The existing
   row-hover Open in Station / Forget affordances stay.
 - The list is focusable: Up/Down/Home/End/PageUp/PageDown move a cursor over
-  All Repos and the visible rows, Enter opens the repository's flows, and the
-  Menu key opens that row's context menu. Escape closes the menu or sort menu.
+  the visible repository rows (starting at the first when there is no cursor),
+  Enter opens the repository's flows, and the Menu key opens that row's
+  context menu. Escape closes the menu or sort menu.
 - Icons use `warpui-kit-platform`'s shared set; the archive, branch, external,
   hash and worktree glyphs live there. Per-flow steps/gates are shown on flow
   cards/detail. Existing run counts/summary remain on All Repos.
@@ -139,10 +139,11 @@ selection; existing Runs/Template hand-offs keep working.
   flow-scoped editor, and the Add-page overlay so Back/Alt← restores the prior
   view, scroll/selection where the existing model supports it. Opening Repos
   lands on the flow view (or Add page when invoked); it no longer jumps straight
-  into the editor. From the repository flow view, **Back to repositories** and
-  the Repos list's **All Repos** row open the Runs board All Repos with one
-  history push; the Add page's **Back to repositories** breadcrumb does the same
-  without a second push, while Cancel/Escape restore the page's prior view.
+  into the editor. From the repository flow view, **Back to repositories**
+  opens the Runs board All Repos with one history push; the Repos list has no
+  All Repos row. The Add page's **Back to repositories** breadcrumb does the
+  same without a second push, while Cancel/Escape restore the page's prior
+  view.
 - Board/run navigation to a repository opens the flow view. The Run rail's
   **Template** action still opens the editor and Back restores the run: the
   editor opens the repository flow matching the run's workflow name when one
