@@ -1,10 +1,10 @@
 //! The Run tab's workspace: a main column and the sticky Steps rail, split
 //! 60/40 by default and remembered in the session's [`ViewState`]. The main
-//! column carries the state focus (or the persistent Waiting on you card and
-//! its Open brief from [`run_question`]) and the selected step's complete real
-//! record from [`run_record`]. The rail itself lives in [`run_rail`]; its
-//! split, selection and group state all come from the foundation state rather
-//! than a copy.
+//! column carries the state focus (a unified triage band for Needs triage from
+//! [`run_triage`], or the persistent Waiting on you card and its Open brief
+//! from [`run_question`]) and the selected step's complete real record from
+//! [`run_record`]. The rail itself lives in [`run_rail`]; its split, selection
+//! and group state all come from the foundation state rather than a copy.
 
 #[path = "run_question.rs"]
 mod run_question;
@@ -12,9 +12,12 @@ mod run_question;
 mod run_rail;
 #[path = "run_record.rs"]
 mod run_record;
+#[path = "run_triage.rs"]
+mod run_triage;
 
 pub(crate) use run_question::BriefState;
 pub(crate) use run_record::RecordState;
+pub(crate) use run_triage::TriageEdit;
 
 use std::path::PathBuf;
 
@@ -75,6 +78,16 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The triage brief is a live editor inside the Run column: its keys
+        // belong to the text, and Escape leaves the editor instead of closing
+        // the run.
+        if self.triage_editor_focused(window, cx) {
+            if event.keystroke.key == "escape" {
+                window.focus(&self.run_focus, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if event.keystroke.key == "escape" && self.run_ui.run_menu_open {
             self.close_run_menu(cx);
             cx.stop_propagation();
@@ -333,6 +346,7 @@ impl FlowApp {
         self.run_ui.answer_for = question_path;
         self.run_ui.issue = Some(prep.dir);
         self.prepare_run_record(&prep.key, window, cx);
+        self.prepare_triage(&prep.key, window, cx);
         // The first time a run opens, its rail groups start expanded so the
         // Steps are readable at once. The close group only opens when the run's
         // current step lives there, matching the design's default; after that
@@ -443,7 +457,13 @@ impl FlowApp {
             column = column.child(focus);
         }
 
-        if let Some(record) = self.render_selected_step_record(run, cx) {
+        // A Needs triage band already carries the entry step and its brief;
+        // the separate record only returns when another step is selected.
+        let triage_owns_entry = run.status == RunState::NeedsTriage
+            && question.is_none()
+            && run_triage::entry_step(run)
+                .is_some_and(|step| selected.as_deref() == Some(step.id.as_str()));
+        if !triage_owns_entry && let Some(record) = self.render_selected_step_record(run, cx) {
             column = column.child(record);
         }
         if let Some(note) = &run.workflow_note {
@@ -631,6 +651,9 @@ impl FlowApp {
                 | RunState::ReadyForHuman
         ) || !run.has_run
         {
+            if run.status == RunState::NeedsTriage {
+                return Some(self.render_triage_workspace(run, plan, cx));
+            }
             return Some(self.render_ready_focus(run, plan, cx));
         }
         Some(self.render_active_focus(run, host, plan, false, cx))
@@ -1131,6 +1154,19 @@ impl FlowApp {
         plan: actions::Plan,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.focus_action_element_gated(run, plan, cx, None)
+    }
+
+    /// The action plan's primary, optionally held back by `blocked`: the
+    /// button renders disabled with that reason and its click refuses while
+    /// the triage brief has unsaved changes.
+    fn focus_action_element_gated(
+        &self,
+        run: &Run,
+        plan: actions::Plan,
+        cx: &mut Context<Self>,
+        blocked: Option<&'static str>,
+    ) -> Option<AnyElement> {
         let primary = plan.primary?;
         let focus_selector = match primary {
             Primary::Start => "flow-run-focus-start",
@@ -1143,9 +1179,10 @@ impl FlowApp {
             primary.word(),
             primary.filled(),
             Some(primary.icon()),
-            true,
-            plan.primary_reason,
+            blocked.is_none(),
+            blocked.or(plan.primary_reason),
             cx.listener(move |this, _, _, cx| match primary {
+                Primary::Start if this.triage_blocks_start(cx) => {}
                 Primary::Start => this.start_run(issue.clone(), cx),
                 Primary::Resume => this.resume_run(issue.clone(), cx),
                 Primary::Retry { .. } => this.retry_run(issue.clone(), cx),

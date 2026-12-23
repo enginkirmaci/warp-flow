@@ -343,6 +343,10 @@ pub(crate) struct RunScreenState {
     /// editor slots. It resets with the pane and is keyed by the selected
     /// step/task, so another task's files or logs never paint into the record.
     pub record: crate::ui::run::RecordState,
+    /// The Needs triage band's editable spec: its editor, the text the draft
+    /// is compared against and the background read state. It resets with the
+    /// pane like the rest of the run screen state.
+    pub triage: crate::ui::run::TriageEdit,
     /// The explicit read-only "Explain this failure" action: passive Agent
     /// availability, at most one request, and its result or named error.
     pub explain: crate::ui::run_explain::ExplainState,
@@ -2955,6 +2959,20 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn run_action_error_for_probe(&self) -> Option<&str> {
         self.run_ui.action_error.as_deref()
+    }
+
+    /// The Needs triage band's editable spec, once the raw read has built it.
+    #[doc(hidden)]
+    pub fn triage_editor_for_probe(
+        &self,
+    ) -> Option<gpui::Entity<warpui_kit_markdown::LiveEditorState>> {
+        self.run_ui.triage.editor_for_probe()
+    }
+
+    /// Whether the triage brief's unsaved draft currently holds Start back.
+    #[doc(hidden)]
+    pub fn triage_blocks_start_for_probe(&self, cx: &gpui::App) -> bool {
+        self.triage_blocks_start(cx)
     }
 
     /// The screens the rail opens, for a probe that drives one directly.

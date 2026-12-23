@@ -66,6 +66,9 @@ controls for other kinds may remain as fallback.
   are continuous bands separated by hairlines; group surfaces are used only
   for record sections (What happened, Artifacts, Changed files, Attempts, Log).
   The waiting card and step record reach the column edges with inner padding.
+  A Needs triage run is the one exception: its state, its entry step and the
+  editable `spec.md` are one triage band, and that entry step's separate
+  record is omitted unless another step is selected.
 - Cache no run data in the view: it renders the scanned record, host snapshot and
   background reader results (stale-read protected).
 
@@ -111,7 +114,24 @@ controls for other kinds may remain as fallback.
 ### State focus
 
 - The focus card is derived from the real lane/record:
-  - Triage/Ready: real request/spec summary and the existing Start run primary.
+  - **Needs triage**: one continuous triage band, not a summary card plus a
+    separate record. It carries the quiet state kicker (`NEEDS TRIAGE · NOT
+    STARTED`, no attention hue), a short brief line naming the real first
+    enabled step, that entry step's row (real id, kind, pinned revision and
+    not-run state), a document header and the person-owned `spec.md` as an
+    editable live editor holding the whole file, front matter included. A
+    status row shows the save state and offers Save/Discard only while the
+    draft is dirty; the footer carries the real plan line (`N steps planned ·
+    starts at <step>`), Open in Documents and the action plan's primary
+    (Start run). The raw file is read on the background executor once per scan
+    stamp, never in a frame; Save writes the whole buffer through
+    `write_artifact` and its edit permission; nothing is autosaved; a scan
+    never overwrites a dirty draft; Start is disabled and refused while the
+    draft is dirty or saving. The step's kind/revision line is read-only and
+    attachments are rendered through the editor's base folder; adding or
+    removing attachments stays out of this band.
+  - **Ready / Needs info / Unknown**: real request/spec summary and the
+    existing Start run primary, unchanged.
   - Running: current step/task (from `Run::current_step_and_task`), what the
     graph says runs next from real dependencies/state, with motion unless
     reduced motion is on.
@@ -187,6 +207,9 @@ controls for other kinds may remain as fallback.
   explanation, not a broken panel. Document/diff expansion grows by content
   with no internal height cap. The old step drawer and step-preview modals are
   not used from the Run tab.
+- A Needs triage run's entry step is carried by the triage band above; its
+  separate record is not drawn unless the person selects another step in the
+  rail, which then keeps the normal record below the band.
 - All values and file paths come from the scan, workflow and background
   readers. No hard-coded 14-step narrative, PR card, fabricated durations or
   generated docs.
@@ -260,6 +283,13 @@ fn record_for(run: &Run, step: &StepView, task: Option<u32>) -> StepRecord {
   requires a choice; writes literal yes/no plus note; plan/result copy; note
   alone cannot approve; held-result approval uses the review action; blocked/
   paused/landed/triage/running cards use only real fields; no fixture strings.
+- Triage band probe: the band shows the real first enabled step, kind and
+  pinned revision and the real plan line; its editor holds the whole spec file
+  (front matter included), takes typing and toolbar formatting, writes exact
+  bytes atomically only on Save, restores on Discard, holds Start while dirty
+  and releases it after Save; Open in Documents lands on `spec.md`; the entry
+  step's separate record is omitted while another rail step still brings its
+  record back; Ready and Needs info keep the old summary card.
 - Record probe: every section scoped to selected step/task; artifacts/diffs
   expand inline; missing artifact shows a fallback; generic custom workflow
   steps render without fixture names; Workflow rail selects a graph node.
@@ -295,6 +325,10 @@ fn record_for(run: &Run, step: &StepView, task: Option<u32>) -> StepRecord {
 5. Held result shows the on-hold state and uses review-actions for later
    approval; all state changes wait for the engine scan.
 6. Existing/new probes and both suites, clippy and fmt pass.
+7. A Needs triage run's band carries the editable `spec.md` inline: the raw
+   file loads from a background read, Save writes it atomically on request
+   only, Start is held while the draft is dirty, and the entry step's separate
+   record is not duplicated.
 
 ## Out of Scope (Deferred)
 

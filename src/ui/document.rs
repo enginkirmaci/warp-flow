@@ -25,7 +25,10 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, App, IntoElement as _, ParentElement as _, Styled as _, div, px};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, Hsla, IntoElement as _, ParentElement as _,
+    SharedString, Styled as _, Window, div, px,
+};
 use warp_flow_core::artifact::Document as ArtifactDocument;
 use warpui_kit_markdown::{LiveEditor, LiveEditorState};
 
@@ -47,6 +50,66 @@ pub(crate) fn render_flush_document(
         .read_only(true)
         .fit_content(true)
         .text_size(px(text_size))
+        .unbounded_column()
+        .margin_x_em(0.0)
+        .top_margin_em(0.0);
+    div()
+        .w_full()
+        .h(px(height))
+        .child(element)
+        .into_any_element()
+}
+
+/// Creates an editable live editor hosting `text`, with `base_dir` for the
+/// relative links and images in it and height chasing wired to the owning
+/// view: the state notifies on every edit and layout move, and the owner
+/// repaints so an outer scrolling column can wrap the editor at its laid-out
+/// height. The caller decides when to write `value()` back and owns the
+/// clean/dirty comparison.
+pub(crate) fn editable_document<C: 'static>(
+    text: SharedString,
+    base_dir: Option<PathBuf>,
+    window: &mut Window,
+    cx: &mut Context<C>,
+) -> Entity<LiveEditorState> {
+    let editor = cx.new(|cx| {
+        let mut state = LiveEditorState::new(window, cx);
+        state.set_read_only(false, cx);
+        state.set_base_dir(base_dir, cx);
+        state.set_fit_content(true, cx);
+        state.set_value(text, window, cx);
+        state
+    });
+    let owner = cx.entity().downgrade();
+    cx.observe(&editor, move |_, _, cx| {
+        let owner = owner.clone();
+        cx.defer(move |cx| {
+            if let Some(owner) = owner.upgrade() {
+                owner.update(cx, |_, cx| cx.notify());
+            }
+        });
+    })
+    .detach();
+    editor
+}
+
+/// Renders the live editor at the band's reading measure, sized to its
+/// content. Unlike [`render_flush_document`] this does not force read-only:
+/// the editor's own state decides between editing and reading, and its
+/// `content_height()` chases the text so the enclosing Run column scrolls.
+pub(crate) fn render_flush_editor(
+    editor: &Entity<LiveEditorState>,
+    text_size: f32,
+    surface: impl Into<Hsla>,
+    aria_label: impl Into<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    let height = editor.read(cx).content_height().max(1.);
+    let element = LiveEditor::new(editor)
+        .aria_label(aria_label)
+        .fit_content(true)
+        .text_size(px(text_size))
+        .surface(surface)
         .unbounded_column()
         .margin_x_em(0.0)
         .top_margin_em(0.0);

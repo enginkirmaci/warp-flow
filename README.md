@@ -181,7 +181,7 @@ three tabs in the run's head:
 
 | Screen | What it is |
 | --- | --- |
-| Run | the run's workspace: the state focus or the one persistent **Waiting on you** question card, then the selected step's real record, beside a sticky Steps rail that toggles to the run's pinned workflow graph |
+| Run | the run's workspace: the state focus or the one persistent **Waiting on you** question card, then the selected step's real record, beside a sticky Steps rail that toggles to the run's pinned workflow graph; a **Needs triage** run is one triage band carrying its editable `spec.md` instead of a separate entry-step record |
 | Changes | the review desk: the task rail, the review bar with the real review actions, the selected task's file list and unified/split diff, and one confirmation dialog before every action |
 | Documents | the issue folder's real markdown documents in a 240 px list beside a 760 px reader; engine files are read-only, person-owned files keep guarded Edit/Save |
 
@@ -222,11 +222,15 @@ Enter chooses. Focus
 returns to the Run pane when the card closes; inside the pane Tab stays on its
 controls, and Tab from the pane root still reaches the Runs list. The plan
 card's text pairs clear WCAG AA in every palette, checked by a unit test in
-`theme.rs`. The state focus is drawn from the record alone: Triage
-or Ready shows the request and **Start run**, Running the current step/task and
-what the pinned graph makes ready next, Blocked the recorded failure/repair and
-**Retry**, Paused where it stopped and **Resume**, Landed only the real landing
-facts, and a held result "The result is on hold" with **Approve result**.
+`theme.rs`. The state focus is drawn from the record alone: a **Needs triage**
+run is one quiet triage band with the state, the real first step, the editable
+`spec.md` (whole file, explicit atomic Save, Start held while the draft is
+dirty) and a footer naming the plan and **Start run**, with no separate
+entry-step record; **Ready** and Needs info keep the request summary and
+**Start run**; Running shows the current step/task and what the pinned graph
+makes ready next, Blocked the recorded failure/repair and **Retry**, Paused
+where it stopped and **Resume**, Landed only the real landing facts, and a
+held result "The result is on hold" with **Approve result**.
 
 The **Changes** tab is the review desk. A task rail of the real tasks — number,
 title, intent, progress, file count and `+/-` diffstat — sits above the review

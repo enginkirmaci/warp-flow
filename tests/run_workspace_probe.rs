@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Modifiers, MouseButton, Point, Role, TestAppContext, VisualTestContext, WindowHandle, px, size,
+    Modifiers, MouseButton, Point, Role, SharedString, TestAppContext, VisualTestContext,
+    WindowHandle, px, size,
 };
 use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
@@ -1691,62 +1692,350 @@ fn a_custom_graph_falls_back_to_one_steps_group(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
-fn the_triage_and_ready_focus_offer_start_with_the_real_spec_summary(cx: &mut TestAppContext) {
+fn the_triage_band_offers_the_editable_brief_and_the_ready_card_keeps_its_summary(
+    cx: &mut TestAppContext,
+) {
     let _guard = hold_home();
     let home = scratch_home("ready");
     cx.update(gpui_kit::init);
     cx.update(theme::apply_kit_theme);
     let repo = seed_repo(&home, "repo-a");
-    for (id, status, title, body) in [
-        (
-            "run-triage",
-            "needs-triage",
-            "Triage",
-            "The real triage request.",
-        ),
-        (
-            "run-ready",
-            "ready-for-agent",
-            "Ready",
-            "The real ready request.",
-        ),
-    ] {
-        seed_spec(&repo, id, status, title, body);
-        seed_workflow(
-            &repo,
-            id,
-            "[[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\n",
-        );
-    }
+    seed_spec(
+        &repo,
+        "run-triage",
+        "needs-triage",
+        "Triage",
+        "The real triage request.",
+    );
+    seed_workflow(
+        &repo,
+        "run-triage",
+        "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\n         [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\n",
+    );
+    seed_spec(
+        &repo,
+        "run-ready",
+        "ready-for-agent",
+        "Ready",
+        "The real ready request.",
+    );
+    seed_workflow(
+        &repo,
+        "run-ready",
+        "[[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\n",
+    );
 
     let (handle, _page) = open_app(cx, vec![repo]);
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
 
-    click(cx, "flow-card-repo-a-run-triage");
-    assert!(cx.debug_bounds("flow-run-focus-triage").is_some());
-    assert!(cx.debug_bounds("flow-run-focus-start").is_some());
-    assert!(cx.debug_bounds("flow-run-start").is_some());
-    assert!(
-        cx.update(
-            |window, _| window.find_by_label("The real triage request.").role()
-                == Some(Role::Status)
-        ),
-        "the real spec paragraph is the focus summary"
-    );
-    assert!(
-        cx.debug_bounds("flow-run-focus-ready").is_none(),
-        "triage and ready are distinct focus cards"
-    );
-
-    click(cx, "flow-run-back");
+    // The ready card keeps its summary focus unchanged.
     click(cx, "flow-card-repo-a-run-ready");
     assert!(cx.debug_bounds("flow-run-focus-ready").is_some());
     assert!(cx.debug_bounds("flow-run-focus-start").is_some());
+    assert!(cx.debug_bounds("flow-run-start").is_some());
     assert!(cx.debug_bounds("flow-run-focus-triage").is_none());
-    assert!(cx.update(
-        |window, _| window.find_by_label("The real ready request.").role() == Some(Role::Status)
-    ));
+    assert!(cx.debug_bounds("flow-run-triage").is_none());
+    assert!(
+        cx.update(
+            |window, _| window.find_by_label("The real ready request.").role()
+                == Some(Role::Status)
+        ),
+        "the ready card still shows the real spec summary"
+    );
+    pump_until_bounds(cx, "flow-selected-step", "the ready run's step record");
+
+    click(cx, "flow-run-back");
+    click(cx, "flow-card-repo-a-run-triage");
+    assert!(cx.debug_bounds("flow-run-triage").is_some());
+    assert!(cx.debug_bounds("flow-run-focus-start").is_some());
+    assert!(cx.debug_bounds("flow-run-start").is_some());
+    assert!(
+        cx.debug_bounds("flow-run-focus-triage").is_none(),
+        "Needs triage is the unified band, not the old summary focus card"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-focus-ready").is_none(),
+        "triage and ready are distinct surfaces"
+    );
+    assert!(has_label_containing(cx, "Review the brief, then start"));
+    assert!(has_label_containing(cx, "Nothing has run yet"));
+    assert!(
+        has_label_containing(cx, "it is what analyze reads"),
+        "the band names the real first step"
+    );
+    assert!(
+        has_label_containing(cx, "harness · revision 7"),
+        "the entry step row shows the real kind and pinned revision"
+    );
+    assert!(
+        has_label_containing(cx, "2 steps planned · starts at analyze"),
+        "the footer names the real plan and the first step"
+    );
+    assert!(
+        cx.debug_bounds("flow-selected-step").is_none(),
+        "the band replaces the entry step's separate record"
+    );
+
+    pump_until_bounds(cx, "flow-triage-editor", "the triage brief editor");
+    let editor = handle
+        .read_with(cx, |page, _| page.triage_editor_for_probe())
+        .expect("the window is open")
+        .expect("the triage band holds the spec editor");
+    assert!(
+        !editor.read_with(cx, |state, _| state.read_only()),
+        "the triage brief is editable"
+    );
+    let value = editor.read_with(cx, |state, _| state.value().to_string());
+    assert!(
+        value.contains("# Triage") && value.contains("The real triage request."),
+        "the whole spec is the editor's buffer: {value:?}"
+    );
+    assert!(
+        value.contains("status: needs-triage"),
+        "the front matter is kept in the buffer: {value:?}"
+    );
+    assert!(
+        bounds(cx, "flow-triage-editor").size.height > px(30.),
+        "the content-sized editor has a laid-out height, not a clipped 1 px box"
+    );
+
+    // The editor takes the keyboard: typing changes the buffer, and Escape
+    // leaves the editor without closing the run.
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| state.focus(window, cx));
+    });
+    settle(cx);
+    cx.simulate_input("typed ");
+    settle(cx);
+    let typed = editor.read_with(cx, |state, _| state.value().to_string());
+    assert!(
+        typed.contains("typed "),
+        "typing reaches the triage editor: {typed:?}"
+    );
+    assert!(cx.debug_bounds("flow-triage-dirty").is_some());
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-triage").is_some(),
+        "Escape in the editor leaves the editor, not the run"
+    );
+
+    // Selecting another rail step brings that step's record back below the band.
+    click(cx, "flow-rail-step-code");
+    pump_until_bounds(cx, "flow-selected-step-code", "the selected step's record");
+    assert!(
+        cx.debug_bounds("flow-run-triage").is_some(),
+        "the band stays above another selected step"
+    );
+
+    // Open in Documents leaves the Run tab for the same real file.
+    click(cx, "flow-triage-open-documents");
+    assert!(cx.debug_bounds("flow-screen-documents").is_some());
+    let active = handle
+        .read_with(cx, |page, cx| {
+            page.screens_for_probe()
+                .documents_for_probe()
+                .read(cx)
+                .active_document_for_probe()
+        })
+        .expect("the window is open");
+    assert_eq!(active.as_deref(), Some("spec.md"));
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_triage_brief_saves_the_whole_spec_and_holds_start_until_clean(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-edit");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-triage",
+        "needs-triage",
+        "Triage",
+        "The real triage request.",
+    );
+    seed_workflow(
+        &repo,
+        "run-triage",
+        "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n",
+    );
+    let issue = repo.join(".scratch").join("run-triage");
+    let spec_path = issue.join("spec.md");
+    let original = std::fs::read_to_string(&spec_path).expect("spec.md");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-triage");
+    pump_until_bounds(cx, "flow-triage-editor", "the triage brief editor");
+
+    let editor = handle
+        .read_with(cx, |page, _| page.triage_editor_for_probe())
+        .expect("the window is open")
+        .expect("the triage band holds the spec editor");
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        original,
+        "the buffer is the file's whole text, front matter included"
+    );
+    assert!(cx.debug_bounds("flow-triage-dirty").is_none());
+    assert!(cx.debug_bounds("flow-triage-save").is_none());
+    assert!(
+        !handle
+            .read_with(cx, |page, cx| page.triage_blocks_start_for_probe(cx))
+            .expect("the window is open"),
+        "a clean brief does not hold Start back"
+    );
+
+    let edited = format!("{original}\nAppended by a person.\n");
+    let text = SharedString::from(edited.clone());
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("flow-triage-dirty").is_some());
+    assert!(cx.debug_bounds("flow-triage-save").is_some());
+    assert!(cx.debug_bounds("flow-triage-discard").is_some());
+    assert!(
+        cx.debug_bounds("flow-triage-start-hint").is_some(),
+        "the footer tells the person to save before starting"
+    );
+    assert!(
+        handle
+            .read_with(cx, |page, cx| page.triage_blocks_start_for_probe(cx))
+            .expect("the window is open"),
+        "an unsaved draft holds Start back"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&spec_path).expect("spec.md"),
+        original,
+        "nothing is written before Save"
+    );
+
+    click(cx, "flow-triage-save");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(&spec_path).ok().as_deref() != Some(edited.as_str()) {
+        settle(cx);
+        assert!(Instant::now() < deadline, "Save timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    settle(cx);
+    assert_eq!(
+        std::fs::read_to_string(&spec_path).expect("spec.md"),
+        edited,
+        "Save writes the whole buffer, front matter included"
+    );
+    assert!(
+        !issue.join(".spec.md.tmp-warp-flow").exists(),
+        "the atomic writer leaves no temp file behind"
+    );
+    assert!(cx.debug_bounds("flow-triage-dirty").is_none());
+    assert!(cx.debug_bounds("flow-triage-save").is_none());
+    assert!(cx.debug_bounds("flow-triage-start-hint").is_none());
+    assert!(
+        !handle
+            .read_with(cx, |page, cx| page.triage_blocks_start_for_probe(cx))
+            .expect("the window is open"),
+        "a saved brief releases Start"
+    );
+    assert!(has_label_containing(cx, "Saved just now"));
+
+    // A scan after the save adopts the file without resetting the buffer.
+    advance_scan(cx);
+    for _ in 0..8 {
+        settle(cx);
+    }
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        edited,
+        "the saved buffer survives the scan"
+    );
+    assert!(cx.debug_bounds("flow-triage-dirty").is_none());
+
+    // A new draft never touches disk and Discard restores the saved text.
+    let draft = format!("{edited}\nDiscarded by a person.\n");
+    let text = SharedString::from(draft);
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("flow-triage-dirty").is_some());
+    click(cx, "flow-triage-discard");
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        edited,
+        "Discard restores the saved text"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&spec_path).expect("spec.md"),
+        edited,
+        "Discard never writes"
+    );
+    assert!(cx.debug_bounds("flow-triage-dirty").is_none());
+
+    // The toolbar runs the editor's own formatting commands over the selection.
+    cx.update(|_, cx| {
+        editor.update(cx, |state, cx| state.set_selected_range(4..9, cx));
+    });
+    settle(cx);
+    click(cx, "flow-triage-bold");
+    let formatted = editor.read_with(cx, |state, _| state.value().to_string());
+    assert!(
+        formatted.contains("**"),
+        "the Bold toolbar command wraps the editor's selection: {formatted:?}"
+    );
+    assert!(cx.debug_bounds("flow-triage-dirty").is_some());
+    click(cx, "flow-triage-discard");
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        edited,
+        "Discard restores the saved text after a toolbar edit"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn needs_info_keeps_the_summary_focus_card(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("needs-info");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-info",
+        "needs-info",
+        "Info",
+        "The real info request.",
+    );
+    seed_workflow(
+        &repo,
+        "run-info",
+        "[[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\n",
+    );
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-info");
+    assert!(cx.debug_bounds("flow-run-focus-triage").is_some());
+    assert!(cx.debug_bounds("flow-run-focus-start").is_some());
+    assert!(
+        cx.debug_bounds("flow-run-triage").is_none(),
+        "Needs info keeps the old summary card, not the triage band"
+    );
+    assert!(
+        cx.update(
+            |window, _| window.find_by_label("The real info request.").role() == Some(Role::Status)
+        ),
+        "the old card still shows the real spec summary"
+    );
 
     cleanup(home);
 }
