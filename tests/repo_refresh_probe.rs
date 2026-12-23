@@ -6,7 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gpui::{Modifiers, Point, TestAppContext, VisualTestContext, WindowHandle, px, size};
+use gpui::{
+    Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, WindowHandle, px, size,
+};
+use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
 use warp_flow::host::Host;
 use warp_flow::store;
@@ -109,6 +112,69 @@ fn click(cx: &mut VisualTestContext, name: &str) {
     };
     cx.simulate_click(center, Modifiers::default());
     settle(cx);
+}
+fn bounds(cx: &mut VisualTestContext, name: &str) -> gpui::Bounds<gpui::Pixels> {
+    cx.debug_bounds(selector(name))
+        .unwrap_or_else(|| panic!("{name} is missing from the frame"))
+}
+
+fn center(cx: &mut VisualTestContext, name: &str) -> Point<gpui::Pixels> {
+    let bounds = bounds(cx, name);
+    Point {
+        x: bounds.origin.x + bounds.size.width / 2.,
+        y: bounds.origin.y + bounds.size.height / 2.,
+    }
+}
+
+fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
+    cx.update(|window, _| window.try_find_by_label(label).is_some())
+}
+
+fn right_click(cx: &mut VisualTestContext, name: &str) {
+    let at = center(cx, name);
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    settle(cx);
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn commit_all(repo: &Path, message: &str) {
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "--quiet", "-m", message]);
+}
+
+fn mark_waiting(repo: &Path, run: &str) {
+    let issue = repo.join(".scratch").join(run);
+    std::fs::write(
+        issue.join("run.md"),
+        format!(
+            "---\nissue: {run}\nworkflow: implement\nrevision: 1\nstep: approve-result\n\
+             status: waiting\n---\n\n# Run: implement\n"
+        ),
+    )
+    .expect("run.md");
+    commit_all(repo, "waiting run");
+}
+
+fn open_repos(cx: &mut VisualTestContext) {
+    click(cx, "flow-rail-repos");
+    assert!(cx.debug_bounds("flow-list").is_some());
+}
+
+fn save_settings(favorites: Vec<PathBuf>, archived: Vec<PathBuf>) {
+    let mut settings = store::Settings::default();
+    settings.favorites = favorites;
+    settings.archived = archived;
+    settings.save();
 }
 
 #[gpui_kit::gpui::test]
@@ -355,4 +421,301 @@ fn a_press_anywhere_else_disarms_a_forget(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("flow-repo-repo-a").is_some());
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_repository_list_filters_by_attention_favorites_and_archive(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-filters");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let waiting = seed_repo(&home, "repo-waiting", "waiting-run");
+    mark_waiting(&waiting, "waiting-run");
+    let clean = seed_repo(&home, "repo-clean", "clean-run");
+    let archived = seed_repo(&home, "repo-archived", "archived-run");
+    let dirty = seed_repo(&home, "repo-dirty", "dirty-run");
+    std::fs::write(dirty.join("dirty.txt"), "not committed").expect("dirty file");
+    save_settings(vec![clean.clone()], vec![archived.clone()]);
+
+    let handle = open_app(
+        cx,
+        vec![
+            waiting.clone(),
+            clean.clone(),
+            archived.clone(),
+            dirty.clone(),
+        ],
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_repos(cx);
+
+    assert!(
+        has_label(cx, "2 of 3 need attention · 1 dirty · 0 flows"),
+        "the summary counts active repos, attention, dirty and flows"
+    );
+    for label in ["All 3", "Needs attention 2", "Favorites 1", "Archive 1"] {
+        assert!(has_label(cx, label), "the chip {label:?} is on screen");
+    }
+    assert!(cx.debug_bounds("flow-repo-repo-waiting").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-clean").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-dirty").is_some());
+    assert!(
+        cx.debug_bounds("flow-repo-repo-archived").is_none(),
+        "archived rows stay out of All"
+    );
+
+    click(cx, "flow-list-filter-attention");
+    assert!(cx.debug_bounds("flow-repo-repo-waiting").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-dirty").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-clean").is_none());
+    assert!(cx.debug_bounds("flow-repo-repo-archived").is_none());
+
+    click(cx, "flow-list-filter-archive");
+    assert!(cx.debug_bounds("flow-repo-repo-archived").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-waiting").is_none());
+
+    click(cx, "flow-list-filter-favorites");
+    assert!(cx.debug_bounds("flow-repo-repo-clean").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-waiting").is_none());
+
+    click(cx, "flow-list-filter-all");
+    assert!(cx.debug_bounds("flow-repo-repo-waiting").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-archived").is_none());
+}
+
+#[gpui_kit::gpui::test]
+fn the_repository_list_sorts_attention_first_and_by_name(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-sort");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let clean = seed_repo(&home, "aaa-clean", "clean-run");
+    let waiting = seed_repo(&home, "bbb-waiting", "waiting-run");
+    mark_waiting(&waiting, "waiting-run");
+
+    let handle = open_app(cx, vec![clean.clone(), waiting.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_repos(cx);
+
+    assert!(
+        bounds(cx, "flow-repo-bbb-waiting").origin.y < bounds(cx, "flow-repo-aaa-clean").origin.y,
+        "attention first puts the waiting repo above the clean one"
+    );
+
+    click(cx, "flow-list-sort-trigger");
+    assert!(cx.debug_bounds("flow-list-sort-menu").is_some());
+    assert!(has_label(cx, "Sort repositories: Attention first"));
+    click(cx, "flow-list-sort-name");
+    assert!(cx.debug_bounds("flow-list-sort-menu").is_none());
+    assert!(has_label(cx, "Sort repositories: Name"));
+    assert!(
+        bounds(cx, "flow-repo-aaa-clean").origin.y < bounds(cx, "flow-repo-bbb-waiting").origin.y,
+        "name order puts the clean repo above the waiting one"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn a_repository_row_menu_archives_copies_and_opens_flows(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-menu");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let first = seed_repo(&home, "repo-a", "alpha-run");
+    let second = seed_repo(&home, "repo-b", "beta-run");
+
+    let handle = open_app(cx, vec![first.clone(), second.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_repos(cx);
+
+    right_click(cx, "flow-repo-repo-a");
+    assert!(cx.debug_bounds("flow-repo-menu").is_some());
+    for selector in [
+        "flow-repo-menu-open-station",
+        "flow-repo-menu-open-flows",
+        "flow-repo-menu-copy-path",
+        "flow-repo-menu-archive",
+        "flow-repo-menu-remove",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "the row menu offers {selector}"
+        );
+    }
+
+    click(cx, "flow-repo-menu-copy-path");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(
+        copied.as_deref(),
+        Some(first.to_string_lossy().as_ref()),
+        "Copy folder path writes the repository folder"
+    );
+
+    right_click(cx, "flow-repo-repo-a");
+    click(cx, "flow-repo-menu-archive");
+    let archived = handle
+        .read_with(cx, |app, _| app.settings_for_probe().archived.clone())
+        .expect("window open");
+    assert_eq!(archived, vec![first.clone()]);
+    assert_eq!(
+        store::Settings::load().archived,
+        vec![first.clone()],
+        "Archive is persisted in settings"
+    );
+    assert!(
+        cx.debug_bounds("flow-repo-repo-a").is_none(),
+        "an archived row leaves All"
+    );
+    assert!(has_label(cx, "Archive 1"));
+
+    click(cx, "flow-list-filter-archive");
+    assert!(cx.debug_bounds("flow-repo-repo-a").is_some());
+    right_click(cx, "flow-repo-repo-a");
+    assert!(cx.debug_bounds("flow-repo-menu-archive").is_some());
+    click(cx, "flow-repo-menu-archive");
+    assert!(
+        handle
+            .read_with(cx, |app, _| app.settings_for_probe().archived.is_empty())
+            .expect("window open"),
+        "Restore removes the archive marker"
+    );
+    assert!(store::Settings::load().archived.is_empty());
+    assert!(cx.debug_bounds("flow-repo-repo-a").is_none());
+
+    click(cx, "flow-list-filter-all");
+    assert!(cx.debug_bounds("flow-repo-repo-a").is_some());
+    right_click(cx, "flow-repo-repo-a");
+    click(cx, "flow-repo-menu-open-flows");
+    assert!(
+        cx.debug_bounds("flow-repo-flows").is_some(),
+        "Open flows lands on the repository flow view"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn removing_a_repository_from_the_row_menu_takes_two_presses(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-remove");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let first = seed_repo(&home, "repo-a", "alpha-run");
+    let second = seed_repo(&home, "repo-b", "beta-run");
+
+    let handle = open_app(cx, vec![first.clone(), second.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_repos(cx);
+
+    right_click(cx, "flow-repo-repo-b");
+    click(cx, "flow-repo-menu-remove");
+    assert!(cx.debug_bounds("flow-repo-menu").is_some());
+    assert_eq!(
+        handle
+            .read_with(cx, |app, _| app.settings_for_probe().repos.clone())
+            .expect("window open")
+            .len(),
+        2,
+        "the first press only arms the removal"
+    );
+    click(cx, "flow-repo-menu-remove");
+    assert!(cx.debug_bounds("flow-repo-menu").is_none());
+    let repos = handle
+        .read_with(cx, |app, _| app.settings_for_probe().repos.clone())
+        .expect("window open");
+    assert_eq!(repos, vec![first]);
+    assert!(cx.debug_bounds("flow-repo-repo-b").is_none());
+}
+
+#[gpui_kit::gpui::test]
+fn the_repository_list_takes_keys_and_opens_the_row_menu(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-keys");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let waiting = seed_repo(&home, "repo-b", "waiting-run");
+    mark_waiting(&waiting, "waiting-run");
+    let clean = seed_repo(&home, "repo-a", "clean-run");
+
+    let handle = open_app(cx, vec![clean.clone(), waiting.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_repos(cx);
+
+    let focus = handle
+        .read_with(cx, |app, _| app.runs_list_focus_handle())
+        .expect("window open");
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    cx.simulate_keystrokes("menu");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-repo-menu").is_some(),
+        "the Menu key opens the cursor row's context menu"
+    );
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-repo-menu").is_none());
+
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("home");
+    settle(cx);
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-repo-flows").is_some(),
+        "Enter opens the cursor repository's flows"
+    );
+    assert_eq!(
+        handle
+            .read_with(cx, |app, _| app
+                .selected_repo_for_probe()
+                .map(Path::to_path_buf))
+            .expect("window open"),
+        Some(waiting),
+        "the cursor row was the waiting repository sorted first"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn the_repository_list_is_reachable_from_the_detail_pane(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-pane-nav");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a", "alpha-run");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_repos(cx);
+
+    let focus = handle
+        .read_with(cx, |app, _| app.board_focus_handle())
+        .expect("window open");
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("left");
+    settle(cx);
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-repo-flows").is_some(),
+        "Left reaches the list, Down picks its first row, Enter opens its flows"
+    );
+    assert_eq!(
+        handle
+            .read_with(cx, |app, _| app
+                .selected_repo_for_probe()
+                .map(Path::to_path_buf))
+            .expect("window open"),
+        Some(repo)
+    );
 }

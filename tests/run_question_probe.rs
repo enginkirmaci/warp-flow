@@ -457,11 +457,14 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
     assert!(
         has_label(
             cx,
-            "Nothing moves until you answer. A prompt alone sends the plan back to analyze."
+            "The plan is ready. Approve to start coding, or send it back with a prompt."
         ),
-        "the plan helper says nothing moves until answered and a prompt returns to analyze"
+        "the plan card explains the choice in one short sentence"
     );
-    assert!(has_label(cx, "Answer"), "the primary Answer is on the card");
+    assert!(
+        has_label(cx, "Choose a side"),
+        "the primary asks for a side instead of the generic `Answer`"
+    );
     assert!(
         has_label(cx, "Open brief"),
         "the plan gate offers its brief"
@@ -683,8 +686,8 @@ fn a_plan_gate_is_keyboard_only_reachable_and_usable(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(
         cx.update(|window, cx| window.focused(cx)),
-        yes,
-        "Tab after the title reaches the first radio side"
+        no,
+        "Tab after the title reaches the left radio side first"
     );
     cx.simulate_keystrokes("space");
     // `simulate_keystrokes` dispatches KeyDown only; GPUI's keyboard click is
@@ -694,21 +697,32 @@ fn a_plan_gate_is_keyboard_only_reachable_and_usable(cx: &mut TestAppContext) {
     });
     settle(cx);
     assert!(
-        has_label(cx, "Approve and start coding"),
-        "Space on the focused first radio chooses it"
+        has_label(cx, "Send prompt to analyze"),
+        "Space on the left radio chooses the return to analyze"
     );
-    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("up");
     settle(cx);
     assert!(
-        has_label(cx, "Send prompt to analyze"),
-        "an arrow key moves the radio choice to the other side"
+        has_label(cx, "Approve and start coding"),
+        "an arrow key moves the radio choice to the approval side"
     );
     cx.simulate_keystrokes("tab");
     settle(cx);
     assert_eq!(
         cx.update(|window, cx| window.focused(cx)),
-        no,
-        "Tab moves to the second radio side"
+        yes,
+        "Tab moves to the right radio side"
+    );
+    cx.simulate_keystrokes("space");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("space").expect("the space keystroke"),
+    });
+    settle(cx);
+    cx.simulate_keystrokes("up");
+    settle(cx);
+    assert!(
+        has_label(cx, "Send prompt to analyze"),
+        "an arrow key on the right radio moves the choice back"
     );
     cx.simulate_keystrokes("tab");
     settle(cx);
@@ -749,15 +763,32 @@ fn the_result_gate_uses_its_copy_and_writes_literal_no(cx: &mut TestAppContext) 
     assert!(
         has_label(
             cx,
-            "Approving starts cleanup and holding keeps the worktrees."
+            "The result is ready. Approve to finish the run and clean up, or hold to keep the worktrees for review."
         ),
-        "the result helper names cleanup and the worktrees"
+        "the result card explains the choice in one short sentence"
+    );
+    assert!(
+        has_label(cx, "Finishes the run and removes the worktrees.")
+            && has_label(cx, "Stops here and keeps the worktrees."),
+        "each side names the consequence in the card"
     );
     assert!(
         !has_label(cx, "Approve the plan"),
         "the plan copy is not shown for the result gate"
     );
     assert!(has_label(cx, "Open brief"));
+    assert!(
+        has_label(cx, "Choose a side"),
+        "no side is picked until the person picks one"
+    );
+    assert!(
+        bounds(cx, "flow-answer-no").origin.x < bounds(cx, "flow-answer-yes").origin.x,
+        "Hold is the left choice and Approve the right one"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-card-abandon").is_some() && has_label(cx, "Abandon run"),
+        "Abandon run lives on the card"
+    );
 
     click(cx, "flow-answer-yes");
     assert!(
@@ -1087,4 +1118,42 @@ fn the_result_brief_shows_summary_and_changed_files_and_opens_documents(cx: &mut
     assert_eq!(history_len(cx, &page), base + 1);
 
     cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_run_header_shows_branch_worktree_run_id_and_flow_without_static_labels(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("run-header");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_result_repo(&home);
+    fs::create_dir_all(repo.join(".worktrees/agent-01-demo")).expect("task worktree folder");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-result");
+
+    assert!(
+        cx.debug_bounds("flow-run-branch").is_some()
+            && cx.debug_bounds("flow-run-worktree").is_some(),
+        "the header shows the task's branch and existing worktree"
+    );
+    assert!(has_label(cx, "agent/01-demo"), "the branch name is shown");
+    assert!(
+        has_label(cx, "agent-01-demo"),
+        "the worktree folder is shown"
+    );
+    assert!(has_label(cx, "run-result"), "the run id is shown");
+    assert!(has_label(cx, "implement@3"), "the flow is shown");
+    assert!(
+        !has_label(cx, "Repository") && !has_label(cx, "Run ID") && !has_label(cx, "Flow"),
+        "the header no longer carries static labels"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-copy-id").is_some(),
+        "the run id keeps its copy button"
+    );
 }

@@ -9,9 +9,12 @@
 //! [`crate::ui::run`]'s, and Changes and Documents are their own entities.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, px, relative};
+use gpui::{
+    AnyElement, ClipboardItem, Context, FontWeight, SharedString, Window, div, px, relative,
+};
 
 use gpui_kit::TestSupportExt as _;
+use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, controls, icon, shell};
 
 use crate::store::{self, Run, RunState};
@@ -87,63 +90,244 @@ impl FlowApp {
     /// then the sub line and the three tabs.
     fn render_run_head(&self, run: &Run, tab: RunTab, cx: &mut Context<Self>) -> AnyElement {
         let selected = run.key.clone();
-        let mut sub = div()
-            .debug_selector(|| "flow-run-meta".into())
+        let branch_task = run.task_rows.iter().find(|task| {
+            task.branch
+                .as_deref()
+                .is_some_and(|branch| !branch.trim().is_empty())
+        });
+        let branch_count = run
+            .task_rows
+            .iter()
+            .filter(|task| {
+                task.branch
+                    .as_deref()
+                    .is_some_and(|branch| !branch.trim().is_empty())
+            })
+            .count();
+        let existing_worktrees = run
+            .task_rows
+            .iter()
+            .filter(|task| task.worktree.is_some())
+            .count();
+
+        let mut facts = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(9.))
-            .text_size(px(theme::font_sub()))
-            .text_color(theme::text_dim())
+            .gap(px(theme::scaled(14.)))
+            .min_h(px(theme::scaled(28.)))
+            .min_w_0()
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(theme::font_sub()))
-                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text())
                     .child(crate::ui::window::repo_label(&run.key.repo)),
-            )
-            .child(div().text_color(theme::line_strong()).child("·"))
-            .child(
-                div()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_dim())
-                    .child(run.key.id.clone()),
             );
-        if run.workflow.trim() != "—" && !run.workflow.trim().is_empty() {
-            sub = sub
-                .child(div().text_color(theme::line_strong()).child("·"))
+        if let Some(branch) = branch_task
+            .and_then(|task| task.branch.as_deref())
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty())
+        {
+            let mut pill = div()
+                .id("flow-run-branch")
+                .debug_selector(|| "flow-run-branch".into())
+                .test_support()
+                .flex()
+                .items_center()
+                .gap(px(theme::scaled(6.)))
+                .min_w_0()
+                .h(px(theme::scaled(28.)))
+                .px(px(theme::scaled(9.)))
+                .rounded(px(theme::scaled(6.)))
+                .border_1()
+                .border_color(theme::hairline())
+                .bg(theme::well())
+                .role(gpui::Role::Status)
+                .aria_label(branch.to_owned())
+                .tooltip(tooltip_text(format!("Branch: {branch}")))
+                .child(icon(
+                    "icons/icon-branch.svg",
+                    px(theme::icon_small()),
+                    theme::BRANCH,
+                ))
                 .child(
                     div()
-                        .debug_selector(|| "flow-run-workflow-pill".into())
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .h(px(theme::scaled(24.)))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .bg(theme::well())
-                        .child(icon(
-                            "icons/icon-chart.svg",
-                            px(theme::icon_tiny()),
-                            theme::BRANCH,
-                        ))
-                        .child(
-                            div()
-                                .font_family(theme::code_font())
-                                .text_size(px(theme::font_mono_meta()))
-                                .text_color(theme::text_dim())
-                                .child(run.workflow.clone()),
-                        ),
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text())
+                        .child(branch.to_owned()),
                 );
+            if branch_count > 1 {
+                pill = pill.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text_muted())
+                        .child(format!("+{}", branch_count - 1)),
+                );
+            }
+            facts = facts.child(pill);
         }
-        sub = sub
-            .child(div().text_color(theme::line_strong()).child("·"))
-            .child(div().child(match run.age() {
-                Some(age) if age == "now" => "Updated now".to_owned(),
-                Some(age) => format!("Updated {age} ago"),
-                None => "no timestamp".to_owned(),
-            }));
+        if let Some(worktree) = branch_task.and_then(|task| task.worktree.as_deref()) {
+            let name = worktree
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| worktree.display().to_string());
+            let mut pill = div()
+                .id("flow-run-worktree")
+                .debug_selector(|| "flow-run-worktree".into())
+                .test_support()
+                .flex()
+                .items_center()
+                .gap(px(theme::scaled(6.)))
+                .min_w_0()
+                .h(px(theme::scaled(28.)))
+                .px(px(theme::scaled(9.)))
+                .rounded(px(theme::scaled(6.)))
+                .border_1()
+                .border_color(theme::hairline())
+                .bg(theme::well())
+                .role(gpui::Role::Status)
+                .aria_label(name.clone())
+                .tooltip(tooltip_text(format!("Worktree: {}", worktree.display())))
+                .child(icon(
+                    "icons/icon-worktree.svg",
+                    px(theme::icon_small()),
+                    theme::BRANCH,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text())
+                        .child(name),
+                );
+            if existing_worktrees > 1 {
+                pill = pill.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text_muted())
+                        .child(format!("+{}", existing_worktrees - 1)),
+                );
+            }
+            facts = facts.child(pill);
+        }
+        facts = facts.child(div().flex_1()).child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(theme::font_sub()))
+                .text_color(theme::text_dim())
+                .child(match run.age() {
+                    Some(age) if age == "now" => "Updated now".to_owned(),
+                    Some(age) => format!("Updated {age} ago"),
+                    None => "no timestamp".to_owned(),
+                }),
+        );
+
+        let copy_id = run.key.id.clone();
+        let mut ids = div()
+            .flex()
+            .items_center()
+            .gap(px(theme::scaled(14.)))
+            .min_h(px(theme::scaled(22.)))
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::scaled(7.)))
+                    .min_w_0()
+                    .child(icon(
+                        "icons/icon-hash.svg",
+                        px(theme::icon_small()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .id("flow-run-id")
+                            .min_w_0()
+                            .truncate()
+                            .role(gpui::Role::Status)
+                            .aria_label(run.key.id.clone())
+                            .test_support()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_dim())
+                            .child(run.key.id.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("flow-run-copy-id")
+                            .debug_selector(|| "flow-run-copy-id".into())
+                            .role(gpui::Role::Button)
+                            .aria_label("Copy run id")
+                            .test_support()
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|style| style.bg(theme::raised()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(theme::scaled(22.)))
+                            .h(px(theme::scaled(22.)))
+                            .rounded(px(theme::scaled(4.)))
+                            .hover(|style| style.bg(theme::raised()))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                            }))
+                            .child(icon(
+                                "icons/icon-copy.svg",
+                                px(theme::icon_tiny()),
+                                theme::text_muted(),
+                            )),
+                    ),
+            );
+        if run.workflow.trim() != "—" && !run.workflow.trim().is_empty() {
+            ids = ids.child(
+                div()
+                    .id("flow-run-flow")
+                    .debug_selector(|| "flow-run-workflow-pill".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(run.workflow.clone())
+                    .test_support()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(theme::scaled(7.)))
+                    .child(icon(
+                        "icons/icon-chart.svg",
+                        px(theme::icon_small()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_dim())
+                            .child(run.workflow.clone()),
+                    ),
+            );
+        }
+
+        let sub = div()
+            .debug_selector(|| "flow-run-meta".into())
+            .flex()
+            .flex_col()
+            .gap(px(theme::scaled(5.)))
+            .mt(px(theme::scaled(7.)))
+            .min_w_0()
+            .child(facts)
+            .child(ids);
 
         let mut tabs = div()
             .debug_selector(|| "flow-run-tabs".into())
@@ -217,7 +401,7 @@ impl FlowApp {
                     .child(state_pill(run, self.driving(&run.key)))
                     .child(self.render_run_actions(run, cx)),
             )
-            .child(sub.mt(px(7.)))
+            .child(sub)
             .child({
                 tabs = tabs.on_mouse_down(
                     gpui::MouseButton::Left,

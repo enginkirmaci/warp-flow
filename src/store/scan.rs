@@ -611,7 +611,7 @@ fn scan_run(
     // questions/: an open one outranks the status.
     let open_questions = open_questions(&dir.join("questions"), &mut note);
     let question = open_questions.first().cloned();
-    let (tasks_markdown, task_rows, tasks_done) = read_tasks(dir, &mut note);
+    let (tasks_markdown, task_rows, tasks_done) = read_tasks(dir, repo_root, &mut note);
     let tasks_total = task_rows.len();
     let task_levels = task_levels(&task_rows);
     let sessions = read_sessions(&dir.join("sessions"), &mut note);

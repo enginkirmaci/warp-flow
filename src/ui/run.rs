@@ -317,7 +317,7 @@ impl FlowApp {
                     "Write a prompt for analyze (optional)"
                 }
             }
-            Some(question) if question.kind == "approve" => "Add a note to your answer (optional)",
+            Some(question) if question.kind == "approve" => "Add a note (optional)",
             _ => "Or write the answer yourself",
         };
         if self
@@ -406,9 +406,9 @@ impl FlowApp {
             Some(current.as_str()),
         );
         // The Run tab is a stack of edge-to-edge bands. Each band owns its
-        // inner padding; the page itself has no gutter, so the waiting strip,
-        // question band, step banner and record groups reach both edges as in
-        // the OpenDesign E2 workspace.
+        // inner padding; the page itself has no gutter, so the question band,
+        // step banner and record groups reach both edges as in the OpenDesign
+        // E2 workspace.
         let mut column = div().flex().flex_col().w_full();
 
         for error in run_error_lines(self.run_ui.action_error.as_deref(), host.as_ref()) {
@@ -434,12 +434,8 @@ impl FlowApp {
         }
         let paused = is_paused(run, phase);
         if question.is_some() && !run.status.is_terminal() {
-            if let Some(question) = question {
-                column = column.child(self.render_waiting_strip(question));
-            }
             // The waiting question is the focus; a pause asked while the run
-            // waited stays visible above it. The strip above is the run's
-            // persistent status line; the question band is the focus itself.
+            // waited stays visible above it.
             if paused {
                 column = column.child(self.render_paused_focus(run, host.as_ref(), cx));
             }
@@ -1885,6 +1881,7 @@ fn ghost_button(
     label: &str,
     icon_path: Option<&str>,
     danger: bool,
+    tab_index: isize,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let color = if danger {
@@ -1913,7 +1910,7 @@ fn ghost_button(
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .cursor_pointer()
-        .tab_index(0)
+        .tab_index(tab_index)
         .focus_visible(move |style| style.border_color(theme::accent()).bg(theme::raised()))
         .hover(move |style| style.bg(theme::raised()))
         .a11y_button(label.to_owned())

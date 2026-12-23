@@ -56,10 +56,16 @@ impl FlowApp {
     /// The caller places it after the search area; the group itself does not
     /// depend on the section, scope, filter or query.
     pub(crate) fn render_status_group(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let counts: Vec<(Column, usize)> = self
-            .snapshot
-            .lane_counts()
+        let counts: Vec<(Column, usize)> = Column::ALL
             .into_iter()
+            .map(|column| {
+                (
+                    column,
+                    self.active_runs()
+                        .filter(|run| run.column == column)
+                        .count(),
+                )
+            })
             .filter(|(_, count)| *count > 0)
             .collect();
         if counts.is_empty() {
@@ -136,7 +142,7 @@ impl FlowApp {
     /// Open or close the Run statuses popover. Opening is refused when the scan
     /// holds no runs, the one case that also hides the control.
     pub(crate) fn set_status_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if open && self.snapshot.runs().next().is_none() {
+        if open && self.active_runs().next().is_none() {
             return;
         }
         if self.status.open == open {
@@ -148,8 +154,8 @@ impl FlowApp {
 
     /// The annotated popover under the group: header, sections and rows.
     fn render_status_popover(&self, cx: &mut Context<Self>) -> AnyElement {
-        let total_runs = self.snapshot.runs().count();
-        let repositories = self.snapshot.repos.len();
+        let total_runs = self.active_runs().count();
+        let repositories = self.active_repos().count();
         let count = status_header_count(total_runs, repositories);
         let mut card = controls::popover_card()
             .id("flow-status-popover")
@@ -187,10 +193,9 @@ impl FlowApp {
             .max_h(px(theme::scaled(POPOVER_MAX_HEIGHT)))
             .overflow_y_scroll();
         let mut first = true;
-        for (column, _) in self.snapshot.lane_counts() {
+        for column in Column::ALL {
             let runs: Vec<&Run> = self
-                .snapshot
-                .runs()
+                .active_runs()
                 .filter(|run| run.column == column)
                 .collect();
             if runs.is_empty() {

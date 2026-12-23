@@ -38,7 +38,7 @@ use warpui_kit_core::{controls, icon, motion};
 
 use crate::store::{Column, RunFilter, RunKey};
 use crate::theme;
-use crate::ui::board_model::{Board, BoardCard, BoardRow, board};
+use crate::ui::board_model::{Board, BoardCard, BoardRow, board_active};
 use crate::ui::plural;
 use crate::ui::runs::state_hue;
 use crate::ui::screens::Screen;
@@ -92,11 +92,12 @@ impl FlowApp {
                     .unwrap_or_else(|| repo_label(path))
             })
             .unwrap_or_else(|| "All Repos".to_owned());
-        let model = board(
+        let model = board_active(
             &self.snapshot,
             self.selected_repo.as_deref(),
             self.filter,
             &self.query,
+            &self.settings.archived,
         );
         let focused = self.board_focus.is_focused(window);
         let cursor = self.cursor.clone().filter(|key| {
@@ -755,11 +756,12 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let model = board(
+        let model = board_active(
             &self.snapshot,
             self.selected_repo.as_deref(),
             self.filter,
             &self.query,
+            &self.settings.archived,
         );
         let first = model
             .rows
@@ -1090,7 +1092,7 @@ fn menu_trigger(
 
 /// One selectable row of a header menu: the label, its icon and a check at the
 /// right edge while it is the one picked.
-fn menu_option(
+pub(crate) fn menu_option(
     selector: &str,
     label: &str,
     glyph: &'static str,

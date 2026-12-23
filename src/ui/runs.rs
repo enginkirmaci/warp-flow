@@ -18,18 +18,21 @@
 //! cards.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, SharedString, Window, div, px,
+    AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, SharedString,
+    Window, div, point, px,
 };
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::ElementExt as _;
 use warpui_kit_core::list_nav::{self, ListKey};
 use warpui_kit_core::pane_nav;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, controls, icon, shell};
 
-use crate::store::{Column, RepoView, RunFilter};
+use crate::store::{Column, RepoFilter, RepoView, RunFilter};
 use crate::theme;
 use crate::ui::board_model::state_summary;
 use crate::ui::new_run;
@@ -43,15 +46,17 @@ impl FlowApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.pane_nav.register(&self.runs_list_focus);
         let focused = self.runs_list_focus.is_focused(window);
-        let (favorites, rest) = self.scope_parts();
-        let total = self.snapshot.run_count(None);
-        let repositories = self.snapshot.repos.len();
+        let rows = self.repo_rows(false);
+        let (favorites, rest) = self.repo_bands(&rows);
+        let totals = self.repo_totals();
+        let total = self.active_run_count();
         let summary = format!(
-            "{} across {}",
+            "{} of {} need attention · {} · {} dirty",
+            totals.attention,
+            totals.active,
             plural(total, "run"),
-            repositories_word(repositories)
+            totals.dirty
         );
         let targets = self.scope_targets();
         let cursor = Some(
@@ -65,7 +70,7 @@ impl FlowApp {
                 }),
         );
 
-        let head = div()
+        let mut head = div()
             .debug_selector(|| "flow-runs-head".into())
             .flex_shrink_0()
             .flex()
@@ -73,7 +78,7 @@ impl FlowApp {
             .gap(px(6.))
             .px(px(16.))
             .pt(px(15.))
-            .pb(px(12.))
+            .pb(px(11.))
             .border_b_1()
             .border_color(theme::hairline())
             .child(
@@ -115,8 +120,38 @@ impl FlowApp {
                     .text_color(theme::text_muted())
                     .child(summary),
             );
+        head = head
+            .child(
+                div()
+                    .debug_selector(|| "flow-runs-filters".into())
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(RepoFilter::ALL.map(|filter| {
+                        let count = match filter {
+                            RepoFilter::All => totals.active,
+                            RepoFilter::Attention => totals.attention,
+                            RepoFilter::Favorites => totals.favorites,
+                            RepoFilter::Archive => totals.archived,
+                        };
+                        self.repo_filter_chip(filter, count, "flow-runs-", cx)
+                    })),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "flow-runs-sort-row".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(theme::font_row_meta()))
+                    .text_color(theme::text_muted())
+                    .child("Sort:")
+                    .child(self.repo_sort_trigger("flow-runs-", cx)),
+            );
 
-        let mut rows = div()
+        let empty = favorites.is_empty() && rest.is_empty();
+        let mut list = div()
             .id("flow-runs-scroll")
             .debug_selector(|| "flow-runs-scroll".into())
             .flex()
@@ -127,24 +162,46 @@ impl FlowApp {
             .track_scroll(&self.rail_scroll)
             .child(self.render_scope_all_row(&cursor, focused, cx));
         if !favorites.is_empty() {
-            rows = rows.child(band(
+            list = list.child(band(
                 "Favorites",
                 favorites.len(),
                 "flow-runs-band-favorites",
             ));
             for repo in favorites {
-                rows = rows.child(self.render_scope_repo_row(repo, &cursor, focused, cx));
+                list = list.child(self.render_scope_repo_row(repo, &cursor, focused, cx));
             }
         }
         if !rest.is_empty() {
-            rows = rows.child(band(
-                "Repositories",
-                rest.len(),
-                "flow-runs-band-repositories",
-            ));
+            let (label, selector) = match self.repo_filter {
+                RepoFilter::All => ("Repositories", "flow-runs-band-repositories"),
+                RepoFilter::Attention => ("Needs attention", "flow-runs-band-attention"),
+                RepoFilter::Favorites => ("Favorites", "flow-runs-band-favorites"),
+                RepoFilter::Archive => ("Archive", "flow-runs-band-archive"),
+            };
+            list = list.child(band(label, rest.len(), selector));
             for repo in rest {
-                rows = rows.child(self.render_scope_repo_row(repo, &cursor, focused, cx));
+                list = list.child(self.render_scope_repo_row(repo, &cursor, focused, cx));
             }
+        }
+        if empty {
+            let empty = match self.repo_filter {
+                RepoFilter::All => "No repositories yet.",
+                RepoFilter::Attention => "No repository needs attention.",
+                RepoFilter::Favorites => "No favorites yet.",
+                RepoFilter::Archive => "No archived repositories.",
+            };
+            list = list.child(
+                div()
+                    .debug_selector(|| "flow-runs-empty-filter".into())
+                    .px(px(16.))
+                    .py(px(18.))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(empty),
+            );
+        }
+        if let Some(overlay) = self.repo_sort_overlay("flow-runs-", cx) {
+            list = list.child(overlay);
         }
 
         shell::list_pane(shell::clamp_list_width(self.list_width))
@@ -156,7 +213,7 @@ impl FlowApp {
                 this.handle_scope_key(event, window, cx);
             }))
             .child(head)
-            .child(rows)
+            .child(list)
             .child(crate::ui::repos::resize_bar(cx))
             .into_any_element()
     }
@@ -164,19 +221,8 @@ impl FlowApp {
     /// The configured repositories split into the Favorites band (in favorites
     /// order) and the Repositories band (in configured scan order).
     fn scope_parts(&self) -> (Vec<&RepoView>, Vec<&RepoView>) {
-        let favorites: Vec<&RepoView> = self
-            .settings
-            .favorites
-            .iter()
-            .filter_map(|path| self.snapshot.repo(path))
-            .collect();
-        let rest: Vec<&RepoView> = self
-            .snapshot
-            .repos
-            .iter()
-            .filter(|repo| !favorites.iter().any(|favorite| favorite.path == repo.path))
-            .collect();
-        (favorites, rest)
+        let rows = self.repo_rows(false);
+        self.repo_bands(&rows)
     }
 
     /// The selectable scope rows in rendered order; `None` is All Repos.
@@ -196,8 +242,8 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.selected_repo.is_none();
-        let total = self.snapshot.run_count(None);
-        let counts = state_summary(self.snapshot.runs());
+        let total = self.active_run_count();
+        let counts = state_summary(self.active_runs());
         let label = if counts.is_empty() {
             format!("All Repos, {}", plural(total, "run"))
         } else {
@@ -263,7 +309,7 @@ impl FlowApp {
                             .child(plural(total, "run")),
                     ),
             )
-            .child(stats_line(&counts));
+            .child(stats_line(&counts, false));
         row.into_any_element()
     }
 
@@ -306,6 +352,9 @@ impl FlowApp {
                 "not a favorite"
             }
         );
+        if repo.dirty {
+            label.push_str(", uncommitted");
+        }
         if let Some(note) = &repo.note {
             label.push_str(", ");
             label.push_str(note);
@@ -315,6 +364,9 @@ impl FlowApp {
                 .as_ref()
                 .is_some_and(|cursor| cursor.as_deref() == Some(repo.path.as_path()));
         let star_path = repo.path.clone();
+        let menu_path = repo.path.clone();
+        let bounds_path = repo.path.clone();
+        let bounds = Rc::clone(&self.repo_row_bounds);
 
         let mut row = shell::list_row(SharedString::from(selector.clone()), selected)
             .debug_selector({
@@ -333,6 +385,21 @@ impl FlowApp {
             .border_b_1()
             .border_color(theme::hairline())
             .when(is_cursor && !selected, |row| row.bg(theme::raised()))
+            .on_prepaint(move |painted, _, _| {
+                let mut all = bounds.borrow_mut();
+                if let Some(entry) = all.iter_mut().find(|(known, _)| known == &bounds_path) {
+                    entry.1 = painted;
+                } else {
+                    all.push((bounds_path.clone(), painted));
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_repo_menu(menu_path.clone(), event.position, window, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_repo(Some(path.clone()), window, cx);
             }))
@@ -407,7 +474,7 @@ impl FlowApp {
                     .child("No runs yet"),
             );
         } else {
-            row = row.child(stats_line(&counts));
+            row = row.child(stats_line(&counts, repo.dirty));
         }
         if let Some(note) = &repo.note {
             row = row.child(
@@ -432,6 +499,17 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.repo_menu.is_some() {
+            return;
+        }
+        if self.repo_sort_open {
+            if event.keystroke.key == "escape" {
+                self.repo_sort_open = false;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if let Some(direction) = pane_nav::direction(event) {
             if self
                 .pane_nav
@@ -479,6 +557,20 @@ impl FlowApp {
                 self.select_repo(current, window, cx);
                 return true;
             }
+            ListKey::Menu => {
+                let Some(Some(path)) = targets.get(index).cloned() else {
+                    return false;
+                };
+                let at = self
+                    .repo_row_bounds
+                    .borrow()
+                    .iter()
+                    .find(|(known, _)| known == &path)
+                    .map(|(_, bounds)| bounds.origin)
+                    .unwrap_or_else(|| point(px(24.), px(120.)));
+                self.open_repo_menu(path, at, window, cx);
+                return true;
+            }
             ListKey::Up
             | ListKey::Down
             | ListKey::PageUp
@@ -487,7 +579,7 @@ impl FlowApp {
             | ListKey::End => {
                 list_nav::step(Some(index), targets.len(), key, crate::ui::window::PAGE)
             }
-            ListKey::Left | ListKey::Right | ListKey::Menu => None,
+            ListKey::Left | ListKey::Right => None,
         };
         let Some(next) = next else {
             return false;
@@ -540,18 +632,11 @@ fn state_phrase(counts: &[(Column, usize)]) -> String {
         .join(", ")
 }
 
-/// `1 repository`, `3 repositories`: the list header's one plural.
-fn repositories_word(count: usize) -> String {
-    if count == 1 {
-        "1 repository".to_owned()
-    } else {
-        format!("{count} repositories")
-    }
-}
-
 /// The second line of a scope row: every non-zero state as its icon, full word
-/// and count in the lane's hue, or the one quiet line when there is no work.
-fn stats_line(counts: &[(Column, usize)]) -> AnyElement {
+/// and count in the lane's hue, or the one quiet line when there is no work;
+/// an uncommitted tree sits at the end so a dirty repository is not counted as
+/// needing attention without a visible reason.
+fn stats_line(counts: &[(Column, usize)], dirty: bool) -> AnyElement {
     let mut line = div()
         .flex()
         .flex_wrap()
@@ -561,7 +646,7 @@ fn stats_line(counts: &[(Column, usize)]) -> AnyElement {
         .text_size(px(theme::font_row_meta()))
         .text_color(theme::text_muted());
     if counts.is_empty() {
-        return line.child("No runs yet").into_any_element();
+        line = line.child("No runs yet");
     }
     for (column, count) in counts {
         let hue = state_hue(*column);
@@ -573,6 +658,18 @@ fn stats_line(counts: &[(Column, usize)]) -> AnyElement {
                 .text_color(hue)
                 .child(icon(state_icon(*column), px(theme::icon_tiny()), hue))
                 .child(format!("{count} {}", column.state_word())),
+        );
+    }
+    if dirty {
+        let hue = theme::CHANGES;
+        line = line.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_color(hue)
+                .child(icon("icons/icon-alert.svg", px(theme::icon_tiny()), hue))
+                .child("uncommitted"),
         );
     }
     line.into_any_element()

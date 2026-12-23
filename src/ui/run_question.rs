@@ -285,6 +285,9 @@ fn brief_scope(question: &Question) -> Option<BriefScope> {
 
 /// The copy and outcome labels for an engine approval question.
 struct ApproveCopy {
+    /// The short, human explanation the card shows in place of the engine's
+    /// boilerplate question body. Empty means the raw question body is kept.
+    body: &'static str,
     yes_label: &'static str,
     yes_consequence: String,
     yes_cta: &'static str,
@@ -297,26 +300,29 @@ struct ApproveCopy {
 fn approve_copy(run: &Run, question: &Question) -> ApproveCopy {
     match gate_kind(question) {
         GateKind::Plan => ApproveCopy {
+            body: "The plan is ready. Approve to start coding, or send it back with a prompt.",
             yes_label: "Approve the plan",
             yes_consequence: "Starts coding the tasks in the plan.".to_owned(),
             yes_cta: "Approve and start coding",
             no_label: "Send it back to analyze",
             no_consequence: "Sends the plan back to analyze with your prompt.".to_owned(),
             no_cta: "Send prompt to analyze",
-            helper: "Nothing moves until you answer. A prompt alone sends the plan back to analyze.",
+            helper: "",
         },
         GateKind::Result => ApproveCopy {
+            body: "The result is ready. Approve to finish the run and clean up, or hold to keep the worktrees for review.",
             yes_label: "Approve the result",
-            yes_consequence: "Accepts the result and starts cleanup.".to_owned(),
+            yes_consequence: "Finishes the run and removes the worktrees.".to_owned(),
             yes_cta: "Approve result",
             no_label: "Hold the result",
-            no_consequence: "Blocks the run and keeps the worktrees.".to_owned(),
+            no_consequence: "Stops here and keeps the worktrees.".to_owned(),
             no_cta: "Hold the run",
-            helper: "Approving starts cleanup and holding keeps the worktrees.",
+            helper: "",
         },
         GateKind::Other => {
             let (yes, no) = graph_consequences(run, question);
             ApproveCopy {
+                body: "",
                 yes_label: "Approve",
                 yes_consequence: yes,
                 yes_cta: "Send approval",
@@ -412,68 +418,6 @@ fn approve_side<'a>(question: &Question, picked: &'a [String]) -> Option<&'a str
 
 impl FlowApp {
     // ---- the waiting question card -----------------------------------------
-
-    /// The persistent waiting strip above the workspace: the state, the real
-    /// question title and the step/task the answer belongs to. It is the same
-    /// line on every step while a question is open, so selecting another rail
-    /// row never loses what the run is waiting for.
-    pub(super) fn render_waiting_strip(&self, question: &Question) -> AnyElement {
-        let mut meta = question.asked_by.clone();
-        if let Some(task) = &question.task
-            && !task.trim().is_empty()
-        {
-            meta.push_str(&format!(" · task {task}"));
-        }
-        div()
-            .id("flow-run-waiting-strip")
-            .debug_selector(|| "flow-run-waiting-strip".into())
-            .role(Role::Status)
-            .aria_label(format!("Waiting on you: {}", question.title))
-            .test_support()
-            .flex()
-            .items_center()
-            .gap(px(theme::scaled(10.)))
-            .w_full()
-            .min_h(px(theme::scaled(36.)))
-            .px(px(theme::scaled(20.)))
-            .py(px(theme::scaled(7.)))
-            .bg(theme::window_chrome())
-            .border_b_1()
-            .border_color(theme::border_light())
-            .child(icon(
-                "icons/icon-shield.svg",
-                px(theme::icon_small()),
-                theme::CHANGES,
-            ))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_sub()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::CHANGES)
-                    .child("Waiting on you"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_dim())
-                    .child(question.title.clone()),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w(px(theme::scaled(280.)))
-                    .truncate()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_muted())
-                    .child(meta),
-            )
-            .into_any_element()
-    }
 
     /// The real gate row between the question's explanation and its choices:
     /// what is being decided, how large it is and (for the two shipped gates)
@@ -617,8 +561,8 @@ impl FlowApp {
         };
 
         // The question band is the E2 focus: a full-bleed band of the main
-        // column, not a card inset inside it. The waiting strip above carries
-        // the one-line summary; this band carries the question and its answer.
+        // column, not a card inset inside it. This band carries the state,
+        // the question and its answer.
         let total = run.open_questions.len();
         let task_meta = question
             .task
@@ -664,6 +608,55 @@ impl FlowApp {
                     .child(tag(format!("{position} of {total}"))),
             );
         }
+        let armed = self.run_ui.abandon_confirm.as_ref() == Some(&run.key);
+        let key = run.key.clone();
+        let issue = run.dir.clone();
+        let abandon_label = if armed {
+            "Click again to abandon run"
+        } else {
+            "Abandon run"
+        };
+        let abandon_color = if armed {
+            theme::DANGER
+        } else {
+            theme::text_muted()
+        };
+        let abandon = div()
+            .id("flow-run-card-abandon-button")
+            .debug_selector(|| "flow-run-card-abandon".into())
+            .a11y_button(abandon_label.to_owned())
+            .test_support()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .h(px(theme::scaled(24.)))
+            .px(px(theme::scaled(6.)))
+            .rounded(px(theme::scaled(5.)))
+            .cursor_pointer()
+            // After the answer controls: the card's first Tab stop remains
+            // the choice, while the quiet abandon stays reachable.
+            .tab_index(1)
+            .focus_visible(|style| style.bg(theme::raised()))
+            .hover(|style| style.bg(theme::raised()))
+            .text_size(px(theme::font_sub()))
+            .text_color(abandon_color)
+            .when(armed, |button| button.bg(theme::danger_bg()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.run_ui.abandon_confirm.as_ref() == Some(&key) {
+                    this.abandon_run(issue.clone(), cx);
+                } else {
+                    this.run_ui.abandon_confirm = Some(key.clone());
+                    cx.notify();
+                }
+            }))
+            .child(icon(
+                "icons/icon-close.svg",
+                px(theme::icon_tiny()),
+                abandon_color,
+            ))
+            .child(abandon_label.to_owned());
+
         let titles = div()
             .flex()
             .flex_col()
@@ -715,10 +708,30 @@ impl FlowApp {
                         px(theme::scaled(20.)),
                         theme::CHANGES,
                     )))
-                    .child(titles),
+                    .child(titles)
+                    .child(abandon),
             );
 
-        if let Some(body) = body {
+        if let Some(text) = copy
+            .as_ref()
+            .map(|copy| copy.body)
+            .filter(|body| !body.is_empty())
+        {
+            card = card.child(
+                div()
+                    .id("flow-question-explanation-text")
+                    .debug_selector(|| "flow-question-explanation".into())
+                    .role(Role::Status)
+                    .aria_label(text)
+                    .test_support()
+                    .mt(px(6.))
+                    .max_w(px(theme::scaled(710.)))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.6))
+                    .text_color(theme::text_dim())
+                    .child(text),
+            );
+        } else if let Some(body) = body {
             card = card.child(
                 div()
                     .debug_selector(|| "flow-question-explanation".into())
@@ -745,18 +758,20 @@ impl FlowApp {
         let mut option_elements: Vec<AnyElement> = Vec::new();
         if is_approve {
             let copy = copy.as_ref().expect("an approval has its copy");
+            // The safe side stays on the left; the approval CTA side is the
+            // right-hand card.
             for (side, label, consequence, selector) in [
-                (
-                    "yes",
-                    copy.yes_label,
-                    copy.yes_consequence.as_str(),
-                    "flow-answer-yes",
-                ),
                 (
                     "no",
                     copy.no_label,
                     copy.no_consequence.as_str(),
                     "flow-answer-no",
+                ),
+                (
+                    "yes",
+                    copy.yes_label,
+                    copy.yes_consequence.as_str(),
+                    "flow-answer-yes",
                 ),
             ] {
                 let picked_here = selected == Some(side);
@@ -885,6 +900,7 @@ impl FlowApp {
             (Some(copy), Some("yes")) => copy.yes_cta.to_owned(),
             (Some(copy), Some("no")) => copy.no_cta.to_owned(),
             (Some(copy), None) if plan_prompt => copy.no_cta.to_owned(),
+            (Some(_), None) => "Choose a side".to_owned(),
             _ => "Answer".to_owned(),
         };
         let question_for_answer = question.clone();
@@ -910,28 +926,6 @@ impl FlowApp {
             ),
         );
 
-        let armed = self.run_ui.abandon_confirm.as_ref() == Some(&run.key);
-        let key = run.key.clone();
-        let issue = run.dir.clone();
-        let abandon = ghost_button(
-            "flow-run-card-abandon".to_owned(),
-            if armed {
-                "Click again to abandon"
-            } else {
-                "Abandon"
-            },
-            Some("icons/icon-close.svg"),
-            armed,
-            cx.listener(move |this, _, _, cx| {
-                if this.run_ui.abandon_confirm.as_ref() == Some(&key) {
-                    this.abandon_run(issue.clone(), cx);
-                } else {
-                    this.run_ui.abandon_confirm = Some(key.clone());
-                    cx.notify();
-                }
-            }),
-        );
-
         card = card.child(
             div()
                 .flex()
@@ -947,30 +941,22 @@ impl FlowApp {
                 )))
                 .child(answer),
         );
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(10.))
-                .w_full()
-                .pt(px(theme::scaled(9.)))
-                .child(
-                    div()
-                        .id("flow-question-helper")
-                        .debug_selector(|| "flow-question-helper".into())
-                        .role(Role::Status)
-                        .aria_label(helper.clone())
-                        .test_support()
-                        .flex_1()
-                        .min_w(px(theme::scaled(180.)))
-                        .text_size(px(theme::font_sub()))
-                        .line_height(relative(1.45))
-                        .text_color(theme::text_muted())
-                        .child(helper),
-                )
-                .child(abandon),
-        );
+        if !helper.is_empty() {
+            card = card.child(
+                div()
+                    .id("flow-question-helper")
+                    .debug_selector(|| "flow-question-helper".into())
+                    .role(Role::Status)
+                    .aria_label(helper.clone())
+                    .test_support()
+                    .w_full()
+                    .pt(px(theme::scaled(9.)))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.45))
+                    .text_color(theme::text_muted())
+                    .child(helper),
+            );
+        }
         if let Some(error) = &self.run_ui.answer_error {
             card = card.child(
                 div()
@@ -1006,22 +992,22 @@ impl FlowApp {
         let (footer_selector, footer_copy) = if paused {
             (
                 "flow-answer-footer-paused",
-                "This run is paused. Your answer is recorded; Resume continues the run.",
+                "This run is paused. Your choice is saved; Resume continues the run.",
             )
         } else if phase == Some(Phase::Waiting) {
             (
                 "flow-answer-footer-waiting",
-                "Answering resumes the run at this step's boundary; nothing else moves until then.",
+                "Your choice is saved and the run continues from here.",
             )
         } else if phase.is_some_and(Phase::is_driving) {
             (
                 "flow-answer-footer-driving",
-                "Your answer is recorded. The engine continues with it at its next boundary.",
+                "Your choice is saved. The run continues at its next boundary.",
             )
         } else {
             (
                 "flow-answer-footer-recorded",
-                "Your answer is recorded. Resume continues the run from its record.",
+                "Your choice is saved. Resume continues the run.",
             )
         };
         card.child(
@@ -1485,6 +1471,7 @@ impl FlowApp {
                     "Close",
                     None,
                     false,
+                    0,
                     close_button_click,
                 ))
                 .child(probed(

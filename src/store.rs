@@ -21,9 +21,9 @@ mod scan;
 mod views;
 
 pub use model::{
-    Column, FlowSource, FlowView, LaneView, LogGroup, Question, Repair, RepoView, Run, RunFilter,
-    RunKey, RunRow, RunState, Session, Snapshot, StepEvidence, StepState, StepView, TaskProgress,
-    TaskRow, age_words,
+    Column, FlowSource, FlowView, LaneView, LogGroup, Question, Repair, RepoFilter, RepoSort,
+    RepoView, Run, RunFilter, RunKey, RunRow, RunState, Session, Snapshot, StepEvidence, StepState,
+    StepView, TaskProgress, TaskRow, age_words,
 };
 pub use reads::{is_attempt_row, step_attempts};
 pub use scan::{Scanner, scan};
@@ -44,9 +44,13 @@ pub struct Settings {
     /// document without the key reads as `false`.
     pub reduce_motion: bool,
     /// Repositories the owner starred. The list shows them in a Favorites band
-    /// above the rest, and nothing else changes: a favorite is a shortcut, not
-    /// a filter.
+    /// above the rest and offers a Favorites filter; the star itself only
+    /// records the preference.
     pub favorites: Vec<PathBuf>,
+    /// Repositories the owner archived: a reversible hide, not a removal. The
+    /// list leaves them out of All, the summary and attention, and shows them
+    /// under the Archive chip only.
+    pub archived: Vec<PathBuf>,
     /// The list pane's dragged width, when the owner moved it. `None` is the
     /// design's 432; the shell clamps whatever is stored.
     pub list_width: Option<f32>,
@@ -203,10 +207,28 @@ impl Settings {
         true
     }
 
-    /// Forget a repository, dropping its star with it.
+    /// Whether `path` is archived.
+    pub fn is_archived(&self, path: &Path) -> bool {
+        self.archived.iter().any(|archived| archived == path)
+    }
+
+    /// Archive or restore `path`. Returns whether the document changed.
+    pub fn toggle_archived(&mut self, path: &Path) -> bool {
+        let path = absolute(path);
+        match self.archived.iter().position(|archived| *archived == path) {
+            Some(index) => {
+                self.archived.remove(index);
+            }
+            None => self.archived.push(path),
+        }
+        true
+    }
+
+    /// Forget a repository, dropping its star and archive marker with it.
     pub fn forget(&mut self, path: &Path) {
         self.repos.retain(|repo| repo != path);
         self.favorites.retain(|favorite| favorite != path);
+        self.archived.retain(|archived| archived != path);
     }
 }
 
@@ -794,6 +816,25 @@ depends_on = ["code"]
     }
 
     #[test]
+    fn archiving_is_reversible_and_forget_drops_the_marker() {
+        let mut settings = Settings::default();
+        let repo = PathBuf::from("/tmp/warp-flow-probe-archive");
+        assert!(!settings.is_archived(&repo));
+        settings.toggle_archived(&repo);
+        assert!(settings.is_archived(&repo));
+        assert!(settings.archived.contains(&repo));
+        settings.toggle_archived(&repo);
+        assert!(!settings.is_archived(&repo));
+        settings.toggle_archived(&repo);
+        settings.forget(&repo);
+        assert!(
+            !settings.is_archived(&repo),
+            "forget removes the archive marker"
+        );
+        assert!(settings.archived.is_empty());
+    }
+
+    #[test]
     fn log_rows_skip_the_header_and_separator() {
         let body = "## Log\n\n| Step | Task | Attempt | Outcome | At |\n\
                     | --- | --- | --- | --- | --- |\n\
@@ -897,6 +938,8 @@ depends_on = ["code"]
             intent: None,
             status: Status::ReadyForAgent,
             blocked_by: blocked_by.to_vec(),
+            branch: None,
+            worktree: None,
         }
     }
 

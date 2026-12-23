@@ -323,6 +323,73 @@ impl RunFilter {
     }
 }
 
+/// The Repositories list's filter chips, in the header's order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepoFilter {
+    #[default]
+    All,
+    Attention,
+    Favorites,
+    Archive,
+}
+
+impl RepoFilter {
+    /// Every filter, in the header's order.
+    pub const ALL: [Self; 4] = [Self::All, Self::Attention, Self::Favorites, Self::Archive];
+
+    /// A stable key for debug selectors and tests.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Attention => "attention",
+            Self::Favorites => "favorites",
+            Self::Archive => "archive",
+        }
+    }
+
+    /// The chip's word.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Attention => "Needs attention",
+            Self::Favorites => "Favorites",
+            Self::Archive => "Archive",
+        }
+    }
+}
+
+/// How the Repositories list orders its visible rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepoSort {
+    #[default]
+    AttentionFirst,
+    Updated,
+    Name,
+}
+
+impl RepoSort {
+    /// Every sort, in the menu's order.
+    pub const ALL: [Self; 3] = [Self::AttentionFirst, Self::Updated, Self::Name];
+
+    /// A stable key for debug selectors and tests.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::AttentionFirst => "attention",
+            Self::Updated => "updated",
+            Self::Name => "name",
+        }
+    }
+
+    /// The menu row's word.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AttentionFirst => "Attention first",
+            Self::Updated => "Updated",
+            Self::Name => "Name",
+        }
+    }
+}
+
 /// One issue folder's identity: its repository and its folder slug.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct RunKey {
@@ -367,6 +434,12 @@ pub struct TaskRow {
     pub status: Status,
     /// The numbers this task waits on before it may start.
     pub blocked_by: Vec<u32>,
+    /// The branch the task file records (`**Branch:**`), when it has one.
+    pub branch: Option<String>,
+    /// The task's worktree folder, derived from the recorded branch and
+    /// present on disk. `None` for a task with no branch or a worktree the
+    /// cleanup already removed.
+    pub worktree: Option<PathBuf>,
 }
 
 /// A task's progress through the run's per-task lanes, for the rail/card
@@ -913,13 +986,21 @@ impl RepoView {
         self.runs.iter().filter(|run| run.needs_attention()).count()
     }
 
+    /// Whether this repository wants a person: a waiting/blocked run or an
+    /// uncommitted working tree. The list's attention filter and its summary
+    /// both read this one definition.
+    pub fn wants_attention(&self) -> bool {
+        self.dirty || self.needs_attention() > 0
+    }
+
+    /// The newest run write, for ordering the rows.
+    pub fn newest_updated(&self) -> Option<SystemTime> {
+        self.runs.iter().filter_map(|run| run.updated).max()
+    }
+
     /// The age of this repository's newest run, for the row's right edge.
     pub fn newest_age(&self) -> Option<String> {
-        self.runs
-            .iter()
-            .filter_map(|run| run.updated)
-            .max()
-            .and_then(|at| age_words(Some(at)))
+        self.newest_updated().and_then(|at| age_words(Some(at)))
     }
 }
 

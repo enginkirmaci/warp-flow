@@ -71,7 +71,16 @@ opens the flow-scoped workflow editor directly (there is no separate read-only
 Flow detail page; the example preview reuses its read-only graph/inspector
 body). **Back to repositories** and the list's **All Repos** row open the Runs
 board with All Repos scope. The list is also where a repository
-is added (on an **Add repository** page), starred and forgotten.
+is added (on an **Add repository** page), starred, archived, removed and
+opened in Warp Station. Its header summarises `A of M need attention · D dirty
+· F flows`; `All`, `Needs attention`, `Favorites` and `Archive` chips plus an
+`Attention first / Updated / Name` sort narrow the rows, whose signal line names
+waiting/blocked runs, flows and whether the tree is clean. A right-click or the
+Menu key opens the row menu (Open in Warp Station — deep-linked to the
+repository — Open flows, Copy folder path, Archive/Restore, Remove from
+repositories), and the arrow keys walk the visible rows. Branch, changes,
+ahead/behind and issue counts are deliberately not shown: warp-flow does not
+scan them here.
 
 `Runs` is the repository scope list beside the seven-lane board. The list is
 headed by Runs, Refresh and the one filled **New run**, then the real "N runs

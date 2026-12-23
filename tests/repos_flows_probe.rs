@@ -1778,47 +1778,35 @@ fn repos_list_summary_and_rows_count_flows_not_the_legacy_gate_count(cx: &mut Te
         "the legacy gate count differs from the flow count, so the assertion is real"
     );
 
-    // The header summary reads flow counts: 3 repositories · 3 flows, never
-    // the legacy 5 gates.
+    // The header summary reads real counts: no repository needs attention,
+    // nothing is dirty, and the flow total is 3 — never the legacy 5 gates.
     assert!(
-        has_label(&mut cx, "3 repositories · 3 flows"),
-        "the list summary counts flows: {:?}",
+        has_label(&mut cx, "0 of 3 need attention · 0 dirty · 3 flows"),
+        "the list summary counts flows and attention: {:?}",
         labels(&mut cx)
     );
     assert!(
-        !has_label(&mut cx, "3 repositories · 5 gates"),
+        !has_label(&mut cx, "0 of 3 need attention · 0 dirty · 5 flows"),
         "the list summary no longer counts the singular legacy gates"
     );
 
-    // Each row's second line is path · N flow(s) from RepoView::flow_count().
-    for repo in &snapshot.repos {
-        let path = repo
-            .root
-            .as_deref()
-            .map(store::display_path)
-            .unwrap_or_else(|| store::display_path(&repo.path));
-        let label = format!("{path} · {}", plural(repo.flow_count(), "flow"));
-        assert!(
-            has_label(&mut cx, &label),
-            "the row label {label:?} is on screen: {:?}",
-            labels(&mut cx)
-        );
-    }
+    // Each row's signal line reads the flow count from RepoView::flow_count(),
+    // not the legacy gate count.
     let expected: Vec<String> = snapshot
         .repos
         .iter()
-        .map(|repo| {
-            let path = repo
-                .root
-                .as_deref()
-                .map(store::display_path)
-                .unwrap_or_else(|| store::display_path(&repo.path));
-            format!("{path} · {}", plural(repo.flow_count(), "flow"))
-        })
+        .map(|repo| format!("{} · clean", plural(repo.flow_count(), "flow")))
         .collect();
-    assert!(expected.iter().any(|label| label.ends_with("· 2 flows")));
-    assert!(expected.iter().any(|label| label.ends_with("· 1 flow")));
-    assert!(expected.iter().any(|label| label.ends_with("· 0 flows")));
+    for label in &expected {
+        assert!(
+            has_label(&mut cx, label),
+            "the row signal {label:?} is on screen: {:?}",
+            labels(&mut cx)
+        );
+    }
+    assert!(expected.iter().any(|label| label.starts_with("2 flows")));
+    assert!(expected.iter().any(|label| label.starts_with("1 flow")));
+    assert!(expected.iter().any(|label| label.starts_with("0 flows")));
     assert!(
         expected.iter().all(|label| !label.contains("gate")),
         "no row counts gates any more: {expected:?}"

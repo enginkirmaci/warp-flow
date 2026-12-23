@@ -388,6 +388,15 @@ pub(crate) struct Notice {
     key: RunKey,
 }
 
+/// One repository row's context menu: which row, where the pointer opened it,
+/// and whether the two-step Remove has been armed.
+#[derive(Clone, Debug)]
+pub(crate) struct RepoMenuState {
+    pub path: PathBuf,
+    pub at: gpui::Point<gpui::Pixels>,
+    pub remove_armed: bool,
+}
+
 pub struct FlowApp {
     pub(crate) settings: store::Settings,
     pub(crate) snapshot: Snapshot,
@@ -499,6 +508,22 @@ pub struct FlowApp {
     pub(crate) list_resizing: bool,
     /// `None` is the "All repos" row.
     pub(crate) selected_repo: Option<PathBuf>,
+    /// The Repositories list's active filter chip.
+    pub(crate) repo_filter: store::RepoFilter,
+    /// The Repositories list's sort order.
+    pub(crate) repo_sort: store::RepoSort,
+    /// The Repositories list's keyboard cursor: `None` is the All Repos row.
+    pub(crate) repo_cursor: Option<PathBuf>,
+    /// Whether the sort menu is open, and where its trigger was painted.
+    pub(crate) repo_sort_open: bool,
+    pub(crate) repo_sort_anchor: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+    /// The open repository row menu, at the pointer where it was requested.
+    pub(crate) repo_menu: Option<RepoMenuState>,
+    /// The context menu's keyboard owner: Escape closes it.
+    pub(crate) repo_menu_focus: FocusHandle,
+    /// Where each repository row was painted, so the Menu key can open the
+    /// context menu at its row.
+    pub(crate) repo_row_bounds: Rc<RefCell<Vec<(PathBuf, Bounds<gpui::Pixels>)>>>,
     /// The run whose detail pane is open.
     pub(crate) selected_run: Option<RunKey>,
     /// The board's keyboard cursor; distinct from the open run.
@@ -692,6 +717,7 @@ impl FlowApp {
         }
         let board_focus = cx.focus_handle();
         let runs_list_focus = cx.focus_handle();
+        let repo_menu_focus = cx.focus_handle();
         let run_focus = cx.focus_handle().tab_stop(true);
         let rail_focus = cx.focus_handle();
         let brief_focus = cx.focus_handle();
@@ -771,6 +797,14 @@ impl FlowApp {
             pending_added_repo: None,
             pending_run: None,
             selected_repo: None,
+            repo_filter: store::RepoFilter::default(),
+            repo_sort: store::RepoSort::default(),
+            repo_cursor: None,
+            repo_sort_open: false,
+            repo_sort_anchor: Rc::new(RefCell::new(None)),
+            repo_menu: None,
+            repo_menu_focus,
+            repo_row_bounds: Rc::new(RefCell::new(Vec::new())),
             selected_run: None,
             cursor: None,
             board_focus,
@@ -1831,6 +1865,37 @@ impl FlowApp {
         });
     }
 
+    /// Archive or restore a repository: a reversible hide in the settings,
+    /// never a folder delete. The lists leave archived rows out of All.
+    pub(crate) fn toggle_archived(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.settings.toggle_archived(&path);
+        let archived = self.settings.archived.clone();
+        store::Settings::update(|saved| saved.archived = archived);
+        cx.notify();
+    }
+
+    /// The repositories the lists and the global run surfaces count as active:
+    /// archived ones stay scanned and are reachable through the Archive chip,
+    /// but they do not contribute to All, attention, board rows or status
+    /// counts.
+    pub(crate) fn active_repos(&self) -> impl Iterator<Item = &store::RepoView> {
+        self.snapshot
+            .repos
+            .iter()
+            .filter(|repo| !self.settings.is_archived(&repo.path))
+    }
+
+    /// Every run in an active repository.
+    pub(crate) fn active_runs(&self) -> impl Iterator<Item = &store::Run> {
+        self.active_repos().flat_map(|repo| repo.runs.iter())
+    }
+
+    /// The number of runs the global surfaces (All Repos, titlebar and the list
+    /// summaries) count; a scoped archived repository keeps its own runs.
+    pub(crate) fn active_run_count(&self) -> usize {
+        self.active_runs().count()
+    }
+
     /// Scan now instead of at the next tick: the run column's Refresh and the
     /// repository detail both offer it. The loop keeps running; this only takes
     /// one reading early.
@@ -2150,8 +2215,9 @@ impl FlowApp {
             self.screen = None;
             self.run_ui.reset();
         }
-        if self.snapshot.runs().next().is_none() {
-            // No runs exist: the title-bar group and its popover are hidden.
+        if self.active_runs().next().is_none() {
+            // No active runs exist: the title-bar group and its popover are
+            // hidden.
             self.status.open = false;
         }
     }
@@ -2160,17 +2226,34 @@ impl FlowApp {
     /// snapshot's repository rows, then the workflow-ordered lanes inside each
     /// row. The cursor never stands on a card the scope, filter or query hides.
     pub(crate) fn visible_keys(&self) -> Vec<RunKey> {
-        crate::ui::board_model::board(
+        crate::ui::board_model::board_active(
             &self.snapshot,
             self.selected_repo.as_deref(),
             self.filter,
             &self.query,
+            &self.settings.archived,
         )
         .rows
         .into_iter()
         .flat_map(|row| row.cells.into_iter().flatten())
         .map(|card| card.run.key.clone())
         .collect()
+    }
+
+    /// Open a repository's flow view from a context menu: from the Repos list
+    /// it is the ordinary row selection; from the Runs list it leaves the
+    /// board for the Repos section and pushes the board view first.
+    pub(crate) fn open_repo_flows(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.section == Section::Repos {
+            self.select_repo(Some(path), window, cx);
+        } else {
+            self.open_repo_from_board(path, window, cx);
+        }
     }
 
     pub(crate) fn select_repo(
@@ -2213,6 +2296,7 @@ impl FlowApp {
         if leaving_flow_screen && !closed_add {
             self.push_history();
         }
+        self.repo_cursor = repo.clone();
         self.adopt_repo(repo, cx);
         if self.section == Section::Repos {
             if self.screen != Some(Screen::RepoFlows) {
@@ -3084,6 +3168,14 @@ impl Render for FlowApp {
         // keep the live width in step before either pane reads it. Auto-fold
         // changes only whether the list is drawn, never its stored width.
         self.list_width = self.effective_list_width();
+        // The list is the left pane and registers before the detail below, so
+        // Left from the detail reaches the list and Right returns. Both Runs
+        // and Repos draw the same repository list.
+        if !self.list_effectively_hidden(window)
+            && matches!(self.section, Section::Runs | Section::Repos)
+        {
+            self.pane_nav.register(&self.runs_list_focus);
+        }
         // A Changes-desk action asks for the shared confirmation through this
         // one frame seam: the window owns the history push, the focus and the
         // real window the modal needs.
@@ -3102,9 +3194,11 @@ impl Render for FlowApp {
                 // Runs has one list, the runs; with nothing configured the
                 // repositories list stands in, because its `+` is the way to
                 // add the first one.
-                Section::Runs if self.settings.repos.is_empty() => Some(self.render_list_pane(cx)),
+                Section::Runs if self.settings.repos.is_empty() => {
+                    Some(self.render_list_pane(window, cx))
+                }
                 Section::Runs => Some(self.render_runs_pane(window, cx)),
-                Section::Repos => Some(self.render_list_pane(cx)),
+                Section::Repos => Some(self.render_list_pane(window, cx)),
                 // Settings' About page takes the section's whole width: its
                 // own installed-family list is the pane beside its detail.
                 Section::Settings if self.settings_group == SettingsGroup::About => None,
@@ -3207,6 +3301,7 @@ impl Render for FlowApp {
             })
             .children(brief)
             .children(review_modal)
+            .children(self.render_repo_menu(cx))
             .child(self.text_menu.clone())
             .when(self.list_resizing, |root| {
                 root.child(self.render_list_drag_overlay(cx))
@@ -3393,6 +3488,7 @@ impl FlowApp {
         // `board_focus`, so the window's actions (Ctrl/Cmd+K, Back, Ctrl+\)
         // still dispatch while Repos is showing. Without a rendered node for
         // the handle the keystroke has nowhere to start.
+        self.pane_nav.register(&self.board_focus);
         div()
             .flex()
             .flex_col()
@@ -3400,6 +3496,15 @@ impl FlowApp {
             .min_w_0()
             .min_h_0()
             .track_focus(&self.board_focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if let Some(direction) = warpui_kit_core::pane_nav::direction(event)
+                    && this
+                        .pane_nav
+                        .move_from(&this.board_focus, direction, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
             .child(body)
             .into_any_element()
     }

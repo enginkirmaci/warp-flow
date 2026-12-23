@@ -38,6 +38,16 @@ pub struct Repo {
     pub root: PathBuf,
 }
 
+/// The folder a task worktree occupies when checked out on `branch`.
+///
+/// This is the kit's recorded layout (`<repo>/.worktrees/<slug>`) and is
+/// pure: it never looks at the filesystem, so the scan can name a task's
+/// worktree without spawning git. Callers that need to know whether the
+/// folder is still there check it themselves.
+pub fn path_for_branch(repo_root: &Path, branch: &str) -> PathBuf {
+    kit::path_for(repo_root, branch)
+}
+
 impl Repo {
     /// Open the repository that contains `path`.
     ///

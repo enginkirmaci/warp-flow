@@ -14,7 +14,7 @@
     )
 )]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::store::{Column, RepoView, Run, RunFilter, Snapshot};
 
@@ -110,6 +110,19 @@ pub(crate) fn board<'a>(
     filter: RunFilter,
     query: &str,
 ) -> Board<'a> {
+    board_active(snapshot, scope, filter, query, &[])
+}
+
+/// [`board`] for the live window: when the scope is All Repos, archived
+/// repositories contribute no rows. A scope that names an archived repository
+/// still shows it, so choosing it from the Archive chip opens its runs.
+pub(crate) fn board_active<'a>(
+    snapshot: &'a Snapshot,
+    scope: Option<&Path>,
+    filter: RunFilter,
+    query: &str,
+    archived: &[PathBuf],
+) -> Board<'a> {
     let query = query.trim();
     let narrowed = filter != RunFilter::All || !query.is_empty();
     let mut board = Board {
@@ -121,11 +134,10 @@ pub(crate) fn board<'a>(
     let mut scope_runs = 0usize;
     let mut filtered_runs = 0usize;
 
-    for repo in snapshot
-        .repos
-        .iter()
-        .filter(|repo| scope.is_none_or(|path| repo.path == path))
-    {
+    for repo in snapshot.repos.iter().filter(|repo| match scope {
+        Some(path) => repo.path == path,
+        None => !archived.iter().any(|path| path == &repo.path),
+    }) {
         scope_runs += repo.runs.len();
         filtered_runs += repo
             .runs
@@ -278,7 +290,7 @@ fn lane_index(column: Column) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
     use super::*;

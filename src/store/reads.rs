@@ -393,7 +393,11 @@ pub(super) fn read_evidence(dir: &Path, note: &mut Option<String>) -> Vec<StepEv
 /// `tasks.md` when the run has one, else a markdown summary of the task files.
 /// The counts come from the task files themselves; a malformed task folder is
 /// noted and reads as no tasks.
-pub(super) fn read_tasks(dir: &Path, note: &mut Option<String>) -> (String, Vec<TaskRow>, usize) {
+pub(super) fn read_tasks(
+    dir: &Path,
+    repo_root: Option<&Path>,
+    note: &mut Option<String>,
+) -> (String, Vec<TaskRow>, usize) {
     let authored = read_doc(&dir.join("tasks.md"), note).map(|doc| doc.body);
     match Issue::open(dir) {
         Ok(issue) => {
@@ -404,12 +408,21 @@ pub(super) fn read_tasks(dir: &Path, note: &mut Option<String>) -> (String, Vec<
                 .count();
             let rows = tasks
                 .iter()
-                .map(|task| TaskRow {
-                    number: task.number,
-                    title: task.title.clone(),
-                    intent: task_intent(&task.path),
-                    status: task.status,
-                    blocked_by: task.blocked_by.clone(),
+                .map(|task| {
+                    let worktree = task.branch.as_deref().and_then(|branch| {
+                        let root = repo_root?;
+                        let path = warp_flow_core::worktree::path_for_branch(root, branch);
+                        path.is_dir().then_some(path)
+                    });
+                    TaskRow {
+                        number: task.number,
+                        title: task.title.clone(),
+                        intent: task_intent(&task.path),
+                        status: task.status,
+                        blocked_by: task.blocked_by.clone(),
+                        branch: task.branch.clone(),
+                        worktree,
+                    }
                 })
                 .collect();
             let markdown = authored.unwrap_or_else(|| synthesize_tasks(tasks));

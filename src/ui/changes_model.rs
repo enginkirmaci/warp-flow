@@ -1197,6 +1197,8 @@ mod tests {
             intent: intent.map(str::to_owned),
             status: Status::ReadyForAgent,
             blocked_by: Vec::new(),
+            branch: None,
+            worktree: None,
         }
     }
 
@@ -1425,6 +1427,8 @@ mod tests {
             intent: None,
             status,
             blocked_by: Vec::new(),
+            branch: None,
+            worktree: None,
         }
     }
 

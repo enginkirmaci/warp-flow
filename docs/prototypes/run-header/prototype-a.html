@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Prototype A — labeled fact chips</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  .meta-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 9px;
+  }
+  .meta-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-height: 28px;
+  }
+  .fact {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .fact .f-value { font-size: 12.5px; line-height: 1.35; }
+  .fact .f-value.mono { font-family: var(--mono); }
+  .fact.branch,
+  .fact.worktree {
+    gap: 6px;
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--hairline);
+    border-radius: 6px;
+    background: var(--well);
+  }
+  .fact.branch .f-value,
+  .fact.worktree .f-value { font-size: 11px; letter-spacing: -0.01em; color: var(--text); }
+  .fact.flow .f-value { color: var(--dim); }
+  .fact.run-id .f-value { max-width: 420px; color: var(--dim); }
+  .fact .copy { margin-left: 1px; }
+  .age {
+    margin-left: auto;
+    padding-left: 10px;
+    color: var(--dim);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .card-abandon { position: absolute; top: 18px; right: 22px; }
+</style>
+</head>
+<body>
+<div class="frame">
+  <header class="run-head">
+    <div class="back">
+      <span class="ico dim"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></span>
+      Runs
+    </div>
+    <div class="title-row">
+      <h1>Let the note editor fill the detail pane</h1>
+      <span class="state-pill">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 5 6v6c0 4 3 7 7 9 4-2 7-5 7-9V6z"/><path d="m9 12 2 2 4-4"/></svg>
+        Waiting on you
+      </span>
+      <span class="icon-btn">⋯</span>
+    </div>
+
+    <div class="meta-stack">
+      <div class="meta-row">
+        <div class="fact">
+          <span class="f-value repo">warp-notes</span>
+        </div>
+        <div class="fact branch">
+          <span class="ico teal"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 7v10M6 12c6 0 12 0 12-3"/></svg></span>
+          <span class="f-value mono truncate">agent/01-fill-the-detail-pane-with-the-note-body-and-t</span>
+        </div>
+        <div class="fact worktree" title=".worktrees/agent-01-fill-the-detail-pane-with-the-note-body">
+          <span class="ico teal"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="8" width="12" height="10" rx="2"/><path d="M8 8V6a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-4"/></svg></span>
+          <span class="f-value mono truncate">agent-01-fill-the-detail-pane-with-the-note-body</span>
+        </div>
+        <div class="age">Updated 2d ago</div>
+      </div>
+      <div class="meta-row">
+        <div class="fact run-id" title="bu-yanlardaki-bosluklari-alalim-iki-tarafa-da-ya-2">
+          <span class="ico dim"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 9h14M5 15h14M10 4 8 20M16 4l-2 16"/></svg></span>
+          <span class="f-value mono truncate run-id">bu-yanlardaki-bosluklari-alalim-iki-tarafa-da-ya-2</span>
+          <span class="copy"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="9" width="10" height="10" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg></span>
+        </div>
+        <div class="fact flow">
+          <span class="ico dim"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="6" height="6" rx="1.5"/><rect x="15" y="14" width="6" height="6" rx="1.5"/><path d="M9 7h4a2 2 0 0 1 2 2v5"/></svg></span>
+          <span class="f-value mono">implement@1</span>
+        </div>
+      </div>
+    </div>
+
+    <nav class="tabs">
+      <span class="tab active">Run</span>
+      <span class="tab">Changes</span>
+      <span class="tab">Documents</span>
+    </nav>
+  </header>
+
+  <div class="workspace">
+    <main class="main-col">
+      <section class="question-card">
+        <div class="kicker">
+          <span class="ico amber"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 5 6v6c0 4 3 7 7 9 4-2 7-5 7-9V6z"/><path d="m9 12 2 2 4-4"/></svg></span>
+          <span class="state">Waiting on you</span>
+          <span class="dot">·</span>
+          <span>approve-result</span>
+        </div>
+        <button class="quiet-danger card-abandon">
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 6 12 12M18 6 6 18"/></svg>
+          Abandon run
+        </button>
+        <h2 class="q-title">Question 02: approve-result</h2>
+        <p class="q-body">The result is ready. Approve to finish the run and clean up, or hold to keep the worktrees for review.</p>
+
+        <div class="evidence">
+          <span class="ico dim"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span>
+          <span class="label">RESULT</span>
+          <span>1 task · revision 1</span>
+          <span class="spacer"></span>
+          <button class="brief-btn">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg>
+            Open brief
+          </button>
+        </div>
+
+        <div class="choices">
+          <div class="choice">
+            <span class="radio"></span>
+            <span>
+              <span class="name">Hold the result</span>
+              <div class="desc">Stops here and keeps the worktrees.</div>
+            </span>
+          </div>
+          <div class="choice selected">
+            <span class="radio"></span>
+            <span>
+              <span class="name">Approve the result</span>
+              <div class="desc">Finishes the run and removes the worktrees.</div>
+            </span>
+          </div>
+        </div>
+
+        <div class="foot" style="display:flex;align-items:center;gap:8px;margin-top:12px;">
+          <div class="note">Add a note (optional)</div>
+          <button class="btn-primary">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg>
+            Approve result
+          </button>
+        </div>
+        <div class="fineprint">Your choice is saved and the run continues from here.</div>
+      </section>
+
+      <section class="step-record">
+        <div class="record-head">
+          <span class="record-name">code</span>
+          <span class="record-sub">1 task written in worktrees</span>
+        </div>
+        <div class="record-line">
+          <span class="ico dim"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg></span>
+          <span class="file">src/ui/notes/editor.rs</span>
+          <span class="add">+3</span><span class="del">−0</span>
+        </div>
+        <div class="record-line">
+          <span class="ico dim"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg></span>
+          <span class="file">src/ui/notes/titlebar/body.rs</span>
+          <span class="add">+2</span><span class="del">−3</span>
+        </div>
+        <div class="record-line">
+          <span class="ico dim"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg></span>
+          <span class="file">tests/notes_probe.rs</span>
+          <span class="add">+84</span><span class="del">−0</span>
+        </div>
+      </section>
+    </main>
+
+    <aside class="rail">
+      <div class="rail-head">
+        <span class="rail-title">Steps</span>
+        <span class="rail-count">11 / 15 done</span>
+        <span class="rail-icons">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M8 6h8M7 8l4 8M17 8l-4 8"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M9 5v14"/></svg>
+        </span>
+      </div>
+      <div class="progress">
+        <span class="done"></span><span class="done"></span><span class="done"></span><span class="done"></span>
+        <span class="done"></span><span class="done"></span><span class="done"></span><span class="done"></span>
+        <span class="done"></span><span class="done"></span><span class="done"></span>
+        <span class="wait"></span><span></span><span></span><span></span>
+      </div>
+
+      <div class="group-head"><span class="chev">›</span> PLAN <span class="count">2</span></div>
+      <div class="group-head"><span class="chev">⌄</span> BUILD <span class="count">1</span></div>
+      <div class="step">
+        <span class="check"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span>
+        <span><span class="step-name">code</span><div class="step-sub">1 task written in worktrees</div></span>
+      </div>
+      <div class="group-head"><span class="chev">⌄</span> VERIFY <span class="count">6</span></div>
+      <div class="step"><span class="check"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span><span><span class="step-name">version</span><div class="step-sub">version checked</div></span></div>
+      <div class="step"><span class="check"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span><span><span class="step-name">fmt</span><div class="step-sub">1 task formatted cleanly</div></span></div>
+      <div class="step"><span class="check"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span><span><span class="step-name">clippy</span><div class="step-sub">1 task clippy-clean</div></span></div>
+      <div class="step"><span class="check"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span><span><span class="step-name">test</span><div class="step-sub">1 task passed</div></span></div>
+      <div class="step"><span class="check"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span><span><span class="step-name">review</span><div class="step-sub">1 task reviewed</div></span></div>
+      <div class="step"><span class="check"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span><span><span class="step-name">bump</span><div class="step-sub">version bumped on main</div></span></div>
+      <div class="group-head"><span class="chev">⌄</span> MERGE <span class="count">3</span></div>
+      <div class="step"><span class="check"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4 10-10"/></svg></span><span><span class="step-name">merge</span><div class="step-sub">merged 1 task into main</div></span></div>
+      <div class="step skipped"><span class="check">−</span><span><span class="step-name">resolve-conflict</span><div class="step-sub">skipped</div></span></div>
+      <div class="step skipped"><span class="check">−</span><span><span class="step-name">fix-gates</span><div class="step-sub">skipped</div></span></div>
+    </aside>
+  </div>
+</div>
+</body>
+</html>

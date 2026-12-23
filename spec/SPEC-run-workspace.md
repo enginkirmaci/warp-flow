@@ -44,9 +44,13 @@ controls for other kinds may remain as fallback.
   no close ✕ replacing the backlink; Escape and the title-bar Back/Alt← still
   return through history. The run menu never offers an action the engine
   refuses.
-- Head metadata shows the repository name (opens Repos), run id, the real
-  branch info when the record has it (from the task/branch record, not a guessed
-  name), and "Updated …" age. Do not invent a branch or target.
+- Head metadata is two plain rows with no static labels: the repository name,
+  the first task's recorded branch and its existing worktree (with `+N` when
+  more tasks carry them), and the trailing "Updated …" text on the first row;
+  the run id with a copy button and the pinned `flow@revision` on the second.
+  Branch text comes from the task's `**Branch:**` record and the worktree only
+  names a folder that exists; neither is guessed. Do not invent a branch or
+  target.
 - Tabs are exactly **Run**, **Changes** and **Documents**. Switch tabs through
   history; no History or top-level Workflow tab exists. The first open and
   card/titlebar transitions open Run; selecting a document or change from a
@@ -78,18 +82,21 @@ controls for other kinds may remain as fallback.
   card appears above the selected-step detail for every selected step (the step
   detail below still changes with the rail selection). It contains only the
   question title/explanation, its options/controls, a note field, the primary
-  Answer action, a helper line and Abandon. Gate stats, evidence and the step
-  record live below, never inside the card.
+  action and a quiet **Abandon run** at the card's top-right. Gate stats,
+  evidence and the step record live below, never inside the card.
 - For engine **approve** questions (`yes`/`no`), use two radio-choice cards
-  with real labels/consequences and an outcome-named Answer button. The two
-  shipped human gates get their specific copy:
-  - `approve-plan`: Approve the plan / Send it back with notes; CTA "Approve
-    and start coding" / "Send back to analyze"; the helper says nothing moves
-    until answered. The brief shows the real planning artifacts (spec/tasks or
-    a plan document when present).
-  - `approve-result`: Approve the result / Hold the result; CTA "Approve result"
-    / "Hold the run"; the helper says approving starts cleanup and holding keeps
-    the worktrees. The brief shows `summary.md` and changed files.
+  with real labels/consequences and an outcome-named primary button. The safe
+  side sits on the left and the approval side on the right; until a side is
+  chosen the button reads "Choose a side" and is disabled. The two shipped
+  human gates get their short specific copy:
+  - `approve-plan`: body "The plan is ready. Approve to start coding, or send
+    it back with a prompt."; Send it back to analyze / Approve the plan; CTA
+    "Approve and start coding" / "Send prompt to analyze". The brief shows the
+    real planning artifacts (spec/tasks or a plan document when present).
+  - `approve-result`: body "The result is ready. Approve to finish the run and
+    clean up, or hold to keep the worktrees for review."; Hold the result /
+    Approve the result; CTA "Approve result" / "Hold the run". The brief shows
+    `summary.md` and changed files.
   - Other approval questions use neutral Approve/Reject labels and real
     consequence text derived from the step/edge; do not fake PR counts or queue
     options.

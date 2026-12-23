@@ -36,15 +36,36 @@ selection; existing Runs/Template hand-offs keep working.
 
 ### Repositories list and empty state
 
-- The left list stays the repository list: All Repos, Favorites, Repositories,
-  existing star/age/forget/Open in Station/selection and search behavior. In the
-  Repos section the **All Repos** row opens the Runs board with All Repos scope
-  (one history push), matching the prototype's "All Repos opens the board on
-  Runs"; the Runs list's own All Repos selection is unchanged.
-- List header summary and row facts use the flow counts from `flow-store`
-  (`N repositories · M flows`; row `path · N flow(s)`), not the singular legacy
-  gate count. Per-flow steps/gates are shown on flow cards/detail. Existing run
-  counts/summary remain on All Repos.
+- The left list stays the repository list: All Repos plus the triage surface. In
+  the Repos section the **All Repos** row opens the Runs board with All Repos
+  scope (one history push), matching the prototype's "All Repos opens the board
+  on Runs"; the Runs list's own All Repos selection is unchanged. Search narrows
+  the rows by name or path; header counts stay unfiltered totals.
+- Header summary reads real counts: `A of M need attention · D dirty · F flows`
+  over active (non-archived) repositories. Filter chips are `All`, `Needs
+  attention`, `Favorites` and `Archive` with their counts; a sort menu offers
+  `Attention first`, `Updated` and `Name`. There is no Tag control.
+- Attention means a waiting/blocked run or a dirty working tree. Archived
+  repositories are still scanned but leave All, the summary and attention, and
+  appear only under the Archive chip. Archive is a persisted, reversible marker
+  in settings, distinct from Remove from repositories.
+- A row keeps its star, name and newest age; its second line is warp-flow's
+  signal line — waiting/blocked counts, flow count, and `uncommitted` or
+  `clean`. Branch, changes, ahead/behind and issue counts are not shown; those
+  are not scanned here. `Favorites` and `Repositories` bands stay; no folder
+  grouping.
+- Right-click or the Menu key opens the row context menu at the pointer:
+  `Open in Warp Station`, `Open flows`, `Copy folder path`, `Archive` / `Restore`
+  and the two-step `Remove from repositories`. Open in Warp Station deep-links
+  the repository through warp-station's `open_repo` door command (or a cold
+  launch with `--repo`); it never adds an unknown path silently. The existing
+  row-hover Open in Station / Forget affordances stay.
+- The list is focusable: Up/Down/Home/End/PageUp/PageDown move a cursor over
+  All Repos and the visible rows, Enter opens the repository's flows, and the
+  Menu key opens that row's context menu. Escape closes the menu or sort menu.
+- Icons use `warpui-kit-platform`'s shared set; the archive, branch, external,
+  hash and worktree glyphs live there. Per-flow steps/gates are shown on flow
+  cards/detail. Existing run counts/summary remain on All Repos.
 - The header `+` opens the Add repository page (`repos-add`); with zero
   repositories the detail-pane empty state shows an **Add repository** action
   alongside the existing `--repo` hint. The list pane is still present.
