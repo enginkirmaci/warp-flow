@@ -27,6 +27,10 @@ use super::{count_word, duration_ms_words, state_color, state_icon};
 /// The width the collapsed rail keeps: enough for one glyph and its progress.
 pub(crate) const MINI_RAIL_WIDTH: f32 = 56.;
 
+/// The hover group one step row forms for its task-lane disclosure: the
+/// chevron is drawn only while the row is hovered (or focused).
+const RAIL_STEP_GROUP: &str = "rail-step";
+
 /// A workflow phase, in the rail's top-to-bottom order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Phase {
@@ -1181,6 +1185,7 @@ impl FlowApp {
             .debug_selector(move || row_selector.clone())
             .a11y_option(format!("Step {}", step.id), is_selected)
             .test_support()
+            .group(RAIL_STEP_GROUP)
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(|style| style.bg(theme::raised()))
@@ -1212,12 +1217,22 @@ impl FlowApp {
                 .test_support()
                 .cursor_pointer()
                 .tab_index(0)
-                .focus_visible(|style| style.bg(theme::raised()))
+                // The disclosure only appears while its step row is hovered
+                // (or the control itself has keyboard focus): rows read as
+                // plain rows, not a column of chevrons. It sits in the row's
+                // left padding so showing it never shifts the state glyph and
+                // every step's glyph stays on the same line.
+                .absolute()
+                .left(px(0.))
+                .top(px(theme::scaled(9.)))
+                .opacity(0.)
+                .group_hover(RAIL_STEP_GROUP, |style| style.opacity(1.))
+                .focus_visible(|style| style.bg(theme::raised()).opacity(1.))
                 .flex()
                 .flex_shrink_0()
                 .items_center()
                 .justify_center()
-                .w(px(theme::scaled(18.)))
+                .w(px(theme::scaled(16.)))
                 .h(px(theme::scaled(20.)))
                 .rounded(px(4.))
                 .hover(|style| style.bg(theme::raised()))

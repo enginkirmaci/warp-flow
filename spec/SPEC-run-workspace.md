@@ -180,8 +180,11 @@ controls for other kinds may remain as fallback.
   step's own lanes are readable where the step is named. They follow the step's
   state by default — open while it runs, folded once it is over — and a
   chevron on the step row (`flow-rail-step-toggle-<id>`) overrides that; the
-  override is view state and pushes no history. A step that is not `per_task`
-  has no toggle.
+  override is view state and pushes no history. The chevron is drawn only
+  while its row is hovered (or the control has keyboard focus) and sits in
+  the row's left padding, so a resting rail is plain rows and showing the
+  disclosure never moves the state glyph. A step that is not `per_task` has no
+  toggle.
 - **A step or lane click lands on the Run tab.** The record of the clicked
   step is the point of the click, so the rail switches the open run to its Run
   tab, selects the step, and selects the task: a lane click picks exactly that
