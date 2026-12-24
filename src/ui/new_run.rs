@@ -1852,13 +1852,25 @@ pub(crate) fn button(app: &FlowApp, cx: &mut Context<FlowApp>) -> AnyElement {
         .id("flow-runs-new")
         .debug_selector(|| "flow-runs-new".into())
         .tooltip(tooltip_text(tip))
-        .child(controls::button(
+        .child(controls::button_with_icon(
             "flow-runs-new-button",
             "New run",
             controls::BtnKind::Primary(theme::on_accent()),
             theme::accent(),
             theme::font_control(),
             enabled,
+            controls::ButtonIcon(
+                div()
+                    .id("flow-runs-new-icon")
+                    .debug_selector(|| "flow-runs-new-icon".into())
+                    .test_support()
+                    .child(icon(
+                        "icons/icon-plus.svg",
+                        px(theme::icon_small()),
+                        theme::on_accent(),
+                    ))
+                    .into_any_element(),
+            ),
             cx.listener(move |this, _, window, cx| {
                 if let Some(target) = target.clone() {
                     this.open_new_run(target, window, cx);

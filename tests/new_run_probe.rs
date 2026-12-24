@@ -292,6 +292,10 @@ fn new_run_is_a_page_in_the_detail_pane_beside_the_runs_list(cx: &mut TestAppCon
         "the list keeps its New run entry"
     );
     assert!(
+        cx.debug_bounds("flow-runs-new-icon").is_some(),
+        "the New run button carries its plus glyph"
+    );
+    assert!(
         cx.debug_bounds("flow-board").is_none(),
         "the page replaces only the detail pane, not the list"
     );
