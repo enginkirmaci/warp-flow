@@ -41,6 +41,7 @@ use crate::theme;
 use crate::ui::history::History;
 use crate::ui::repo_flows::RepoFlowsEvent;
 use crate::ui::repos_add::{ReposAddEvent, ReposAddPage};
+use crate::ui::run::run_rail;
 use crate::ui::screens::settings::SettingsGroup;
 use crate::ui::screens::{Screen, ScreenRepo, ScreenRun, Screens};
 use crate::ui::view_state::{RunTab, ViewState};
@@ -1229,7 +1230,7 @@ impl FlowApp {
             return;
         };
         let step = step.into();
-        let (resolved_task, running_task) = {
+        let (resolved_task, running_task, lanes_folded) = {
             let Some(run) = self.snapshot.find(&key) else {
                 return;
             };
@@ -1248,13 +1249,29 @@ impl FlowApp {
                     .find(|lane| lane.state == StepState::Running)
                     .map(|lane| lane.number)
             });
-            (resolved, running)
+            // A click on a per-task step is a request to see that step: its
+            // folded task lanes open with it, so the row is enough and the
+            // chevron is only needed to fold them again.
+            let folded = step_view.is_some_and(|view| {
+                view.per_task
+                    && !view.lanes.is_empty()
+                    && !self.view_state.step_lanes_open(
+                        &key,
+                        &view.id,
+                        run_rail::lanes_open_by_default(view),
+                    )
+            });
+            (resolved, running, folded)
         };
         let task = task.or(running_task);
         let target_open = self.section == Section::Runs && self.run_tab() == Some(RunTab::Run);
         let same_step = self.view_state.selected_step(&key) == Some(step.as_str());
         let same_task = task.is_none_or(|task| resolved_task == Some(task));
         if target_open && same_step && same_task {
+            if lanes_folded {
+                self.view_state.set_step_lanes(&key, step, true);
+                cx.notify();
+            }
             return;
         }
         if target_open {
@@ -1264,7 +1281,11 @@ impl FlowApp {
         }
         self.view_state.select_step(&key, step.clone());
         if let Some(task) = task {
-            self.view_state.select_task_for_step(&key, step, task);
+            self.view_state
+                .select_task_for_step(&key, step.clone(), task);
+        }
+        if lanes_folded {
+            self.view_state.set_step_lanes(&key, step, true);
         }
         cx.notify();
     }

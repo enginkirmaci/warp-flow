@@ -3266,6 +3266,42 @@ fn per_task_steps_fold_their_task_lanes_and_a_click_selects_that_task(cx: &mut T
         "the disclosure folds the lanes again"
     );
 
+    // Clicking the folded step's row is enough: it selects the step and opens
+    // its task lanes without a trip to the chevron.
+    click(cx, "flow-rail-step-review");
+    assert_eq!(
+        selected_step(cx, &page).as_deref(),
+        Some("review"),
+        "the row click selects the step"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-lane-review-01").is_some(),
+        "a row click opens a folded step's task lanes"
+    );
+    let selected_history = history_len(cx, &page);
+    click(cx, "flow-rail-step-review");
+    assert_eq!(
+        history_len(cx, &page),
+        selected_history,
+        "reselecting the step is not navigation"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-lane-review-01").is_some(),
+        "the lanes stay open on a second click"
+    );
+    click(cx, "flow-rail-step-toggle-review");
+    assert!(cx.debug_bounds("flow-rail-lane-review-01").is_none());
+    click(cx, "flow-rail-step-review");
+    assert!(
+        cx.debug_bounds("flow-rail-lane-review-01").is_some(),
+        "the selected step's row re-opens its folded lanes"
+    );
+    assert_eq!(
+        history_len(cx, &page),
+        selected_history,
+        "opening the selected step's lanes is view state, not navigation"
+    );
+
     // The running step can be folded by hand and comes back the same way.
     let before_toggle = selected_step(cx, &page);
     click(cx, "flow-rail-step-toggle-code");

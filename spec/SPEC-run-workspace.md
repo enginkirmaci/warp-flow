@@ -193,9 +193,11 @@ controls for other kinds may remain as fallback.
   step is the point of the click, so the rail switches the open run to its Run
   tab, selects the step, and selects the task: a lane click picks exactly that
   task, a step-row click picks the lane the step is working on (else the task
-  the step already resolved to). The strip marks the task and the record shows
-  it. A real move is one history entry; reselecting the same step and task is
-  not navigation.
+  the step already resolved to). A row click also opens the step's folded task
+  lanes — the row is enough, the chevron is what folds them again — and that
+  opening is view state, never a history entry. The strip marks the task and
+  the record shows it. A real move is one history entry; reselecting the same
+  step and task is not navigation.
 - The rail header offers the chart/list toggle. **Workflow** shows the same
   graph as the run's read-only workflow (real `ui::graph` layout/routing and
   node states), with the selected step highlighted; selecting a node selects

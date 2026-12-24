@@ -452,6 +452,11 @@ impl ViewState {
             .insert(step.to_owned(), !currently_open);
     }
 
+    /// Set whether one per-task step's lane rows are open in one run.
+    pub fn set_step_lanes(&mut self, key: &RunKey, step: impl Into<String>, open: bool) {
+        self.run_mut(key).step_lanes.insert(step.into(), open);
+    }
+
     /// Whether a changed file's diff is open inline in one run.
     pub fn file_expanded(&self, key: &RunKey, path: &str) -> bool {
         self.run(key).is_some_and(|run| run.file_expanded(path))

@@ -9,7 +9,7 @@
 #[path = "run_question.rs"]
 mod run_question;
 #[path = "run_rail.rs"]
-mod run_rail;
+pub(crate) mod run_rail;
 #[path = "run_record.rs"]
 mod run_record;
 #[path = "run_triage.rs"]

@@ -36,7 +36,7 @@ const RAIL_STEP_GROUP: &str = "rail-step";
 /// (not done and not skipped). A step whose tasks have all finished folds
 /// itself, and a step no task has reached yet stays folded too, so an opened
 /// rail is not a column of "not run yet" rows.
-fn lanes_open_by_default(step: &StepView) -> bool {
+pub(crate) fn lanes_open_by_default(step: &StepView) -> bool {
     let any_started = step.lanes.iter().any(|lane| {
         matches!(
             lane.state,
