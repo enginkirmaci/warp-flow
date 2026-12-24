@@ -100,7 +100,7 @@ pub enum FlowDetailMode {
 pub enum FlowDetailEvent {
     /// **Back to flows**: restore the repository's flow view/history.
     Back,
-    /// **Open in workflow editor**: route to the flow-scoped editor for this
+    /// **Open in flow editor**: route to the flow-scoped editor for this
     /// exact flow slot. `flow` is the engine's slot identity (the legacy slot
     /// or the named id) and `path` is the file the store read.
     OpenInEditor {
@@ -337,7 +337,7 @@ impl FlowDetail {
             .flex_shrink_0()
             .child(controls::button(
                 SharedString::from(format!("{prefix}-open-editor-button")),
-                "Open in workflow editor",
+                "Open in flow editor",
                 controls::BtnKind::Outline,
                 theme::accent(),
                 theme::font_control(),
@@ -638,13 +638,13 @@ fn render_graph_head(prefix: &str) -> AnyElement {
                 .id(SharedString::from(title_selector.clone()))
                 .debug_selector(move || title_selector.clone())
                 .role(Role::Heading)
-                .aria_label("Workflow diagram")
+                .aria_label("Flow diagram")
                 .test_support()
                 .flex_shrink_0()
                 .text_size(px(theme::font_micro()))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_dim())
-                .child("Workflow diagram"),
+                .child("Flow diagram"),
         )
         .child(
             div()

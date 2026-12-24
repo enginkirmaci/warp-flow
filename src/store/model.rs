@@ -1011,6 +1011,54 @@ pub struct Snapshot {
     pub repos: Vec<RepoView>,
 }
 
+/// One scope's counts: the single reading every surface that numbers a scope
+/// shows — the Runs list sentence, the board's stat line, the title bar and
+/// the rail pip — so the same screen cannot count three populations.
+///
+/// `attention` is **Waiting + Blocked only**: a paused run is a stop a person
+/// chose and a triage run is one waiting for a spec, so neither needs anyone.
+/// `dirty` is a repository fact reported beside the runs and never added to
+/// `attention`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ScopeCounts {
+    pub attention: usize,
+    pub waiting: usize,
+    pub blocked: usize,
+    pub running: usize,
+    pub paused: usize,
+    pub triage: usize,
+    pub ready: usize,
+    /// [`Column::Merged`]: a run that landed.
+    pub landed: usize,
+    pub total: usize,
+    pub dirty: usize,
+}
+
+impl ScopeCounts {
+    /// Count `runs` lane by lane; `dirty` is passed in because it is a fact
+    /// about the repositories in scope, not about any run.
+    pub fn from_runs<'a>(runs: impl Iterator<Item = &'a Run>, dirty: usize) -> Self {
+        let mut counts = Self {
+            dirty,
+            ..Self::default()
+        };
+        for run in runs {
+            counts.total += 1;
+            match run.column {
+                Column::Triage => counts.triage += 1,
+                Column::Ready => counts.ready += 1,
+                Column::Running => counts.running += 1,
+                Column::Waiting => counts.waiting += 1,
+                Column::Blocked => counts.blocked += 1,
+                Column::Paused => counts.paused += 1,
+                Column::Merged => counts.landed += 1,
+            }
+        }
+        counts.attention = counts.waiting + counts.blocked;
+        counts
+    }
+}
+
 impl Snapshot {
     /// Every run, in repository order then issue-folder order.
     pub fn runs(&self) -> impl Iterator<Item = &Run> {
@@ -1069,12 +1117,23 @@ impl Snapshot {
             .count()
     }
 
+    /// The selected scope's counts: every run's lane, and how many of that
+    /// scope's repositories have an uncommitted tree.
+    pub fn scope_counts(&self, repo: Option<&Path>) -> ScopeCounts {
+        let dirty = self
+            .repos
+            .iter()
+            .filter(|view| repo.is_none_or(|path| view.path == path))
+            .filter(|view| view.dirty)
+            .count();
+        ScopeCounts::from_runs(self.runs_for(repo), dirty)
+    }
+
     /// How many runs in the selected scope need a person: waiting on you or
-    /// blocked, the two lanes that take a hue.
+    /// blocked, the two lanes that take a hue. The same predicate the list
+    /// sentence reads, because both read [`Snapshot::scope_counts`].
     pub fn need_you_count(&self, repo: Option<&Path>) -> usize {
-        self.runs_for(repo)
-            .filter(|run| run.needs_attention())
-            .count()
+        self.scope_counts(repo).attention
     }
 
     /// The repository view for `path`.

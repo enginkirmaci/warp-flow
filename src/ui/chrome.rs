@@ -22,13 +22,19 @@ use warpui_kit_core::{field, icon, shell};
 use crate::theme;
 use crate::ui::window::{FlowApp, Section};
 
-/// The title-bar search placeholder on Runs. The field searches the board's
-/// runs, their repositories and gates; the board model owns the matching.
-pub(crate) const SEARCH_RUNS_PLACEHOLDER: &str = "Search runs, repos, gates…";
+/// The title-bar search placeholder on Runs. It names what the board model
+/// actually matches — a run's title, id, repository, lane word, step and task —
+/// and claims nothing the query cannot reach.
+pub(crate) const SEARCH_RUNS_PLACEHOLDER: &str = "Search runs, repos, steps…";
 
 /// The title-bar search placeholder on Repos. There it narrows only the
 /// configured repository list, by name or path.
 pub(crate) const SEARCH_REPOS_PLACEHOLDER: &str = "Search repositories…";
+
+/// The title-bar search placeholder on Settings. The one filter spans the
+/// section's five groups, the selected group's rows and, on About, the
+/// installed family.
+pub(crate) const SEARCH_SETTINGS_PLACEHOLDER: &str = "Search settings…";
 
 impl FlowApp {
     /// The title bar. Everything on it is a control island in one drag region:
@@ -155,25 +161,30 @@ impl FlowApp {
         bar.child(right).into_any_element()
     }
 
-    /// Whether this section has an active title-bar search. Settings and About
-    /// defer search entirely: no field, no Ctrl-K focus and no query surface.
+    /// Whether this section has an active title-bar search. Every section does:
+    /// the query is one filter for the section on screen (Runs' board, Repos'
+    /// list, Settings' five groups and their rows, About's installed family).
     pub(crate) fn search_active(&self) -> bool {
-        matches!(self.section, Section::Runs | Section::Repos)
+        matches!(
+            self.section,
+            Section::Runs | Section::Repos | Section::Settings
+        )
     }
 
     /// The placeholder (and accessible name) the field carries on this
-    /// section. Settings is never active, so it falls back to the Runs words.
+    /// section, naming only what that section's query matches.
     pub(crate) fn search_placeholder(&self) -> &'static str {
         match self.section {
             Section::Repos => SEARCH_REPOS_PLACEHOLDER,
-            Section::Runs | Section::Settings => SEARCH_RUNS_PLACEHOLDER,
+            Section::Runs => SEARCH_RUNS_PLACEHOLDER,
+            Section::Settings => SEARCH_SETTINGS_PLACEHOLDER,
         }
     }
 
     /// The title-bar search field: the kit's title-height box, its magnifier
     /// and the `Ctrl K` chip around the window's one search input. The box's
     /// id is its debug selector (`flow-search`) and the kit input carries the
-    /// section's accessible name. `None` on Settings/About.
+    /// section's accessible name.
     fn render_search_field(&self, window: &Window) -> Option<AnyElement> {
         if !self.search_active() {
             return None;
@@ -264,7 +275,7 @@ impl FlowApp {
     /// The rail: the two work sections, then Settings at the foot. The About
     /// page is Settings' last group, so the rail never grows a fourth item.
     pub(crate) fn render_rail(&self, cx: &mut Context<Self>) -> AnyElement {
-        let waiting = self.snapshot.need_you_count(None);
+        let waiting = self.rail_pip_number();
         let mut rail = shell::rail().debug_selector(|| "flow-rail".into());
         for section in Section::WORK {
             rail = rail.child(self.rail_item(section, waiting, cx));
@@ -272,6 +283,15 @@ impl FlowApp {
         rail.child(div().flex_1())
             .child(self.rail_item(Section::Settings, 0, cx))
             .into_any_element()
+    }
+
+    /// The number the rail pip shows: the one attention reading, of the
+    /// active repositories, exactly as the status group and the OS title read
+    /// it — not every scanned run, which would count an archived
+    /// repository's. Both the pip and its probe go through here, so what is
+    /// drawn and what is asserted cannot come from two places.
+    pub(crate) fn rail_pip_number(&self) -> usize {
+        self.active_attention_count()
     }
 
     /// One rail item, with the pip that counts the runs waiting on a person.
@@ -305,7 +325,10 @@ impl FlowApp {
                     .h(px(16.))
                     .px_1()
                     .rounded(px(8.))
-                    .bg(theme::CHANGES)
+                    // The attention hue, the one the status group's worded
+                    // entry carries: the two badges count the same runs and
+                    // must look like it.
+                    .bg(crate::ui::status_group::ATTENTION_HUE)
                     .flex()
                     .items_center()
                     .justify_center()

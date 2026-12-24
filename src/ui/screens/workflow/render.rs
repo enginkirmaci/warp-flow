@@ -154,7 +154,7 @@ impl WorkflowScreen {
                                 .text_size(px(theme::font_meta()))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_dim())
-                                .child("Workflow diagram"),
+                                .child("Flow diagram"),
                         )
                         .child(
                             div()
@@ -396,21 +396,30 @@ impl WorkflowScreen {
                         px(theme::icon_medium()),
                         theme::text_muted(),
                     ))
-                    .child(
+                    // The page head above already carries the one page-sized
+                    // title (the flow's name), so the selected step is a
+                    // section heading of the inspector at the detail-subject
+                    // step, not a second page title.
+                    .child({
+                        let step_name = if step.id.trim().is_empty() {
+                            "A step with no id".to_owned()
+                        } else {
+                            step.id.clone()
+                        };
                         div()
+                            .id("flow-workflow-step-title")
+                            .debug_selector(|| "flow-workflow-step-title".into())
+                            .role(gpui::Role::Heading)
+                            .aria_label(step_name.clone())
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(theme::font_screen_title()))
+                            .text_size(px(theme::font_heading()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .line_height(relative(1.3))
                             .text_color(theme::text())
-                            .child(if step.id.trim().is_empty() {
-                                "A step with no id".to_owned()
-                            } else {
-                                step.id.clone()
-                            }),
-                    )
+                            .child(step_name)
+                    })
                     .child(actions),
             )
             .child(

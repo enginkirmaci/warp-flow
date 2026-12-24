@@ -41,19 +41,33 @@ shows a fake agent response or fixture flow.
   → `added` (composer closes) / failure (draft kept). Cancel/Discard and
   repository-leave behavior are explicit below.
 - Card shape follows the Benim design: a small muted **New flow** label, then
-  the prompt field, the **Example workflow** picker and the action row
-  (**Generate with Warp Agent** + quiet **Cancel**); there is no visible prompt
-  label and no top-right Cancel. The prompt placeholder is "What should this
-  flow do?". The field is focused on open.
-- Prompt seeding (design suggestion, still an ordinary editable prompt): when
-  the view opens the composer, a repository with no flows seeds `Create an
-  implement flow for <repo>.`; a repository with flows seeds `Add a docs flow
-  based on <flow>, with no build gates.` using the default valid flow. The
-  suggestion comes from the repo/flow names (not an Agent response), the caret
-  sits at its end, and the field may be edited or cleared. **Generate with Warp
-  Agent** requires a non-empty description; example selection alone does not
-  generate. The prompt asks for the flow's name naturally; Warp Agent proposes
+  the prompt field, the cost sentence, the optional suggestion chip, the
+  **Example workflow** picker and the action row (**Generate with Warp Agent** +
+  quiet **Cancel**); there is no visible prompt label and no top-right Cancel.
+  The prompt placeholder is "What should this flow do?". The field is focused on
+  open.
+- The prompt starts **empty** and the field is the only place a description
+  lives. Nothing pre-fills it: no fixture text, no fixture suggestion as a
+  value. **Generate with Warp Agent** requires a non-empty description, so an
+  empty field leaves the primary disabled; selecting an example alone never
+  generates. The prompt asks for the flow's name naturally; Warp Agent proposes
   the draft name, which Flow validates as a flow id.
+- The cost sentence sits under the prompt as one muted (`text_muted`) line,
+  part of the card's own copy: "Asks Warp Agent for a draft in a temporary copy
+  of this repository. Nothing is written to .flow/ until you press Add flow."
+  It names both ends of the action — the external Warp Agent session in an
+  isolated temporary draft checkout, and the write that only **Add flow**
+  performs — so the person can tell the request from the commit. It is present
+  in every composing state and never changes with the host, the selection or
+  the error.
+- The design suggestion is an optional chip, never field text. When the view
+  opens the composer, a repository with no flows offers `Create an implement
+  flow for <repo>.`; a repository with flows offers `Add a docs flow based on
+  <flow>, with no build gates.` using the default valid flow. The sentence
+  comes from the repo/flow names (not an Agent response). One click inserts it
+  into the empty field as an ordinary editable edit — caret after its last
+  character, focus in the field, **Generate** armed — and the chip goes; the
+  quiet dismiss control drops the offer without touching the field.
 - While generating: show progress and a working Cancel; disable Generate/New
   flow/Add. The draft card appears only after `agent-author` returns a parsed,
   validated artifact; an invalid/broken artifact is an error, never an Add
@@ -128,8 +142,15 @@ shows a fake agent response or fixture flow.
 - Named errors for door unavailable/old host, no harness/model, skill missing
   in draft, invalid TOML/graph, no enabled step, invalid/duplicate name,
   timeout/cancel, write failure. Errors are inline near the form/card; the
-  prompt/example/draft are retained where recovery is possible. Retry is an
-  explicit Generate again.
+  prompt/example/draft are retained where recovery is possible.
+- A failed **Generate** (a refused start, a failed/cancelled draft, an
+  artifact that cannot be added) swaps the primary's label to **Generate
+  again** and closes the band with what survived: "Your draft is still here;
+  try again." The retry keeps the typed description and the example. Typing in
+  an empty-prompt refusal clears it and the primary reads **Generate with Warp
+  Agent** again. An **Add flow** failure keeps the draft and its own
+  `Add flow failed: <reason>` sentence; the primary there is the draft card's,
+  not the composer's.
 - No transcript text is displayed as a flow; only the validated structured
   artifact is shown.
 

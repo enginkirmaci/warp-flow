@@ -17,6 +17,8 @@ use gpui::{
 use warpui_kit_core::about::{self, AppId, Member};
 use warpui_kit_core::shell;
 
+use crate::ui::screens::settings::settings_empty_line;
+
 use crate::ui::window::FlowApp;
 
 /// This app's own license, shown by the Legal card's View license in the
@@ -106,6 +108,34 @@ impl FlowApp {
             pick_state.update(cx, |state, _| state.selected = id);
             pick.update(cx, |_, cx| cx.notify());
         };
+        // The title-bar query narrows the installed family by member name
+        // (case-insensitive, every term must occur). The About header, the
+        // selected member's Build and Legal cards and the license stay: the
+        // filter is for the list, not for the page around it.
+        let query = self.query.trim().to_owned();
+        let filtered: Vec<Member> = if query.is_empty() {
+            members
+        } else {
+            members
+                .into_iter()
+                .filter(|member| {
+                    crate::ui::search::matches(
+                        &format!("{} {}", member.app.name, member.app.short),
+                        &query,
+                    )
+                })
+                .collect()
+        };
+        let list = if !query.is_empty() && filtered.is_empty() {
+            // Nothing answers the query: one honest line naming it, in the
+            // family list's place; the detail still shows the picked member.
+            shell::list_pane(width)
+                .debug_selector(|| "about-list".into())
+                .child(settings_empty_line(&query, "flow-settings-empty"))
+        } else {
+            about::list(width, selected, current, &filtered, on_pick)
+        };
+
         let act_state = state.clone();
         let on_action =
             move |action: about::Action, _: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -129,11 +159,11 @@ impl FlowApp {
         shell::panes()
             .min_w_0()
             .debug_selector(|| "flow-about".into())
-            .child(about::list(width, selected, current, &members, on_pick))
+            .child(list)
             .child(about::detail(
                 selected,
                 current,
-                &members,
+                &filtered,
                 "Open Station",
                 on_action,
                 on_link,

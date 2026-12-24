@@ -1084,7 +1084,10 @@ fn detail_draws_twelve_and_fifteen_step_flows_with_facts_and_loops(cx: &mut Test
     assert_selector(cx, "flow-flowdetail-loops-title");
     assert_label(cx, "implement");
     assert_label(cx, "repo · 15 steps · 5 gates");
-    assert_label(cx, "Workflow diagram");
+    // The one heading over the canvas names the diagram a flow's (S5): the
+    // word `workflow` is not an on-screen word for the entity.
+    assert_label(cx, "Flow diagram");
+    assert_no_label(cx, "Workflow diagram");
     assert_label(cx, "Arrows read downwards; accent arrows loop back");
     assert_label(cx, "analyze");
     assert_label(cx, "harness · step 1 of 15");
@@ -1517,6 +1520,9 @@ fn a_valid_but_empty_graph_shows_an_empty_state(cx: &mut TestAppContext) {
         revision: 2,
         max_parallel: 2,
         steps: Vec::new(),
+        repo_map_cmd: None,
+        repo_map: Default::default(),
+        reviewer_read_only: true,
     };
     let flow = flow_view(
         Some("empty"),
@@ -1784,7 +1790,8 @@ fn the_preview_uses_its_own_prefix_and_caller_supplied_chrome(cx: &mut TestAppCo
         .expect("the preview window is open");
     assert_label(cx, "File: .flow/delivery.toml");
     assert_label(cx, "Size: 12 steps · 4 gates");
-    assert_label(cx, "Workflow diagram");
+    assert_label(cx, "Flow diagram");
+    assert_no_label(cx, "Workflow diagram");
     assert_label(cx, "Arrows read downwards; accent arrows loop back");
     assert_no_label(cx, "Read-only");
 

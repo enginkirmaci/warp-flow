@@ -10,11 +10,22 @@
 //! reads refs/worktrees. It never checks out, commits, fetches or writes a
 //! file.
 //!
-//! The patch is `git diff main...<branch>` (three dots: what the branch adds
-//! since it forked from `main`), colourless and without an external diff
-//! helper. It is capped at [`PATCH_CAP`] and cut on a line boundary with a
-//! `(patch truncated)` note, so an enormous change cannot be loaded as a
-//! string without bound. A binary file appears only as git's own
+//! The patch is what the task itself adds over its true base, colourless and
+//! without an external diff helper. The base is chosen in this order: the first
+//! parent of the task's recorded merge commit when the merge is known; else
+//! `git merge-base main <branch>` while the branch exists; the recorded
+//! `**Base:**` commit only when neither can be derived (the merged-worktree and
+//! legacy recovery paths give the same result for an un-moved `main`). A
+//! recorded base can be behind the branch's fork point — the engine records it
+//! when the worktree is first made and `flow: record` commits on `main` move on
+//! before the branch actually forks — so using it blindly counted the run's
+//! `.scratch/` bookkeeping as the task's changed files.
+//!
+//! `.scratch/` paths are run bookkeeping, not source: they are returned in
+//! [`TaskDiff::artifacts`] in git's order and never in [`TaskDiff::files`] or
+//! [`TaskDiff::patch`]. The patch is capped at [`PATCH_CAP`] and cut on a line
+//! boundary with a `(patch truncated)` note, so an enormous change cannot be
+//! loaded as a string without bound. A binary file appears only as git's own
 //! `Binary files … differ` line, never as its bytes.
 
 use std::fmt;
@@ -65,15 +76,23 @@ pub struct TaskDiff {
     /// Where the branch is checked out, when it still is.
     pub worktree: Option<PathBuf>,
     /// The base the diff is measured against, as a label: `main`, or
-    /// `main @ <short sha>` when the run recorded (or the legacy recovery
-    /// found) the base commit.
+    /// `main @ <short sha>` when the base is a commit: the merge commit's first
+    /// parent, the merge-base with `main`, the recorded `**Base:**`, or the
+    /// legacy recovery's merge parent.
     pub base: String,
     /// Commits the branch carries over the base.
     pub commits: usize,
-    /// The files the branch changes, with line counts and status.
+    /// The files the branch changes, with line counts and status. Paths under
+    /// `.scratch/` are not here: they are run bookkeeping, listed in
+    /// [`TaskDiff::artifacts`].
     pub files: Vec<FileChange>,
-    /// `git diff base...branch`, colourless and capped.
+    /// The patch of the source changes: `git diff base...tip` with `.scratch/`
+    /// path-specs excluded, colourless and capped.
     pub patch: String,
+    /// The changed paths that are run bookkeeping rather than source: the
+    /// paths in the diff that start with `.scratch/`, in git's order. They are
+    /// never in [`TaskDiff::files`] or [`TaskDiff::patch`].
+    pub artifacts: Vec<String>,
     /// Why no diff could be shown, in one sentence, when `diff_available` is
     /// false for a task that did have a branch or merge record. `None` when
     /// there is nothing to explain (the task has not started yet).
@@ -175,6 +194,7 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
             commits: 0,
             files: Vec::new(),
             patch: String::new(),
+            artifacts: Vec::new(),
             note: None,
         });
     };
@@ -218,7 +238,63 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
     let mut tip_ref: Option<String> = None;
     let mut note: Option<String> = None;
 
-    if let Some(base) = recorded_base {
+    // A recorded merge commit is the most reliable base: its first parent is
+    // the commit the branch forked from (or the main it was merged onto), even
+    // when the branch has since been deleted. The recorded `**Base:**` can be
+    // older than that fork point, because the engine records it when the
+    // worktree is first made and `flow: record` commits can move `main` before
+    // the branch actually forks; measured from it, those record commits' run
+    // bookkeeping is shown as the task's changed files.
+    if let Some(merged) = recorded_merged
+        && commit_exists(root, merged)?
+        && let Some(base) = merge_first_parent(root, merged)?
+    {
+        let tip = if branch_exists {
+            Some(branch_name.clone())
+        } else {
+            merged_task_tip(root, merged)?
+        };
+        if let Some(tip) = tip {
+            base_ref = Some(base);
+            tip_ref = Some(tip);
+        }
+    }
+    // Otherwise, while the branch exists: a branch that is already merged
+    // into `main` is recovered from the merge commit that landed it (its first
+    // parent is the fork point; a plain merge-base after the merge would pick
+    // the branch's own tip instead). An unmerged branch bases on the merge-base
+    // with `main` — the fork point, whichever `main` commits landed since — and
+    // keeps the legacy `main...branch` label while `main` never moved past it.
+    if tip_ref.is_none() && branch_exists {
+        let tip = rev_parse(root, &branch_name)?;
+        if let Some((base, _merge)) = legacy_merge(root, BASE_BRANCH, &tip)? {
+            base_ref = Some(base);
+            tip_ref = Some(branch_name.clone());
+        } else if is_ancestor(root, &tip, BASE_BRANCH)? {
+            note = Some(format!(
+                "Task {:02}'s branch is already merged into {BASE_BRANCH} and the run \
+                 recorded no base or merge commit; its diff cannot be reconstructed.",
+                task.number
+            ));
+        } else if let Some(base) = merge_base(root, BASE_BRANCH, &tip)? {
+            let main_tip = rev_parse(root, BASE_BRANCH)?;
+            // A fork point at `main`'s current tip is the legacy
+            // `main...branch` range: keep the recorded base's label when the
+            // run wrote one (it names the same commit), else plain `main`.
+            base_ref = Some(match recorded_base {
+                Some(recorded) if base == main_tip && recorded == main_tip => recorded.to_owned(),
+                _ if base == main_tip => BASE_BRANCH.to_owned(),
+                _ => base,
+            });
+            tip_ref = Some(branch_name.clone());
+        }
+    }
+    // The recorded `**Base:**` is the last resort, for a record no merge
+    // commit and no merge-base can explain (an older run, or a branch merged
+    // locally). Its recorded commit must still be in the repository.
+    if tip_ref.is_none()
+        && let Some(base) = recorded_base
+    {
         if !commit_exists(root, base)? {
             note = Some(format!(
                 "Task {:02}'s recorded base commit `{}` is not in this repository.",
@@ -244,50 +320,29 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
                 task.number
             ));
         }
-    } else if branch_exists {
-        // The legacy path: no base reference was recorded. A recorded merge
-        // commit still gives both ends; otherwise find the merge commit that
-        // landed this branch, and fall back to `main...branch` only while the
-        // branch is not merged.
-        let tip = rev_parse(root, &branch_name)?;
-        if let Some(merged) = recorded_merged
-            && commit_exists(root, merged)?
-            && let Some(base) = merge_first_parent(root, merged)?
-        {
-            base_ref = Some(base);
-            tip_ref = Some(branch_name.clone());
-        }
-        if tip_ref.is_none() {
-            if let Some((base, _merge)) = legacy_merge(root, BASE_BRANCH, &tip)? {
-                base_ref = Some(base);
-                tip_ref = Some(branch_name.clone());
-            } else if is_ancestor(root, &tip, BASE_BRANCH)? {
-                note = Some(format!(
-                    "Task {:02}'s branch is already merged into {BASE_BRANCH} and the run \
-                     recorded no base or merge commit; its diff cannot be reconstructed.",
-                    task.number
-                ));
-            } else {
-                base_ref = Some(BASE_BRANCH.to_owned());
-                tip_ref = Some(branch_name.clone());
-            }
-        }
-    } else if let Some(merged) = recorded_merged {
+    }
+    if tip_ref.is_none() && recorded_base.is_none() && !branch_exists && recorded_merged.is_none() {
+        note = Some(format!(
+            "Task {:02}'s branch is gone and no base or merge commit was recorded; its diff \
+             cannot be shown.",
+            task.number
+        ));
+    }
+    if tip_ref.is_none()
+        && !branch_exists
+        && let Some(merged) = recorded_merged
+        && recorded_base.is_none()
+    {
+        // `main` advanced after the branch forked, so a merge-base against
+        // today's `main` is meaningless; a recorded merge commit that is not a
+        // merge (or is missing) is the one remaining explanation.
         if commit_exists(root, merged)? {
-            if let Some(base) = merge_first_parent(root, merged)? {
-                if let Some(tip) = merged_task_tip(root, merged)? {
-                    base_ref = Some(base);
-                    tip_ref = Some(tip);
-                }
-            }
-            if tip_ref.is_none() {
-                note = Some(format!(
-                    "Task {:02}'s recorded merge commit `{}` is not a merge commit and no base \
-                     commit was recorded; its diff cannot be reconstructed.",
-                    task.number,
-                    short_sha(merged)
-                ));
-            }
+            note = Some(format!(
+                "Task {:02}'s recorded merge commit `{}` is not a merge commit and no base \
+                 commit was recorded; its diff cannot be reconstructed.",
+                task.number,
+                short_sha(merged)
+            ));
         } else {
             note = Some(format!(
                 "Task {:02}'s recorded merge commit `{}` is not in this repository.",
@@ -295,12 +350,6 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
                 short_sha(merged)
             ));
         }
-    } else {
-        note = Some(format!(
-            "Task {:02}'s branch is gone and no base or merge commit was recorded; its diff \
-             cannot be shown.",
-            task.number
-        ));
     }
 
     let (Some(base_ref), Some(tip_ref)) = (base_ref, tip_ref) else {
@@ -314,12 +363,13 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
             commits: 0,
             files: Vec::new(),
             patch: String::new(),
+            artifacts: Vec::new(),
             note,
         });
     };
     let range = format!("{base_ref}...{tip_ref}");
     let commits = commit_count(root, &base_ref, &tip_ref)?;
-    let files = file_changes(root, &range)?;
+    let (files, artifacts) = split_artifacts(file_changes(root, &range)?);
     let patch = patch(root, &range)?;
     Ok(TaskDiff {
         task: task.number,
@@ -331,6 +381,7 @@ pub fn task_diff(repo: &Repo, task: &Task) -> Result<TaskDiff> {
         commits,
         files,
         patch,
+        artifacts,
         note,
     })
 }
@@ -480,6 +531,56 @@ fn is_ancestor(root: &Path, tip: &str, base: &str) -> Result<bool> {
     Ok(run.ok)
 }
 
+/// The best common ancestor of `left` and `right`, as a full SHA, or `None`
+/// when they share no history (git exits non-zero).
+///
+/// A `left` that does not resolve (no `main`) is an error, not a miss: the
+/// diff screen must say git could not read the base branch rather than
+/// silently fall back to the recorded commit.
+fn merge_base(root: &Path, left: &str, right: &str) -> Result<Option<String>> {
+    let run = git(root, &["merge-base", left, right])?;
+    if !run.ok {
+        if !commit_exists(root, left)? || !commit_exists(root, right)? {
+            return Err(git_failure(
+                format!("find the merge-base of {left} and {right}"),
+                root,
+                &run,
+            ));
+        }
+        return Ok(None);
+    }
+    let sha = run.stdout.trim();
+    if sha.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(sha.to_owned()))
+}
+
+/// The prefix of run bookkeeping paths: `.scratch/<feature-slug>/…` is the
+/// engine's record of the run, not the task's source change.
+const ARTIFACTS_PREFIX: &str = ".scratch/";
+
+/// Whether `path` is run bookkeeping under `.scratch/` rather than source.
+fn is_artifact(path: &str) -> bool {
+    path.starts_with(ARTIFACTS_PREFIX)
+}
+
+/// Split the diff's file changes into source files and run artifacts, keeping
+/// git's order in both. A `.scratch/` path is an artifact, never a source
+/// change.
+fn split_artifacts(changes: Vec<FileChange>) -> (Vec<FileChange>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut artifacts = Vec::new();
+    for change in changes {
+        if is_artifact(&change.path) {
+            artifacts.push(change.path);
+        } else {
+            files.push(change);
+        }
+    }
+    (files, artifacts)
+}
+
 /// The merge commit that landed `tip` into `base`, as `(first parent, merge)`.
 ///
 /// Legacy runs recorded no base or merge commit. While the branch ref still
@@ -599,7 +700,9 @@ fn file_changes(root: &Path, range: &str) -> Result<Vec<FileChange>> {
         .collect())
 }
 
-/// The unified patch, capped and cut on a line boundary.
+/// The unified patch of the source changes, capped and cut on a line boundary.
+/// `:(exclude).scratch/` keeps run bookkeeping out of the patch: the artifact
+/// paths are listed separately by [`TaskDiff::artifacts`].
 fn patch(root: &Path, range: &str) -> Result<String> {
     let run = git_capped(
         root,
@@ -609,6 +712,8 @@ fn patch(root: &Path, range: &str) -> Result<String> {
             "--no-ext-diff",
             "--no-textconv",
             range,
+            "--",
+            &format!(":(exclude){ARTIFACTS_PREFIX}"),
         ],
         PATCH_CAP,
     )?;
@@ -1227,6 +1332,137 @@ mod tests {
         assert!(!message.contains('\n'), "one line: {message}");
     }
 
+    #[test]
+    fn a_recorded_base_behind_the_fork_does_not_show_run_bookkeeping_as_source() {
+        // The verified case: `main` moves with a `flow: record` commit after
+        // the task's `**Base:**` was recorded, the task branch forks from the
+        // moved `main`, adds source, merges and is deleted. The recorded base
+        // spans the record commit's `.scratch/` bookkeeping; the merge's first
+        // parent is the real fork point.
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        // The recorded base: main before the issue folder's record commits.
+        let old_base = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        let issue_dir = root.join(".scratch/demo");
+        fs::create_dir_all(&issue_dir).expect("issue folder");
+        fs::write(issue_dir.join("run.md"), "seed\n").expect("run record");
+        run_git(&root, &["add", "-A"]);
+        run_git(
+            &root,
+            &["commit", "--quiet", "-m", "flow: record demo (seed)"],
+        );
+
+        // A second `flow: record` commit lands on main before the branch
+        // forks: its `.scratch/` bookkeeping is not the task's work.
+        fs::create_dir_all(issue_dir.join("steps")).expect("steps folder");
+        fs::write(issue_dir.join("steps/code-task-01.md"), "bookkeeping\n").expect("recorded step");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "--quiet", "-m", "flow: record demo"]);
+        let fork = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        // The task branch forks from the moved main, adds its source file and
+        // an issue-folder record of its own (the engine commits `.scratch/`
+        // over the task branch too).
+        branch_with_commit(&root, "agent/01-demo-task", "src/lib.rs", "fn main() {}\n");
+        run_git(&root, &["checkout", "agent/01-demo-task"]);
+        fs::write(issue_dir.join("steps/test-task-01.md"), "fn fake() {}\n")
+            .expect("the branch's own record");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "--quiet", "-m", "flow: record demo"]);
+        run_git(&root, &["checkout", "main"]);
+        run_git(
+            &root,
+            &[
+                "merge",
+                "--no-ff",
+                "--quiet",
+                "-m",
+                "flow: merge task 01",
+                "agent/01-demo-task",
+            ],
+        );
+        let merged = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        run_git(&root, &["branch", "-d", "agent/01-demo-task"]);
+
+        let mut task = recorded(task(1, "Demo task"));
+        task.base = Some(old_base);
+        task.merged = Some(merged);
+        let repo = Repo::open(&root).expect("repo opens");
+        let diff = task_diff(&repo, &task).expect("diff");
+
+        assert_eq!(
+            diff.files.len(),
+            1,
+            "only the source file: {:?}",
+            diff.files
+        );
+        assert_eq!(diff.files[0].path, "src/lib.rs");
+        assert_eq!(
+            diff.artifacts,
+            vec![".scratch/demo/steps/test-task-01.md".to_owned()],
+            "the branch's own .scratch/ bookkeeping is returned separately"
+        );
+        assert!(
+            !diff.patch.contains(".scratch/"),
+            "the patch carries no bookkeeping banner: {}",
+            diff.patch
+        );
+        assert!(diff.patch.contains("+fn main() {}"), "{}", diff.patch);
+        assert!(
+            diff.base.starts_with(&format!("main @ {}", &fork[..7])),
+            "the base is the merge's first parent: {}",
+            diff.base
+        );
+        assert_eq!(
+            diff.commits, 2,
+            "the task's own commits only, not the record commit"
+        );
+    }
+
+    #[test]
+    fn an_unmerged_branch_bases_on_the_merge_base_when_main_advanced_after_the_fork() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let old_base = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        branch_with_commit(&root, "agent/01-demo-task", "src/lib.rs", "fn main() {}\n");
+        let fork = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        // main advances after the branch forked: a source file and a
+        // `flow: record` commit's `.scratch/` bookkeeping.
+        fs::create_dir_all(root.join("src")).expect("src folder");
+        fs::create_dir_all(root.join(".scratch/demo")).expect("issue folder");
+        fs::write(root.join("src/other.rs"), "other\n").expect("main's file");
+        fs::write(root.join(".scratch/demo/run.md"), "bookkeeping\n").expect("record");
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "--quiet", "-m", "flow: record demo"]);
+
+        let mut task = recorded(task(1, "Demo task"));
+        task.base = Some(old_base);
+        let repo = Repo::open(&root).expect("repo opens");
+        let diff = task_diff(&repo, &task).expect("diff");
+
+        assert!(diff.exists, "the branch ref exists");
+        assert_eq!(
+            diff.files.len(),
+            1,
+            "only the task's file: {:?}",
+            diff.files
+        );
+        assert_eq!(diff.files[0].path, "src/lib.rs");
+        assert!(diff.artifacts.is_empty(), "{:?}", diff.artifacts);
+        assert!(
+            !diff.patch.contains(".scratch/"),
+            "the patch has no bookkeeping: {}",
+            diff.patch
+        );
+        assert!(diff.patch.contains("+fn main() {}"), "{}", diff.patch);
+        assert!(
+            diff.base.starts_with(&format!("main @ {}", &fork[..7])),
+            "the base is the merge-base fork point: {}",
+            diff.base
+        );
+        assert_eq!(diff.commits, 1, "only the task's own commit");
+    }
+
     /// A throwaway repository with `main`, one commit and a local identity.
     fn repository(dir: &TempDir) -> PathBuf {
         let root = dir.path().join("repo");
@@ -1271,6 +1507,7 @@ mod tests {
             branch: None,
             base: None,
             merged: None,
+            files: Vec::new(),
         }
     }
 

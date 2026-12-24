@@ -1,7 +1,7 @@
 //! The detail pane: the run's head and its three tabs, and the repository
 //! detail's wrapper (the flow view draws its own page header; the flow-scoped
-//! editor gets the design's Back to flows / flow-name / repository-counts
-//! head).
+//! editor gets the one page head — Back to <repo>, the flow's name and
+//! `N steps · M gates · revision R`).
 //!
 //! The run's head carries the title at 22/600, the state, the run's own actions
 //! and the ✕ that closes it; the tab strip is the shell's 42 with the 2 px accent
@@ -418,10 +418,11 @@ impl FlowApp {
     // ---- the repository ---------------------------------------------------
 
     /// The repository detail: the repository flow view by default, or the
-    /// flow-scoped workflow editor opened from a flow card or the Run rail's
+    /// flow-scoped flow editor opened from a flow card or the Run rail's
     /// Template action. The flow view draws its own page header and strip; the
-    /// editor gets the design's Back to flows / flow-name / repository-counts
-    /// header here.
+    /// editor gets the one page head — `Back to <repo>`, the flow's name and
+    /// `N steps · M gates · revision R` — here, so the editor's own chrome
+    /// never opens a second page title.
     pub(crate) fn render_repo_detail(
         &mut self,
         _window: &mut Window,
@@ -479,15 +480,20 @@ impl FlowApp {
                 .as_ref()
                 .map(|flow| (flow.steps, flow.gates))
                 .unwrap_or((0, 0));
-            let meta = format!(
-                "{repo_name} · {} · {}",
-                plural(steps, "step"),
-                plural(gates, "gate")
-            );
+            // The Back line already names the repository, so the meta line
+            // carries only what the page adds to it. The revision is the one
+            // the flow's file records; when it could not be read there is no
+            // number, and a guess of 0 would be a revision the file does not
+            // hold.
+            let mut meta = format!("{} · {}", plural(steps, "step"), plural(gates, "gate"));
+            if let Some(revision) = flow.as_ref().and_then(|flow| flow.revision) {
+                meta = format!("{meta} · revision {revision}");
+            }
+            let back_label = format!("Back to {repo_name}");
             let back = div()
                 .id("flow-repo-back")
                 .debug_selector(|| "flow-repo-back".into())
-                .a11y_button("Back to flows")
+                .a11y_button(back_label.clone())
                 .test_support()
                 .cursor_pointer()
                 .tab_index(0)
@@ -512,7 +518,7 @@ impl FlowApp {
                     }
                 }))
                 .child(div().flex_shrink_0().child("←"))
-                .child(div().child("Back to flows"));
+                .child(div().child(back_label));
             let title_row = div()
                 .flex()
                 .items_center()
@@ -563,7 +569,11 @@ impl FlowApp {
                     .child(title_row)
                     .child(
                         div()
+                            .id("flow-repo-meta")
                             .debug_selector(|| "flow-repo-path".into())
+                            .role(gpui::Role::Status)
+                            .aria_label(meta.clone())
+                            .test_support()
                             .flex()
                             .items_center()
                             .gap(px(6.))

@@ -22,8 +22,8 @@ mod views;
 
 pub use model::{
     Column, FlowSource, FlowView, LaneView, LogGroup, Question, Repair, RepoFilter, RepoSort,
-    RepoView, Run, RunFilter, RunKey, RunRow, RunState, Session, Snapshot, StepEvidence, StepState,
-    StepView, TaskProgress, TaskRow, age_words,
+    RepoView, Run, RunFilter, RunKey, RunRow, RunState, ScopeCounts, Session, Snapshot,
+    StepEvidence, StepState, StepView, TaskProgress, TaskRow, age_words,
 };
 pub use reads::{is_attempt_row, step_attempts};
 pub use scan::{Scanner, scan};
@@ -2075,6 +2075,7 @@ depends_on = []
             harness: None,
             model: None,
             effort: None,
+            agent: None,
             command: None,
             cwd: None,
             timeout_secs: None,
@@ -2292,6 +2293,7 @@ depends_on = []
             harness: None,
             model: None,
             effort: None,
+            agent: None,
             command: None,
             cwd: None,
             timeout_secs: None,

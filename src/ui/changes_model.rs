@@ -1364,6 +1364,7 @@ mod tests {
                 },
             ],
             patch: String::new(),
+            artifacts: Vec::new(),
             note: None,
         };
         let stats = TaskStats::from_diff(&diff);

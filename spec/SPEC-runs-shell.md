@@ -29,18 +29,28 @@ not auto-folded below 1180 px.
 
 ### Title-bar lane-status group and detail
 
-- One compact control in the title bar shows an icon and count for each lane
-  that has runs, in **workflow order** Triage → Landed — no labels and no
-  individual backgrounds. Icons use the lane hues; Running spins respecting
-  reduced motion; Waiting/Blocked/Landed use their attention/live/done hues.
+- One compact control in the title bar carries exactly one label, on the
+  attention entry: `N waiting on you` in the attention hue and semibold,
+  leading the group. The word is the popover's own heading for that lane, so
+  the bar and the popover cannot drift, and the entry replaces that lane's
+  icon rather than sitting beside it. Every other non-empty lane is an icon
+  and count, in **workflow order** Triage → Landed, with no individual
+  backgrounds. Icons use the lane hues; Running spins respecting reduced
+  motion; Waiting/Blocked/Landed use their attention/live/done hues. With no
+  attention runs the worded entry is simply absent and the icon entries stay.
+- The attention number is the one the rail pip and the OS title show: the runs
+  of the active repositories in Waiting on you and Blocked, through the same
+  predicate, drawn in the same attention hue. The pip counts no second
+  population and never tints that number with the blocked lane's hue.
 - Counts come from the active (non-archived) repositories and are global on
   every section, independent of scope, filter, query, focused section or open
   run. A run leaving a lane, or a repository being archived, updates the group
   on the next frame/scan. A scope that names an archived repository still
   shows its runs on the board but contributes nothing to this global group.
-- Accessible name announces the counts (e.g., "Run statuses: 3 waiting on you,
-  …"). Activating the group opens one popover, anchored under it, with a header
-  ("Run statuses", total runs and repositories), a section per non-empty lane
+- Accessible name announces the counts of every lane in workflow order (e.g.,
+  "Run statuses: 3 waiting on you, …"). Activating the group opens one
+  popover, anchored under it, with a header ("Run statuses", total runs and
+  repositories), a section per non-empty lane
   in workflow order, and each lane's runs (title, `repo · step · task` or state
   fallback, age). Selecting a run opens it with the Runs list retained.
 - Close the popover with ×, Esc, a second activation, or clicking outside;

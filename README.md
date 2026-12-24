@@ -67,7 +67,7 @@ by name or path. Clearing the query restores every match, and Back restores the
 query and the filtered view. `Repos` lists the repositories and opens the
 selected one's flows: a **Back to repositories** head, the compact repository
 strip, flow cards with a chip chain and an inline **New flow** composer; a card
-opens the flow-scoped workflow editor directly (there is no separate read-only
+opens the flow-scoped flow editor directly (there is no separate read-only
 Flow detail page; the example preview reuses its read-only graph/inspector
 body). **Back to repositories** opens the Runs board with All Repos scope; the
 Repositories list itself has no All Repos row. The list is also where a
@@ -105,7 +105,7 @@ folds away automatically without losing the stored visibility or width, and
 returns when the window widens; the board keeps all seven lanes and scrolls
 horizontally.
 
-The board's seven lanes follow the workflow: **Triage, Ready, Running, Waiting
+The board's seven lanes follow the flow: **Triage, Ready, Running, Waiting
 on you, Blocked, Paused, Landed**. Its header shows the scope title, the visible
 state summary in words, the visible run count and a filter (`All runs`, `Needs
 you`, `Running`, `Landed`, with `Clear filters` while one is active). Rows are
@@ -187,7 +187,7 @@ answer.
 
 The one AI action that can add a flow is the flow view's **New flow**
 composer: **Generate with Warp Agent** asks an external protocol-4 session for
-a draft, optionally naming an existing workflow from any repository as the
+a draft, optionally naming an existing flow from any repository as the
 example (`repo / flow`, previewable). The session runs in an isolated temporary
 checkout seeded from the repository and its current `.flow/`; it writes a draft
 there, never the target. Warp Flow parses and validates the draft, and only
@@ -202,7 +202,7 @@ three tabs in the run's head:
 
 | Screen | What it is |
 | --- | --- |
-| Run | the run's workspace: the state focus or the one persistent **Waiting on you** question card, then the selected step's real record, beside a sticky Steps rail that toggles to the run's pinned workflow graph; a **Needs triage** run is one triage band carrying its editable `spec.md` instead of a separate entry-step record |
+| Run | the run's workspace: the state focus or the one persistent **Waiting on you** question card, then the selected step's real record, beside a sticky Steps rail that toggles to the run's pinned flow diagram; a **Needs triage** run is one triage band carrying its editable `spec.md` instead of a separate entry-step record |
 | Changes | the review desk: the task rail, the review bar with the real review actions, the selected task's file list and unified/split diff, and one confirmation dialog before every action |
 | Documents | the issue folder's real markdown documents in a 240 px list beside a 760 px reader; engine files are read-only, person-owned files keep guarded Edit/Save |
 
@@ -217,8 +217,8 @@ document, the pinned gate's command and results, the selected task's changed
 files with inline unified diffs, the step's other real documents and sessions,
 attempts, and the log lines the record scopes to it. A section with no real
 data is omitted and a missing file says so in one line; another task's files or
-logs never appear. The rail lists every step of the run's **pinned** workflow in
-graph-derived phases with real `N / M done` progress (a workflow that fits no
+logs never appear. The rail lists every step of the run's **pinned** flow in
+graph-derived phases with real `N / M done` progress (a flow that fits no
 phase gets one Steps group); a step with no job reads `skipped` or "not run
 yet", never done. Its Workflow view draws the same pinned graph read-only with
 the selected step highlighted, selecting a node selects that step just as a row
@@ -302,13 +302,13 @@ itself, whether or not the repository has flows; the New flow composer and
 cards stay reachable below the strip. **New flow**
 opens an inline composer above the cards with a suggested
 first-flow or docs prompt that can be edited; a description asks Warp Agent for
-a draft, optionally with an existing workflow from any repository as the example
+a draft, optionally with an existing flow from any repository as the example
 (`repo / flow`, previewable). Choosing an example row selects it; **View** opens
 the diagram preview. A card opens the
-flow-scoped editor for that exact flow: a **Back to flows** head, the flow name
-and repository/steps/gates meta, and the editor's **Workflow diagram** heading
-above its graph. The editor draws the flow's step graph with its revisions as a
-graph of nodes and arrows — a node per step, an arrow per
+flow-scoped **flow editor** for that exact flow: one page head — **Back to
+<repo>**, the flow's name and `N steps · M gates · revision R` — and the
+**Flow diagram** heading above its graph. The editor draws the flow's step
+diagram as a graph of nodes and arrows — a node per step, an arrow per
 dependency and a loop per back-edge, so a fork, a join and a loop are visible
 as such. The file is read downwards: a step that names nothing waits for every
 step above it,
@@ -366,7 +366,7 @@ without the edge, but never launders a failure or rejection: a spent
 failed gate is never recorded as passed and a rejected question is never
 recorded as done (ADR-0023).
 
-![Warp Flow: the repository's workflow graph, with its back-edges and the step inspector](docs/screenshots/workflow.png)
+![Warp Flow: the repository's flow diagram, with its back-edges and the step inspector](docs/screenshots/workflow.png)
 
 A harness session may stop and ask too (ADR-0025): the prompt tells every
 session the shape of a question file, and a session that meets a decision only
@@ -459,7 +459,7 @@ timeout, and the merge policy is the merge step's fields — there is no second
 file to keep in step with a flow. Each flow is read downwards: a step that
 names nothing waits for every step above it, `depends_on = []` waits for
 nothing, and a list waits for exactly those steps, so two steps with no
-dependency between them may run at the same time, up to the workflow's
+dependency between them may run at the same time, up to the flow's
 `max_parallel` (ADR-0018).
 
 `warp-flow-core`'s `flows` and `layout` modules own these paths and rules, so the
@@ -516,7 +516,7 @@ link is independent of both doors.
 | `~/.warp/flow/settings.json` | the remembered repositories |
 | `~/.warp/flow/ipc.port`, `ipc.token` | the door endpoint |
 | `~/.warp/logs/` | the suite's shared rolling logs |
-| `<repo>/.flow/` | the repository's workflow template |
+| `<repo>/.flow/` | the repository's flows |
 | `<repo>/.scratch/<slug>/` | one run's record |
 
 ## Design

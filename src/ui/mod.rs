@@ -7,6 +7,7 @@ pub mod board;
 pub mod board_model;
 pub mod changes_model;
 pub mod chrome;
+pub mod copy;
 pub mod detail;
 pub mod document;
 pub mod flow_chain;
@@ -33,13 +34,4 @@ pub mod task_read;
 pub mod view_state;
 pub mod window;
 
-/// `1 task`, `3 tasks`: a count with its word, the one plural rule the shell
-/// uses. Every list, tab and card that counts something reads it, so a tab and
-/// the list under it cannot disagree about `1 attempt`.
-pub(crate) fn plural(count: usize, word: &str) -> String {
-    if count == 1 {
-        format!("1 {word}")
-    } else {
-        format!("{count} {word}s")
-    }
-}
+pub(crate) use copy::plural;

@@ -37,9 +37,10 @@ use warpui_kit_core::pane_nav;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, controls, icon, shell};
 
-use crate::store::{Column, RepoFilter, RepoView, RunFilter};
+use crate::store::{Column, RepoFilter, RepoView, RunFilter, ScopeCounts};
 use crate::theme;
 use crate::ui::board_model::state_summary;
+use crate::ui::copy;
 use crate::ui::new_run;
 use crate::ui::plural;
 use crate::ui::window::FlowApp;
@@ -55,14 +56,11 @@ impl FlowApp {
         let rows = self.repo_rows(false);
         let (favorites, rest) = self.repo_bands(&rows);
         let totals = self.repo_totals();
-        let total = self.active_run_count();
-        let summary = format!(
-            "{} of {} need attention · {} · {} dirty",
-            totals.attention,
-            totals.active,
-            plural(total, "run"),
-            totals.dirty
-        );
+        // The head sentence counts runs, the same population the bar and the
+        // rail pip count: attention is Waiting + Blocked, and a dirty tree is
+        // reported separately rather than raising the attention number.
+        let counts = ScopeCounts::from_runs(self.active_runs(), totals.dirty);
+        let summary = copy::runs_summary(counts.attention, counts.total, counts.dirty);
         let targets = self.scope_targets();
         let cursor = Some(
             self.scope_cursor

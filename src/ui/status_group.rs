@@ -1,11 +1,15 @@
 //! The title bar's global lane-status group and the `Run statuses` popover.
 //!
-//! One compact control after the search area shows an icon and count for every
-//! non-empty lane in workflow order, with no lane labels and no individual
-//! backgrounds. The icons take their lane hues and Running spins under the
-//! family's reduced-motion rule. The counts are the active (non-archived)
-//! scanned runs: they are the same on every section and independent of the
-//! chosen scope, filter, query or open run. Zero active runs hide the group.
+//! One compact control after the search area carries exactly one word: the
+//! attention entry, `2 waiting on you`, in the attention hue, because "how
+//! many and which number is the one that needs me" is unanswerable from a
+//! column of icons. Every other non-empty lane keeps an icon and a count in
+//! workflow order, with no individual backgrounds. The icons take their lane
+//! hues and Running spins under the family's reduced-motion rule. The worded
+//! entry reads the window's one attention number, the rail pip's, and every
+//! count is of the active (non-archived) scanned runs: they are the same on
+//! every section and independent of the chosen scope, filter, query or open
+//! run. Zero active runs hide the group.
 //!
 //! Activating the group opens one anchored popover, not a second window or
 //! overlay component: a titled header with the total runs and repositories,
@@ -71,6 +75,9 @@ impl FlowApp {
         if counts.is_empty() {
             return None;
         }
+        // One reading of attention: the worded entry, the rail pip and the OS
+        // title all ask the window for the same number.
+        let attention = self.active_attention_count();
 
         let open = self.status.open;
         let label = status_group_label(&counts);
@@ -110,7 +117,17 @@ impl FlowApp {
                 // the second press lands, so use the state this frame drew.
                 this.set_status_open(!open, cx);
             }));
+        // One label, on the attention entry: it leads the group, and every
+        // other non-empty lane stays an icon and a count in workflow order.
+        // The entry replaces the Waiting on you icon rather than sitting
+        // beside it, so that lane is never said twice.
+        if attention > 0 {
+            group = group.child(attention_entry(attention));
+        }
         for (column, count) in &counts {
+            if *column == Column::Waiting && attention > 0 {
+                continue;
+            }
             group = group.child(lane_count_item(*column, *count));
         }
 
@@ -376,6 +393,51 @@ impl FlowApp {
             )
             .into_any_element()
     }
+}
+
+/// The colour the attention entry and the rail pip draw the attention number
+/// in: one constant, so the bar, the pip and the OS title's phrase are one
+/// hue rather than three literals that happen to match today.
+pub(crate) const ATTENTION_HUE: gpui::Rgba = theme::CHANGES;
+
+/// The weight the attention entry carries: the group paints it heavier than
+/// the icon entries, so the one word on the bar reads as a word.
+pub(crate) const ATTENTION_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+
+/// The attention number said in the lane's words: `2 waiting on you` — the
+/// same phrase the OS title and the lane's stat lines use. The title bar's
+/// worded entry and the OS title both draw it.
+pub fn attention_phrase(attention: usize) -> String {
+    format!("{attention} {}", Column::Waiting.state_word())
+}
+
+/// The hue one of the group's entries is drawn in: the lane hue for an icon
+/// entry, and the attention hue for the worded one. One table, so a probe (and
+/// the person) can read which entry is the alarm without trusting a literal.
+pub fn group_entry_hue(column: Column) -> gpui::Rgba {
+    if column == Column::Waiting {
+        ATTENTION_HUE
+    } else {
+        state_hue(column)
+    }
+}
+
+/// The group's one worded entry: `2 waiting on you` in the attention hue, at
+/// semibold, in the same row height as the icon entries after it. The words
+/// are the lane's own running-text word (`Column::state_word`), so the bar,
+/// the popover and the stat lines cannot drift, and the colour is the hue the
+/// rail pip shows the same number in.
+fn attention_entry(attention: usize) -> AnyElement {
+    let text = attention_phrase(attention);
+    div()
+        .debug_selector(|| "flow-status-attention".into())
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .text_color(ATTENTION_HUE)
+        .font_weight(ATTENTION_WEIGHT)
+        .child(text)
+        .into_any_element()
 }
 
 /// One lane's compact group item: the lane icon in its hue and the count. No

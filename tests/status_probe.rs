@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use gpui::{
-    Bounds, Modifiers, Pixels, Point, Role, TestAppContext, VisualTestContext, WindowHandle, px,
-    size,
+    Bounds, Hsla, Modifiers, Pixels, Point, Role, TestAppContext, VisualTestContext, WindowHandle,
+    px, size,
 };
 use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
@@ -222,6 +222,31 @@ fn names(dir: &Path) -> Vec<String> {
 const ALL_RUNS: &str = "Run statuses: 1 triage, 1 ready, 2 running, 2 waiting on you, \
                         1 blocked, 1 paused, 1 landed. Open the list.";
 
+/// The same board with only the attention runs counted: the fixture the one
+/// number is read in.
+const ONE_ATTENTION: &str = "Run statuses: 1 waiting on you, 1 blocked. Open the list.";
+
+const PIP_SELECTOR: &str = "flow-rail-pip";
+
+/// The rail pip's number, or `None` when the rail shows no pip.
+fn pip_number(cx: &mut VisualTestContext, app: WindowHandle<FlowApp>) -> Option<usize> {
+    let pip = cx.debug_bounds(PIP_SELECTOR)?;
+    let rail = bounds(cx, "flow-rail-runs");
+    assert!(
+        pip.origin.x >= rail.origin.x
+            && pip.origin.x + pip.size.width <= rail.origin.x + rail.size.width
+            && pip.origin.y >= rail.origin.y
+            && pip.origin.y + pip.size.height <= rail.origin.y + rail.size.height,
+        "the pip is drawn on the Runs rail item"
+    );
+    Some(state(app, cx, |app| app.rail_pip_number_for_probe()))
+}
+
+/// The OS window's title, as the window was given it.
+fn os_title(cx: &mut VisualTestContext) -> String {
+    cx.window_title().unwrap_or_default()
+}
+
 #[gpui_kit::gpui::test]
 fn a_board_without_runs_hides_the_status_group(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -294,15 +319,24 @@ fn the_group_counts_non_empty_lanes_in_workflow_order(cx: &mut TestAppContext) {
         "the group announces the open popover"
     );
 
-    // Every non-empty lane is one icon+count item in workflow order, left to
-    // right.
-    let mut previous_right = None;
+    // Every non-empty lane is one entry in workflow order, left to right: the
+    // worded attention entry stands at the head, and the rest keep their
+    // icon+count behind it. Waiting on you is said in words, not twice.
+    assert!(
+        cx.debug_bounds("flow-status-item-waiting").is_none(),
+        "Waiting on you is said in words, not repeated as an icon entry"
+    );
+    let attention = bounds(cx, "flow-status-attention");
+    let mut previous_right = Some(attention.origin.x + attention.size.width);
     for column in Column::ALL {
+        if column == Column::Waiting {
+            continue;
+        }
         let item = bounds(cx, &format!("flow-status-item-{}", column.key()));
         if let Some(right) = previous_right {
             assert!(
                 item.origin.x >= right,
-                "{} is not after the lane before it",
+                "{} is not after the lane before it: {item:?} vs previous right {right:?}",
                 column.key()
             );
         }
@@ -765,6 +799,191 @@ fn the_title_bar_fits_the_group_between_back_and_the_window_controls(cx: &mut Te
         "the bar keeps room for the future search area between Back and the status group \
          ({} px)",
         f32::from(search_room)
+    );
+
+    cleanup(home);
+}
+
+/// Three repositories: one waiting run, one blocked run, and a third
+/// repository whose waiting run nobody counts — it is archived, so it stays
+/// scanned and reachable through the Archive chip but contributes nothing to
+/// the global surfaces. This is the fixture the rail pip and the bar used to
+/// disagree on: the pip counted the archived run, the bar never did.
+fn seed_with_archived_waiting(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let repo_a = seed_repo(home, "repo-a");
+    let repo_b = seed_repo(home, "repo-b");
+    let repo_c = seed_repo(home, "repo-c");
+    seed_run(
+        &repo_a,
+        "waiting-a",
+        "waiting",
+        "Waiting run a",
+        "approve-plan",
+        "-",
+    );
+    seed_run(
+        &repo_b,
+        "blocked-b",
+        "blocked",
+        "Blocked run b",
+        "review",
+        "-",
+    );
+    seed_run(
+        &repo_c,
+        "waiting-c",
+        "waiting",
+        "Waiting run c",
+        "approve-plan",
+        "-",
+    );
+    (repo_a, repo_b, repo_c)
+}
+
+#[gpui_kit::gpui::test]
+fn the_group_leads_with_one_worded_attention_entry(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("worded");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_lanes(&repo_a, &repo_b);
+
+    let handle = open_app(cx, vec![repo_a, repo_b], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // The one label leads the group: `2 waiting on you` stands at the head of
+    // the entries and Waiting on you is not said twice.
+    let attention = bounds(cx, "flow-status-attention");
+    let group = bounds(cx, "flow-status-group");
+    assert!(
+        attention.origin.x >= group.origin.x
+            && attention.origin.x + attention.size.width <= group.origin.x + group.size.width,
+        "the attention entry is inside the group"
+    );
+    for column in Column::ALL {
+        let item = selector(&format!("flow-status-item-{}", column.key()));
+        if column == Column::Waiting {
+            assert!(
+                cx.debug_bounds(item).is_none(),
+                "Waiting on you is said in words, not repeated as an icon entry"
+            );
+            continue;
+        }
+        let Some(item) = cx.debug_bounds(item) else {
+            continue;
+        };
+        assert!(
+            attention.origin.x <= item.origin.x,
+            "{} keeps its icon+count entry after the worded one",
+            column.key()
+        );
+    }
+
+    // The group still announces every lane in workflow order, and it still
+    // names Waiting on you.
+    assert_group_label(cx, ALL_RUNS);
+
+    // `CHANGES` at SEMIBOLD, as painted: the entry's own words carry the
+    // attention hue in the heavier weight, and that hue is never the blocked
+    // lane's.
+    assert_eq!(
+        warp_flow::ui::status_group::group_entry_hue(Column::Waiting),
+        theme::CHANGES,
+        "the attention entry is drawn in the attention hue, theme::CHANGES"
+    );
+    let lane_hue = warp_flow::ui::status_group::group_entry_hue(Column::Blocked);
+    assert_ne!(
+        Hsla::from(lane_hue),
+        Hsla::from(theme::CHANGES),
+        "the blocked lane keeps its own hue on its own icon entry"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_pip_the_bar_and_the_os_title_read_one_attention_number(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("one-number");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo_a, repo_b, repo_c) = seed_with_archived_waiting(&home);
+
+    let handle = open_app(
+        cx,
+        vec![repo_a, repo_b.clone(), repo_c.clone()],
+        1500.,
+        960.,
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    handle
+        .update(cx, |app, _, cx| {
+            app.set_archived_for_probe(repo_c.clone(), true, cx);
+        })
+        .expect("the window is open");
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    // The bar counts the active scope: one waiting and one blocked run, and
+    // the archived repository's waiting run is not one of them.
+    assert_group_label(cx, ONE_ATTENTION);
+    let bar = state(handle, cx, |app| app.active_attention_count());
+    assert_eq!(bar, 2, "the bar counts the active attention runs");
+
+    // The pip is the same number, in the same hue.
+    assert_eq!(
+        pip_number(cx, handle),
+        Some(bar),
+        "the rail pip shows the bar's attention count"
+    );
+
+    // The OS title says the same number in the same words as the bar.
+    let title = os_title(cx);
+    assert!(
+        title.contains(&format!("{bar} waiting on you")),
+        "the OS title names the same attention count: {title:?}"
+    );
+
+    // The archived repository's run is still scanned, and still not counted.
+    let all = state(handle, cx, |app| {
+        app.snapshot_for_probe().need_you_count(None)
+    });
+    assert_eq!(all, 3, "the fixture holds three attention runs in all");
+
+    // A lane move moves all three together: the archived run comes back and
+    // the blocked run lands, so attention falls to 1 everywhere.
+    handle
+        .update(cx, |app, _, cx| {
+            app.set_archived_for_probe(repo_c, false, cx);
+        })
+        .expect("the window is open");
+    seed_run(
+        &repo_b,
+        "blocked-b",
+        "merged",
+        "Blocked run b",
+        "merge",
+        "-",
+    );
+    click(cx, "flow-runs-refresh");
+    settle(cx);
+    let bar = state(handle, cx, |app| app.rail_pip_number_for_probe());
+    assert_eq!(
+        pip_number(cx, handle),
+        Some(bar),
+        "the pip follows the same reading after a lane move"
+    );
+    assert_eq!(
+        bar, 2,
+        "one waiting run in the restored repository and one back from blocked"
+    );
+    assert!(
+        os_title(cx).contains(&format!("{bar} waiting on you")),
+        "the OS title follows the same reading: {:?}",
+        os_title(cx)
     );
 
     cleanup(home);

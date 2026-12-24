@@ -1,7 +1,8 @@
 //! Headless probe for the title-bar search: Ctrl/Cmd-K focuses and selects the
 //! kit field, typing filters the Runs board and the Repos list without pushing
 //! history, clearing restores every match, Back restores the query and its
-//! filtered view, and Settings/About keep no active search.
+//! filtered view, and Settings/About carry the same one filter over their
+//! groups, rows and installed family.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -249,7 +250,7 @@ fn ctrl_k_focuses_and_selects_the_runs_search_field(cx: &mut TestAppContext) {
     );
     assert_eq!(
         search_placeholder(handle, cx),
-        "Search runs, repos, gates…",
+        "Search runs, repos, steps…",
         "the Runs field carries the Runs placeholder"
     );
     let field = search_focus(handle, cx);
@@ -259,7 +260,7 @@ fn ctrl_k_focuses_and_selects_the_runs_search_field(cx: &mut TestAppContext) {
         "the field starts unfocused"
     );
     cx.update(|window, _| {
-        let input = window.find_by_label("Search runs, repos, gates…");
+        let input = window.find_by_label("Search runs, repos, steps…");
         assert_eq!(
             input.role(),
             Some(Role::TextInput),
@@ -370,7 +371,7 @@ fn runs_search_filters_cards_header_and_counts_while_the_repository_list_stays_c
         );
         assert_eq!(
             window
-                .find_by_label("2 of 3 need attention · 3 runs · 2 dirty")
+                .find_by_label("1 of 3 need attention · 3 runs · 2 dirty")
                 .role(),
             Some(Role::Status)
         );
@@ -409,7 +410,7 @@ fn runs_search_filters_cards_header_and_counts_while_the_repository_list_stays_c
         );
         assert_eq!(
             window
-                .find_by_label("2 of 3 need attention · 3 runs · 2 dirty")
+                .find_by_label("1 of 3 need attention · 3 runs · 2 dirty")
                 .role(),
             Some(Role::Status),
             "the Runs list summary stays the unfiltered total"
@@ -763,9 +764,9 @@ fn search_never_pushes_history_and_back_restores_the_query_and_filtered_view(
 }
 
 #[gpui_kit::gpui::test]
-fn settings_and_about_keep_the_search_inactive(cx: &mut TestAppContext) {
+fn settings_and_about_have_one_filter(cx: &mut TestAppContext) {
     let _guard = hold_home();
-    let home = scratch_home("inactive");
+    let home = scratch_home("settings-filter");
     cx.update(gpui_kit::init);
     cx.update(theme::apply_kit_theme);
     cx.update(warp_flow::app::bind_keys);
@@ -783,65 +784,212 @@ fn settings_and_about_keep_the_search_inactive(cx: &mut TestAppContext) {
         Section::Settings
     );
     let opened = history_len(handle, cx);
-    assert!(
-        cx.debug_bounds("flow-search").is_none(),
-        "Settings shows no title-bar search field"
-    );
-    assert_ne!(focused(cx), Some(field.clone()));
-    cx.update(|window, _| {
-        assert!(
-            window
-                .try_find_by_label("Search runs, repos, gates…")
-                .is_none(),
-            "Settings exposes no Runs search field"
-        );
-        assert!(
-            window.try_find_by_label("Search repositories…").is_none(),
-            "Settings exposes no Repos search field"
-        );
-    });
-    cx.simulate_keystrokes("ctrl-k");
-    settle(cx);
-    assert_ne!(
-        focused(cx),
-        Some(field.clone()),
-        "Ctrl+K does not focus a search field on Settings"
-    );
-    cx.simulate_input("secret");
-    settle(cx);
-    assert_eq!(
-        query(handle, cx),
-        "",
-        "typing on Settings never writes a query"
-    );
-    assert_eq!(history_len(handle, cx), opened);
 
-    // About is a Settings group: the same inactivity, with no search added.
-    click(cx, "flow-settings-about");
-    assert!(cx.debug_bounds("flow-about").is_some());
-    assert!(
-        cx.debug_bounds("flow-search").is_none(),
-        "About shows no title-bar search field"
-    );
-    cx.simulate_keystrokes("ctrl-k");
-    settle(cx);
-    assert_ne!(focused(cx), Some(field));
-    cx.simulate_input("more");
-    settle(cx);
+    // The bar keeps its one field on Settings, with the Settings placeholder
+    // and the field's accessible name on it.
+    let bounds = bounds(cx, "flow-search");
+    assert!(bounds.size.width > px(0.), "the field is on screen");
     assert_eq!(
-        query(handle, cx),
-        "",
-        "typing on About never writes a query"
+        search_placeholder(handle, cx),
+        "Search settings…",
+        "the Settings field carries the Settings placeholder"
     );
-    assert_eq!(history_len(handle, cx), opened);
     cx.update(|window, _| {
-        assert!(
-            window
-                .try_find_by_label("Search runs, repos, gates…")
-                .is_none()
+        assert_eq!(
+            window.find_by_label("Search settings…").role(),
+            Some(Role::TextInput),
+            "the Settings field exposes a TextInput role and its accessible name"
         );
         assert!(window.try_find_by_label("Search repositories…").is_none());
     });
+
+    // Ctrl+K focuses and selects it; typing filters the group list and the
+    // selected group's rows, and never pushes history.
+    cx.simulate_keystrokes("ctrl-k");
+    settle(cx);
+    assert_eq!(
+        focused(cx),
+        Some(field.clone()),
+        "Ctrl+K focuses the Settings search field"
+    );
+    cx.simulate_input("motion");
+    settle(cx);
+    assert_eq!(query(handle, cx), "motion");
+    assert_eq!(search_value(handle, cx), "motion");
+    for group in ["appearance", "notifications", "engine", "files", "about"] {
+        let seen = cx
+            .debug_bounds(selector(&format!("flow-settings-{group}")))
+            .is_some();
+        assert_eq!(
+            seen,
+            group == "appearance",
+            "only a group whose label, blurb or rows say motion survives: {group}"
+        );
+    }
+    assert!(
+        cx.debug_bounds("settings-row-reduce-motion").is_some(),
+        "the matching row stays"
+    );
+    assert!(
+        cx.debug_bounds("settings-row-text-size").is_none(),
+        "a row the query does not name leaves"
+    );
+    assert!(
+        cx.debug_bounds("flow-settings-empty").is_none(),
+        "a matching group prints no empty line"
+    );
+    assert_eq!(history_len(handle, cx), opened);
+
+    // Selecting the matching group keeps the same filter on its rows, and a
+    // row the query does not name leaves.
+    click(cx, "flow-settings-appearance");
+    assert!(cx.debug_bounds("settings-row-reduce-motion").is_some());
+    assert!(cx.debug_bounds("settings-row-text-size").is_none());
+    assert!(cx.debug_bounds("settings-row-palette").is_none());
+
+    // A query nothing answers prints one line naming it, on both panes.
+    cx.simulate_keystrokes("ctrl-k");
+    settle(cx);
+    cx.simulate_input("zzz");
+    settle(cx);
+    assert_eq!(
+        query(handle, cx),
+        "zzz",
+        "typing on Settings writes this section's query"
+    );
+    for group in ["appearance", "notifications", "engine", "files", "about"] {
+        assert!(
+            cx.debug_bounds(selector(&format!("flow-settings-{group}")))
+                .is_none(),
+            "no group matches zzz: {group}"
+        );
+    }
+    assert!(cx.debug_bounds("flow-settings-empty").is_some());
+    assert!(
+        cx.debug_bounds("settings-row-reduce-motion").is_none(),
+        "no row matches zzz"
+    );
+    assert!(cx.debug_bounds("flow-settings-detail-empty").is_some());
+    cx.update(|window, _| {
+        // Both panes print the one line: the group list and the selected
+        // group's rows. Each is a status naming the query the person typed.
+        let empty = window.find_all_by_label("No settings match \u{201c}zzz\u{201d}.");
+        assert_eq!(
+            empty.len(),
+            2,
+            "the group list and the detail rows each say nothing matched: {empty:?}"
+        );
+        for line in empty {
+            assert_eq!(line.role(), Some(Role::Status));
+        }
+        // and each pane's line is the element a probe's selector finds
+        assert_eq!(
+            window
+                .find_all_by_role(Role::Status)
+                .iter()
+                .filter(|status| status
+                    .label()
+                    .is_some_and(|label| label.starts_with("No settings match")))
+                .count(),
+            2
+        );
+    });
+    assert_eq!(history_len(handle, cx), opened);
+
+    // Esc-then-clear restores every group and row.
+    clear_search(handle, cx);
+    assert_eq!(query(handle, cx), "");
+    assert_eq!(search_value(handle, cx), "");
+    assert!(cx.debug_bounds("flow-settings-empty").is_none());
+    assert!(cx.debug_bounds("flow-settings-detail-empty").is_none());
+    for group in ["appearance", "notifications", "engine", "files", "about"] {
+        assert!(
+            cx.debug_bounds(selector(&format!("flow-settings-{group}")))
+                .is_some(),
+            "{group} returns after clearing"
+        );
+    }
+    assert!(cx.debug_bounds("settings-row-text-size").is_some());
+    assert_eq!(history_len(handle, cx), opened);
+
+    // About is a Settings group: there the same filter narrows the installed
+    // family by member name, and keeps the header, the build and the license.
+    click(cx, "flow-settings-about");
+    assert!(cx.debug_bounds("flow-about").is_some());
+    assert!(cx.debug_bounds("flow-search").is_some());
+    cx.simulate_keystrokes("ctrl-k");
+    settle(cx);
+    assert_eq!(
+        focused(cx),
+        Some(field.clone()),
+        "Ctrl+K focuses the field on About too"
+    );
+    cx.simulate_input("station");
+    settle(cx);
+    assert_eq!(query(handle, cx), "station");
+    // Filtering is the family list's: the About page's own furniture (the
+    // detail with this build's cards and the license) stays.
+    assert!(
+        cx.debug_bounds("about-list").is_some(),
+        "the family list stays, narrowed"
+    );
+    assert!(
+        cx.debug_bounds("flow-about").is_some(),
+        "the About page stays: only its family list is filtered"
+    );
+    assert!(
+        cx.debug_bounds("about-row-station").is_none(),
+        "a member that is not installed leaves the family list"
+    );
+    assert_eq!(history_len(handle, cx), opened);
+
+    cx.simulate_keystrokes("ctrl-k");
+    settle(cx);
+    cx.simulate_input("zzz");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-settings-empty").is_some());
+    cx.update(|window, _| {
+        assert_eq!(
+            window
+                .find_by_label("No settings match \u{201c}zzz\u{201d}.")
+                .role(),
+            Some(Role::Status),
+            "the empty family list names the query"
+        );
+    });
+    clear_search(handle, cx);
+    assert_eq!(query(handle, cx), "");
+    assert!(cx.debug_bounds("flow-settings-empty").is_none());
+    assert_eq!(history_len(handle, cx), opened);
+
+    // Leaving Settings with a query typed there never narrows Runs: the
+    // section change resets the query, and the board comes back whole.
+    cx.simulate_keystrokes("ctrl-k");
+    settle(cx);
+    cx.simulate_input("motion");
+    settle(cx);
+    assert_eq!(query(handle, cx), "motion");
+    click(cx, "flow-rail-runs");
+    assert_eq!(
+        state(handle, cx, |app| app.section_for_probe()),
+        Section::Runs
+    );
+    assert_eq!(
+        query(handle, cx),
+        "",
+        "a Settings query is not carried into Runs"
+    );
+    assert_eq!(search_value(handle, cx), "");
+    for card in [
+        "flow-card-repo-a-ask",
+        "flow-card-repo-a-move",
+        "flow-card-repo-b-done",
+    ] {
+        assert!(
+            cx.debug_bounds(card).is_some(),
+            "the board is whole after leaving a filtered Settings: {card}"
+        );
+    }
 
     cleanup(home);
 }

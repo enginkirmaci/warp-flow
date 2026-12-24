@@ -1436,7 +1436,9 @@ impl FlowApp {
         self.screen = screen;
         self.sync_selected_tab();
         self.refresh_screens(Some(&mut *window), cx);
-        self.sync_search_placeholder(window, cx);
+        // The field's text follows the window's query: a section change resets
+        // it (see `open_section`), and the field must not keep the old words.
+        self.sync_search_field(window, cx);
         self.focus_screen(window, cx);
         cx.notify();
     }
@@ -1486,6 +1488,12 @@ impl FlowApp {
         // matching the New run form: Back restores the view the page replaced.
         self.add_repo = None;
         self.push_history();
+        // The title-bar query is one filter for the section on screen, never a
+        // second section's: a section change resets it. The push above has
+        // already captured the old section's query, so Back restores that
+        // view's query and its filtered view; the arriving section starts
+        // unfiltered instead of inheriting words that mean something else.
+        self.query.clear();
         self.section = section;
         if section != Section::Repos {
             // The flow route belongs to the Repos section; the snapshot pushed
@@ -1760,8 +1768,8 @@ impl FlowApp {
         self.toggle_list(window, cx);
     }
 
-    /// Focus and select the title-bar search field. Only Runs and Repos have
-    /// an active search; a blocking New run form, the Add repository page and
+    /// Focus and select the title-bar search field. Every section has an
+    /// active search; a blocking New run form, the Add repository page and
     /// the inline flow composer keep the keyboard.
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.search_active()
@@ -1851,7 +1859,7 @@ impl FlowApp {
     }
 
     /// Keep the field's placeholder — and with it its accessible name — on
-    /// the section the window is showing. Settings/About render no field.
+    /// the section the window is showing: Runs, Repos or Settings.
     fn sync_search_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.search_active() {
             return;
@@ -1894,6 +1902,24 @@ impl FlowApp {
     /// summaries) count; a scoped archived repository keeps its own runs.
     pub(crate) fn active_run_count(&self) -> usize {
         self.active_runs().count()
+    }
+
+    /// The one attention reading: the runs of the active (non-archived)
+    /// repositories that sit in a lane taking a person. It is the store's one
+    /// predicate — `ScopeCounts::attention` is `waiting + blocked` and nothing
+    /// else — read over [`FlowApp::active_runs`], which is the same
+    /// population [`FlowApp::active_run_count`] counts. The title bar's worded
+    /// entry, the rail pip and the OS title all read this, so no surface can
+    /// keep a second population beside it.
+    #[doc(hidden)]
+    pub fn active_attention_count(&self) -> usize {
+        Self::attention_count(self.active_runs())
+    }
+
+    /// Attention over any run population: exactly the store's predicate, so a
+    /// caller cannot spell a second one.
+    pub(crate) fn attention_count<'a>(runs: impl Iterator<Item = &'a store::Run>) -> usize {
+        store::ScopeCounts::from_runs(runs, 0).attention
     }
 
     /// Scan now instead of at the next tick: the run column's Refresh and the
@@ -2676,10 +2702,12 @@ impl FlowApp {
             .driving_label()
             .or_else(|| self.scanning.then(|| "Scanning repositories".to_owned()));
         // With nothing driving, the one thing the title should say is that a
-        // run is waiting on the person, who may be in another window.
-        let waiting = self.snapshot.need_you_count(None);
+        // run is waiting on the person, who may be in another window. It is the
+        // same number the bar's worded entry and the rail pip show: one
+        // reading, of the active repositories.
+        let waiting = self.active_attention_count();
         if activity.is_none() && waiting > 0 {
-            activity = Some(format!("{waiting} waiting on you"));
+            activity = Some(crate::ui::status_group::attention_phrase(waiting));
         }
         let title = warpui_kit_core::activity::activity_title("Warp Flow", activity.as_deref());
         if self.window_title != title {
@@ -2774,6 +2802,28 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn runs_list_focus_handle(&self) -> FocusHandle {
         self.runs_list_focus.clone()
+    }
+
+    /// The number the rail pip draws, for the status probe: the same reading
+    /// the bar's worded entry and the OS title take.
+    #[doc(hidden)]
+    pub fn rail_pip_number_for_probe(&self) -> usize {
+        self.rail_pip_number()
+    }
+
+    /// Archive or restore a repository the way the Repos row's menu does, for
+    /// the status probe's active-scope fixture.
+    #[doc(hidden)]
+    pub fn set_archived_for_probe(
+        &mut self,
+        path: PathBuf,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.is_archived(&path) != archived {
+            self.toggle_archived(path, cx);
+        }
+        cx.notify();
     }
 
     /// The snapshot the current frame renders.
@@ -3520,11 +3570,40 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.settings_group == SettingsGroup::About {
-            return self.render_about(window, cx);
-        }
-        self.screens.show_settings(self.settings_group, cx);
-        self.screens.render(Screen::Settings)
+        // The one title-bar query, as this section applies it: view state only.
+        // The group list narrowed by the same string and this screen's rows
+        // cannot disagree because both read `SettingsGroup::search_text`.
+        let pane = if self.settings_group == SettingsGroup::About {
+            self.render_about(window, cx)
+        } else {
+            self.screens
+                .show_settings(self.settings_group, &self.query, cx);
+            self.screens.render(Screen::Settings)
+        };
+        // The section's keyboard target: `focus_screen` parks focus on
+        // `board_focus`, so the window's actions (Ctrl/Cmd+K, Back, Ctrl+\)
+        // dispatch while Settings is showing. Without a rendered node for the
+        // handle the keystroke has nowhere to start, and `Ctrl+K` — the field's
+        // promise on this section — would silently do nothing.
+        self.pane_nav.register(&self.board_focus);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .track_focus(&self.board_focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if let Some(direction) = warpui_kit_core::pane_nav::direction(event)
+                    && this
+                        .pane_nav
+                        .move_from(&this.board_focus, direction, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(pane)
+            .into_any_element()
     }
 
     /// The Settings section's list: its groups, the selected one lifted.
@@ -3539,7 +3618,17 @@ impl FlowApp {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.rail_scroll);
+        // The section's one filter: a non-empty query keeps only the groups
+        // whose label, blurb or rows answer it; a group with no answer, and a
+        // query no group answers, print the same honest line naming the query.
+        let query = self.query.trim();
+        let mut shown = 0usize;
         for group in SettingsGroup::ALL {
+            let answers = crate::ui::search::matches(&group.search_text(), query);
+            if !answers {
+                continue;
+            }
+            shown += 1;
             let selected = self.settings_group == group;
             let selector = format!("flow-settings-{}", group.key());
             let row = shell::list_row(SharedString::from(selector.clone()), selected)
@@ -3573,6 +3662,12 @@ impl FlowApp {
                         .child(group.blurb()),
                 );
             rows = rows.child(row);
+        }
+        if shown == 0 {
+            rows = rows.child(crate::ui::screens::settings::settings_empty_line(
+                query,
+                "flow-settings-empty",
+            ));
         }
         shell::list_pane(width)
             .debug_selector(|| "flow-list".into())

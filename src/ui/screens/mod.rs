@@ -175,11 +175,14 @@ impl Screens {
         }
     }
 
-    /// Hand the settings screen its group: the section's list selects one, and
-    /// the detail shows it.
-    pub fn show_settings(&mut self, group: SettingsGroup, cx: &mut App) {
-        self.settings
-            .update(cx, |view, cx| view.show_group(group, cx));
+    /// Hand the settings screen its group and the title-bar query: the
+    /// section's list selects one group, the detail shows it, and the query
+    /// (view state only, never saved) narrows its rows.
+    pub fn show_settings(&mut self, group: SettingsGroup, query: &str, cx: &mut App) {
+        self.settings.update(cx, |view, cx| {
+            view.show_group(group, cx);
+            view.set_filter(query, cx);
+        });
     }
 
     /// The documents screen, for a probe that reads the run's documents.

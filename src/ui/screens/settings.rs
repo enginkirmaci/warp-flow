@@ -19,6 +19,7 @@ use gpui::{
     AnyElement, Context, FocusHandle, FontWeight, IntoElement, Render, ScrollHandle, SharedString,
     Window, div, px,
 };
+use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::{motion, settings as kit, shell};
 
 use crate::door;
@@ -104,6 +105,97 @@ impl SettingsGroup {
             Self::About => "The installed family, this build and the license.",
         }
     }
+
+    /// Everything this group is searchable by: its label, its blurb, and the
+    /// label and description of every row it shows. One vocabulary, so the
+    /// group list and the detail's rows cannot disagree about what a query
+    /// reaches.
+    pub fn search_text(self) -> String {
+        let mut text = self.heading_text();
+        for (label, description) in self.rows() {
+            text.push_str(label);
+            text.push(' ');
+            text.push_str(description);
+            text.push(' ');
+        }
+        text
+    }
+
+    /// Whether `label` and `description` (one row) answer `query`, by the
+    /// suite's case-insensitive all-terms rule.
+    pub fn row_matches(label: &str, description: &str, query: &str) -> bool {
+        crate::ui::search::matches(&format!("{label} {description}"), query)
+    }
+
+    /// The group's own words: its label and blurb.
+    fn heading_text(self) -> String {
+        format!("{} {}", self.label(), self.blurb())
+    }
+
+    /// The label and description of every row this group shows, in the page's
+    /// order. `render` builds each row from its entry here and filters by the
+    /// same words, so the row that is drawn and the words that keep it cannot
+    /// drift apart. The About group's page is [`crate::ui::about`]'s, so it has
+    /// none of its own.
+    pub fn rows(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Appearance => &[
+                (
+                    "Text size",
+                    "Small, Normal, Large or Larger. Every text step, padding and icon follows \
+                     it, and the floor of 12 px holds at every size.",
+                ),
+                (
+                    "Palette",
+                    "Copper, Plum, Pine, Blue or Gray. The accent follows the ramp, and every app \
+                     in the suite reads the same choice at its next start.",
+                ),
+                (
+                    "Reduce motion",
+                    "Turns off transitions and keeps every spinner still. A busy surface keeps \
+                     its word.",
+                ),
+            ],
+            Self::Notifications => &[
+                (
+                    "Questions",
+                    "A run that stopped to ask you something draws a card in the window.",
+                ),
+                (
+                    "Blocked runs",
+                    "A run that stopped and cannot advance until someone looks at it.",
+                ),
+                (
+                    "Finished runs",
+                    "A run that reached done or merged, so a long queue has an end in sight.",
+                ),
+                (
+                    "Desktop notifications",
+                    "Send an enabled event to the desktop too, so another window hears about it.",
+                ),
+            ],
+            Self::Engine => &[(
+                "Warp Flow's door",
+                "warp-agent's Flow sheet reads this door to show what waits on you.",
+            )],
+            Self::Files => &[
+                (
+                    "This app's folder",
+                    "Settings and the door's endpoint files. Delete it and the app starts clean.",
+                ),
+                (
+                    "Logs",
+                    "Shared with the rest of the suite; one rolling file per app.",
+                ),
+                (
+                    "Version",
+                    "The repository's commit hook moves the patch number; the binary carries what \
+                     it was built from.",
+                ),
+            ],
+            Self::About => &[],
+        }
+    }
 }
 
 /// This app's own settings: reduced motion, and anything else that is the
@@ -120,8 +212,34 @@ pub struct SettingsScreen {
     group: Option<SettingsGroup>,
     /// The door's live port, read on every `show`: `None` is "not published".
     door_port: Option<u16>,
+    /// The title-bar query as it applies to this screen: view state only, set
+    /// by the window before each frame from its one search field. Never saved.
+    filter: String,
     scroll: ScrollHandle,
     focus: FocusHandle,
+}
+
+/// The one honest empty line a Settings query prints when nothing matches,
+/// naming the query the person typed. The group list and the detail's rows
+/// both use it so the message cannot disagree with itself.
+pub(crate) fn settings_empty_line(query: &str, selector: &'static str) -> AnyElement {
+    let message = format!("No settings match \u{201c}{}\u{201d}.", query.trim());
+    div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .role(gpui::Role::Status)
+        .aria_label(message.clone())
+        // the suite's observation API registers the node, which is what lets
+        // a probe (and a screen reader) find the empty line by its words
+        .test_support()
+        .flex()
+        .flex_shrink_0()
+        .px(px(16.))
+        .py(px(12.))
+        .text_size(px(theme::font_body()))
+        .text_color(theme::text_muted())
+        .child(message)
+        .into_any_element()
 }
 
 impl SettingsScreen {
@@ -137,9 +255,22 @@ impl SettingsScreen {
             run: None,
             group: None,
             door_port: door::read_endpoint().map(|(port, _token)| port),
+            filter: String::new(),
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
         }
+    }
+
+    /// The title-bar query as this screen applies it. The window calls this
+    /// before every frame from its one search field; the value is view state
+    /// and is never persisted.
+    pub fn set_filter(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self.filter == query {
+            return;
+        }
+        let trimmed = query.trim();
+        self.filter = trimmed.to_owned();
+        cx.notify();
     }
 
     /// Show `run`. Settings are the window's, so the run only names the head;
@@ -309,26 +440,38 @@ impl Render for SettingsScreen {
         // screen with no run still draws, which is what the rail's Settings row
         // opens on a bare launch.
         // one group at a time in the shell's settings list; the whole page when
-        // a probe builds this screen on its own
-        let appearance = self
-            .group
-            .is_none_or(|group| group == SettingsGroup::Appearance);
-        let notifications = self
-            .group
-            .is_none_or(|group| group == SettingsGroup::Notifications);
-        let engine = self
-            .group
-            .is_none_or(|group| group == SettingsGroup::Engine);
-        let files = self.group.is_none_or(|group| group == SettingsGroup::Files);
+        // a probe builds this screen on its own. A non-empty title-bar query
+        // then hides every row it does not name.
+        let query = self.filter.clone();
+        let open_group = self.group;
+        let shown = move |group: SettingsGroup| open_group.is_none_or(|open| open == group);
+        // Every row is filtered by its own entry in `SettingsGroup::rows`, the
+        // same table the group list searches: one vocabulary, so a group kept
+        // for a row and the row itself agree. `rows` is indexed in page order;
+        // a missing entry never happens and would hide the row rather than
+        // show an unfiltered one.
+        let answers = |group: SettingsGroup, index: usize| {
+            SettingsGroup::rows(group)
+                .get(index)
+                .is_some_and(|(label, description)| {
+                    SettingsGroup::row_matches(label, description, &query)
+                })
+        };
         let mut rows = Vec::new();
-        if appearance {
-            rows.push(self.text_size_row());
-            rows.push(self.palette_row());
-            rows.push(self.motion_row(cx));
+        if shown(SettingsGroup::Appearance) {
+            if answers(SettingsGroup::Appearance, 0) {
+                rows.push(self.text_size_row());
+            }
+            if answers(SettingsGroup::Appearance, 1) {
+                rows.push(self.palette_row());
+            }
+            if answers(SettingsGroup::Appearance, 2) {
+                rows.push(self.motion_row(cx));
+            }
         }
-        if notifications {
+        if shown(SettingsGroup::Notifications) {
             let prefs = self.settings.notifications.clone();
-            for row in [
+            let notifications = [
                 NotificationRow {
                     switch: "settings-switch-notify-waiting",
                     label: "Questions",
@@ -369,18 +512,36 @@ impl Render for SettingsScreen {
                     first: false,
                     set: |prefs, on| prefs.desktop = on,
                 },
-            ] {
-                rows.push(self.notification_row(row, cx));
+            ];
+            for (index, row) in notifications.into_iter().enumerate() {
+                // the drawn row's own words and the table's must agree
+                debug_assert_eq!(
+                    SettingsGroup::rows(SettingsGroup::Notifications).get(index),
+                    Some(&(row.label, row.description)),
+                    "the notification row and the search vocabulary disagree"
+                );
+                if answers(SettingsGroup::Notifications, index) {
+                    rows.push(self.notification_row(row, cx));
+                }
             }
         }
-        if engine {
+        if shown(SettingsGroup::Engine) && answers(SettingsGroup::Engine, 0) {
             rows.push(self.door_row());
         }
-        if files {
-            rows.push(self.folder_row());
-            rows.push(self.logs_row());
-            rows.push(self.version_row());
+        if shown(SettingsGroup::Files) {
+            if answers(SettingsGroup::Files, 0) {
+                rows.push(self.folder_row());
+            }
+            if answers(SettingsGroup::Files, 1) {
+                rows.push(self.logs_row());
+            }
+            if answers(SettingsGroup::Files, 2) {
+                rows.push(self.version_row());
+            }
         }
+        // A group is open and none of its rows answers the query: one honest
+        // line naming the query, in the detail's place.
+        let empty = self.group.is_some() && rows.is_empty() && !query.is_empty();
         let head = div()
             .flex_shrink_0()
             .border_b_1()
@@ -427,7 +588,13 @@ impl Render for SettingsScreen {
                     .w_full()
                     .min_w_0()
                     .max_w(px(shell::READING_WIDTH))
-                    .child(kit::rows(rows)),
+                    .when(empty, |pane| {
+                        pane.child(settings_empty_line(
+                            &self.filter,
+                            "flow-settings-detail-empty",
+                        ))
+                    })
+                    .when(!empty, |pane| pane.child(kit::rows(rows))),
             );
         div()
             .flex()

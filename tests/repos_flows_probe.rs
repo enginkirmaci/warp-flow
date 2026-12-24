@@ -1585,14 +1585,12 @@ fn snapshot_refresh_keeps_the_composer_prompt_and_example_and_cancel_resets_them
     assert_eq!(composer_selected_label(handle, &mut cx), None);
     assert_eq!(prompt_text(handle, &mut cx), "");
 
-    // Reopening clears the old prompt and example and seeds the design's
-    // suggested prompt for the repository's existing flow.
+    // Reopening clears the old prompt and example and offers the design's
+    // suggestion as a chip: the field starts empty, never pre-filled.
     click(&mut cx, "flow-repo-flows-new");
     assert_selector(&mut cx, "flow-compose");
-    assert_eq!(
-        prompt_text(handle, &mut cx),
-        "Add a docs flow based on implement, with no build gates."
-    );
+    assert_eq!(prompt_text(handle, &mut cx), "");
+    assert_selector(&mut cx, "flow-compose-suggestion");
     assert_eq!(example_label(handle, &mut cx), None);
     assert_selector(&mut cx, "flow-repo-card-broken");
 }
@@ -1651,9 +1649,10 @@ fn switching_repositories_resets_and_auto_opens_for_a_no_flow_repository(cx: &mu
     assert_no_selector(&mut cx, "flow-repo-flows-cards");
     assert_eq!(
         prompt_text(handle, &mut cx),
-        "Create an implement flow for empty.",
-        "the old prompt is dropped and the design suggestion for a first flow is seeded"
+        "",
+        "the old prompt is dropped and the design suggestion is offered as a chip, not a value"
     );
+    assert_selector(&mut cx, "flow-compose-suggestion");
     assert_eq!(example_label(handle, &mut cx), None);
     assert_eq!(selected_flow(handle, &mut cx), None);
     assert!(
@@ -2004,6 +2003,43 @@ fn repos_default_is_the_flow_view_and_a_named_card_opens_detail_editor_and_back(
     );
     assert_eq!(edited_path, Some(delivery_path.clone()));
     assert_eq!(edited_identity.as_deref(), Some("delivery"));
+
+    // One page head for the flow-scoped editor (S5): Back names the repository
+    // it returns to, the flow name is the one page-sized title, and the meta
+    // line carries the counts and the revision the flow file records.
+    assert!(
+        has_label(&mut cx, "Back to repo-a"),
+        "the Back names the repository it returns to: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        !has_label(&mut cx, "Back to flows"),
+        "the Back does not name a flow list the editor never opened: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        has_label(&mut cx, "12 steps · 4 gates · revision 7"),
+        "the head's meta names the counts and the flow's own revision: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        !has_label(&mut cx, "Workflow diagram"),
+        "the diagram is a flow's: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        !any_label_contains(&mut cx, "workflow"),
+        "`workflow` is not an on-screen word for the entity: {:?}",
+        labels(&mut cx)
+    );
+    // One page-sized title: the head's title is the screen-title step and the
+    // inspector's step name is a section title at a smaller size.
+    let page_head = bounds(&mut cx, "flow-repo-head").expect("the editor's page head is drawn");
+    let page_title = bounds(&mut cx, "flow-repo-title").expect("the page title is drawn");
+    assert!(
+        (f32::from(page_title.size.width) - f32::from(page_head.size.width)).abs() > 1.,
+        "the title row shares the head with its actions, never the whole width"
+    );
     handle
         .read_with(&cx, |app, _| {
             assert_eq!(app.screen_for_probe(), Some(Screen::Workflow));
@@ -2428,9 +2464,21 @@ fn scan_refresh_preserves_the_open_composer_prompt_example_draft_and_selection(
         .expect("the window is open");
     assert_eq!(
         handle
+            .read_with(&cx, |_, cx| compose
+                .read(cx)
+                .suggestion()
+                .map(str::to_owned))
+            .expect("the window is open")
+            .as_deref(),
+        Some("Add a docs flow based on implement, with no build gates."),
+        "the suggestion is offered as a chip, not as the field's value"
+    );
+    assert_eq!(
+        handle
             .read_with(&cx, |_, cx| compose.read(cx).prompt_text(cx))
             .expect("the window is open"),
-        "Add a docs flow based on implement, with no build gates."
+        "",
+        "the prompt starts empty"
     );
     handle
         .update(&mut cx, |_app, window, cx| {

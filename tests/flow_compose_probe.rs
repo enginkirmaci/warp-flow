@@ -31,6 +31,7 @@ use gpui::{
     Context, Entity, IntoElement, Modifiers, Point, Render, TestAppContext, VisualTestContext,
     Window, WindowHandle, div, px, size,
 };
+use gpui_kit::base::test_support::ElementSnapshot;
 use gpui_kit::test::TestQueryExt as _;
 use warp_flow::author_host::{
     AuthorPhase, AuthorRequest, AuthorSnapshot, AuthorStartError, Authoring,
@@ -38,8 +39,9 @@ use warp_flow::author_host::{
 use warp_flow::store::{self, FlowSource, FlowView, Snapshot};
 use warp_flow::theme;
 use warp_flow::ui::flow_compose::{
-    AUTHOR_POLL_INTERVAL, BUILTIN_EXAMPLE_ID, ComposeState, FlowCompose, FlowComposeEvent,
-    PICKER_PLACEHOLDER, PROMPT_PLACEHOLDER, examples_from_pairs, examples_from_snapshot,
+    AUTHOR_POLL_INTERVAL, BUILTIN_EXAMPLE_ID, COST_LINE, ComposeState, FlowCompose,
+    FlowComposeEvent, GENERATE_AGAIN_LABEL, GENERATE_LABEL, PICKER_PLACEHOLDER, PROMPT_PLACEHOLDER,
+    SUGGESTION_DISMISS_LABEL, examples_from_pairs, examples_from_snapshot, suggested_prompt,
 };
 use warp_flow_core::author::Draft;
 use warp_flow_core::flows::{FlowRef, flow_path};
@@ -1043,6 +1045,40 @@ fn set_prompt(handle: WindowHandle<Host>, cx: &mut VisualTestContext, text: &str
     settle(cx);
 }
 
+/// Offer the repository view's suggested prompt as the chip the composer
+/// renders, exactly as the view's open path does.
+fn offer(handle: WindowHandle<Host>, cx: &mut VisualTestContext, flow: Option<&str>) {
+    let flow = flow.map(str::to_owned);
+    handle
+        .update(cx, |host, _window, cx| {
+            let name = host.compose.read(cx).repo_name().to_owned();
+            host.compose.update(cx, |compose, cx| {
+                compose.offer_suggested_prompt(&name, flow.as_deref());
+                cx.notify();
+            });
+        })
+        .expect("the host window is open");
+    settle(cx);
+}
+
+/// Offer one exact text as the suggestion chip, the way the composer renders
+/// whatever its repository view handed it.
+fn offer_text(handle: WindowHandle<Host>, cx: &mut VisualTestContext, text: &str) {
+    let text = text.to_owned();
+    handle
+        .update(cx, |host, _window, cx| {
+            host.compose.update(cx, |compose, cx| {
+                compose.offer_suggestion_text(text);
+                cx.notify();
+            });
+        })
+        .expect("the host window is open");
+    settle(cx);
+}
+
+/// The prefix of the suggestion chip's accessible name.
+const SUGGESTION_LABEL_PREFIX: &str = "Use suggestion:";
+
 /// Type into the prompt through the real field: click it, then send the text.
 fn type_prompt(handle: WindowHandle<Host>, cx: &mut VisualTestContext, text: &str) {
     click(cx, "flow-compose-prompt");
@@ -1053,6 +1089,24 @@ fn type_prompt(handle: WindowHandle<Host>, cx: &mut VisualTestContext, text: &st
         text,
         "the prompt field receives the typed description"
     );
+}
+
+/// The observed accessibility node of the one element with `label`, if any.
+fn element_by_label(cx: &mut VisualTestContext, label: &str) -> Option<ElementSnapshot> {
+    cx.update(|window, _| window.try_find_by_label(label))
+}
+
+/// Whether the control named `label` carries the accessibility disabled flag.
+fn is_disabled(cx: &mut VisualTestContext, label: &str) -> bool {
+    element_by_label(cx, label)
+        .and_then(|element| element.disabled())
+        .unwrap_or(false)
+}
+
+/// The suggestion chip's accessible name for `text`: the verb, then the text
+/// it would insert, so a screen reader hears what the click does.
+fn suggestion_label(text: &str) -> String {
+    format!("{SUGGESTION_LABEL_PREFIX} {text}")
 }
 
 /// Advance the timer-driven authoring poll and paint until `done` holds.
@@ -1740,6 +1794,10 @@ fn the_prompt_is_empty_by_default_and_generate_requires_a_description(cx: &mut T
     assert_eq!(PROMPT_PLACEHOLDER, "What should this flow do?");
     assert_eq!(prompt_text(handle, &mut cx), "");
     assert_eq!(compose_state(handle, &mut cx), ComposeState::Composing);
+    assert!(
+        !is_disabled(&mut cx, GENERATE_LABEL),
+        "an empty description never draws an enabled Generate"
+    );
     assert_no_selector(&mut cx, "flow-compose-draft");
     assert_no_selector(&mut cx, "flow-compose-add");
     assert_no_selector(&mut cx, "flow-compose-error");
@@ -1781,6 +1839,10 @@ fn the_prompt_is_empty_by_default_and_generate_requires_a_description(cx: &mut T
     type_prompt(handle, &mut cx, "Add a lint gate after tests");
     assert_eq!(compose_state(handle, &mut cx), ComposeState::Composing);
     assert_no_selector(&mut cx, "flow-compose-error");
+    assert!(
+        !is_disabled(&mut cx, GENERATE_LABEL),
+        "a description arms Generate"
+    );
     assert!(fake.attempts().is_empty());
     assert_eq!(tree_fingerprint(&scenario.beta), before);
 }
@@ -2496,4 +2558,145 @@ fn the_composer_has_no_live_agent_or_flow_write_path(cx: &mut TestAppContext) {
     click(&mut cx, "flow-compose-example-trigger");
     click(&mut cx, "flow-compose-example-none");
     assert_eq!(flow_bytes(&scenario.snapshot), before);
+}
+
+// ---- the composer says what Generate does ----------------------------------
+
+#[gpui_kit::gpui::test]
+fn the_card_says_generate_asks_warp_agent_for_a_draft_and_writes_nothing(cx: &mut TestAppContext) {
+    let scenario = scenario();
+    let (handle, mut cx) = open_host(cx, &scenario.snapshot, &scenario.beta);
+    offer(handle, &mut cx, Some("delivery"));
+
+    // One muted sentence under the prompt, in the card's own copy.
+    assert_selector(&mut cx, "flow-compose-cost");
+    assert_label(&mut cx, COST_LINE);
+    assert!(
+        COST_LINE.contains("Warp Agent") && COST_LINE.contains("Add flow"),
+        "the cost line names both what starts and what commits: {COST_LINE:?}"
+    );
+    assert!(
+        COST_LINE.to_lowercase().contains("temporary") && COST_LINE.contains(".flow/"),
+        "the sentence says the draft is temporary and .flow/ is not written: {COST_LINE:?}"
+    );
+    let prompt = cx.debug_bounds(selector("flow-compose-prompt")).unwrap();
+    let cost = cx.debug_bounds(selector("flow-compose-cost")).unwrap();
+    assert!(
+        cost.origin.y >= prompt.origin.y + prompt.size.height,
+        "the cost line sits under the prompt field"
+    );
+
+    // The field starts empty and Generate is honestly disabled.
+    assert_eq!(prompt_text(handle, &mut cx), "");
+    assert!(
+        !is_disabled(&mut cx, GENERATE_LABEL),
+        "an empty description never draws an enabled Generate"
+    );
+
+    // The old prefill is a chip, not field text, and one click inserts it.
+    let suggestion = suggested_prompt("beta", Some("delivery"));
+    assert_selector(&mut cx, "flow-compose-suggestion");
+    assert_label(&mut cx, &suggestion_label(&suggestion));
+    assert_eq!(
+        prompt_text(handle, &mut cx),
+        "",
+        "the chip is never a value"
+    );
+    click(&mut cx, "flow-compose-suggestion");
+    assert_eq!(prompt_text(handle, &mut cx), suggestion);
+    assert_no_selector(&mut cx, "flow-compose-suggestion");
+
+    assert_label(&mut cx, COST_LINE);
+}
+
+#[gpui_kit::gpui::test]
+fn the_suggestion_can_be_dismissed_without_touching_the_prompt(cx: &mut TestAppContext) {
+    let scenario = scenario();
+    let (handle, mut cx) = open_host(cx, &scenario.snapshot, &scenario.beta);
+    let suggestion = suggested_prompt("beta", Some("delivery"));
+    offer_text(handle, &mut cx, &suggestion);
+    assert_selector(&mut cx, "flow-compose-suggestion");
+    assert_eq!(prompt_text(handle, &mut cx), "");
+
+    // The chip carries its dismiss control, named for the thing it drops.
+    assert_label(&mut cx, SUGGESTION_DISMISS_LABEL);
+    click(&mut cx, "flow-compose-suggestion-dismiss");
+    assert_eq!(prompt_text(handle, &mut cx), "");
+}
+
+#[gpui_kit::gpui::test]
+fn the_suggestion_names_the_flow_the_repository_already_has(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("compose-suggestion");
+    let with_flow = scratch.repo(
+        "withflow",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+    );
+    let snapshot = store::scan(std::slice::from_ref(&with_flow));
+    let (handle, mut cx) = open_host(cx, &snapshot, &with_flow);
+    let suggestion = suggested_prompt("withflow", Some("delivery"));
+    offer(handle, &mut cx, Some("delivery"));
+    assert_label(&mut cx, &suggestion_label(&suggestion));
+    click(&mut cx, "flow-compose-suggestion");
+    assert_eq!(prompt_text(handle, &mut cx), suggestion);
+}
+
+#[gpui_kit::gpui::test]
+fn a_repository_with_no_flow_suggests_its_first_flow_by_name(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("compose-suggestion-empty");
+    let empty = scratch.repo("empty", &[]);
+    let snapshot = store::scan(std::slice::from_ref(&empty));
+    let (handle, mut cx) = open_host(cx, &snapshot, &empty);
+    let suggestion = suggested_prompt("empty", None);
+    offer(handle, &mut cx, None);
+    assert!(suggestion.contains("empty"), "{suggestion}");
+    assert_label(&mut cx, &suggestion_label(&suggestion));
+    click(&mut cx, "flow-compose-suggestion");
+    assert_eq!(prompt_text(handle, &mut cx), suggestion);
+}
+
+#[gpui_kit::gpui::test]
+fn typing_in_the_empty_prompt_state_keeps_the_plain_generate_verb(cx: &mut TestAppContext) {
+    let scenario = scenario();
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_host_with(cx, &scenario.snapshot, &scenario.beta, fake.clone());
+
+    click(&mut cx, "flow-compose-generate");
+    assert_eq!(compose_state(handle, &mut cx), ComposeState::Error);
+    assert!(
+        !is_disabled(&mut cx, GENERATE_AGAIN_LABEL),
+        "an empty description leaves the retry disarmed too"
+    );
+
+    type_prompt(handle, &mut cx, "A flow with a lint gate");
+    assert_eq!(compose_state(handle, &mut cx), ComposeState::Composing);
+    assert_no_selector(&mut cx, "flow-compose-error");
+    assert!(!is_disabled(&mut cx, GENERATE_LABEL));
+    assert!(fake.attempts().is_empty());
+}
+
+#[gpui_kit::gpui::test]
+fn a_failed_generate_says_generate_again_and_that_the_draft_survived(cx: &mut TestAppContext) {
+    let scenario = scenario();
+    let fake = Arc::new(FakeAuthor::new());
+    let before = tree_fingerprint(&scenario.beta);
+    let (handle, mut cx) = open_host_with(cx, &scenario.snapshot, &scenario.beta, fake.clone());
+    assert_eq!(GENERATE_LABEL, "Generate with Warp Agent");
+    assert_eq!(GENERATE_AGAIN_LABEL, "Generate again");
+
+    // A failed start: the primary says retry, and the band says what held.
+    type_prompt(handle, &mut cx, "Add a release gate");
+    fake.fail_next_start(AuthorStartError::InvalidRepository {
+        path: scenario.beta.clone(),
+        reason: "it is not a git folder".to_owned(),
+    });
+    click(&mut cx, "flow-compose-generate");
+    assert_eq!(compose_state(handle, &mut cx), ComposeState::Error);
+    let error = compose_error(handle, &mut cx).expect("the start error is inline");
+    assert!(error.contains("Your draft is still here"), "{error}");
+    assert!(
+        error.ends_with("it is not a git folder. Your draft is still here; try again."),
+        "the retry sentence closes the named error: {error}"
+    );
+    assert_eq!(prompt_text(handle, &mut cx), "Add a release gate");
+    assert_eq!(tree_fingerprint(&scenario.beta), before);
 }

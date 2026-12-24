@@ -323,7 +323,7 @@ fn the_board_draws_seven_ordered_lanes_and_repository_rows_with_cards(cx: &mut T
         );
         assert_eq!(
             window
-                .find_by_label("2 of 3 need attention · 4 runs · 2 dirty")
+                .find_by_label("0 of 4 need attention · 4 runs · 2 dirty")
                 .role(),
             Some(Role::Status)
         );

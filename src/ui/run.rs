@@ -15,6 +15,7 @@ mod run_record;
 #[path = "run_triage.rs"]
 mod run_triage;
 
+pub(crate) use crate::ui::copy::count_word;
 pub(crate) use run_question::BriefState;
 pub(crate) use run_record::RecordState;
 pub(crate) use run_triage::TriageEdit;
@@ -2227,10 +2228,6 @@ fn duration_words(seconds: i64) -> String {
     } else {
         format!("{}h {:02}m", seconds / 3_600, (seconds % 3_600) / 60)
     }
-}
-
-fn count_word(count: usize, word: &str) -> String {
-    format!("{count} {word}{}", if count == 1 { "" } else { "s" })
 }
 
 /// The phase in one word, with an ellipsis where the engine is moving.

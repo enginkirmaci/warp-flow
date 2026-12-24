@@ -9,10 +9,14 @@
 //! directly:
 //!
 //! - [`ComposeState::Composing`]: the prompt field (empty by default, with a
-//!   placeholder; never a fixture prefill) and the picker. **Generate with
-//!   Warp Agent** requires a non-empty description; an example selection alone
-//!   never generates. Generate asks the injected host to [`Authoring::start`]
-//!   with the target repository root, the description and
+//!   placeholder; never a fixture prefill), one muted sentence under it
+//!   ([`COST_LINE`]) saying that Generate starts a Warp Agent session for a
+//!   draft in a temporary copy of the repository and that nothing reaches
+//!   `.flow/` before **Add flow**, an optional suggestion chip that is never
+//!   the field's value, and the picker. **Generate with Warp Agent** requires a
+//!   non-empty description (so an empty field leaves it disabled); an example
+//!   selection alone never generates. Generate asks the injected host to
+//!   [`Authoring::start`] with the target repository root, the description and
 //!   [`FlowCompose::selected_author_example`] when an example is chosen; the
 //!   host fills in the catalog defaults and the isolated draft checkout.
 //! - [`ComposeState::Generating`]: the host's phase is polled on a spawned
@@ -21,8 +25,9 @@
 //!   invalidates every later result from that job.
 //! - [`ComposeState::Error`]: a start refusal, a failed/cancelled snapshot, an
 //!   artifact that does not validate, or an Add failure that left no draft.
-//!   The error is inline and the prompt/example stay for an explicit Generate
-//!   again. There is no Add button without a validated draft.
+//!   The error is inline, the prompt/example stay for an explicit retry, and
+//!   the primary says **Generate again** so retry is the visible verb. There is
+//!   no Add button without a validated draft.
 //! - [`ComposeState::DraftReady`]: the draft card renders only facts derived
 //!   from the validated [`warp_flow_core::author::Draft`] graph — flow name/id,
 //!   steps/gates counts, compact step chain — plus the transient
@@ -108,9 +113,9 @@
 //!   the composer: it cancels an active authoring job and drops the prompt,
 //!   selection and unsaved draft.
 //! - Call [`FlowCompose::focus_prompt`] when the card opens if the view wants
-//!   the field focused; call [`FlowCompose::prefill_default_prompt`] to seed
-//!   the design's suggested prompt before that. The view owns the card's
-//!   open/closed placement;
+//!   the field focused; call [`FlowCompose::offer_suggested_prompt`] to offer
+//!   the design's suggestion as a chip — never as field text — before that. The
+//!   view owns the card's open/closed placement;
 //!   **Cancel** emits [`FlowComposeEvent::Closed`], **Add flow** success emits
 //!   [`FlowComposeEvent::Added`], and the view refreshes the repository flow
 //!   list and closes the card in reaction. The preview is a window-level
@@ -120,7 +125,9 @@
 //! # Stable debug selectors
 //!
 //! - `flow-compose`, `flow-compose-title`
-//! - `flow-compose-prompt`, `flow-compose-generate`, `flow-compose-cancel`
+//! - `flow-compose-prompt`, `flow-compose-cost`, `flow-compose-generate`,
+//!   `flow-compose-cancel`
+//! - `flow-compose-suggestion`, `flow-compose-suggestion-dismiss`
 //! - `flow-compose-error`, `flow-compose-progress`
 //! - `flow-compose-draft`, `flow-compose-draft-name`,
 //!   `flow-compose-draft-meta`, `flow-compose-draft-chain`,
@@ -180,6 +187,32 @@ pub const AUTHOR_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// The prompt placeholder. It is a placeholder only, never a value: the field
 /// starts empty and nothing here is ever sent unless the person types it.
 pub const PROMPT_PLACEHOLDER: &str = "What should this flow do?";
+
+/// The one sentence under the prompt saying what the primary does: it starts
+/// a Warp Agent session for a draft in a temporary copy of the repository, and
+/// nothing reaches `.flow/` before **Add flow**. It is the card's own copy, so
+/// it never depends on a host, a selection or the state.
+pub const COST_LINE: &str = "Asks Warp Agent for a draft in a temporary copy of this \
+                             repository. Nothing is written to .flow/ until you press Add flow.";
+
+/// The primary's verb while composing: with a description it starts a draft.
+pub const GENERATE_LABEL: &str = "Generate with Warp Agent";
+
+/// The primary's verb after a failed Generate: the same action, said as a
+/// retry, so the person can tell "try again" from "this is broken".
+pub const GENERATE_AGAIN_LABEL: &str = "Generate again";
+
+/// The retry suffix a Generate failure ends with: the prompt and example the
+/// person typed are still in the card.
+const DRAFT_KEPT: &str = "Your draft is still here; try again.";
+
+/// The suggestion chip's accessible name up to the text it inserts:
+/// **Use suggestion: Add a docs flow …**.
+const SUGGESTION_LABEL_PREFIX: &str = "Use suggestion:";
+
+/// The suggestion chip's dismiss control. Its accessible name is the whole
+/// group the person dismisses, so the verbose label is the honest one.
+pub const SUGGESTION_DISMISS_LABEL: &str = "Dismiss the suggested prompt";
 
 /// The collapsed picker text while no example is selected.
 pub const PICKER_PLACEHOLDER: &str = "Choose an existing workflow…";
@@ -554,6 +587,10 @@ pub struct FlowCompose {
     authoring: Arc<dyn Authoring>,
     /// The prompt field: the kit textarea state, empty until the person types.
     prompt: Entity<TextareaState>,
+    /// Whether the suggested prompt is offered as a chip: set when a caller
+    /// seeds one and cleared when the person uses or dismisses it. The chip is
+    /// a suggestion, never the field's value; the field starts empty.
+    suggestion: Option<String>,
     /// The explicit composer state.
     state: ComposeState,
     /// The last authoring phase the poll task adopted, for honest progress
@@ -613,6 +650,7 @@ impl FlowCompose {
             preview_focus: cx.focus_handle(),
             authoring,
             prompt,
+            suggestion: None,
             state: ComposeState::Composing,
             author_phase: None,
             draft: None,
@@ -760,27 +798,54 @@ impl FlowCompose {
         self.prompt_changed(cx);
     }
 
-    /// Seed the design's suggested prompt when the repository view opens the
-    /// composer: **Create an implement flow for &lt;repo&gt;.** for a repository
-    /// with no flow yet, or **Add a docs flow based on &lt;flow&gt;, with no
-    /// build gates.** when a flow is already there. It is an ordinary prompt
-    /// edit: the same field update as [`FlowCompose::set_prompt`], a stale
-    /// error is cleared, **Generate** arms from the new text and the card is
-    /// notified. The view calls it; the composer never seeds itself.
-    pub(crate) fn prefill_default_prompt(
-        &mut self,
-        repo_name: &str,
-        flow_name: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let text = suggested_prompt(repo_name, flow_name);
+    /// Offer the design's suggested prompt as a chip when the repository view
+    /// opens the composer: **Create an implement flow for &lt;repo&gt;.** for a
+    /// repository with no flow yet, or **Add a docs flow based on &lt;flow&gt;,
+    /// with no build gates.** when a flow is already there.
+    ///
+    /// The suggestion is never the field's value: the textarea stays empty, so
+    /// the person sees what they chose to type, and **Generate** stays disabled
+    /// until one click on the chip inserts the text. Only a caller that has
+    /// something to suggest offers one; the composer never seeds itself.
+    pub fn offer_suggested_prompt(&mut self, repo_name: &str, flow_name: Option<&str>) {
+        self.suggestion = Some(suggested_prompt(repo_name, flow_name));
+    }
+
+    /// Insert the suggestion into the prompt as an ordinary edit (the same
+    /// field update as [`FlowCompose::set_prompt`]) and close the chip: it has
+    /// done its job, and a second click must not overwrite a typed prompt.
+    fn use_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.suggestion.take() else {
+            return;
+        };
         self.set_prompt(text.clone(), window, cx);
-        // `set_value` leaves a multi-line field's caret at 0..0; the suggestion
-        // is meant to be edited, so put the caret after its last character.
+        // `set_value` leaves a multi-line field's caret at 0..0; the inserted
+        // suggestion is meant to be edited, so put the caret after its last
+        // character and focus the field it went into.
         let end = Position::new(0, text.chars().count() as u32);
+        self.focus_prompt(window, cx);
         self.prompt
             .update(cx, |state, cx| state.set_cursor_position(end, window, cx));
+        cx.notify();
+    }
+
+    /// Dismiss the suggestion chip without touching the prompt.
+    fn dismiss_suggestion(&mut self, cx: &mut Context<Self>) {
+        if self.suggestion.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Offer an exact suggestion text as the chip (a caller that already built
+    /// the sentence); [`FlowCompose::offer_suggested_prompt`] derives it from
+    /// the repository and flow names. Only text, never a field value.
+    pub fn offer_suggestion_text(&mut self, text: impl Into<String>) {
+        self.suggestion = Some(text.into());
+    }
+
+    /// The suggested prompt on offer as a chip, when there is one.
+    pub fn suggestion(&self) -> Option<&str> {
+        self.suggestion.as_deref()
     }
 
     /// Put keyboard focus in the prompt field; the embedding view calls this
@@ -943,7 +1008,7 @@ impl FlowCompose {
                 self.state = ComposeState::Error;
                 self.author_phase = None;
                 self.draft = None;
-                self.error = Some(error.to_string());
+                self.error = Some(format!("{error}. {DRAFT_KEPT}"));
             }
         }
         cx.notify();
@@ -1070,6 +1135,7 @@ impl FlowCompose {
         self.author_phase = None;
         self.draft = None;
         self.error = None;
+        self.suggestion = None;
         self.request_prompt_clear();
         let had_selection = self.selected.take().is_some();
         self.picker_open = false;
@@ -1133,18 +1199,17 @@ impl FlowCompose {
                             self.draft = None;
                             self.state = ComposeState::Error;
                             self.error = Some(format!(
-                                "Warp Agent returned a draft that cannot be added: {problem}"
+                                "Warp Agent returned a draft that cannot be added: {problem}. {DRAFT_KEPT}"
                             ));
                         }
                     },
                     None => {
                         self.draft = None;
                         self.state = ComposeState::Error;
-                        self.error = Some(
+                        self.error = Some(format!(
                             "Warp Agent finished without a validated flow draft; no draft was \
-                             kept. Generate again."
-                                .to_owned(),
-                        );
+                             kept. {DRAFT_KEPT}"
+                        ));
                     }
                 }
                 cx.notify();
@@ -1977,21 +2042,112 @@ impl FlowCompose {
         .into_any_element()
     }
 
-    /// The bottom action row: **Generate with Warp Agent** arms only with a
-    /// non-empty description and while no job or draft owns the card; its
-    /// quiet **Cancel** neighbour sits beside it.
+    /// The one muted sentence under the prompt: **Generate with Warp Agent**
+    /// asks Warp Agent for a draft in a temporary copy of this repository, and
+    /// nothing is written to `.flow/` until **Add flow**. It names both ends
+    /// of the action, so the person can tell the AI request from the write.
+    fn render_cost(&self) -> AnyElement {
+        div()
+            .id("flow-compose-cost")
+            .debug_selector(|| "flow-compose-cost".into())
+            .aria_label(COST_LINE)
+            .test_support()
+            .w_full()
+            .text_size(px(theme::font_micro()))
+            .line_height(relative(1.45))
+            .text_color(theme::text_muted())
+            .whitespace_normal()
+            .child(COST_LINE)
+            .into_any_element()
+    }
+
+    /// The suggested prompt as a chip under the prompt field, never as field
+    /// text: one click inserts the text into the field (which arms
+    /// **Generate**), and the quiet dismiss glyph beside it drops the offer
+    /// without touching the field. The offer goes once the person takes or
+    /// dismisses it, never by the field changing under it.
+    fn render_suggestion(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let text = self.suggestion.clone()?;
+        let label = format!("{SUGGESTION_LABEL_PREFIX} {text}");
+        let chip = div()
+            .id("flow-compose-suggestion")
+            .debug_selector(|| "flow-compose-suggestion".into())
+            .role(Role::Button)
+            .aria_label(label)
+            .test_support()
+            .cursor_pointer()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(theme::font_micro()))
+            .text_color(theme::text_dim())
+            .hover(|style| style.text_color(theme::text()))
+            .on_click(cx.listener(|this, _, window, cx| this.use_suggestion(window, cx)))
+            .child(text);
+        let dismiss = div()
+            .id("flow-compose-suggestion-dismiss")
+            .debug_selector(|| "flow-compose-suggestion-dismiss".into())
+            .role(Role::Button)
+            .aria_label(SUGGESTION_DISMISS_LABEL)
+            .test_support()
+            .cursor_pointer()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .hover(|style| style.bg(theme::raised()))
+            .on_click(cx.listener(|this, _, _window, cx| this.dismiss_suggestion(cx)))
+            .child(icon(
+                "icons/icon-close.svg",
+                px(theme::icon_tiny()),
+                theme::text_muted(),
+            ));
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::scaled(6.)))
+                .w_full()
+                .min_w_0()
+                .child(chip)
+                .child(dismiss)
+                .into_any_element(),
+        )
+    }
+
+    /// The bottom action row: **Generate with Warp Agent** (the primary) arms
+    /// only with a non-empty description and while no job or draft owns the
+    /// card; its quiet **Cancel** neighbour sits beside it. After a failed
+    /// Generate the primary says **Generate again** so retry is the visible
+    /// verb.
     fn render_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let description = self.prompt_text(cx);
         let can_generate = self.state.can_generate() && !description.trim().is_empty();
+        let label = if self.state == ComposeState::Error {
+            GENERATE_AGAIN_LABEL
+        } else {
+            GENERATE_LABEL
+        };
         let button = controls::button(
             "flow-compose-generate-button",
-            "Generate with Warp Agent",
+            label,
             controls::BtnKind::Primary(theme::on_accent()),
             theme::accent(),
             theme::font_control(),
             can_generate,
             cx.listener(|this, _, _window, cx| this.generate(cx)),
         );
+        let button_selector = "flow-compose-generate-button";
+        let button = div()
+            .id(SharedString::from(button_selector))
+            .debug_selector(|| button_selector.into())
+            .test_support()
+            .role(Role::Button)
+            .aria_label(label)
+            .child(button);
+        // The wrapper is a bare layout box over the shared button: it carries
+        // the same selector so a probe finds the primary exactly where it has
+        // always been. Its verb is checked by the render itself, not by a node.
         let cancel_enabled = self.state != ComposeState::Adding;
         let cancel_button = quiet_button(
             "flow-compose-cancel-button",
@@ -2292,9 +2448,7 @@ fn snapshot_error(snapshot: &AuthorSnapshot) -> String {
             AuthorPhase::Cancelled => {
                 "draft generation was cancelled; no draft was kept. Generate again.".to_owned()
             }
-            _ => "Warp Agent could not draft a flow; no draft was kept. Check the repository and \
-                  generate again."
-                .to_owned(),
+            _ => format!("Warp Agent could not draft a flow; no draft was kept. {DRAFT_KEPT}"),
         });
     if !snapshot.cleanup_warnings.is_empty() && !message.contains("cleanup:") {
         message.push_str(&format!(
@@ -2371,10 +2525,10 @@ fn quiet_button(
         .into_any_element()
 }
 
-/// The suggested prompt the repository view seeds when it opens the composer:
-/// an implement flow for a repository with none, or a docs flow based on an
-/// existing one when it has a flow.
-fn suggested_prompt(repo_name: &str, flow_name: Option<&str>) -> String {
+/// The suggested prompt the repository view offers as a chip when it opens the
+/// composer: an implement flow for a repository with none, or a docs flow
+/// based on an existing one when it has a flow. Never a field value.
+pub fn suggested_prompt(repo_name: &str, flow_name: Option<&str>) -> String {
     match flow_name {
         Some(flow) => format!("Add a docs flow based on {flow}, with no build gates."),
         None => format!("Create an implement flow for {repo_name}."),
@@ -2434,6 +2588,10 @@ impl Render for FlowCompose {
             .bg(theme::panel())
             .child(title)
             .child(self.render_prompt(&*window, cx))
+            .child(self.render_cost())
+            .when_some(self.render_suggestion(cx), |root, suggestion| {
+                root.child(suggestion)
+            })
             .child(self.render_picker(&*window, cx))
             .child(self.render_actions(cx));
         if self.error.is_some() {
@@ -2505,9 +2663,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn prefill_default_prompt_sets_the_design_prompt_and_clears_a_stale_error(
-        cx: &mut TestAppContext,
-    ) {
+    fn the_suggestion_is_a_chip_never_a_value_and_clears_a_stale_error(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.update(theme::apply_kit_theme);
         let repo = PathBuf::from("/tmp/warpflow-prefill-probe");
@@ -2544,46 +2700,93 @@ mod tests {
         assert_eq!(state, ComposeState::Error);
         assert!(error.is_some());
 
-        // No existing flow: the design's implement prompt, stale error gone.
+        // No existing flow: offering a suggestion leaves the field empty and
+        // the stale error is untouched until the person takes the chip.
         handle
-            .update(&mut visual, |host, window, cx| {
-                host.compose.update(cx, |compose, cx| {
-                    compose.prefill_default_prompt("haulpilot", None, window, cx);
+            .update(&mut visual, |host, _window, cx| {
+                host.compose.update(cx, |compose, _cx| {
+                    compose.offer_suggested_prompt("haulpilot", None);
                 });
             })
             .expect("the host window is open");
-        let (prompt, state, error) = handle
+        let (prompt, suggestion, state) = handle
             .read_with(&visual, |host, cx| {
                 let compose = host.compose.read(cx);
                 (
                     compose.prompt_text(cx),
+                    compose.suggestion().map(str::to_owned),
+                    compose.state(),
+                )
+            })
+            .expect("the host window is open");
+        assert_eq!(prompt, "", "the suggestion is never the field's value");
+        assert_eq!(
+            suggestion.as_deref(),
+            Some("Create an implement flow for haulpilot.")
+        );
+        assert_eq!(state, ComposeState::Error);
+
+        // Taking the suggestion is an ordinary prompt edit: the text lands in
+        // the field, the chip closes and the stale error is cleared.
+        handle
+            .update(&mut visual, |host, window, cx| {
+                host.compose
+                    .update(cx, |compose, cx| compose.use_suggestion(window, cx));
+            })
+            .expect("the host window is open");
+        let (prompt, suggestion, state, error) = handle
+            .read_with(&visual, |host, cx| {
+                let compose = host.compose.read(cx);
+                (
+                    compose.prompt_text(cx),
+                    compose.suggestion().map(str::to_owned),
                     compose.state(),
                     compose.error().map(str::to_owned),
                 )
             })
             .expect("the host window is open");
         assert_eq!(prompt, "Create an implement flow for haulpilot.");
+        assert_eq!(suggestion, None, "the chip closes once it has been used");
         assert_eq!(state, ComposeState::Composing);
         assert_eq!(error, None);
 
-        // A flow exists: the docs prompt anchored to that flow's name.
+        // A flow exists: the docs prompt anchored to that flow's name, and
+        // dismissing a chip leaves the field alone.
         handle
-            .update(&mut visual, |host, window, cx| {
-                host.compose.update(cx, |compose, cx| {
-                    compose.prefill_default_prompt("haulpilot", Some("implement"), window, cx);
+            .update(&mut visual, |host, _window, cx| {
+                host.compose.update(cx, |compose, _cx| {
+                    compose.offer_suggested_prompt("haulpilot", Some("implement"));
                 });
             })
             .expect("the host window is open");
-        let (prompt, state) = handle
+        let suggestion = handle
             .read_with(&visual, |host, cx| {
-                let compose = host.compose.read(cx);
-                (compose.prompt_text(cx), compose.state())
+                host.compose.read(cx).suggestion().map(str::to_owned)
             })
             .expect("the host window is open");
         assert_eq!(
-            prompt,
-            "Add a docs flow based on implement, with no build gates."
+            suggestion.as_deref(),
+            Some("Add a docs flow based on implement, with no build gates.")
         );
-        assert_eq!(state, ComposeState::Composing);
+        handle
+            .update(&mut visual, |host, _window, cx| {
+                host.compose
+                    .update(cx, |compose, cx| compose.dismiss_suggestion(cx));
+            })
+            .expect("the host window is open");
+        let (prompt, suggestion) = handle
+            .read_with(&visual, |host, cx| {
+                let compose = host.compose.read(cx);
+                (
+                    compose.prompt_text(cx),
+                    compose.suggestion().map(str::to_owned),
+                )
+            })
+            .expect("the host window is open");
+        assert_eq!(
+            prompt, "Create an implement flow for haulpilot.",
+            "dismissing a suggestion never edits the field"
+        );
+        assert_eq!(suggestion, None);
     }
 }

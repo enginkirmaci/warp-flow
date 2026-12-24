@@ -257,17 +257,18 @@ impl RepoFlowsView {
         };
         view.request_facts(cx);
         if compose_open {
-            view.seed_default_prompt(window, cx);
+            view.offer_default_prompt(cx);
             let compose = view.compose.clone();
             compose.update(cx, |compose, cx| compose.focus_prompt(window, cx));
         }
         view
     }
 
-    /// Seed the design's suggested prompt for this repository: a first flow
-    /// names the repository, an existing flow names the flow to build on. A
-    /// missing repository seeds nothing.
-    fn seed_default_prompt(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Offer the design's suggested prompt for this repository as a chip: a
+    /// first flow names the repository, an existing flow names the flow to
+    /// build on. A missing repository offers nothing. The chip is never the
+    /// field's value; the prompt stays empty until the person takes it.
+    fn offer_default_prompt(&self, cx: &mut Context<Self>) {
         let Some(repo) = self.snapshot.repo(&self.repo_path) else {
             return;
         };
@@ -280,7 +281,8 @@ impl RepoFlowsView {
             .map(FlowView::label);
         let compose = self.compose.clone();
         compose.update(cx, |compose, cx| {
-            compose.prefill_default_prompt(&repo_name, flow_name.as_deref(), window, cx);
+            compose.offer_suggested_prompt(&repo_name, flow_name.as_deref());
+            cx.notify();
         });
     }
 
@@ -341,7 +343,7 @@ impl RepoFlowsView {
             return;
         }
         self.compose_open = true;
-        self.seed_default_prompt(window, cx);
+        self.offer_default_prompt(cx);
         let compose = self.compose.clone();
         compose.update(cx, |compose, cx| compose.focus_prompt(window, cx));
         cx.notify();
@@ -416,7 +418,7 @@ impl RepoFlowsView {
         }
         self.request_facts(cx);
         if changed && self.compose_open {
-            self.seed_default_prompt(window, cx);
+            self.offer_default_prompt(cx);
             let compose = self.compose.clone();
             compose.update(cx, |compose, cx| compose.focus_prompt(window, cx));
         }

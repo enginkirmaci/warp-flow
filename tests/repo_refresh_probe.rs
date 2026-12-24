@@ -745,7 +745,7 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
     settle(cx);
 
     assert!(
-        has_label(cx, "2 of 3 need attention · 3 runs · 1 dirty"),
+        has_label(cx, "1 of 3 need attention · 3 runs · 1 dirty"),
         "the Runs summary counts active repos, attention, runs and dirty"
     );
     for label in ["All 3", "Needs attention 2", "Favorites 1", "Archive 1"] {
