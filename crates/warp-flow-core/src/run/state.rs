@@ -529,6 +529,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
             resume,
         } = config;
 
+        // Per-task harness sessions run in a task worktree, while the prompt
+        // names the issue folder and the files under it. Resolve the folder
+        // once here so a path the driver took from the terminal cannot be
+        // read relative to that worktree: the prompt, its attachments, the
+        // task file and the run record all name the main checkout's folder.
+        let issue = issue.canonicalize().unwrap_or(issue);
+
         if max_attempts == 0 {
             return Err(Error::Run("max_attempts must be at least 1".to_owned()));
         }

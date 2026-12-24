@@ -1617,6 +1617,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.record.push(record.clone());
         self.note = None;
         self.record_row(&step, None, attempt, "done")?;
+        // The held result's later approval is now part of the record; the
+        // closing report must name it too, before cleanup removes the task
+        // branches its changed-files section reads.
+        self.refresh_summary()?;
         Ok(ApproveHeldResultApplied {
             gate: gate.to_owned(),
             record,

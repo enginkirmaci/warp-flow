@@ -22,6 +22,29 @@ fn issue(dir: &TempDir) -> PathBuf {
     issue
 }
 
+/// The path to `path` from the process's current directory, so a test can
+/// hand the engine a relative issue folder without changing the directory.
+fn relative_to_current_dir(path: &Path) -> PathBuf {
+    let cwd = std::env::current_dir()
+        .expect("current directory")
+        .canonicalize()
+        .expect("canonical current directory");
+    let path = path.canonicalize().expect("canonical path");
+    let common = cwd
+        .components()
+        .zip(path.components())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut relative = PathBuf::new();
+    for _ in cwd.components().skip(common) {
+        relative.push("..");
+    }
+    for part in path.components().skip(common) {
+        relative.push(part.as_os_str());
+    }
+    relative
+}
+
 fn task_text(number: u32, title: &str, status: &str) -> String {
     format!(
         "# {number:02}: {title}\n\n\
@@ -653,6 +676,72 @@ skill = "code"
     let evidence = crate::evidence::StepEvidence::read(&issue.join("steps/fix.md"))
         .expect("the failed inline attempt wrote evidence");
     assert_eq!(evidence.outcome, "blocked");
+}
+
+#[test]
+fn a_prompt_names_the_issue_folder_by_its_absolute_path() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "review",
+        Scripted::Done {
+            files: vec![(
+                issue.join("review-01.md"),
+                "---\nverdict: ready\n---\n\n# Review 01\n".to_owned(),
+            )],
+            text: "reviewed".to_owned(),
+        },
+    );
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+"#,
+    );
+    // The CLI may hand the engine the issue folder as the person typed it,
+    // relative to the repository root, while per-task sessions run in a
+    // worktree. The prompt must still name the main checkout's issue folder.
+    let relative_issue = relative_to_current_dir(&issue);
+    assert!(
+        relative_issue.is_relative(),
+        "the test issues a relative path: {}",
+        relative_issue.display()
+    );
+    let mut config = RunnerConfig::new(&relative_issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let absolute_issue = issue.canonicalize().expect("canonical issue folder");
+    let prompt = &runner.harness().calls()[0].prompt;
+    assert!(
+        prompt.contains(&format!(
+            "The issue folder is {}.",
+            absolute_issue.display()
+        )),
+        "the prompt names the absolute issue folder: {prompt}"
+    );
+    assert!(
+        prompt.contains(&format!(
+            "Its file is {}.",
+            absolute_issue.join("issues/01-first.md").display()
+        )),
+        "the task file is named through the absolute issue folder: {prompt}"
+    );
 }
 
 #[test]

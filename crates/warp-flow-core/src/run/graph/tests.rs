@@ -1808,6 +1808,97 @@ produces = "summary.md"
 }
 
 #[test]
+fn approving_the_result_refreshes_the_closing_report_with_both_answers() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("spec.md"),
+        "# A refreshed report\n\n**Risk:** low — records only.\n",
+    )
+    .expect("spec");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 5
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+
+[[step]]
+id = "summary"
+kind = "summary"
+produces = "summary.md"
+depends_on = ["approve-plan"]
+
+[[step]]
+id = "approve-result"
+kind = "question"
+depends_on = ["summary"]
+"#,
+    );
+
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+    drop(runner);
+
+    let plan = issue.join("questions/01.md");
+    let mut question = Document::read(&plan).expect("plan question");
+    assert_eq!(question.front.get("asked_by"), Some("approve-plan"));
+    question.front.set("answer", "yes");
+    question.front.set("state", "answered");
+    question.write_atomic(&plan).expect("plan answer written");
+
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::resume(config).expect("runner");
+    assert_eq!(runner.run().expect("second run"), RunStatus::Waiting);
+    drop(runner);
+
+    let first = fs::read_to_string(issue.join("summary.md")).expect("summary written");
+    assert!(
+        first.contains("| `questions/01.md` | approve-plan | consumed | yes |"),
+        "the first report records the plan approval: {first}"
+    );
+    assert!(
+        !first.contains("questions/02.md"),
+        "the result question does not exist when the report is first written: {first}"
+    );
+
+    let result = issue.join("questions/02.md");
+    let mut question = Document::read(&result).expect("result question");
+    assert_eq!(question.front.get("asked_by"), Some("approve-result"));
+    question.front.set("answer", "yes");
+    question.front.set("state", "answered");
+    question
+        .write_atomic(&result)
+        .expect("result answer written");
+
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::resume(config).expect("runner");
+    assert_eq!(runner.run().expect("third run"), RunStatus::Done);
+    drop(runner);
+
+    let refreshed = fs::read_to_string(issue.join("summary.md")).expect("summary refreshed");
+    assert!(
+        refreshed.contains("| `questions/01.md` | approve-plan | consumed | yes |"),
+        "the refreshed report keeps the plan approval: {refreshed}"
+    );
+    assert!(
+        refreshed.contains("| `questions/02.md` | approve-result | consumed | yes |"),
+        "the refreshed report records the result approval: {refreshed}"
+    );
+    assert!(
+        refreshed.contains("## Open items\n\nNone."),
+        "both approvals are closed: {refreshed}"
+    );
+}
+
+#[test]
 fn summary_done_without_summary_md_is_a_failed_attempt() {
     let dir = TempDir::new();
     let issue = issue(&dir);

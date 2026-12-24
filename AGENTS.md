@@ -134,6 +134,12 @@ deadline.
   task file's `**Branch:**` line and every later lookup reads that line.
 - **The scheduler thread is the only writer of the issue folder**; workers do
   the session or the gate command and report back.
+- **The prompt names the issue folder by its absolute path.** A per-task
+  session runs in its task worktree, so a relative `.scratch/<slug>` path would
+  resolve there and a reviewer's artifact would land in the worktree instead of
+  the main checkout's issue folder. `Runner` canonicalizes the issue folder
+  once; the prompt, its attachment list and the task-file line all name that
+  absolute folder.
 - **The file is read downwards.** `depends_on` is omitted (every step before
   it), `[]` (a root) or a list. `Workflow::dependencies` is the one resolver;
   never read `step.depends_on` directly to answer what a step waits for.
@@ -160,8 +166,9 @@ version; the run's `bump` gate owns the version on `main`.
 
 The flow reviewer (`flow-review` on `opencode-v2-flow`) is read-only in source:
 the only edit it may make is its `review-NN.md` artifact under the issue
-folder's `.scratch/` (in the task worktree or, through the profile's
-`external_directory` allow, the main checkout). Its shell is limited to the
+folder's `.scratch/` in the main checkout — the absolute path the prompt
+names (the profile also allows `.scratch/` under a task worktree, but the
+engine reads only the main checkout's copy). Its shell is limited to the
 read-only git commands the review skill needs for branch, HEAD and diff
 (`git rev-parse`, `git branch --show-current`, `git diff`, `git status`,
 `git log`, `git show`). A failed harness session is interrupted best effort

@@ -1338,6 +1338,19 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         // the same approval a second time.
                         self.mark_question_consumed(&path)?;
                         self.record_row(step, task, 1, "done")?;
+                        // The closing report was written before this gate's
+                        // question existed, so it could list only the earlier
+                        // approvals. Refresh it while the branches it describes
+                        // still exist: the committed summary then records this
+                        // yes too, and the run has not passed the gate until
+                        // both approvals are in the record.
+                        if self
+                            .workflow
+                            .result_gate()
+                            .is_some_and(|gate| gate.id == step.id)
+                        {
+                            self.refresh_summary()?;
+                        }
                         let line = format!("{label}: answered by {}", path.display());
                         self.log_line(&line);
                         return Ok(StepRun::Done);
@@ -1588,6 +1601,38 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 Ok(StepRun::Blocked)
             }
         }
+    }
+
+    /// Re-render an existing deterministic closing report after the result
+    /// gate is approved.
+    ///
+    /// The first write happens before the result gate's question exists, so a
+    /// person reads the report and then approves it; after that approval the
+    /// report must also name the approval it just received. Nothing is created
+    /// here: a workflow without a written summary, or one whose summary step
+    /// has not run, keeps its own order. The report is re-rendered before
+    /// cleanup removes the task branches, because its changed-files section
+    /// reads them.
+    pub(crate) fn refresh_summary(&mut self) -> Result<()> {
+        let Some(step) = self
+            .workflow
+            .steps
+            .iter()
+            .find(|step| step.enabled && step.kind == StepKind::Summary)
+        else {
+            return Ok(());
+        };
+        let produces = step.produces.as_deref().unwrap_or("summary.md");
+        let path = self.issue.join(produces);
+        if !path.is_file() {
+            return Ok(());
+        }
+        let text = crate::summary::render(&self.issue, &self.workflow, self.repo.as_ref())?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+        }
+        fs::write(&path, text).map_err(|error| Error::io(&path, error))?;
+        Ok(())
     }
 
     /// Record a failed attempt and its repair; say whether the budget is spent.
