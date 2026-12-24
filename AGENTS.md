@@ -158,6 +158,16 @@ The run's gates run fmt, clippy and the full suite after the commit, so the
 `WARP_VERSION_SKIP=1 git commit …`, so the pre-commit hook does not bump the
 version; the run's `bump` gate owns the version on `main`.
 
+The flow reviewer (`flow-review` on `opencode-v2-flow`) is read-only in source:
+the only edit it may make is its `review-NN.md` artifact under the issue
+folder's `.scratch/` (in the task worktree or, through the profile's
+`external_directory` allow, the main checkout). Its shell is limited to the
+read-only git commands the review skill needs for branch, HEAD and diff
+(`git rev-parse`, `git branch --show-current`, `git diff`, `git status`,
+`git log`, `git show`). A failed harness session is interrupted best effort
+before the step's retry, so a provider error never leaves two sessions running
+beside each other.
+
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
 
