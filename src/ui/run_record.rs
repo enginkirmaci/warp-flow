@@ -497,6 +497,11 @@ impl FlowApp {
                     .debug_selector(|| "flow-record-task-selector".into())
                     .flex()
                     .items_stretch()
+                    // The tasks wrap instead of scrolling: a horizontal
+                    // scroller has no visible bar in this shell, so a task
+                    // past the edge was unreachable. Wrapping keeps every
+                    // task on screen and selectable.
+                    .flex_wrap()
                     .w_full()
                     .px(px(theme::scaled(20.)))
                     .bg(theme::window_chrome())
@@ -545,6 +550,10 @@ impl FlowApp {
                         .child(
                             div()
                                 .truncate()
+                                // A long title must not stretch its tab past
+                                // the pane; the cap keeps the strip wrapping
+                                // at a few tasks per row instead of one.
+                                .max_w(px(theme::scaled(220.)))
                                 .text_size(px(theme::font_sub()))
                                 .font_weight(if selected {
                                     FontWeight::SEMIBOLD
@@ -1903,7 +1912,7 @@ fn outcome_line(run: &Run, step: &StepView, task: Option<u32>, state: StepState)
 
 /// The per-task tab's state word; the real engine has no `pending`, so an
 /// unstarted lane reads `not run yet` like the rail does.
-fn task_tab_word(state: StepState) -> &'static str {
+pub(crate) fn task_tab_word(state: StepState) -> &'static str {
     match state {
         StepState::Done => "done",
         StepState::Running => "running",

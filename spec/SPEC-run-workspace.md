@@ -161,8 +161,13 @@ controls for other kinds may remain as fallback.
   with all step kinds. Progress summary shows `N / M done` where done counts
   real `done` steps (and the per-step segment strip), not a fabricated progress
   fill. Rows show the step id, a human outcome, attention state when
-  running/waiting/failed/paused, and a duration only when real timestamps
-  support one (otherwise blank/"—"). Skipped conditional/disabled steps read
+  waiting/failed/paused, and a duration only when real timestamps support one
+  (otherwise blank/"—"). A running row's state glyph is `motion::spinner` and
+  the bare word `running` is not repeated beside it: a per-task step's row
+  names the task lanes actually in flight (`task 02 · task 04`), and a gate or
+  merge keeps its own sentence ("running the gate", "merging the queue"). The
+  selected-step header tile follows the same rule, and reduced motion keeps the
+  static glyph and the word. Skipped conditional/disabled steps read
   `skipped`, never `done`; unknown/not-run steps read "not run yet" or a real
   dependency wait derived through `Workflow::dependencies`.
 - Phase groups (Plan, Build, Verify, Merge, Close) are derived from the pinned
@@ -170,6 +175,20 @@ controls for other kinds may remain as fallback.
   Every step appears exactly once; a graph that fits no phase classification
   falls back to one Steps group. Group collapse is view state. Selecting a row
   selects that step in the main panel and pushes history.
+- **A per-task step's task lanes are its sub-rows.** Under such a step the rail
+  lists one row per task (state glyph, `NN`, task title, state word) so the
+  step's own lanes are readable where the step is named. They follow the step's
+  state by default — open while it runs, folded once it is over — and a
+  chevron on the step row (`flow-rail-step-toggle-<id>`) overrides that; the
+  override is view state and pushes no history. A step that is not `per_task`
+  has no toggle.
+- **A step or lane click lands on the Run tab.** The record of the clicked
+  step is the point of the click, so the rail switches the open run to its Run
+  tab, selects the step, and selects the task: a lane click picks exactly that
+  task, a step-row click picks the lane the step is working on (else the task
+  the step already resolved to). The strip marks the task and the record shows
+  it. A real move is one history entry; reselecting the same step and task is
+  not navigation.
 - The rail header offers the chart/list toggle. **Workflow** shows the same
   graph as the run's read-only workflow (real `ui::graph` layout/routing and
   node states), with the selected step highlighted; selecting a node selects
@@ -183,7 +202,9 @@ controls for other kinds may remain as fallback.
 - The header shows step id, real kind, per-task flag, pinned workflow revision
   and a real duration when available. For a per-task step with more than one
   task, a task selector lists real tasks (number/title), with the selected
-  task's intent below it; with one task (or non-per-task) no task selector is
+  task's intent below it; the selector wraps rather than clipping, so every
+  task stays reachable at any pane width and a long title never stretches its
+  tab past the pane. With one task (or non-per-task) no task selector is
   needed. Task selection scopes every section and pushes history.
 - Sections appear only when real data exists, in the design's order/group
   surfaces:

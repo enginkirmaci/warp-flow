@@ -9,13 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, Role, SharedString, div, px, relative};
+use gpui::{
+    AnyElement, Context, FontWeight, MouseButton, Role, SharedString, Window, div, px, relative,
+};
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::graph::{Step, StepKind, Workflow};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, icon, motion};
 
-use crate::store::{Run, RunState, StepState, StepView, outcome_state};
+use crate::store::{LaneView, Run, RunState, StepState, StepView, outcome_state};
 use crate::theme;
 use crate::ui::view_state::RailView;
 use crate::ui::window::FlowApp;
@@ -609,10 +611,11 @@ impl FlowApp {
         run: &Run,
         selected: Option<&str>,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.view_state.rail_collapsed() {
-            return self.render_mini_rail(run, selected, cx);
+            return self.render_mini_rail(run, selected, window, cx);
         }
         let (done, total) = progress(run);
         let view = self.view_state.rail_view(&run.key);
@@ -867,7 +870,31 @@ impl FlowApp {
                 if expanded {
                     for id in &group.step_ids {
                         if let Some(step) = run.steps.iter().find(|step| &step.id == id) {
-                            list = list.child(self.render_rail_row(run, step, selected, cx));
+                            list =
+                                list.child(self.render_rail_row(run, step, selected, window, cx));
+                            if step.per_task && !step.lanes.is_empty() {
+                                // A per-task step's task lanes are its sub-rows:
+                                // open while it is running, folded once done —
+                                // unless the person chose otherwise.
+                                let lanes_open = self.view_state.step_lanes_open(
+                                    &run.key,
+                                    &step.id,
+                                    step.state == StepState::Running,
+                                );
+                                if lanes_open {
+                                    let step_selected = selected == Some(step.id.as_str());
+                                    for lane in &step.lanes {
+                                        list = list.child(self.render_rail_lane_row(
+                                            run,
+                                            step,
+                                            lane,
+                                            step_selected,
+                                            window,
+                                            cx,
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1031,6 +1058,7 @@ impl FlowApp {
         run: &Run,
         step: &StepView,
         selected: Option<&str>,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let outcome = step_outcome(run, step);
@@ -1141,7 +1169,14 @@ impl FlowApp {
             );
         }
 
-        div()
+        let has_lanes = step.per_task && !step.lanes.is_empty();
+        let lanes_open = has_lanes
+            && self.view_state.step_lanes_open(
+                &run.key,
+                &step.id,
+                step.state == StepState::Running,
+            );
+        let mut row = div()
             .id(SharedString::from(row_selector.clone()))
             .debug_selector(move || row_selector.clone())
             .a11y_option(format!("Step {}", step.id), is_selected)
@@ -1163,9 +1198,48 @@ impl FlowApp {
                     .border_color(theme::accent())
             })
             .hover(|style| style.bg(theme::surface()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_run_step(id_for_click.clone(), cx);
-            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_rail_step(id_for_click.clone(), None, window, cx);
+            }));
+        if has_lanes {
+            let toggle_selector = format!("flow-rail-step-toggle-{}", step.id);
+            let toggle_run = run.key.clone();
+            let toggle_step = step.id.clone();
+            let toggle = div()
+                .id(SharedString::from(toggle_selector.clone()))
+                .debug_selector(move || toggle_selector.clone())
+                .a11y_toggle(format!("{} task rows", step.id), lanes_open)
+                .test_support()
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|style| style.bg(theme::raised()))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .w(px(theme::scaled(18.)))
+                .h(px(theme::scaled(20.)))
+                .rounded(px(4.))
+                .hover(|style| style.bg(theme::raised()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.view_state
+                        .toggle_step_lanes(&toggle_run, &toggle_step, lanes_open);
+                    cx.notify();
+                }))
+                .child(icon(
+                    if lanes_open {
+                        "icons/icon-chevron-down.svg"
+                    } else {
+                        "icons/icon-chevron-right.svg"
+                    },
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ));
+            row = row.child(toggle);
+        }
+        row = row
             .child(if spin {
                 // The state glyph is the spinner: motion is what says the
                 // step is working, so the row never repeats the word beside
@@ -1188,7 +1262,93 @@ impl FlowApp {
                 icon(state_icon(step.state), px(theme::icon_small()), color).into_any_element()
             })
             .child(detail)
-            .child(right)
+            .child(right);
+        row.into_any_element()
+    }
+
+    /// One task lane under a per-task step: the task's own state, number and
+    /// title. A click selects the step and this task in the Run tab's record.
+    fn render_rail_lane_row(
+        &self,
+        run: &Run,
+        step: &StepView,
+        lane: &LaneView,
+        step_selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lane_selector = format!("flow-rail-lane-{}-{:02}", step.id, lane.number);
+        let word = super::run_record::task_tab_word(lane.state);
+        let (current_step, current_task) = run.current_step_and_task();
+        let current = (current_step == step.id).then_some(current_task).flatten();
+        let resolved = self.view_state.resolve_step_task(
+            &run.key,
+            &step.id,
+            step.lanes.iter().map(|lane| lane.number),
+            current,
+        );
+        let is_selected = step_selected && resolved == Some(lane.number);
+        let color = state_color(lane.state);
+        let number = lane.number;
+        let title = lane.title.clone();
+        let step_id = step.id.clone();
+        let _ = window;
+        div()
+            .id(SharedString::from(lane_selector.clone()))
+            .debug_selector(move || lane_selector.clone())
+            .a11y_button(format!("Task {number:02}: {title}, {word}"))
+            .test_support()
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::raised()))
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .w_full()
+            .min_h(px(theme::scaled(30.)))
+            .pl(px(theme::scaled(38.)))
+            .pr(px(theme::scaled(12.)))
+            .py(px(theme::scaled(2.)))
+            .border_l_2()
+            .border_color(if is_selected {
+                theme::accent()
+            } else {
+                theme::hairline()
+            })
+            .when(is_selected, |row| row.bg(theme::surface()))
+            .hover(|style| style.bg(theme::surface()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_rail_step(step_id.clone(), Some(number), window, cx);
+            }))
+            .child(icon(state_icon(lane.state), px(theme::icon_tiny()), color))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(format!("{number:02}")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(if is_selected {
+                        theme::text()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(color)
+                    .child(word),
+            )
             .into_any_element()
     }
 
@@ -1196,6 +1356,7 @@ impl FlowApp {
         &self,
         run: &Run,
         selected: Option<&str>,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let root = div()
@@ -1289,8 +1450,8 @@ impl FlowApp {
                                 .border_color(theme::accent())
                         })
                         .hover(|style| style.bg(theme::surface()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_run_step(id_for_click.clone(), cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_rail_step(id_for_click.clone(), None, window, cx);
                         }))
                         .child(if step.state == StepState::Running && !motion::reduced() {
                             motion::spinner(

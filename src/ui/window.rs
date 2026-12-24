@@ -36,7 +36,7 @@ use crate::author_host::{AuthorRequest, AuthorSnapshot, AuthorStartError, Author
 use crate::door::SharedBoard;
 use crate::host::{self, Host, HostSnapshot};
 use crate::notify::{self, NoticeKind};
-use crate::store::{self, FlowSource, FlowView, RunFilter, RunKey, RunState, Snapshot};
+use crate::store::{self, FlowSource, FlowView, RunFilter, RunKey, RunState, Snapshot, StepState};
 use crate::theme;
 use crate::ui::history::History;
 use crate::ui::repo_flows::RepoFlowsEvent;
@@ -1210,6 +1210,62 @@ impl FlowApp {
         }
         self.push_history();
         self.view_state.select_step(&key, step);
+        cx.notify();
+    }
+
+    /// A step click in the Steps rail: the Run tab shows the step's record,
+    /// so it opens there, selects the step and, for a per-task step, the task
+    /// the click names — or the lane the step is working on (running), else
+    /// the task the step already resolved to. A real move pushes one history
+    /// entry; reselecting the same step and task is not navigation.
+    pub(crate) fn select_rail_step(
+        &mut self,
+        step: impl Into<String>,
+        task: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.selected_run.clone() else {
+            return;
+        };
+        let step = step.into();
+        let (resolved_task, running_task) = {
+            let Some(run) = self.snapshot.find(&key) else {
+                return;
+            };
+            let step_view = run.steps.iter().find(|view| view.id == step);
+            let (current_step, current_task) = run.current_step_and_task();
+            let current = (current_step == step).then_some(current_task).flatten();
+            let lane_tasks: Vec<u32> = step_view
+                .map(|view| view.lanes.iter().map(|lane| lane.number).collect())
+                .unwrap_or_default();
+            let resolved = self
+                .view_state
+                .resolve_step_task(&key, &step, lane_tasks, current);
+            let running = step_view.and_then(|view| {
+                view.lanes
+                    .iter()
+                    .find(|lane| lane.state == StepState::Running)
+                    .map(|lane| lane.number)
+            });
+            (resolved, running)
+        };
+        let task = task.or(running_task);
+        let target_open = self.section == Section::Runs && self.run_tab() == Some(RunTab::Run);
+        let same_step = self.view_state.selected_step(&key) == Some(step.as_str());
+        let same_task = task.is_none_or(|task| resolved_task == Some(task));
+        if target_open && same_step && same_task {
+            return;
+        }
+        if target_open {
+            self.push_history();
+        } else {
+            self.open_run_tab(RunTab::Run, window, cx);
+        }
+        self.view_state.select_step(&key, step.clone());
+        if let Some(task) = task {
+            self.view_state.select_task_for_step(&key, step, task);
+        }
         cx.notify();
     }
 

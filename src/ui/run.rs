@@ -596,7 +596,7 @@ impl FlowApp {
             body = body.child(separator);
         }
 
-        body.child(self.render_run_rail(run, selected.as_deref(), rail_width, cx))
+        body.child(self.render_run_rail(run, selected.as_deref(), rail_width, window, cx))
             .into_any_element()
     }
 

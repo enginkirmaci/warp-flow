@@ -130,6 +130,10 @@ pub struct RunSelection {
     rail_view: RailView,
     /// The step groups whose rows are open.
     expanded_groups: BTreeSet<String>,
+    /// The per-task steps whose task-lane rows a person explicitly opened or
+    /// closed. A step with no entry follows its state: open while running,
+    /// closed once it has finished.
+    step_lanes: BTreeMap<String, bool>,
     /// The changed files whose diffs are open inline.
     expanded_files: BTreeSet<String>,
     /// The artifacts/sessions open inline in the step record.
@@ -223,6 +227,11 @@ impl RunSelection {
         if !self.expanded_groups.remove(&group) {
             self.expanded_groups.insert(group);
         }
+    }
+
+    /// Whether a per-task step's lane rows were explicitly opened or closed.
+    pub fn step_lanes_chosen(&self, step: &str) -> Option<bool> {
+        self.step_lanes.get(step).copied()
     }
 
     /// Whether the changed file's diff is open inline.
@@ -424,6 +433,23 @@ impl ViewState {
     /// Fold or unfold a step group in one run.
     pub fn toggle_group(&mut self, key: &RunKey, group: impl Into<String>) {
         self.run_mut(key).toggle_group(group);
+    }
+
+    /// Whether a per-task step's lane rows are open in one run: the person's
+    /// own choice when they made one, else the step's state — open while it
+    /// runs, closed once it is over.
+    pub fn step_lanes_open(&self, key: &RunKey, step: &str, default_open: bool) -> bool {
+        self.run(key)
+            .and_then(|run| run.step_lanes_chosen(step))
+            .unwrap_or(default_open)
+    }
+
+    /// Fold or unfold one per-task step's lane rows in one run, recording the
+    /// choice against what was on screen.
+    pub fn toggle_step_lanes(&mut self, key: &RunKey, step: &str, currently_open: bool) {
+        self.run_mut(key)
+            .step_lanes
+            .insert(step.to_owned(), !currently_open);
     }
 
     /// Whether a changed file's diff is open inline in one run.

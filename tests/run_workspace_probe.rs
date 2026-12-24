@@ -3135,3 +3135,209 @@ fn a_cleaned_up_run_with_a_stale_held_marker_never_offers_the_held_approval(
 
     cleanup(home);
 }
+
+#[gpui_kit::gpui::test]
+fn per_task_steps_fold_their_task_lanes_and_a_click_selects_that_task(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("rail-lanes");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-lanes", "ready-for-agent", "Lanes", "Body.");
+    seed_run(
+        &repo,
+        "run-lanes",
+        "running",
+        "code@01",
+        &[
+            ("analyze", "-", 1, "done", "2026-11-21T12:00:00Z"),
+            ("code", "02", 1, "done", "2026-11-21T12:02:00Z"),
+            ("review", "01", 1, "done", "2026-11-21T12:03:00Z"),
+            ("review", "02", 1, "done", "2026-11-21T12:04:00Z"),
+            ("code", "01", 1, "running", "2026-11-21T12:05:00Z"),
+        ],
+    );
+    seed_workflow(
+        &repo,
+        "run-lanes",
+        "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\n\
+         [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n\n\
+         [[step]]\nid = \"review\"\nkind = \"harness\"\nskill = \"review\"\nper_task = true\n\
+         depends_on = [\"code\"]\n",
+    );
+    seed_task(
+        &repo,
+        "run-lanes",
+        1,
+        "The form attaches files and Create writes them",
+    );
+    seed_task(
+        &repo,
+        "run-lanes",
+        2,
+        "Dropping a file on the composer attaches it",
+    );
+    seed_task(&repo, "run-lanes", 3, "The third task keeps its own tab");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-lanes");
+    let opened = history_len(cx, &page);
+
+    let selected_task = |cx: &mut VisualTestContext, step: &str| {
+        page.read_with(cx, |page, _| {
+            let key = page.selected_run_for_probe()?;
+            page.view_state_for_probe()
+                .selected_task_for_step(key, step)
+        })
+    };
+
+    // The running per-task step is open: its task lanes show as sub-rows,
+    // each with the task's own state word.
+    assert!(
+        cx.debug_bounds("flow-rail-lane-code-01").is_some(),
+        "the running step's first task lane is a sub-row"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-lane-code-02").is_some(),
+        "the running task's lane is a sub-row"
+    );
+    let lanes = [
+        bounds(cx, "flow-rail-lane-code-01"),
+        bounds(cx, "flow-rail-lane-code-02"),
+    ];
+    assert!(
+        lanes
+            .iter()
+            .all(|lane| lane.size.width > px(0.) && lane.size.height > px(0.)),
+        "each lane sub-row is laid out and clickable: {lanes:?}"
+    );
+    let lane_labels = labels(cx);
+    assert!(
+        lane_labels
+            .iter()
+            .any(|label| label.contains("The form attaches files and Create writes them"))
+            && lane_labels
+                .iter()
+                .any(|label| label.contains("Dropping a file on the composer attaches it")),
+        "each lane sub-row names its task: {lane_labels:?}"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-lane-analyze-01").is_none(),
+        "a step that is not per task has no task lanes"
+    );
+
+    // A finished per-task step starts folded: its lanes are hidden behind its
+    // disclosure until asked for.
+    assert!(
+        cx.debug_bounds("flow-rail-lane-review-01").is_none(),
+        "a done step's task lanes start collapsed"
+    );
+    click(cx, "flow-rail-step-toggle-review");
+    assert!(
+        cx.debug_bounds("flow-rail-lane-review-01").is_some()
+            && cx.debug_bounds("flow-rail-lane-review-02").is_some(),
+        "the disclosure opens a done step's task lanes"
+    );
+    assert_eq!(
+        history_len(cx, &page),
+        opened,
+        "folding or unfolding lanes is view state, not navigation"
+    );
+    click(cx, "flow-rail-step-toggle-review");
+    assert!(
+        cx.debug_bounds("flow-rail-lane-review-01").is_none(),
+        "the disclosure folds the lanes again"
+    );
+
+    // The running step can be folded by hand and comes back the same way.
+    let before_toggle = selected_step(cx, &page);
+    click(cx, "flow-rail-step-toggle-code");
+    assert!(
+        cx.debug_bounds("flow-rail-lane-code-01").is_none()
+            && cx.debug_bounds("flow-rail-lane-code-02").is_none(),
+        "a running step's lanes can be folded by hand"
+    );
+    assert_eq!(
+        selected_step(cx, &page),
+        before_toggle,
+        "toggling the disclosure never changes the selected step"
+    );
+    click(cx, "flow-rail-step-toggle-code");
+    assert!(cx.debug_bounds("flow-rail-lane-code-02").is_some());
+
+    // A lane click opens the Run tab with that step and that exact task
+    // selected: the record's strip marks task 01 and shows its record.
+    click(cx, "flow-rail-lane-code-01");
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("code"));
+    assert_eq!(
+        selected_task(cx, "code"),
+        Some(1),
+        "clicking the task lane selects that task in the step"
+    );
+    assert_eq!(
+        cx.update(|window, _| window
+            .find_by_label("Task 01: The form attaches files and Create writes them")
+            .selected()),
+        Some(true),
+        "the record's task strip marks the clicked task"
+    );
+
+    // Every task of the strip is reachable at the 1500 px probe width: the
+    // strip wraps instead of clipping the tasks past the pane's edge.
+    let strip = bounds(cx, "flow-record-task-selector");
+    for number in ["01", "02", "03"] {
+        let tab = bounds(cx, &format!("flow-record-task-{number}"));
+        assert!(
+            tab.right() <= strip.right() + px(1.) && tab.left() >= strip.left() - px(1.),
+            "task {number} stays inside the strip's pane: {tab:?} in {strip:?}"
+        );
+        assert!(
+            tab.size.height > px(0.) && tab.size.width > px(0.),
+            "task {number} is laid out and clickable"
+        );
+    }
+    click(cx, "flow-record-task-03");
+    assert_eq!(
+        selected_task(cx, "code"),
+        Some(3),
+        "the third task can be selected from its tab"
+    );
+
+    // Clicking the step row itself selects the task the step is working on
+    // (its running lane), not the stale selection left on task 03, and the
+    // step's record is shown on the Run tab.
+    let before = history_len(cx, &page);
+    click(cx, "flow-rail-step-code");
+    assert_eq!(
+        selected_task(cx, "code"),
+        Some(1),
+        "a step click selects the running task, not a stale choice"
+    );
+    assert_eq!(
+        selected_step(cx, &page).as_deref(),
+        Some("code"),
+        "the step stays selected"
+    );
+    assert_eq!(
+        page.read_with(cx, |page, _| page.screen_for_probe()),
+        Some(Screen::Run),
+        "the step's record is shown on the Run tab"
+    );
+    let after = history_len(cx, &page);
+    assert_eq!(
+        after,
+        before + 1,
+        "moving from stale task 03 to the running task is one history step"
+    );
+    click(cx, "flow-rail-step-code");
+    assert_eq!(
+        history_len(cx, &page),
+        after,
+        "reselecting the same step and task is not navigation"
+    );
+
+    cleanup(home);
+}

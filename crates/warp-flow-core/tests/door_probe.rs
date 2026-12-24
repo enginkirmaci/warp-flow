@@ -1207,6 +1207,9 @@ const TWO_HARNESS_WORKFLOW: &str = r#"
 schema = 3
 name = "implement"
 revision = 1
+# This fake door reports one harness in every push, so the review step keeps
+# the harness the step declares instead of the flow-only reviewer profile.
+reviewer_read_only = false
 
 [[step]]
 id = "code"
