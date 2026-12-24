@@ -178,7 +178,11 @@ controls for other kinds may remain as fallback.
 - **A per-task step's task lanes are its sub-rows.** Under such a step the rail
   lists one row per task (state glyph, `NN`, task title, state word) so the
   step's own lanes are readable where the step is named. They follow the step's
-  state by default — open while it runs, folded once it is over — and a
+  work under them by default: open once some task has work recorded while at
+  least one task is still unfinished (neither done nor skipped), folded when
+  every task is finished or before any task has started. The step's own
+  aggregate state does not decide this — a step that reads `done` because one
+  task finished keeps its lanes open while another task has not run yet. A
   chevron on the step row (`flow-rail-step-toggle-<id>`) overrides that; the
   override is view state and pushes no history. The chevron is drawn only
   while its row is hovered (or the control has keyboard focus) and sits in

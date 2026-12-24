@@ -31,6 +31,25 @@ pub(crate) const MINI_RAIL_WIDTH: f32 = 56.;
 /// chevron is drawn only while the row is hovered (or focused).
 const RAIL_STEP_GROUP: &str = "rail-step";
 
+/// Whether a per-task step's lane rows start open: as soon as at least one of
+/// its tasks has work recorded while at least one task is still unfinished
+/// (not done and not skipped). A step whose tasks have all finished folds
+/// itself, and a step no task has reached yet stays folded too, so an opened
+/// rail is not a column of "not run yet" rows.
+fn lanes_open_by_default(step: &StepView) -> bool {
+    let any_started = step.lanes.iter().any(|lane| {
+        matches!(
+            lane.state,
+            StepState::Done | StepState::Running | StepState::Waiting | StepState::Failed
+        )
+    });
+    let all_finished = step
+        .lanes
+        .iter()
+        .all(|lane| matches!(lane.state, StepState::Done | StepState::Skipped));
+    any_started && !all_finished
+}
+
 /// A workflow phase, in the rail's top-to-bottom order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Phase {
@@ -880,12 +899,13 @@ impl FlowApp {
                                 list.child(self.render_rail_row(run, step, selected, window, cx));
                             if step.per_task && !step.lanes.is_empty() {
                                 // A per-task step's task lanes are its sub-rows:
-                                // open while it is running, folded once done —
-                                // unless the person chose otherwise.
+                                // open while some task still has work to do,
+                                // folded once every task is finished — unless
+                                // the person chose otherwise.
                                 let lanes_open = self.view_state.step_lanes_open(
                                     &run.key,
                                     &step.id,
-                                    step.state == StepState::Running,
+                                    lanes_open_by_default(step),
                                 );
                                 if lanes_open {
                                     let step_selected = selected == Some(step.id.as_str());
@@ -1177,11 +1197,9 @@ impl FlowApp {
 
         let has_lanes = step.per_task && !step.lanes.is_empty();
         let lanes_open = has_lanes
-            && self.view_state.step_lanes_open(
-                &run.key,
-                &step.id,
-                step.state == StepState::Running,
-            );
+            && self
+                .view_state
+                .step_lanes_open(&run.key, &step.id, lanes_open_by_default(step));
         let mut row = div()
             .id(SharedString::from(row_selector.clone()))
             .debug_selector(move || row_selector.clone())

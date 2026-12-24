@@ -3152,8 +3152,10 @@ fn per_task_steps_fold_their_task_lanes_and_a_click_selects_that_task(cx: &mut T
         &[
             ("analyze", "-", 1, "done", "2026-11-21T12:00:00Z"),
             ("code", "02", 1, "done", "2026-11-21T12:02:00Z"),
+            ("fmt", "01", 1, "done", "2026-11-21T12:03:00Z"),
             ("review", "01", 1, "done", "2026-11-21T12:03:00Z"),
             ("review", "02", 1, "done", "2026-11-21T12:04:00Z"),
+            ("review", "03", 1, "done", "2026-11-21T12:04:00Z"),
             ("code", "01", 1, "running", "2026-11-21T12:05:00Z"),
         ],
     );
@@ -3162,6 +3164,8 @@ fn per_task_steps_fold_their_task_lanes_and_a_click_selects_that_task(cx: &mut T
         "run-lanes",
         "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\n\
          [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n\n\
+         [[step]]\nid = \"fmt\"\nkind = \"gate\"\ncommand = \"cargo fmt --check\"\nper_task = true\n\
+         depends_on = [\"code\"]\n\n\
          [[step]]\nid = \"review\"\nkind = \"harness\"\nskill = \"review\"\nper_task = true\n\
          depends_on = [\"code\"]\n",
     );
@@ -3229,16 +3233,26 @@ fn per_task_steps_fold_their_task_lanes_and_a_click_selects_that_task(cx: &mut T
         "a step that is not per task has no task lanes"
     );
 
-    // A finished per-task step starts folded: its lanes are hidden behind its
-    // disclosure until asked for.
+    // A step whose first task finished while the next task has not run yet
+    // stays open: its aggregate state is already `done`, but the work under it
+    // is not over.
+    assert!(
+        cx.debug_bounds("flow-rail-lane-fmt-01").is_some()
+            && cx.debug_bounds("flow-rail-lane-fmt-02").is_some(),
+        "a per-task step with finished and not-yet-run tasks stays open"
+    );
+
+    // A finished per-task step — every task done — starts folded: its lanes
+    // are hidden behind its disclosure until asked for.
     assert!(
         cx.debug_bounds("flow-rail-lane-review-01").is_none(),
-        "a done step's task lanes start collapsed"
+        "a step whose every task is finished starts collapsed"
     );
     click(cx, "flow-rail-step-toggle-review");
     assert!(
         cx.debug_bounds("flow-rail-lane-review-01").is_some()
-            && cx.debug_bounds("flow-rail-lane-review-02").is_some(),
+            && cx.debug_bounds("flow-rail-lane-review-02").is_some()
+            && cx.debug_bounds("flow-rail-lane-review-03").is_some(),
         "the disclosure opens a done step's task lanes"
     );
     assert_eq!(
