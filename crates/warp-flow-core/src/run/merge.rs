@@ -132,10 +132,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
             // queue insists on a clean main checkout. A failed commit is the
             // engine's failure, recorded as a blocked attempt with a repair
             // instead of leaving `run.md` saying `running`.
-            let record = format!("flow: record {}", self.issue_name());
-            if let Err(error) = self.commit_issue(&record) {
-                return self.block_merge_engine_failure(step, task, attempt, &error);
-            }
+            // No `flow: record` commit here (K01): the issue folder's uncommitted
+            // record is staged into the task's squash commit by the queue, so
+            // the task lands on `main` as one commit.
             self.attempts.insert(key.clone(), attempt);
 
             // A git failure — an unclean task worktree, a main checkout on
@@ -150,9 +149,24 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 main: "main".to_owned(),
                 gates: self.merge_gates(step)?,
                 push: step.push,
+                ledger: Some(self.issue.clone()),
             }) {
                 Ok(outcome) => outcome,
                 Err(error) => {
+                    // The squash commit now carries the engine's record, so a
+                    // commit that git refuses (a locked index, a failing hook)
+                    // is the engine failing to record its work: blocked, with
+                    // the repair that names it.
+                    if error
+                        .to_string()
+                        .contains("git could not commit the squash")
+                        || error
+                            .to_string()
+                            .contains("git could not stage the issue folder")
+                        || error.to_string().contains("squashing ")
+                    {
+                        return self.block_merge_engine_failure(step, task, attempt, &error);
+                    }
                     let failure = Failure {
                         outcome: FailureOutcome::Failed,
                         summary: format!("the merge queue could not finish: {error}"),
@@ -176,8 +190,34 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     if let Err(error) = self.record_row(step, Some(task), attempt, "merged") {
                         return self.block_merge_engine_failure(step, task, attempt, &error);
                     }
-                    let message = format!("flow: resolve task {:02}", task.number);
-                    if let Err(error) = self.commit_issue(&message) {
+                    // No `flow: resolve` commit (K01): the resolved task and the
+                    // `merged` row are amended into the squash commit that just
+                    // landed, while it is still `main`'s unpushed tip. The
+                    // amend changes the commit id, so the task records it again
+                    // and that line is folded in by a second amend.
+                    let folded = match crate::merge::fold_ledger_into(
+                        &repo,
+                        &commit,
+                        task.number,
+                        &self.issue,
+                    ) {
+                        Ok(folded) => folded,
+                        Err(error) => {
+                            return self.block_merge_engine_failure(step, task, attempt, &error);
+                        }
+                    };
+                    let commit = folded;
+                    // The `**Merged:**` line names the final commit, which an
+                    // amend cannot contain itself. It is written now and joins
+                    // `main` with the next task's squash commit, or with the
+                    // run's closing `flow: done` record.
+                    if let Err(error) = self.resolve_task(task.number, &commit) {
+                        return self.block_merge_engine_failure(step, task, attempt, &error);
+                    }
+                    if step.push
+                        && let Err(error) =
+                            crate::merge::push_main(&repo.root, &format!("merged {commit} locally"))
+                    {
                         return self.block_merge_engine_failure(step, task, attempt, &error);
                     }
                     let line = format!("{label} attempt {attempt}: merged {commit}");
@@ -197,8 +237,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     if let Err(error) = self.record_row(step, Some(task), attempt, "merged") {
                         return self.block_merge_engine_failure(step, task, attempt, &error);
                     }
-                    let message = format!("flow: resolve task {:02}", task.number);
-                    if let Err(error) = self.commit_issue(&message) {
+                    // No `flow: resolve` commit (K01): the reconciled record joins
+                    // the task's squash commit when that commit is still `main`'s
+                    // tip, and otherwise stays uncommitted until the next squash
+                    // commit or the run's closing `flow: done` record.
+                    if let Err(error) =
+                        crate::merge::fold_ledger_into(&repo, &commit, task.number, &self.issue)
+                    {
                         return self.block_merge_engine_failure(step, task, attempt, &error);
                     }
                     let line = format!(

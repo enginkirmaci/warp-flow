@@ -793,6 +793,9 @@ struct Choice {
     model: String,
     /// The reasoning effort the session asks for, when the step names one.
     effort: Option<String>,
+    /// The harness agent the session runs as, when the step names one
+    /// (`flow-review` for a read-only review, K08).
+    agent: Option<String>,
 }
 
 /// The order the engine prefers an available harness in: a managed connection
@@ -948,6 +951,7 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
         harness: chosen.id.clone(),
         model: model.key.clone(),
         effort,
+        agent: step.agent.clone().filter(|agent| !agent.trim().is_empty()),
     })
 }
 
@@ -1121,6 +1125,9 @@ impl DoorHarness {
         let mut create = base_params(harness, &directory);
         insert(&mut create, "title", &title);
         insert(&mut create, "model", model);
+        if let Some(agent) = &choice.agent {
+            insert(&mut create, "agent", agent);
+        }
         if let Err(error) = self.call("create", create) {
             // The run is already failing; drop the broad subscription on a
             // best-effort basis so it does not keep feeding this connection.
@@ -1886,6 +1893,12 @@ fn prompt_params(choice: &Choice, session: &str, directory: &str, text: &str) ->
     if let Some(effort) = &choice.effort {
         insert(&mut params, "variant", effort);
     }
+    // The door fills a missing `agent` with the app's default agent
+    // (`build`), and the v2 adapter switches the session to the prompt's
+    // agent, so a read-only review must name its agent on the prompt too.
+    if let Some(agent) = &choice.agent {
+        insert(&mut params, "agent", agent);
+    }
     params
 }
 
@@ -2114,6 +2127,7 @@ mod tests {
             harness: None,
             model: None,
             effort: None,
+            agent: None,
             command: None,
             cwd: None,
             timeout_secs: None,
@@ -2522,5 +2536,21 @@ mod tests {
                 other => panic!("neither-set is typed DoorUnavailable: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_read_only_review_names_flow_review_on_create_and_prompt() {
+        let mut review = step("review");
+        review.skill = Some("review".to_owned());
+        review.agent = Some("flow-review".to_owned());
+        let choice = choose(&catalog(), &review).expect("chosen");
+        assert_eq!(choice.agent.as_deref(), Some("flow-review"));
+        let prompt = prompt_params(&choice, "ses_1", "/tmp/repo", "review it");
+        assert_eq!(prompt["agent"], json!("flow-review"));
+
+        let plain = choose(&catalog(), &step("code")).expect("chosen");
+        assert_eq!(plain.agent, None);
+        let prompt = prompt_params(&plain, "ses_1", "/tmp/repo", "do it");
+        assert!(prompt.get("agent").is_none(), "no agent leaves the default");
     }
 }

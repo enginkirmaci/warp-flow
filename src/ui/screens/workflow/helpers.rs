@@ -310,6 +310,7 @@ fn new_step(id: &str, kind: StepKind, depends_on: Option<&[&str]>) -> Step {
         harness: None,
         model: None,
         effort: None,
+        agent: None,
         command: None,
         cwd: None,
         timeout_secs: None,
@@ -476,6 +477,9 @@ pub(super) fn new_graph() -> Workflow {
         revision: 1,
         max_parallel: 2,
         steps,
+        repo_map_cmd: None,
+        repo_map: Default::default(),
+        reviewer_read_only: true,
     }
 }
 

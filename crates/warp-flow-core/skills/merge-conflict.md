@@ -30,6 +30,12 @@ only there.
    `main` gained since the branch forked. Keep both intents where they can
    coexist; drop a side only when the spec or the task's `Done when` says that
    side is obsolete. Never resolve by taking one side's file wholesale.
+   Exception: generated or version-owned files (lockfiles such as `Cargo.lock`,
+   version manifests such as `Cargo.toml` or `version.toml`) carry no intent to
+   merge by hand. For those, take the current `main` side wholesale and re-run
+   the generator or check that produces them (for example the lockfile update
+   or the version check); the `main` side and the re-run are the resolution.
+   The wholesale ban does not apply to them. Say so in the report.
 3. `git add` each resolved path. Do not leave a path unmerged and do not stage
    anything unrelated.
 4. `git rebase --continue` to replay the next commit, resolving and adding as

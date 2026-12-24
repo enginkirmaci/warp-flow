@@ -115,6 +115,7 @@ impl Fixture {
             main: "main".to_owned(),
             gates,
             push,
+            ledger: None,
         })
         .expect("the merge queue runs")
     }
@@ -132,6 +133,7 @@ fn task(number: u32, title: &str) -> Task {
         branch: None,
         base: None,
         merged: None,
+        files: Vec::new(),
     }
 }
 
@@ -441,6 +443,7 @@ fn a_worktree_on_another_branch_is_never_merged_as_the_recorded_one() {
         main: "main".to_owned(),
         gates: Vec::new(),
         push: false,
+        ledger: None,
     })
     .expect_err("the queue refuses a worktree on another branch");
 
@@ -615,6 +618,7 @@ fn an_already_merged_branch_with_push_attempts_the_push() {
         main: "main".to_owned(),
         gates: Vec::new(),
         push: true,
+        ledger: None,
     })
     .expect_err("a push with no remote fails and is reported");
     let message = error.to_string();
@@ -671,4 +675,181 @@ fn an_already_merged_branch_with_push_reaches_the_remote() {
         commit,
         "the reconciled merge's requested push reached the remote"
     );
+}
+
+#[test]
+fn a_task_branch_lands_as_one_squash_commit_and_keeps_its_branch() {
+    // K01 (S2): the task's commits, review fixes included, land on `main` as
+    // one ordinary commit; the branch itself stays for inspection.
+    let fixture = Fixture::new();
+    let task = task(1, "Add the merge queue");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create the worktree");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    fixture.commit_file(&worktree.path, "feature.txt", "done twice\n", "review fix");
+    let before = fixture
+        .git(&fixture.repo, &["rev-list", "--count", "main"])
+        .trim()
+        .parse::<u32>()
+        .expect("count");
+
+    let outcome = fixture.run_merge(&worktree, vec![gate("check", "true")], false);
+    let commit = match outcome {
+        MergeOutcome::Merged { commit } => commit,
+        other => panic!("expected the squash to land, got {other:?}"),
+    };
+    let after = fixture
+        .git(&fixture.repo, &["rev-list", "--count", "main"])
+        .trim()
+        .parse::<u32>()
+        .expect("count");
+    assert_eq!(
+        after,
+        before + 1,
+        "one task adds exactly one commit to main"
+    );
+    let parents = fixture.git(
+        &fixture.repo,
+        &["rev-list", "--parents", "-n", "1", &commit],
+    );
+    assert_eq!(
+        parents.split_whitespace().count(),
+        2,
+        "the squash commit has a single parent: {parents}"
+    );
+    assert_eq!(
+        fixture
+            .git(&fixture.repo, &["log", "-1", "--format=%s", &commit])
+            .trim(),
+        format!("flow: merge task 01 ({})", worktree.branch)
+    );
+    let body = fixture.git(&fixture.repo, &["log", "-1", "--format=%B", &commit]);
+    assert!(
+        body.contains(&format!("Flow-Branch: {}", worktree.branch)),
+        "the commit records the branch it squashed: {body}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("feature.txt")).expect("feature on main"),
+        "done twice\n"
+    );
+    assert!(
+        fixture
+            .git(&fixture.repo, &["branch", "--list", &worktree.branch])
+            .contains(&worktree.branch),
+        "the task branch is kept"
+    );
+}
+
+#[test]
+fn the_issue_folder_joins_the_squash_commit_when_a_ledger_is_named() {
+    // K01: the run's uncommitted record is staged into the task's commit
+    // instead of a `flow: record` commit of its own.
+    let fixture = Fixture::new();
+    let task = task(1, "Ledger joins");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create the worktree");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let issue = fixture.repo.join(".scratch/demo");
+    fs::create_dir_all(&issue).expect("issue folder");
+    fs::write(issue.join("run.md"), "record\n").expect("run.md");
+
+    let outcome = merge(MergeRequest {
+        repo: fixture.repo(),
+        worktree: worktree.clone(),
+        main: "main".to_owned(),
+        gates: Vec::new(),
+        push: false,
+        ledger: Some(issue.clone()),
+    })
+    .expect("the merge queue runs");
+    assert!(
+        matches!(outcome, MergeOutcome::Merged { .. }),
+        "{outcome:?}"
+    );
+    let files = fixture.git(&fixture.repo, &["show", "--name-only", "--format=", "HEAD"]);
+    assert!(files.contains("feature.txt"), "{files}");
+    assert!(files.contains(".scratch/demo/run.md"), "{files}");
+    assert_eq!(fixture.git(&fixture.repo, &["status", "--porcelain"]), "");
+}
+
+/// Write the gate cache entry the engine records when task `task`'s own
+/// per-task gates pass (K14).
+fn cache_gate_tree(fixture: &Fixture, task: u32, tree: &str) {
+    let dir = fixture.repo.join(".git/warp-flow-cache/gate-tree");
+    fs::create_dir_all(&dir).expect("gate cache directory");
+    fs::write(dir.join(format!("task-{task:02}")), format!("{tree}\n")).expect("cached tree");
+}
+
+#[test]
+fn an_unchanged_rebased_tree_skips_the_per_task_gates_with_a_proof() {
+    // K14: the rebased tree is the tree the task's gates passed on, so the
+    // merge does not run them again and records the tree-hash proof.
+    let fixture = Fixture::new();
+    let task = task(1, "Cached gates");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create the worktree");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let tree = fixture
+        .git(&worktree.path, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_owned();
+    cache_gate_tree(&fixture, 1, &tree);
+
+    // This gate fails whenever it runs, so a merge proves it was skipped.
+    let outcome = fixture.run_merge(&worktree, vec![gate("check", "exit 1")], false);
+    assert!(
+        matches!(outcome, MergeOutcome::Merged { .. }),
+        "the cached gates are skipped: {outcome:?}"
+    );
+    let proof = fs::read_to_string(
+        fixture
+            .repo
+            .join(".git/warp-flow-cache/gate-tree/task-01.hit"),
+    )
+    .expect("the cache hit is recorded");
+    assert!(proof.contains(&tree), "the proof names the tree: {proof}");
+    assert!(fixture.repo.join("feature.txt").exists());
+}
+
+#[test]
+fn a_rebase_that_changes_the_tree_reruns_the_per_task_gates() {
+    // K14: `main` moved with another file, so the rebased tree differs from
+    // the cached one and the per-task gates run again.
+    let fixture = Fixture::new();
+    let task = task(1, "Changed tree");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create the worktree");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let tree = fixture
+        .git(&worktree.path, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_owned();
+    cache_gate_tree(&fixture, 1, &tree);
+    fixture.commit_file(&fixture.repo, "other.txt", "main moved\n", "main moves");
+    let before = fixture.head(&fixture.repo);
+
+    let marker = fixture._scratch.path.join("gate-ran");
+    let command = format!("touch {}", marker.display());
+    let outcome = fixture.run_merge(&worktree, vec![gate("check", &command)], false);
+    assert!(
+        matches!(outcome, MergeOutcome::Merged { .. }),
+        "the rebased branch merges: {outcome:?}"
+    );
+    assert_ne!(before, fixture.head(&fixture.repo));
+    assert!(marker.exists(), "the per-task gate ran again");
+    assert!(
+        !fixture
+            .repo
+            .join(".git/warp-flow-cache/gate-tree/task-01.hit")
+            .exists(),
+        "no cache hit is recorded when the tree changed"
+    );
+    let cached = fs::read_to_string(fixture.repo.join(".git/warp-flow-cache/gate-tree/task-01"))
+        .expect("cached tree");
+    let rebased = fixture
+        .git(&worktree.path, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_owned();
+    assert_eq!(
+        cached.trim(),
+        rebased,
+        "the rerun records the tree it passed"
+    );
+    assert_ne!(cached.trim(), tree);
 }

@@ -47,14 +47,20 @@ pub struct MergeRequest {
     pub gates: Vec<Gate>,
     /// Whether to push the main branch to its configured upstream afterwards.
     pub push: bool,
+    /// The run's issue folder, when it is inside the repository. Its
+    /// uncommitted record (spec, task files, `run.md`, repairs, sessions) is
+    /// staged into the task's squash commit instead of being committed on its
+    /// own before the merge, so one task lands as one commit on `main` (K01).
+    pub ledger: Option<PathBuf>,
 }
 
 /// What the merge queue did, or the first reason it stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeOutcome {
-    /// The branch was rebased, passed its gates and merged into `main`.
+    /// The branch was rebased, passed its gates and landed on `main` as one
+    /// squash commit.
     Merged {
-        /// The merge commit, as `git rev-parse HEAD` reports it.
+        /// The squash commit, as `git rev-parse HEAD` reports it.
         commit: String,
     },
     /// The rebase or the merge conflicted; the operation was aborted and the
@@ -63,11 +69,11 @@ pub enum MergeOutcome {
         /// The conflicting paths, relative to the checkout's root.
         files: Vec<String>,
     },
-    /// `main` already carries the merge of this branch: the merge landed
+    /// `main` already carries this branch's work: the squash commit landed
     /// before the run recorded it, so the queue reconciles the record instead
-    /// of merging the same branch twice.
+    /// of landing the same branch twice.
     AlreadyMerged {
-        /// The merge commit already on `main`.
+        /// The squash commit already on `main`.
         commit: String,
     },
     /// A gate failed after the rebase; `tail` is the gate's output tail (or
@@ -107,13 +113,22 @@ pub enum MergeOutcome {
     NothingToDo,
 }
 
-/// Merge one task branch into `main`, in the order decision 9 prescribes.
+/// Land one task branch on `main` as one commit, in the order decision 9
+/// prescribes, with the task squashed (K01, S2).
 ///
 /// 1. refuse a dirty main checkout;
 /// 2. rebase the task branch onto `main` in its worktree;
 /// 3. run every gate in the worktree, stopping at the first failure;
-/// 4. merge `--no-ff` into `main` in the main checkout;
+/// 4. `git merge --squash` the verified branch into `main` and commit the
+///    result once, together with the run's uncommitted issue folder when
+///    [`MergeRequest::ledger`] names one;
 /// 5. push, only when `request.push` is set.
+///
+/// The squash commit is an ordinary commit whose subject stays
+/// `flow: merge task NN (<branch>)` and whose body records the task branch and
+/// the tip the gates measured (`Flow-Branch:`, `Flow-Tip:` trailers), which is
+/// how a later attempt recognises a squash that landed before it was recorded.
+/// The task branch itself is not moved and stays until cleanup (ADR-0021).
 ///
 /// The main checkout must be on the `main` branch; a detached `HEAD` or another
 /// branch is refused with [`MergeOutcome::NotOnMain`], because merging into the
@@ -123,9 +138,9 @@ pub enum MergeOutcome {
 ///
 /// Returns [`Error::Run`] when git cannot be started or does not report what it
 /// did, when the task branch cannot be rebased for a reason other than a
-/// conflict, when a merge succeeded without creating the expected commit, or
-/// when a requested push fails. A failed push happens after the local merge, so
-/// the merge commit exists even though the outcome is an error.
+/// conflict, when the squash succeeded without creating the expected commit, or
+/// when a requested push fails. A failed push happens after the local commit, so
+/// the squash commit exists even though the outcome is an error.
 pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     let MergeRequest {
         repo,
@@ -133,7 +148,9 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
         main,
         gates,
         push,
+        ledger,
     } = request;
+    let ledger = ledger.and_then(|issue| ledger_pathspec(&repo.root, &issue));
 
     // 1. A merge queue never merges on top of someone else's uncommitted work.
     let status = git(&repo.root, &["status", "--porcelain", "-z"])?;
@@ -211,12 +228,39 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     // and the merge would land nothing: resolving the task here would close the
     // run on work this merge did not land.
     if ahead_count(&repo.root, &main, &worktree.branch)? == 0 {
+        // The rebase dropped every commit because its patch is already on
+        // `main`. When this branch's squash commit is the one that put it
+        // there, an earlier attempt landed it before the run recorded it.
+        if let Some(commit) = landed_merge(&repo.root, &worktree.branch, &main)? {
+            if push && ledger.is_none() {
+                push_main(
+                    &repo.root,
+                    &format!(
+                        "task branch `{}` was already merged as {commit}",
+                        worktree.branch
+                    ),
+                )?;
+            }
+            return Ok(MergeOutcome::AlreadyMerged { commit });
+        }
         return Ok(MergeOutcome::NothingToDo);
     }
 
     // 3. The gates measure the rebased branch, not the one coding finished on.
-    for gate in gates {
-        let gate = in_worktree(gate, &worktree.path);
+    //    When the rebased tree is the tree the task's own gates already passed,
+    //    their result holds for it and they are not run again (K14). The tree
+    //    is compared, not the commit: a rebase that changed nothing about the
+    //    content keeps the tree, and any content change gives a new one.
+    let rebased_tree = tree_of(&worktree.path)?;
+    let cached = read_gate_tree(&repo, worktree.task).filter(|tree| *tree == rebased_tree);
+    if let Some(tree) = cached.as_deref() {
+        // The cache hit is recorded with its tree-hash proof (K14).
+        record_gate_cache_hit(&repo, worktree.task, tree);
+    }
+    let gates = if cached.is_some() { Vec::new() } else { gates };
+    let ran_gates = cached.is_none();
+    for gate in &gates {
+        let gate = in_worktree(gate.clone(), &worktree.path);
         match gate.run()? {
             GateOutcome::Passed { .. } => {}
             GateOutcome::Failed { tail, .. } => {
@@ -232,6 +276,13 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
                 });
             }
         }
+    }
+
+    if ran_gates && !gates.is_empty() {
+        // Remember the tree these gates passed, so the next merge attempt of
+        // this task can skip them when the rebase leaves that tree unchanged.
+        let passed_tree = tree_of(&worktree.path)?;
+        write_gate_tree(&repo, worktree.task, &passed_tree)?;
     }
 
     // A gate may act, and the checkout it ran in is what will be merged. Check
@@ -274,49 +325,105 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     let main_before = rev_parse(&repo.root, &main, "the main branch")?;
     let branch_tip = rev_parse(&repo.root, &worktree.branch, "the task branch tip")?;
 
-    // 4. Merge the verified branch into the main checkout, without a
-    //    fast-forward so the task keeps its own merge point.
+    // 4. Squash the verified branch into the main checkout: one task, one
+    //    commit on `main` (K01). The branch ref itself is left alone.
     let message = format!(
         "flow: merge task {:02} ({})",
         worktree.task, worktree.branch
     );
-    let merged = git(
-        &repo.root,
-        &["merge", "--no-ff", "-m", &message, "--", &worktree.branch],
-    )?;
-    if !merged.ok {
-        let files = conflicted_files(&repo.root);
+    let squashed = git(&repo.root, &["merge", "--squash", "--", &worktree.branch])?;
+    if !squashed.ok {
+        let files = conflicted_files(&repo.root)?;
+        // A squash writes no MERGE_HEAD, so `merge --abort` may refuse; a
+        // reset to HEAD clears the index and the conflicted files instead.
         let aborted = git(&repo.root, &["merge", "--abort"])?;
-        let files = files?;
+        if !aborted.ok {
+            let reset = git(&repo.root, &["reset", "--merge"])?;
+            if !reset.ok {
+                return Err(Error::Run(format!(
+                    "squashing {} into {main} failed, and the main checkout could not be restored: {}",
+                    worktree.branch,
+                    reset.message()
+                )));
+            }
+        }
         if files.is_empty() {
             return Err(git_failure(
-                format!("merge {} into {main}", worktree.branch),
+                format!("squash {} into {main}", worktree.branch),
                 &repo.root,
-                &merged,
+                &squashed,
             ));
-        }
-        if !aborted.ok {
-            return Err(Error::Run(format!(
-                "merging {} into {main} conflicted, and `git merge --abort` failed: {}",
-                worktree.branch,
-                aborted.message()
-            )));
         }
         return Ok(MergeOutcome::Conflicted { files });
     }
 
-    // `git merge` exits zero for "Already up to date" too, so a successful exit
-    // is not proof that a merge commit exists. Verify the commit the queue is
-    // about to record: a new commit whose first parent is the pre-merge `main`
-    // and whose second parent is the branch tip the gates measured.
+    // The run's record joins the task's commit instead of a `flow: record`
+    // commit of its own.
+    if let Some(ledger) = ledger.as_deref() {
+        let added = git(&repo.root, &["add", "-A", "--", ledger])?;
+        if !added.ok {
+            return Err(git_failure("stage the issue folder", &repo.root, &added));
+        }
+    }
+
+    let staged = git(&repo.root, &["diff", "--cached", "--quiet", "HEAD"])?;
+    if staged.ok {
+        // Nothing to land. When this branch's squash commit is already on
+        // `main`, an earlier attempt landed it before the run recorded it, and
+        // the record is reconciled instead of calling the branch empty.
+        if let Some(commit) = landed_merge(&repo.root, &worktree.branch, &main)? {
+            if push && ledger.is_none() {
+                push_main(
+                    &repo.root,
+                    &format!(
+                        "task branch `{}` was already merged as {commit}",
+                        worktree.branch
+                    ),
+                )?;
+            }
+            return Ok(MergeOutcome::AlreadyMerged { commit });
+        }
+        // Nothing to land: the branch's content is already on `main`.
+        return Ok(MergeOutcome::NothingToDo);
+    }
+
+    let body = format!(
+        "{message}\n\nSquashed task branch `{}` at {branch_tip}.\n\nFlow-Branch: {}\nFlow-Tip: {branch_tip}\n",
+        worktree.branch, worktree.branch
+    );
+    let committed = git(
+        &repo.root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "--quiet",
+            "-m",
+            &body,
+        ],
+    )?;
+    if !committed.ok {
+        // Leave `main` as the queue found it: drop the squashed changes and
+        // the staged record, which stays uncommitted in the issue folder.
+        let _ = git(&repo.root, &["reset", "--merge"]);
+        return Err(git_failure(
+            format!("commit the squash of {}", worktree.branch),
+            &repo.root,
+            &committed,
+        ));
+    }
+
+    // Verify the commit the queue is about to record: a new commit whose only
+    // parent is the `main` the queue checked.
     let head = git(&repo.root, &["rev-parse", "HEAD"])?;
     if !head.ok {
-        return Err(git_failure("read the merge commit", &repo.root, &head));
+        return Err(git_failure("read the squash commit", &repo.root, &head));
     }
     let commit = head.stdout.trim();
     if commit.is_empty() {
         return Err(Error::Run(format!(
-            "git reported a successful merge but no HEAD in {}",
+            "git reported a successful commit but no HEAD in {}",
             repo.root.display()
         )));
     }
@@ -326,7 +433,7 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     let parents = git(&repo.root, &["rev-list", "--parents", "-n", "1", commit])?;
     if !parents.ok {
         return Err(git_failure(
-            "read the merge commit's parents",
+            "read the squash commit's parent",
             &repo.root,
             &parents,
         ));
@@ -334,11 +441,9 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     let mut fields = parents.stdout.split_whitespace();
     let _commit = fields.next();
     let first = fields.next();
-    let second = fields.next();
-    if first != Some(main_before.as_str()) || second != Some(branch_tip.as_str()) {
+    if first != Some(main_before.as_str()) || fields.next().is_some() {
         return Err(Error::Run(format!(
-            "git merge in {} exited successfully but HEAD {commit} is not a new merge commit of \
-             `{}` ({branch_tip}) onto `{main}` ({main_before}); refusing to record it as merged",
+            "git commit in {} exited successfully but HEAD {commit} is not a new squash commit of `{}` ({branch_tip}) onto `{main}` ({main_before}); refusing to record it as merged",
             repo.root.display(),
             worktree.branch,
         )));
@@ -347,7 +452,9 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
 
     // 5. Local first; a push is the only network step and the only one that
     //    can run after the merge commit exists.
-    if push {
+    // With a ledger the runner still amends this commit to fold in the
+    // resolved task, so it pushes afterwards (`push_landed`), not here.
+    if push && ledger.is_none() {
         push_main(&repo.root, &format!("merged {commit} locally"))?;
     }
 
@@ -404,7 +511,7 @@ fn rev_parse(dir: &Path, rev: &str, what: &str) -> Result<String> {
 }
 
 /// Push `main` to its configured upstream, naming what the push followed.
-fn push_main(root: &Path, context: &str) -> Result<()> {
+pub(crate) fn push_main(root: &Path, context: &str) -> Result<()> {
     let pushed = git(root, &["push"])?;
     if !pushed.ok {
         return Err(Error::Run(format!(
@@ -495,6 +602,30 @@ fn landed_merge(dir: &Path, branch: &str, main: &str) -> Result<Option<String>> 
     if tip.is_empty() {
         return Ok(None);
     }
+    // Squash commits (K01) name the branch they landed in a trailer.
+    let squashed = git(
+        dir,
+        &[
+            "log",
+            "--format=%H%x09%(trailers:key=Flow-Branch,valueonly,separator=%x2C)",
+            main,
+        ],
+    )?;
+    if !squashed.ok {
+        return Err(git_failure(
+            format!("list the squash commits on `{main}`"),
+            dir,
+            &squashed,
+        ));
+    }
+    for line in squashed.stdout.lines() {
+        if let Some((commit, branches)) = line.split_once('\t')
+            && branches.split(',').any(|name| name.trim() == branch)
+        {
+            return Ok(Some(commit.to_owned()));
+        }
+    }
+    // Merge commits of runs from before the squash.
     let merges = git(dir, &["rev-list", "--merges", "--parents", main])?;
     if !merges.ok {
         return Err(git_failure(
@@ -690,6 +821,145 @@ fn git_failure(action: impl fmt::Display, dir: &Path, run: &GitRun) -> Error {
         dir.display(),
         run.message()
     ))
+}
+
+/// The issue folder as a pathspec relative to the repository root, or `None`
+/// when it lies outside the repository (then it cannot be committed from here).
+fn ledger_pathspec(root: &Path, issue: &Path) -> Option<String> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let issue = issue.canonicalize().unwrap_or_else(|_| issue.to_path_buf());
+    let relative = issue.strip_prefix(&root).ok()?;
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    Some(relative.to_string_lossy().into_owned())
+}
+
+/// The tree of `HEAD` in `dir`, as `git rev-parse HEAD^{tree}` reports it.
+pub(crate) fn tree_of(dir: &Path) -> Result<String> {
+    let run = git(dir, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    if !run.ok {
+        return Err(git_failure("read the tree of HEAD", dir, &run));
+    }
+    Ok(run.stdout.trim().to_owned())
+}
+
+/// Where the gate cache keeps the tree task `task`'s own gates passed on.
+fn gate_tree_path(repo: &Repo, task: u32) -> Option<PathBuf> {
+    let run = git(&repo.root, &["rev-parse", "--git-common-dir"]).ok()?;
+    if !run.ok {
+        return None;
+    }
+    let dir = PathBuf::from(run.stdout.trim());
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        repo.root.join(dir)
+    };
+    Some(
+        dir.join("warp-flow-cache")
+            .join("gate-tree")
+            .join(format!("task-{task:02}")),
+    )
+}
+
+/// Record that task `task`'s per-task gates passed on `tree` (K14).
+pub(crate) fn write_gate_tree(repo: &Repo, task: u32, tree: &str) -> Result<()> {
+    let Some(path) = gate_tree_path(repo, task) else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            Error::Run(format!("could not create {}: {error}", parent.display()))
+        })?;
+    }
+    std::fs::write(&path, format!("{}\n", tree.trim()))
+        .map_err(|error| Error::Run(format!("could not write {}: {error}", path.display())))
+}
+
+/// Record a gate-cache hit for task `task` with the tree hash that proved it.
+fn record_gate_cache_hit(repo: &Repo, task: u32, tree: &str) {
+    let Some(path) = gate_tree_path(repo, task) else {
+        return;
+    };
+    let proof = path.with_file_name(format!("task-{task:02}.hit"));
+    let _ = std::fs::write(
+        proof,
+        format!(
+            "gate cache hit: rebased tree {tree} equals the tree task {task:02}'s gates passed on; per-task gates skipped\n"
+        ),
+    );
+}
+
+/// Forget task `task`'s cached gate tree, after one of its gates failed.
+pub(crate) fn clear_gate_tree(repo: &Repo, task: u32) {
+    if let Some(path) = gate_tree_path(repo, task) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The tree task `task`'s per-task gates last passed on, if recorded.
+fn read_gate_tree(repo: &Repo, task: u32) -> Option<String> {
+    let path = gate_tree_path(repo, task)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let tree = text.trim();
+    (!tree.is_empty()).then(|| tree.to_owned())
+}
+
+/// Fold the run's record written after the squash (the resolved task, the
+/// `merged` row) into that squash commit, so the task stays one commit on
+/// `main` (K01). Only `commit` is amended, and only while it is still `main`'s
+/// tip and carries this task's `Flow-Branch` trailer; only the issue folder is
+/// added. Returns the commit id afterwards (unchanged when nothing was folded).
+pub fn fold_ledger_into(repo: &Repo, commit: &str, task: u32, issue: &Path) -> Result<String> {
+    let Some(ledger) = ledger_pathspec(&repo.root, issue) else {
+        return Ok(commit.to_owned());
+    };
+    let head = rev_parse(&repo.root, "HEAD", "the main tip")?;
+    if head != commit {
+        return Ok(commit.to_owned());
+    }
+    let branch = git(
+        &repo.root,
+        &[
+            "log",
+            "-1",
+            "--format=%(trailers:key=Flow-Branch,valueonly)",
+            commit,
+        ],
+    )?;
+    let prefix = format!("agent/{task:02}-");
+    if !branch.stdout.trim().starts_with(&prefix) {
+        return Ok(commit.to_owned());
+    }
+    let status = git(&repo.root, &["status", "--porcelain", "--", &ledger])?;
+    if status.stdout.trim().is_empty() {
+        return Ok(commit.to_owned());
+    }
+    let added = git(&repo.root, &["add", "-A", "--", &ledger])?;
+    if !added.ok {
+        return Err(git_failure("stage the issue folder", &repo.root, &added));
+    }
+    let amended = git(
+        &repo.root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--no-verify",
+            "--quiet",
+        ],
+    )?;
+    if !amended.ok {
+        return Err(git_failure(
+            "fold the issue folder into the squash commit",
+            &repo.root,
+            &amended,
+        ));
+    }
+    rev_parse(&repo.root, "HEAD", "the amended squash commit")
 }
 
 #[cfg(test)]

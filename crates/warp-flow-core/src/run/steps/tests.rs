@@ -208,6 +208,79 @@ produces = "spec.md"
 }
 
 #[test]
+fn design_attachments_reach_analyze_and_review_but_not_code() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    let folder = issue.join(crate::artifact::ATTACHMENTS_DIR);
+    fs::create_dir_all(&folder).expect("attachments folder");
+    fs::write(folder.join("design.png"), b"png").expect("png");
+    let mut harness = FakeHarness::new();
+    for step in ["analyze", "code", "review"] {
+        harness.script(
+            step,
+            Scripted::Done {
+                files: Vec::new(),
+                text: "ok".to_owned(),
+            },
+        );
+    }
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    let mut runner = Runner::new(config).expect("runner");
+    runner.run().expect("run");
+    let calls = runner.harness().calls();
+    for id in ["analyze", "review"] {
+        let call = calls
+            .iter()
+            .find(|call| call.step.id == id)
+            .unwrap_or_else(|| panic!("{id} ran"));
+        assert!(
+            call.prompt.contains("`design.png`"),
+            "{id} must name the design attachment: {}",
+            call.prompt
+        );
+    }
+    let code = calls
+        .iter()
+        .find(|call| call.step.id == "code")
+        .expect("code ran");
+    assert!(
+        !code.prompt.contains("The request") && !code.prompt.contains("design.png"),
+        "a code session is not sent the design attachments: {}",
+        code.prompt
+    );
+}
+
+#[test]
 fn a_prompt_without_attachments_names_none() {
     let dir = TempDir::new();
     let issue = issue(&dir);

@@ -298,7 +298,7 @@ fn worktree_count(root: &Path) -> usize {
 }
 
 fn merge_subjects(fixture: &Fixture) -> String {
-    fixture.git(&fixture.root, &["log", "--merges", "--format=%s", "main"])
+    fixture.git(&fixture.root, &["log", "--format=%s", "main"])
 }
 
 #[test]
@@ -341,7 +341,10 @@ fn the_chain_merges_both_tasks_and_resolves_them() {
     assert!(merges.contains("flow: merge task 01"), "{merges}");
     assert!(merges.contains("flow: merge task 02"), "{merges}");
     assert_eq!(
-        merges.lines().filter(|line| !line.is_empty()).count(),
+        merges
+            .lines()
+            .filter(|line| line.starts_with("flow: merge task"))
+            .count(),
         2,
         "{merges}"
     );

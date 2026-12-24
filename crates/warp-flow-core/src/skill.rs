@@ -21,9 +21,18 @@ const REVIEW: &str = include_str!("../skills/review.md");
 const SUMMARY: &str = include_str!("../skills/summary.md");
 /// The document behind `skill = "merge-conflict"`.
 const MERGE_CONFLICT: &str = include_str!("../skills/merge-conflict.md");
+/// The document behind `skill = "fix-gates"`.
+const FIX_GATES: &str = include_str!("../skills/fix-gates.md");
 
 /// Every skill this build ships, in the order a workflow should offer them.
-pub const NAMES: &[&str] = &["analyze", "code", "review", "summary", "merge-conflict"];
+pub const NAMES: &[&str] = &[
+    "analyze",
+    "code",
+    "review",
+    "summary",
+    "merge-conflict",
+    "fix-gates",
+];
 
 /// The document for `name`, or `None` when this build does not ship it.
 ///
@@ -36,6 +45,7 @@ pub fn document(name: &str) -> Option<&'static str> {
         "review" => Some(REVIEW),
         "summary" => Some(SUMMARY),
         "merge-conflict" => Some(MERGE_CONFLICT),
+        "fix-gates" => Some(FIX_GATES),
         _ => None,
     }
 }
@@ -70,6 +80,9 @@ mod tests {
         assert!(document("repair").is_none());
         assert!(document("split").is_none());
         assert!(document("").is_none());
-        assert_eq!(shipped(), "analyze, code, review, summary, merge-conflict");
+        assert_eq!(
+            shipped(),
+            "analyze, code, review, summary, merge-conflict, fix-gates"
+        );
     }
 }

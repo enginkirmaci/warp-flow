@@ -627,6 +627,7 @@ mod tests {
             branch: None,
             base: None,
             merged: None,
+            files: Vec::new(),
         }
     }
 

@@ -1,7 +1,8 @@
 # Skill: review
 
-You review one task's branch against its spec, in that task's worktree. You may
-fix what you find; you may not widen the task.
+You review one task's branch against its spec, in that task's worktree. You
+are a strict read-only reviewer: you never modify source files and you never
+commit. Report what you find; you may not widen the task.
 
 ## Read first
 
@@ -10,6 +11,10 @@ fix what you find; you may not widen the task.
   files it touches in context.
 - The repository's `AGENTS.md` and its standards docs, so you review against
   this codebase's rules rather than your preferences.
+- The branch and the commit you review: `git rev-parse --abbrev-ref HEAD`
+  and `git rev-parse HEAD`. Record both, with the full hash, at the top of
+  the review body; a short hash can stop naming the reviewed commit after a
+  rebase.
 
 ## Look for, in this order
 
@@ -22,13 +27,28 @@ fix what you find; you may not widen the task.
    accessibility behaviour for UI.
 4. **Tests.** Do they assert the acceptance criteria, or something adjacent?
    Would they fail if the feature regressed?
+5. **Facts.** Check the facts the spec and the task file state: API
+   signatures, syntax, paths, names, commands. A fact that is wrong is a
+   finding: name where it is written, what it says, and what the code or the
+   repository actually shows. You do not correct the spec or the task file
+   yourself.
+6. **Departures.** If the diff departs from the task text, decide which kind
+   of departure it is. A departure that corrects a wrong fact while keeping
+   the task's intent is recorded in the review body as a correction. A
+   departure that widens the scope is a finding.
 
 ## Do
 
-- Fix the small things and commit them on the task branch: a missing test, a
-  wrong error message, a naming slip, a doc line.
-- For anything larger than a small fix, do not improvise. Report it as the
-  review's finding, with the file, the line and what to do.
+- Do not fix anything yourself, not even small things: no edits, no new
+  files, no commits on the task branch. Report every problem, small or large,
+  as a finding with the file, the line and what to do. The fix happens in the
+  `code` step the review routes back to.
+- Tell a small fix from new behavior, and report both as findings. A test
+  that only closes a gap in the acceptance criteria is a small fix: report
+  it as a finding labelled `small fix`, naming the test to add and what it
+  must assert. New behavior, or a change to behavior the task did not ask
+  for, is a finding labelled `behavior`. The label tells the `code` step how
+  large the change is; it never means you make the change.
 - Do not review other tasks, do not merge, do not push, do not touch `main`.
 
 ## Output
@@ -54,9 +74,15 @@ missing file, a missing or blank `verdict:` and any other word as a failed
 attempt, writing a repair naming the file, rather than reading silence as
 `ready`. A change you would not land as it stands gets `changes`.
 
-Below the front matter, the body of findings: what you checked, what you fixed,
-and what remains. The small fixes are already committed on the task branch; a
-finding is what you did not fix. Name files and lines, not feelings.
+Below the front matter, the first lines of the body record what you
+reviewed:
+
+    Branch: <branch name>
+    HEAD: <full hash from git rev-parse HEAD>
+
+Then the body of findings: what you checked and what
+remains. Every problem you found is a finding, including small ones. Name files
+and lines, not feelings.
 
 When the verdict is `changes`, every finding names the file, the line and what
 to do, because the engine hands this file straight to the step that will fix it

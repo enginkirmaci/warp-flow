@@ -13,9 +13,9 @@ id = "analyze"
 kind = "harness"
 enabled = true
 skill = "analyze"
-harness = "opencode-v2"
+harness = "opencode-v2-flow"
 model = "opencode-go/deepseek-v4.1-flash"
-effort = "max"
+effort = "high"
 produces = "spec.md"
 per_task = false
 push = false
@@ -39,9 +39,9 @@ id = "code"
 kind = "harness"
 enabled = true
 skill = "code"
-harness = "opencode-v2"
+harness = "opencode-v2-flow"
 model = "opencode-go/deepseek-v4.1-flash"
-effort = "max"
+effort = "low"
 per_task = true
 push = false
 
@@ -119,12 +119,16 @@ max = 2
 # Review ajanı temiz bağlamda çalışır. Code'dan farklı bir model koymak
 # bağımsız bakış sağlar:
 # model = "<farkli-veya-daha-guclu-model>"
+# REVIEWER_READ_ONLY varsayılan açık (K08): review adımı, opencode-v2-flow
+# profilindeki tam salt-okunur `flow-review` ajanıyla çalışır (kaynak kodda
+# edit/write kapalı; yalnız .scratch/ altındaki review artefaktı yazılabilir).
+# Kapatmak için dosyanın üstüne `reviewer_read_only = false` ekleyin.
 [[step]]
 id = "review"
 kind = "harness"
 enabled = true
 skill = "review"
-harness = "opencode-v2"
+harness = "opencode-v2-flow"
 model = "opencode-go/deepseek-v4.1-flash"
 effort = "high"
 produces = "review.md"
@@ -163,9 +167,9 @@ id = "resolve-conflict"
 kind = "harness"
 enabled = true
 skill = "merge-conflict"
-harness = "opencode-v2"
+harness = "opencode-v2-flow"
 model = "opencode-go/deepseek-v4.1-flash"
-effort = "max"
+effort = "high"
 depends_on = ["merge"]
 per_task = true
 push = false
@@ -175,8 +179,8 @@ push = false
 id = "fix-gates"
 kind = "harness"
 enabled = true
-skill = "code"
-harness = "opencode-v2"
+skill = "fix-gates"
+harness = "opencode-v2-flow"
 model = "opencode-go/deepseek-v4.1-flash"
 effort = "high"
 depends_on = ["merge"]
@@ -189,9 +193,9 @@ push = false
 [[step]]
 id = "summary"
 kind = "harness"
-enabled = true
+enabled = false
 skill = "summary"
-harness = "opencode-v2"
+harness = "opencode-v2-flow"
 model = "opencode-go/deepseek-v4.1-flash"
 effort = "high"
 depends_on = ["merge"]

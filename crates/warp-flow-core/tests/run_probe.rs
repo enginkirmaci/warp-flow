@@ -775,3 +775,145 @@ depends_on = ["analyze"]
         second.body
     );
 }
+
+// ---------------------------------------------------------------------------
+// K12: task `Files:` lists and file-overlap serialization in the scheduler.
+// ---------------------------------------------------------------------------
+
+const FILES_WORKFLOW: &str = r#"
+schema = 3
+name = "implement"
+revision = 1
+max_parallel = 2
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+"#;
+
+/// A harness that holds each session until `expected` sessions are inside it
+/// at once, and gives up waiting after a few seconds so a serial schedule
+/// fails an assertion instead of hanging the test.
+#[derive(Clone)]
+struct FilesOverlapHarness {
+    live: std::sync::Arc<std::sync::Mutex<usize>>,
+    peak: std::sync::Arc<std::sync::Mutex<usize>>,
+    release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    expected: usize,
+}
+
+impl FilesOverlapHarness {
+    fn new(expected: usize) -> Self {
+        Self {
+            live: Default::default(),
+            peak: Default::default(),
+            release: std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            expected,
+        }
+    }
+}
+
+impl Harness for FilesOverlapHarness {
+    fn run(&mut self, _request: &StepRequest) -> warp_flow_core::Result<StepOutcome> {
+        {
+            let mut live = self.live.lock().expect("live lock");
+            *live += 1;
+            let mut peak = self.peak.lock().expect("peak lock");
+            *peak = (*peak).max(*live);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let (lock, ready) = &*self.release;
+        let mut released = lock.lock().expect("release lock");
+        while !*released {
+            if *self.live.lock().expect("live lock") >= self.expected {
+                *released = true;
+                ready.notify_all();
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            released = ready
+                .wait_timeout(released, std::time::Duration::from_millis(50))
+                .expect("release wait")
+                .0;
+        }
+        drop(released);
+        *self.live.lock().expect("live lock") -= 1;
+        Ok(StepOutcome::Done {
+            wrote: Vec::new(),
+            text: "done".to_owned(),
+        })
+    }
+}
+
+/// Two ready tasks with no blocker between them, each carrying `files`.
+fn files_world(first: &str, second: &str) -> World {
+    let world = World::new(FILES_WORKFLOW);
+    world.git_repo();
+    for (number, files) in [(1u32, first), (2u32, second)] {
+        let mut text = task_text(number, &format!("Task {number:02}"), "None");
+        if !files.is_empty() {
+            text.push_str(files);
+        }
+        fs::write(
+            world
+                .issue
+                .join("issues")
+                .join(format!("{number:02}-task.md")),
+            text,
+        )
+        .expect("task file");
+    }
+    run_git(&world.root, &["add", "-A"]);
+    run_git(&world.root, &["commit", "--quiet", "-m", "tasks"]);
+    world
+}
+
+fn files_peak(world: &World, expected: usize) -> usize {
+    let harness = FilesOverlapHarness::new(expected);
+    let peak = std::sync::Arc::clone(&harness.peak);
+    let (mut runner, _log) = world.repo_runner(&world.root, harness);
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    let peak = *peak.lock().expect("peak lock");
+    peak
+}
+
+#[test]
+fn tasks_with_overlapping_files_do_not_run_in_parallel() {
+    let world = files_world(
+        "\n**Files:**\n- `./src/shared.rs`\n- src/a.rs\n",
+        "\n**Files:** src/b.rs, src/shared.rs\n",
+    );
+    assert_eq!(
+        files_peak(&world, 1),
+        1,
+        "two tasks that both name src/shared.rs must not be in flight together"
+    );
+    let run = world.run_md();
+    for row in ["| code | 01 | 1 | done |", "| code | 02 | 1 | done |"] {
+        assert!(run.body.contains(row), "{row} missing:\n{}", run.body);
+    }
+}
+
+#[test]
+fn tasks_with_disjoint_files_run_in_parallel() {
+    let world = files_world("\n**Files:**\n- src/a.rs\n", "\n## Files\n\n- `src/b.rs`\n");
+    assert_eq!(
+        files_peak(&world, 2),
+        2,
+        "tasks with disjoint Files lists run together when max_parallel is 2"
+    );
+}
+
+#[test]
+fn tasks_without_a_files_field_still_run_in_parallel() {
+    let world = files_world("", "");
+    assert_eq!(
+        files_peak(&world, 2),
+        2,
+        "task files without Files keep the old parallel behaviour"
+    );
+}

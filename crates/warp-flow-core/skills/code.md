@@ -20,11 +20,19 @@ directory; `main` is not yours to touch.
 2. Make the task's `Done when` true, and nothing adjacent to it.
 3. Add or update tests in the same change. A task without a test is unfinished
    unless the spec says why.
-4. Run the checks the repository documents for the code you touched — format,
-   check and the narrow test target. Do not run the whole gate suite; the run's
-   gates do that on the merge queue.
+4. Run only the narrow checks that prove this task: the narrow test target
+   (the test or probe named in `Done when`, or `--test <probe>`) that shows the
+   task's `Done when` is true, the format check, and `check`/`clippy` for the
+   crate you touched. Do not run the whole test suite or the whole gate suite,
+   even if `AGENTS.md` tells a developer to run the same gates locally for the
+   crates they touched: in a flow run the gates already run fmt, clippy and the
+   full suite after your commit. Run the full suite only when a repository
+   instruction explicitly asks the flow's `code` step itself to.
 5. Commit on the task branch. The subject names the task; the body says what
-   changed and why.
+   changed and why. If the repository bumps its version on commit (a pre-commit
+   hook) and the flow has a bump gate, commit with
+   `WARP_VERSION_SKIP=1 git commit …`. The version belongs to the bump gate on
+   `main`; a bump riding along on the task branch conflicts at merge.
 
 ## Rules
 
@@ -37,6 +45,10 @@ directory; `main` is not yours to touch.
 - Never edit a gate step, `.flow/workflow.toml`, `spec.md` or the task files.
 - If the task cannot be done as specified, stop and report exactly what blocks
   it. Do not invent scope to fill the gap.
+- If a fact in the task text (an API signature, a syntax, a path) is wrong but
+  the intent is clear, implement the intent and record the correction in your
+  report, including any `verify:` point you checked. Stop only when the
+  decision itself is unclear or needs a person.
 
 ## Output
 

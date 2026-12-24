@@ -63,6 +63,13 @@ pub enum StepKind {
     Cleanup,
 }
 
+/// The flow-only opencode v2 profile harness (K03).
+pub const FLOW_HARNESS: &str = "opencode-v2-flow";
+/// The strict read-only reviewer agent of the flow profile (K08).
+pub const FLOW_REVIEW_AGENT: &str = "flow-review";
+/// The skill that marks a review step.
+pub const REVIEW_SKILL: &str = "review";
+
 /// One node of a workflow graph.
 ///
 /// A step's place is its `depends_on`, and an omitted `depends_on` means "every
@@ -97,6 +104,11 @@ pub struct Step {
     /// variants. Unset means the model's own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The harness agent a harness step's session runs as, such as
+    /// `flow-review`. Unset means the harness default. The engine sets it on
+    /// `review` steps while `reviewer_read_only` is on (K08).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// The shell command a gate step runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -391,6 +403,24 @@ pub struct Workflow {
     /// The steps, in the order independent steps should run.
     #[serde(default, rename = "step")]
     pub steps: Vec<Step>,
+    /// The repository's own symbol-map command, run at the repository root
+    /// before `analyze` to outline the code for that step. Shorthand for
+    /// `[repo_map] command`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_map_cmd: Option<String>,
+    /// The pre-`analyze` symbol map settings ([`crate::repo_map`]).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::repo_map::RepoMapConfig::is_default"
+    )]
+    pub repo_map: crate::repo_map::RepoMapConfig,
+    /// `REVIEWER_READ_ONLY` (K08): whether `review` steps run as the strict
+    /// read-only `flow-review` agent of the `opencode-v2-flow` profile.
+    /// Default `true`: the reviewer cannot edit or write source files, and
+    /// findings go back to `code` through `verdict_changes`. Set
+    /// `reviewer_read_only = false` to let review run as before.
+    #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
+    pub reviewer_read_only: bool,
 }
 
 /// The default for `max_parallel`.
@@ -407,7 +437,40 @@ impl Workflow {
     ///
     /// TOML's or serde's own error.
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).map_err(|error| Error::Workflow(error.to_string()))
+        let mut workflow: Self =
+            toml::from_str(text).map_err(|error| Error::Workflow(error.to_string()))?;
+        workflow.apply_reviewer_read_only();
+        Ok(workflow)
+    }
+
+    /// Locks `review` steps to the strict read-only reviewer (K08).
+    ///
+    /// While `reviewer_read_only` is on (the default), every enabled harness
+    /// step whose skill is `review` and whose harness is an opencode v2
+    /// harness (`opencode-v2`, `opencode-v2-flow`, or unset) runs in the
+    /// flow-only `opencode-v2-flow` profile as its `flow-review` agent,
+    /// unless the step already names another agent.
+    fn apply_reviewer_read_only(&mut self) {
+        if !self.reviewer_read_only {
+            return;
+        }
+        for step in &mut self.steps {
+            if step.kind != StepKind::Harness || !step.enabled {
+                continue;
+            }
+            if step.skill.as_deref() != Some(REVIEW_SKILL) {
+                continue;
+            }
+            let opencode_v2 = matches!(
+                step.harness.as_deref(),
+                None | Some("opencode-v2") | Some(FLOW_HARNESS)
+            );
+            if !opencode_v2 || step.agent.is_some() {
+                continue;
+            }
+            step.harness = Some(FLOW_HARNESS.to_owned());
+            step.agent = Some(FLOW_REVIEW_AGENT.to_owned());
+        }
     }
 
     /// Read a workflow from `path`.
@@ -555,6 +618,7 @@ impl Workflow {
         if self.steps.is_empty() {
             return Err(Error::Workflow("the graph has no steps".to_owned()));
         }
+        crate::repo_map::validate_workflow(self)?;
         if self.max_parallel == 0 {
             return Err(Error::Workflow(
                 "max_parallel is 0; a run needs to be able to start at least one step".to_owned(),
@@ -1529,6 +1593,7 @@ mod tests {
             harness: None,
             model: None,
             effort: None,
+            agent: None,
             command: (kind == StepKind::Gate).then(|| "cargo test".to_owned()),
             cwd: None,
             timeout_secs: None,
@@ -1558,6 +1623,9 @@ mod tests {
             revision: 1,
             max_parallel: DEFAULT_MAX_PARALLEL,
             steps,
+            repo_map_cmd: None,
+            repo_map: Default::default(),
+            reviewer_read_only: true,
         }
     }
 
@@ -2975,5 +3043,99 @@ produces = "{produces}"
                 .validate()
                 .expect("a folder inside the measured tree is allowed");
         }
+    }
+
+    const REVIEW_FLOW: &str = r#"
+schema = 3
+name = "implement"
+revision = 5
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+harness = "opencode-v2"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+harness = "opencode-v2"
+produces = "review.md"
+"#;
+
+    #[test]
+    fn review_is_strict_read_only_by_default() {
+        let workflow = Workflow::parse(REVIEW_FLOW).expect("parses");
+        assert!(
+            workflow.reviewer_read_only,
+            "REVIEWER_READ_ONLY defaults on"
+        );
+        let review = workflow.steps.iter().find(|s| s.id == "review").unwrap();
+        assert_eq!(review.harness.as_deref(), Some(FLOW_HARNESS));
+        assert_eq!(review.agent.as_deref(), Some(FLOW_REVIEW_AGENT));
+        let code = workflow.steps.iter().find(|s| s.id == "code").unwrap();
+        assert_eq!(code.harness.as_deref(), Some("opencode-v2"));
+        assert_eq!(code.agent, None, "only review is locked");
+    }
+
+    #[test]
+    fn reviewer_read_only_false_leaves_review_as_declared() {
+        let text = REVIEW_FLOW.replace(
+            "revision = 5
+",
+            "revision = 5
+reviewer_read_only = false
+",
+        );
+        let workflow = Workflow::parse(&text).expect("parses");
+        assert!(!workflow.reviewer_read_only);
+        let review = workflow.steps.iter().find(|s| s.id == "review").unwrap();
+        assert_eq!(review.harness.as_deref(), Some("opencode-v2"));
+        assert_eq!(review.agent, None);
+    }
+
+    #[test]
+    fn a_review_on_another_harness_or_with_its_own_agent_is_left_alone() {
+        let dsh = REVIEW_FLOW.replace(
+            r#"skill = "review"
+harness = "opencode-v2""#,
+            r#"skill = "review"
+harness = "dsh""#,
+        );
+        let workflow = Workflow::parse(&dsh).expect("parses");
+        let review = workflow.steps.iter().find(|s| s.id == "review").unwrap();
+        assert_eq!(review.harness.as_deref(), Some("dsh"));
+        assert_eq!(review.agent, None);
+
+        let named = REVIEW_FLOW.replace(
+            r#"skill = "review"
+harness = "opencode-v2""#,
+            r#"skill = "review"
+harness = "opencode-v2"
+agent = "plan""#,
+        );
+        let workflow = Workflow::parse(&named).expect("parses");
+        let review = workflow.steps.iter().find(|s| s.id == "review").unwrap();
+        assert_eq!(review.agent.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn reviewer_read_only_round_trips_only_when_off() {
+        let on = Workflow::parse(REVIEW_FLOW).expect("parses");
+        let text = toml::to_string_pretty(&on).expect("serializes");
+        assert!(!text.contains("reviewer_read_only"));
+        let off = Workflow::parse(&REVIEW_FLOW.replace(
+            "revision = 5
+",
+            "revision = 5
+reviewer_read_only = false
+",
+        ))
+        .expect("parses");
+        let text = toml::to_string_pretty(&off).expect("serializes");
+        assert!(text.contains("reviewer_read_only = false"), "{text}");
+        let again = Workflow::parse(&text).expect("re-parses");
+        assert!(!again.reviewer_read_only);
     }
 }

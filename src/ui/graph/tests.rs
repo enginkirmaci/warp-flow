@@ -805,6 +805,9 @@ fn an_empty_graph_is_an_empty_picture() {
         revision: 1,
         max_parallel: 2,
         steps: Vec::new(),
+        repo_map_cmd: None,
+        repo_map: Default::default(),
+        reviewer_read_only: true,
     };
     let layout = layout(&workflow);
     assert!(layout.nodes.is_empty());

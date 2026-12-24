@@ -180,11 +180,14 @@ fn a_merge_step_marks_the_task_resolved_and_the_run_is_done() {
         Status::Resolved,
         "the merge step is the only writer of resolved"
     );
-    let merge_commit = run_git(&root, &["log", "--merges", "--format=%H", "main"])
-        .lines()
-        .next()
-        .map(str::to_owned)
-        .expect("the merge commit is on main");
+    let merge_commit = run_git(
+        &root,
+        &["log", "--format=%H", "--grep=^flow: merge task 01", "main"],
+    )
+    .lines()
+    .next()
+    .map(str::to_owned)
+    .expect("the merge commit is on main");
     assert_eq!(
         issue.task(1).expect("task 1").merged.as_deref(),
         Some(merge_commit.as_str()),
@@ -205,7 +208,7 @@ fn a_merge_step_marks_the_task_resolved_and_the_run_is_done() {
         "the merge attempt has a real finish stamp"
     );
     assert!(root.join("feature.txt").is_file(), "the branch landed");
-    let merges = run_git(&root, &["log", "--merges", "--format=%s", "main"]);
+    let merges = run_git(&root, &["log", "--format=%s", "main"]);
     assert!(merges.contains("flow: merge task 01"), "{merges}");
     let subjects = run_git(&root, &["log", "--format=%s", "main"]);
     assert!(
@@ -2004,10 +2007,17 @@ fn an_already_merged_branch_is_reconciled_and_resolves_the_task() {
         "the task whose merge landed before the crash is resolved"
     );
     assert_eq!(
-        run_git(&root, &["rev-list", "--count", "--merges", "main"])
-            .trim()
-            .parse::<u32>()
-            .expect("merge count"),
+        run_git(
+            &root,
+            &["log", "--format=%s", "--grep=^flow: merge task", "main"]
+        )
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+        .to_string()
+        .trim()
+        .parse::<u32>()
+        .expect("merge count"),
         1,
         "reconciliation makes no second merge commit"
     );
@@ -2447,10 +2457,17 @@ depends_on = ["merge"]
         document.body
     );
     assert_eq!(
-        run_git(&root, &["rev-list", "--count", "--merges", "main"])
-            .trim()
-            .parse::<u32>()
-            .expect("merge count"),
+        run_git(
+            &root,
+            &["log", "--format=%s", "--grep=^flow: merge task", "main"]
+        )
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+        .to_string()
+        .trim()
+        .parse::<u32>()
+        .expect("merge count"),
         1,
         "the landed merge is not repeated"
     );
@@ -2460,4 +2477,227 @@ depends_on = ["merge"]
         Status::Resolved,
         "the task remains resolved"
     );
+}
+
+#[test]
+fn a_landed_task_is_one_commit_on_main_with_the_ledger_folded_in() {
+    // K01: no `flow: record` or `flow: resolve` commit; the task's squash
+    // commit carries the issue folder, and the branch stays.
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    let repo = Repo::open(&root).expect("repo opens");
+    let opened = Issue::open(&issue).expect("issue opens");
+    let worktree =
+        TaskWorktree::create(&repo, opened.task(1).expect("task 1")).expect("worktree created");
+    record_branch(&issue, 1, &worktree.branch);
+    fs::write(worktree.path.join("feature.txt"), "done\n").expect("feature file");
+    run_git(&worktree.path, &["add", "feature.txt"]);
+    run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+    fs::write(worktree.path.join("feature.txt"), "done, reviewed\n").expect("review fix");
+    run_git(&worktree.path, &["commit", "--quiet", "-am", "review fix"]);
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "analyze",
+        Scripted::Done {
+            files: vec![(issue.join("spec.md"), "# Spec\n".to_owned())],
+            text: "analyzed".to_owned(),
+        },
+    );
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded".to_owned(),
+        },
+    );
+    let graph = workflow(MERGE_WORKFLOW);
+    let mut config = RunnerConfig::new(&issue, graph, harness);
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.max_attempts = 2;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let subjects = run_git(&root, &["log", "--format=%s", "main"]);
+    assert!(
+        !subjects.contains("flow: record") && !subjects.contains("flow: resolve"),
+        "no separate ledger commits: {subjects}"
+    );
+    assert_eq!(
+        subjects
+            .lines()
+            .filter(|line| line.starts_with("flow: merge task"))
+            .count(),
+        1,
+        "one task, one task commit: {subjects}"
+    );
+    let task_commit = run_git(
+        &root,
+        &["log", "--format=%H", "--grep=^flow: merge task 01", "main"],
+    )
+    .trim()
+    .to_owned();
+    let files = run_git(&root, &["show", "--name-only", "--format=", &task_commit]);
+    assert!(files.contains("feature.txt"), "{files}");
+    assert!(
+        files.contains(".scratch/demo/run.md")
+            && files.contains(".scratch/demo/issues/01-first.md"),
+        "the ledger is in the task commit: {files}"
+    );
+    let task_file = fs::read_to_string(issue.join("issues/01-first.md")).expect("task file");
+    assert!(task_file.contains("resolved"), "{task_file}");
+    assert!(
+        !run_git(&root, &["branch", "--list", &worktree.branch])
+            .trim()
+            .is_empty(),
+        "the task branch is kept until cleanup"
+    );
+    assert_eq!(run_git(&root, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn an_oversized_agents_file_blocks_the_session_before_it_starts() {
+    // K09: an AGENTS.md over 32 KiB stops the harness step with a repair.
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    fs::write(root.join("AGENTS.md"), "x".repeat(32 * 1024 + 1)).expect("AGENTS.md");
+    run_git(&root, &["add", "AGENTS.md"]);
+    run_git(&root, &["commit", "--quiet", "-m", "agents"]);
+
+    let repo = Repo::open(&root).expect("repo opens");
+    let harness = FakeHarness::new();
+    let graph = workflow(MERGE_WORKFLOW);
+    let mut config = RunnerConfig::new(&issue, graph, harness);
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.max_attempts = 2;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert!(
+        runner.harness().calls().is_empty(),
+        "no session starts over the limit"
+    );
+    let repairs = fs::read_dir(issue.join("repairs"))
+        .expect("repairs")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| fs::read_to_string(entry.path()).expect("repair"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(repairs.contains("32 KiB"), "{repairs}");
+}
+
+#[test]
+fn an_agents_file_at_the_limit_is_accepted() {
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    fs::write(root.join("AGENTS.md"), "x".repeat(32 * 1024)).expect("AGENTS.md");
+    assert!(crate::run::steps::agents_limit_exceeded(&root).is_none());
+    fs::write(root.join("AGENTS.md"), "x".repeat(32 * 1024 + 1)).expect("AGENTS.md");
+    assert!(crate::run::steps::agents_limit_exceeded(&root).is_some());
+    assert!(crate::run::steps::agents_limit_exceeded(&dir.path().join("absent")).is_none());
+}
+
+#[test]
+fn two_tasks_land_as_two_commits_on_main_and_keep_their_branches() {
+    // K01: two tasks land as two commits on `main`, with no `flow: record` or
+    // `flow: resolve` commit, and both branches stay until cleanup.
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    fs::write(
+        issue.join("issues/02-second.md"),
+        task_text(2, "Second task", "ready-for-agent"),
+    )
+    .expect("task 2");
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "two tasks"]);
+
+    let repo = Repo::open(&root).expect("repo opens");
+    let opened = Issue::open(&issue).expect("issue opens");
+    let mut branches = Vec::new();
+    for number in [1, 2] {
+        let worktree = TaskWorktree::create(&repo, opened.task(number).expect("task"))
+            .expect("worktree created");
+        record_branch(&issue, number, &worktree.branch);
+        let name = format!("feature-{number}.txt");
+        fs::write(worktree.path.join(&name), "done\n").expect("feature file");
+        run_git(&worktree.path, &["add", name.as_str()]);
+        run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+        fs::write(worktree.path.join(&name), "done, reviewed\n").expect("review fix");
+        run_git(&worktree.path, &["commit", "--quiet", "-am", "review fix"]);
+        branches.push(worktree.branch.clone());
+    }
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "branches recorded"]);
+
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "analyze",
+        Scripted::Done {
+            files: vec![(issue.join("spec.md"), "# Spec\n".to_owned())],
+            text: "analyzed".to_owned(),
+        },
+    );
+    for _ in 0..2 {
+        harness.script(
+            "code",
+            Scripted::Done {
+                files: Vec::new(),
+                text: "coded".to_owned(),
+            },
+        );
+    }
+    let graph = workflow(MERGE_WORKFLOW);
+    let mut config = RunnerConfig::new(&issue, graph, harness);
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.max_attempts = 2;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let subjects = run_git(&root, &["log", "--format=%s", "main"]);
+    assert!(
+        !subjects.contains("flow: record") && !subjects.contains("flow: resolve"),
+        "no separate ledger commits: {subjects}"
+    );
+    assert!(
+        !subjects.lines().any(|line| line == "review fix"),
+        "review fixes are squashed, not replayed: {subjects}"
+    );
+    assert_eq!(
+        subjects
+            .lines()
+            .filter(|line| line.starts_with("flow: merge task"))
+            .count(),
+        2,
+        "two tasks, two task commits: {subjects}"
+    );
+    for number in [1, 2] {
+        assert_eq!(
+            fs::read_to_string(root.join(format!("feature-{number}.txt"))).expect("landed"),
+            "done, reviewed\n"
+        );
+    }
+    // The first task's commit carries the ledger written up to its merge.
+    let first = run_git(
+        &root,
+        &["log", "--format=%H", "--grep=^flow: merge task 01", "main"],
+    );
+    let files = run_git(&root, &["show", "--name-only", "--format=", first.trim()]);
+    assert!(files.contains(".scratch/demo/run.md"), "{files}");
+    for branch in &branches {
+        assert!(
+            !run_git(&root, &["branch", "--list", branch])
+                .trim()
+                .is_empty(),
+            "{branch} is kept"
+        );
+    }
+    assert_eq!(run_git(&root, &["status", "--porcelain"]), "");
 }

@@ -139,5 +139,13 @@ deadline.
 a path dependency, not a workspace member, so **always run both**: a green
 `cargo test --locked` alone says nothing about the engine.
 
+A flow `code` session (and a `fix-gates` session) is narrower than a developer
+at the terminal: it runs only the narrow test target that proves its task's
+`Done when`, the format check, and `check`/`clippy` for the crate it touched.
+The run's gates run fmt, clippy and the full suite after the commit, so the
+`code` session does not repeat them. On a task branch it commits with
+`WARP_VERSION_SKIP=1 git commit …`, so the pre-commit hook does not bump the
+version; the run's `bump` gate owns the version on `main`.
+
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).

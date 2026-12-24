@@ -414,6 +414,22 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 if jobs.len() >= self.max_parallel() {
                     continue;
                 }
+                // Two tasks that name the same file in their `Files:` lists
+                // never run together, even when their worktrees are separate:
+                // each would edit its own copy and the second merge would
+                // conflict. The candidate waits for the next pass, after the
+                // task it overlaps has finished (the spec-kit `[P]` rule,
+                // decided by the engine instead of by the plan).
+                if let Some(candidate) = task.as_ref()
+                    && jobs.iter().any(|job| {
+                        job.task.as_ref().is_some_and(|running| {
+                            running.number != candidate.number
+                                && crate::artifact::files_overlap(&running.files, &candidate.files)
+                        })
+                    })
+                {
+                    continue;
+                }
                 let workdir = if step.kind == StepKind::Cleanup {
                     self.workdir.join(".worktrees")
                 } else {
@@ -465,6 +481,26 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         // answer through its prompt; consuming it first is
                         // what makes the prompt's input block find it.
                         self.consume_answer(&step, task.as_ref())?;
+                        // The `AGENTS.md` limit (K09) is checked before the
+                        // session starts, in the tree the session works in.
+                        if let Some(reason) = agents_limit_exceeded(&workdir) {
+                            let failure = Failure {
+                                outcome: FailureOutcome::Blocked,
+                                summary: reason,
+                                detail: None,
+                            };
+                            self.register_failure(
+                                &step,
+                                task.as_ref(),
+                                attempt,
+                                &failure,
+                                Retry::Never,
+                            )?;
+                            self.status = RunStatus::Blocked;
+                            self.write_run()?;
+                            self.log_line("run blocked");
+                            return Ok(RunStatus::Blocked);
+                        }
                         StepWork::Harness {
                             prompt: self.prompt(&step, task.as_ref())?,
                         }
@@ -1039,9 +1075,30 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 let label = step_label(&step, task.as_ref());
                 self.log_line(&format!("{label} attempt {}: {outcome}", report.attempt));
                 self.mark_done(&step, task.as_ref());
+                // The gate cache (K14): remember the tree a per-task gate
+                // passed on, so the merge can skip re-running the task's gates
+                // when its rebase leaves that tree unchanged.
+                if step.kind == StepKind::Gate
+                    && step.per_task
+                    && let Some(task) = task.as_ref()
+                    && let Some(repo) = self.repo.clone()
+                    && let Ok(worktree) = self.worktree(task)
+                    && let Ok(tree) = crate::merge::tree_of(&worktree.path)
+                {
+                    let _ = crate::merge::write_gate_tree(&repo, task.number, &tree);
+                }
                 Ok(None)
             }
             Some(failure) => {
+                // A failed per-task gate invalidates the gate cache (K14): an
+                // earlier gate of the chain may have recorded this same tree.
+                if step.kind == StepKind::Gate
+                    && step.per_task
+                    && let Some(task) = task.as_ref()
+                    && let Some(repo) = self.repo.as_ref()
+                {
+                    crate::merge::clear_gate_tree(repo, task.number);
+                }
                 if self.register_failure(
                     &step,
                     task.as_ref(),
@@ -1743,7 +1800,17 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // session has to discover. The list is the folder's files, so a file a
         // person drops into `attachments/` by hand is named too, and an issue
         // without the folder reads exactly as it did before the feature.
-        let attachments = crate::artifact::attachments(&self.issue);
+        // Design attachments (screenshots, reference PNGs) are inputs for the
+        // steps that decide and judge the plan, `analyze` and `review`. A
+        // `code` session works from the task file and the spec, so it is not
+        // sent to read them; neither are the repair and closing sessions.
+        let sees_attachments = matches!(step.skill.as_deref(), Some("analyze" | "review"))
+            || matches!(step.id.as_str(), "analyze" | "review");
+        let attachments = if sees_attachments {
+            crate::artifact::attachments(&self.issue)
+        } else {
+            Vec::new()
+        };
         if !attachments.is_empty() {
             let names: Vec<String> = attachments
                 .iter()
@@ -1998,6 +2065,20 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 ));
             }
         }
+        // The cached symbol map is context for `analyze` only: it outlines
+        // the repository so the session spends its reading on the request
+        // instead of discovery. Search and read tools stay available, so a
+        // symbol the map leaves out is still reachable.
+        if crate::repo_map::is_analyze_step(step) {
+            let root = self
+                .repo
+                .as_ref()
+                .map_or_else(|| self.workdir.clone(), |repo| repo.root.clone());
+            if let Some(section) = crate::repo_map::prompt_section(&root, &self.workflow) {
+                prompt.push_str(&section);
+            }
+        }
+
         prompt.push_str("\nWrite your files and report what you did.\n");
         Ok(prompt)
     }
@@ -2069,6 +2150,24 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let mut issue = Issue::open(&self.issue)?;
         issue.set_branch(task.number, branch)
     }
+}
+
+/// The hard upper bound for the `AGENTS.md` a session loads, in bytes (K09,
+/// the codex pattern).
+pub(crate) const AGENTS_LIMIT_BYTES: u64 = 32 * 1024;
+
+/// `Some(reason)` when `workdir/AGENTS.md` is larger than
+/// [`AGENTS_LIMIT_BYTES`]. A missing `AGENTS.md` is not an error.
+pub(crate) fn agents_limit_exceeded(workdir: &Path) -> Option<String> {
+    let path = workdir.join("AGENTS.md");
+    let size = std::fs::metadata(&path).ok()?.len();
+    (size > AGENTS_LIMIT_BYTES).then(|| {
+        format!(
+            "`{}` is {size} bytes, over the {AGENTS_LIMIT_BYTES}-byte (32 KiB) limit for AGENTS.md; \
+             shorten it before the run starts a session",
+            path.display()
+        )
+    })
 }
 
 #[cfg(test)]

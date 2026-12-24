@@ -30,6 +30,7 @@ pub mod layout;
 mod lock;
 pub mod merge;
 pub mod prepare;
+pub mod repo_map;
 pub mod review;
 pub mod run;
 mod session;

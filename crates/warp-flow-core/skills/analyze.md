@@ -20,6 +20,13 @@ size them, and a plan written with its spec cannot contradict it (ADR-0022).
 3. The code the request touches, by reading it — the files and the tests beside
    them. Never describe a file you have not opened, and never quote a line you
    have not seen. Read enough to name where each task lives and what proves it.
+   `Where it lives` gives file, function and test names. If you would state a
+   full call signature, a syntax or a constant value, open the pinned source
+   and verify it first. If you did not verify it, do not claim it: write
+   `verify:` instead, and the `code` session checks it in its own context.
+   Once the decision is clear, stop reading; implementation detail is the
+   `code` session's to verify. Every extra file you open is paid for again in
+   each later turn of this session.
 
 ## What the spec must settle
 
@@ -53,12 +60,14 @@ size them, and a plan written with its spec cannot contradict it (ADR-0022).
     **Status:** ready-for-agent
     **Category:** <category>
     **Blocked by:** None
+    **Files:**
+    - <path/to/file>
 
     ## What to build
     ## Where it lives
     ## Done when
 
-The three bold lines are read by the engine, not only by a person, so they carry
+The bold lines are read by the engine, not only by a person, so they carry
 exactly the words it knows:
 
 - `Status` is one of the tracker's canonical labels; write `ready-for-agent`.
@@ -67,6 +76,12 @@ exactly the words it knows:
 - `Category` is the repository's own word for the kind of work (its triage doc
   lists them); it must be there and must not be empty.
 - `Blocked by` is `None` or task numbers only, as in `01, 02`.
+- `Files` lists every repository file this task creates or changes, one
+  repo-relative path per bullet (an inline comma-separated list works too).
+  Write it in every task file: the engine reads it and never runs two tasks
+  that share a file at the same time, while tasks with disjoint lists and no
+  dependency between them may run in parallel. Name the tests the task edits
+  as well as the source.
 - The heading number is the file's number: `# 01: …` lives in `01-<slug>.md`.
 
 The body of each task is the detail the spec does not carry:
@@ -79,6 +94,14 @@ The body of each task is the detail the spec does not carry:
   Not "works".
 - **Tracer bullets.** Each task is a thin vertical slice that ends in a working,
   testable state — not "write the model" followed by "write the UI".
+- **Do not split work on shared files.** Slices that touch the same file —
+  a file more than one task would create or change — stay in one task; do not
+  split them into a chain of tasks that each reopen the same file. Each task
+  is a cost multiplier: it brings its own `code` session, gate set, review,
+  merge and commits. Name
+  the branches that can really run in parallel (disjoint `Files:` lists and no
+  dependency) in the spec's task table and in your report; if every slice
+  touches the same file, say so and say why it stays one task.
 - **Dependencies are real.** `Blocked by:` names only tasks whose *merge* must
   land first: a shared file, a moved API, a schema change. Everything else is
   parallel and must not be chained out of caution.
@@ -134,5 +157,10 @@ questions.
 - If the issue already carries a spec with acceptance criteria, do not rewrite
   it from scratch: check it against the code, correct what is wrong, and say in
   your report what you changed.
+- If `approve-plan` sent the plan back with a `no` (`answer_no`), do not redo
+  the analysis from scratch. Read the person's answer, keep the existing
+  `spec.md` and task files, and revise only the points the answer rejects or
+  questions. Say in your report which points you changed and that the rest is
+  unchanged.
 - If the request is too vague to write acceptance criteria for, write the spec
   with the gaps listed under Open questions instead of inventing requirements.

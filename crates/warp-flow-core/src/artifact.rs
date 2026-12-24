@@ -135,6 +135,14 @@ pub struct Task {
     /// the `**Merged:**` line. `None` until a merge lands (or for runs from
     /// before this field).
     pub merged: Option<String>,
+    /// The repository files this task changes, from its `Files:` field,
+    /// normalized relative to the repository root, sorted and deduplicated.
+    ///
+    /// Empty when the task file has no `Files:` field (every task written
+    /// before the field existed). The scheduler keeps two tasks whose lists
+    /// share a path from running at the same time; an empty list conflicts
+    /// with nothing.
+    pub files: Vec<String>,
 }
 
 impl Task {
@@ -242,6 +250,7 @@ impl Task {
         };
         let base = reference(BASE_KEY)?;
         let merged = reference(MERGED_KEY)?;
+        let files = parse_files(text);
 
         Ok(Self {
             number,
@@ -253,8 +262,181 @@ impl Task {
             branch,
             base,
             merged,
+            files,
         })
     }
+}
+
+/// The `Files:` field of a task file: the repository files the task changes.
+///
+/// Three spellings are read, because a session writes markdown by hand:
+///
+/// - a bold line with the paths inline, `**Files:** `a.rs`, `b.rs`` (a
+///   leading list marker, `- **Files:**`, is allowed);
+/// - a bold line followed by a bullet list, one path per bullet;
+/// - a `## Files` heading followed by a bullet list, or by inline paths.
+///
+/// Paths are split on commas outside backticks, stripped of backticks and
+/// list markers, and normalized relative to the repository root
+/// ([`normalize_task_file`]). `None`, `-` and `–` mean no files. A missing
+/// field is an empty list, so task files written before the field existed
+/// parse exactly as before.
+pub fn parse_files(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut files = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let Some((inline, heading)) = files_header(lines[index]) else {
+            index += 1;
+            continue;
+        };
+        push_file_entries(&mut files, inline);
+        index += 1;
+        let mut saw_bullet = false;
+        while index < lines.len() {
+            let line = lines[index].trim();
+            if line.is_empty() {
+                // A blank line before the first bullet is spacing; after the
+                // list it ends the field (unless this is a heading section,
+                // whose list may be spaced out).
+                if saw_bullet && !heading {
+                    break;
+                }
+                index += 1;
+                continue;
+            }
+            if line.starts_with('#') || bold_field(line).is_some() {
+                break;
+            }
+            if let Some(item) = bullet_item(line) {
+                // A checkbox is acceptance criteria, not a path.
+                if !(item.starts_with("[ ]") || item.starts_with("[x]") || item.starts_with("[X]"))
+                {
+                    push_file_entries(&mut files, item);
+                }
+                saw_bullet = true;
+                index += 1;
+                continue;
+            }
+            if heading && !saw_bullet {
+                push_file_entries(&mut files, line);
+                index += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// The inline value of a `Files:` header line, and whether it is a heading.
+fn files_header(line: &str) -> Option<(&str, bool)> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        if rest.starts_with(' ') || rest.starts_with('#') {
+            let title = rest
+                .trim_start_matches('#')
+                .trim()
+                .trim_end_matches(':')
+                .trim();
+            if title.eq_ignore_ascii_case("files") {
+                return Some(("", true));
+            }
+        }
+        return None;
+    }
+    let body = bullet_item(trimmed).unwrap_or(trimmed);
+    for prefix in ["**Files:**", "**Files**:", "Files:"] {
+        if body.len() >= prefix.len()
+            && body.is_char_boundary(prefix.len())
+            && body[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return Some((body[prefix.len()..].trim(), false));
+        }
+    }
+    None
+}
+
+/// The text of a markdown bullet, without its marker.
+fn bullet_item(line: &str) -> Option<&str> {
+    let line = line.trim();
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            return Some(rest.trim());
+        }
+    }
+    if matches!(line, "-" | "*" | "+") {
+        return Some("");
+    }
+    None
+}
+
+/// Split one `Files:` value into normalized paths and append them.
+fn push_file_entries(files: &mut Vec<String>, value: &str) {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_code = false;
+    for character in value.chars() {
+        match character {
+            '`' => {
+                in_code = !in_code;
+                current.push(character);
+            }
+            ',' if !in_code => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(character),
+        }
+    }
+    parts.push(current);
+    for part in parts {
+        if let Some(path) = normalize_task_file(&part) {
+            files.push(path);
+        }
+    }
+}
+
+/// One `Files:` entry as a repository-relative path, or `None` when it names
+/// no file (`None`, `-`, `–`, empty).
+///
+/// Surrounding whitespace, backticks and quotes, `./` prefixes, backslashes,
+/// duplicate slashes, a leading slash and a trailing slash are removed, so
+/// `./src\\a.rs` and `src/a.rs` are one path.
+pub fn normalize_task_file(entry: &str) -> Option<String> {
+    let mut value = entry.trim();
+    if let Some(item) = bullet_item(value) {
+        value = item;
+    }
+    value = value
+        .trim_matches(|c| c == '`' || c == '"' || c == '\'')
+        .trim();
+    if value.is_empty() || matches!(value, "-" | "–" | "—") || value.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+    let mut path = value.replace('\\', "/");
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.to_owned();
+    }
+    while path.contains("//") {
+        path = path.replace("//", "/");
+    }
+    let path = path.trim_start_matches('/').trim_end_matches('/').trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_owned())
+    }
+}
+
+/// Whether two tasks' `Files:` lists share at least one path.
+///
+/// An empty list shares nothing: a task that names no files is never held
+/// back by this rule.
+pub fn files_overlap(left: &[String], right: &[String]) -> bool {
+    left.iter().any(|path| right.contains(path))
 }
 
 /// Whether `value` is a commit SHA a task record may carry: 7 to 64 ASCII hex
@@ -1507,5 +1689,81 @@ mod tests {
         fs::create_dir_all(&issue).expect("issue folder");
         assert!(attachments(&issue).is_empty());
         assert!(attachments(dir.path().join("absent")).is_empty());
+    }
+
+    #[test]
+    fn files_field_missing_is_an_empty_list() {
+        let (_dir, issue) = issue_with(&[(1, "ready-for-agent", "None")]);
+        let issue = Issue::open(&issue).expect("opens");
+        assert!(issue.tasks()[0].files.is_empty());
+        assert!(parse_files("# 01: x\n\n## Where it lives\n\n- `src/a.rs`\n").is_empty());
+    }
+
+    #[test]
+    fn files_field_reads_a_bullet_list_under_the_bold_line() {
+        let text = "# 01: x\n\n**Status:** ready-for-agent\n- **Files:**\n  - `src/b.rs`\n  - src/a.rs\n\n## Scope\n- `src/not-a-file.rs`\n";
+        assert_eq!(parse_files(text), vec!["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn files_field_reads_inline_backticked_and_comma_separated_paths() {
+        assert_eq!(
+            parse_files("**Files:** `src/a.rs`, `src/b.rs`\n"),
+            vec!["src/a.rs", "src/b.rs"]
+        );
+        assert_eq!(
+            parse_files("**Files:** src/a.rs, src/b.rs\n"),
+            vec!["src/a.rs", "src/b.rs"]
+        );
+        assert!(parse_files("**Files:** None\n").is_empty());
+    }
+
+    #[test]
+    fn files_field_reads_a_files_heading() {
+        let text =
+            "# 01: x\n\n## Files\n\n- `src/a.rs`\n\n- `src/b.rs`\n\n## Done when\n- [ ] ok\n";
+        assert_eq!(parse_files(text), vec!["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn files_paths_are_normalized_relative_to_the_repository_root() {
+        assert_eq!(
+            normalize_task_file("`./src/a.rs`").as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            normalize_task_file("src\\a.rs").as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            normalize_task_file("/src//a.rs").as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            normalize_task_file("crates/x/").as_deref(),
+            Some("crates/x")
+        );
+        assert_eq!(normalize_task_file("None"), None);
+        let left = parse_files("**Files:**\n- ./src/a.rs\n- src/b.rs\n");
+        let right = parse_files("**Files:** `src/a.rs`\n");
+        let apart = parse_files("**Files:** `src/c.rs`\n");
+        assert!(files_overlap(&left, &right));
+        assert!(!files_overlap(&left, &apart));
+        assert!(
+            !files_overlap(&left, &[]),
+            "an empty list conflicts with nothing"
+        );
+    }
+
+    #[test]
+    fn a_parsed_task_carries_its_files() {
+        let dir = TempDir::new();
+        let issue = dir.path().join("demo");
+        fs::create_dir_all(issue.join("issues")).expect("issues");
+        let mut text = task_text(1, "ready-for-agent", "None");
+        text.push_str("\n**Files:**\n- `src/a.rs`\n");
+        fs::write(issue.join("issues/01-task.md"), text).expect("write");
+        let issue = Issue::open(&issue).expect("opens");
+        assert_eq!(issue.tasks()[0].files, vec!["src/a.rs"]);
     }
 }

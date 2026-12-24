@@ -46,6 +46,9 @@ watch the run and has five minutes.
 - Do not fix anything, do not commit, do not merge, do not push. You write one
   file and you are done.
 - Keep it short. A summary nobody reads is a summary that failed.
+- Do not report the run's status (for example that it is still `running` at
+  the `summary` step). The summary is written before `approve-result`, so that
+  status says nothing a reader can use, and the run screen already shows it.
 
 ## Output
 

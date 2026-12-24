@@ -1026,6 +1026,7 @@ impl WorkflowScreen {
             harness: None,
             model: None,
             effort: None,
+            agent: None,
             command: None,
             cwd: None,
             timeout_secs: None,
