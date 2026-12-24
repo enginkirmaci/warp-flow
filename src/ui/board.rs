@@ -313,26 +313,30 @@ impl FlowApp {
         // click lands, so the click uses the state the trigger was drawn with.
         let was_open = self.filter_open;
         let recorded = Rc::clone(&self.filter_anchor);
+        // The trigger says it filters runs (`Show: All runs`) and keeps the
+        // outlined menu shape, so it cannot be mistaken for the Runs list's
+        // quiet repository scope chips a pane to its left.
+        let shown = self.filter.trigger_label();
+        let trigger = menu_trigger(
+            "flow-runs-filter",
+            format!("Filter the runs: {}", shown),
+            shown,
+            self.filter.icon(),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.filter_open = !was_open;
+            cx.notify();
+        }))
+        .test_support();
         div()
             .relative()
             .flex()
             .items_center()
+            .child(trigger)
             .on_children_prepainted(move |bounds, _, _| {
                 let mut recorded = recorded.borrow_mut();
                 *recorded = bounds.first().copied();
             })
-            .child(
-                menu_trigger(
-                    "flow-runs-filter",
-                    format!("Filter the runs: {}", self.filter.label()),
-                    self.filter.label().to_owned(),
-                    self.filter.icon(),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.filter_open = !was_open;
-                    cx.notify();
-                })),
-            )
             .into_any_element()
     }
 
@@ -1082,7 +1086,7 @@ fn menu_trigger(
         .hover(|style| style.bg(theme::raised()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(icon(glyph, px(theme::icon_small()), theme::text_muted()))
-        .child(div().min_w_0().truncate().mx(px(6.)).child(label))
+        .child(label)
         .child(icon(
             "icons/icon-chevron-down.svg",
             px(theme::icon_small()),

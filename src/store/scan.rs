@@ -15,8 +15,8 @@ use warp_flow_core::worktree::Repo;
 
 use super::model::{Column, FlowView, RepoView, Run, RunKey, RunState, Snapshot};
 use super::reads::{
-    first_heading, is_attempt_row, open_questions, read_doc, read_evidence, read_repairs,
-    read_sessions, read_tasks, read_workflow, table_rows, workflow_name,
+    is_attempt_row, open_questions, read_doc, read_evidence, read_repairs, read_sessions,
+    read_tasks, read_workflow, table_rows, title_of, workflow_name,
 };
 use super::views::{log_steps, step_views, task_levels};
 use super::{absolute, folder_name};
@@ -547,7 +547,7 @@ fn scan_run(
         .as_ref()
         .map(|doc| doc.body.clone())
         .unwrap_or_default();
-    let title = first_heading(&spec).unwrap_or_else(|| id.clone());
+    let title = title_of(spec_doc.as_ref(), &id);
     let spec_status = spec_doc.as_ref().and_then(|doc| doc.value("status"));
 
     // run.md: status, step, workflow and the log table.

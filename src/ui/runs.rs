@@ -45,6 +45,15 @@ use crate::ui::new_run;
 use crate::ui::plural;
 use crate::ui::window::FlowApp;
 
+/// The Runs scope control's caption: the one line that says these chips pick
+/// repositories, not runs.
+const SCOPE_CAPTION: &str = "Repositories:";
+
+/// The sort row's caption: the visible words that name what the trigger
+/// orders. The trigger's accessible name is the full sentence
+/// (`Sort repositories: Attention first`), so both read the one phrase.
+const SORT_CAPTION: &str = "Sort repositories:";
+
 /// The Runs list pane: the header, the scope rows and the resize edge.
 impl FlowApp {
     pub(crate) fn render_runs_pane(
@@ -131,15 +140,38 @@ impl FlowApp {
                     .items_center()
                     .flex_wrap()
                     .gap(px(4.))
-                    .children(RepoFilter::ALL.map(|filter| {
-                        let count = match filter {
-                            RepoFilter::All => totals.active,
-                            RepoFilter::Attention => totals.attention,
-                            RepoFilter::Favorites => totals.favorites,
-                            RepoFilter::Archive => totals.archived,
-                        };
-                        self.repo_filter_chip(filter, count, "flow-runs-", cx)
-                    })),
+                    // The group's caption is the control's own name: these
+                    // chips scope the repository list, they never narrow the
+                    // board's cards (that is the board's `Show:` menu).
+                    .child(
+                        div()
+                            .id("flow-runs-scope-caption")
+                            .debug_selector(|| "flow-runs-scope-caption".into())
+                            .role(gpui::Role::Label)
+                            .aria_label(SCOPE_CAPTION)
+                            .test_support()
+                            .flex_shrink_0()
+                            .mr(px(2.))
+                            .text_size(px(theme::font_row_meta()))
+                            .text_color(theme::text_dim())
+                            .child(SCOPE_CAPTION),
+                    )
+                    // The Runs list carries no attention chip: the All Repos
+                    // row's own state line counts attention, so the scope
+                    // control stays three ways (all, favorites, archive).
+                    .children(
+                        [RepoFilter::All, RepoFilter::Favorites, RepoFilter::Archive].map(
+                            |filter| {
+                                let count = match filter {
+                                    RepoFilter::All => totals.active,
+                                    RepoFilter::Attention => totals.attention,
+                                    RepoFilter::Favorites => totals.favorites,
+                                    RepoFilter::Archive => totals.archived,
+                                };
+                                self.repo_filter_chip(filter, count, "flow-runs-", cx)
+                            },
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -149,7 +181,15 @@ impl FlowApp {
                     .gap(px(6.))
                     .text_size(px(theme::font_row_meta()))
                     .text_color(theme::text_muted())
-                    .child("Sort:")
+                    .child(
+                        div()
+                            .id("flow-runs-sort-caption")
+                            .debug_selector(|| "flow-runs-sort-caption".into())
+                            .role(gpui::Role::Label)
+                            .aria_label(SORT_CAPTION)
+                            .test_support()
+                            .child(SORT_CAPTION),
+                    )
                     .child(self.repo_sort_trigger("flow-runs-", false, cx)),
             );
 
@@ -177,7 +217,9 @@ impl FlowApp {
         if !rest.is_empty() {
             let (label, selector) = match self.repo_filter {
                 RepoFilter::All => ("Repositories", "flow-runs-band-repositories"),
-                RepoFilter::Attention => ("Needs attention", "flow-runs-band-attention"),
+                RepoFilter::Attention => {
+                    (RepoFilter::Attention.label(), "flow-runs-band-attention")
+                }
                 RepoFilter::Favorites => ("Favorites", "flow-runs-band-favorites"),
                 RepoFilter::Archive => ("Archive", "flow-runs-band-archive"),
             };
@@ -767,5 +809,12 @@ impl RunFilter {
             Self::Running => "icons/icon-arc.svg",
             Self::Landed => "icons/icon-check.svg",
         }
+    }
+
+    /// The trigger's own word: `Show: All runs`. It says the control filters
+    /// runs, so it cannot be read as the list's repository scope chips; the
+    /// filter's name itself stays in the store, where the menu's rows read it.
+    pub(crate) fn trigger_label(self) -> String {
+        format!("Show: {}", self.label())
     }
 }

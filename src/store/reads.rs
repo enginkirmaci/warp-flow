@@ -77,6 +77,27 @@ pub(super) fn first_heading(body: &str) -> Option<String> {
     })
 }
 
+/// A run's title: `spec.md`'s front-matter `title:`, else the first `# `
+/// heading of its body, else the folder id.
+///
+/// The title is the run's identity and it is data, so it has one schema rather
+/// than "whatever heading the body opens with": a brief that starts
+/// `# Implementation plan` must not rename its run. `folder` is the fallback
+/// the caller already knows (the folder name, or the question's file name). A
+/// malformed spec has no keys to read and keeps the heading its body shows; a
+/// blank `title:` is no title, not an empty one.
+pub(super) fn title_of(spec: Option<&DocView>, folder: &str) -> String {
+    let titled = spec
+        .and_then(|doc| doc.value("title"))
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    if let Some(title) = titled {
+        return title.to_owned();
+    }
+    spec.and_then(|doc| first_heading(&doc.body))
+        .unwrap_or_else(|| folder.to_owned())
+}
+
 /// `run.md`'s workflow and revision, when it records one.
 pub(super) fn workflow_name(document: Option<&DocView>) -> Option<String> {
     let name = document.and_then(|doc| doc.value("workflow"))?;

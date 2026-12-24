@@ -634,18 +634,46 @@ fn filter_scope_and_query_show_the_contextual_empty_states_and_clear_filters(
         |cx: &mut VisualTestContext| page.read_with(cx, |page, _| page.history_len_for_probe());
     assert_eq!(history(cx), 0);
 
+    // The board's filter says what it filters and sits beside the board's own
+    // count; the Runs list's scope chips say they scope repositories.
+    let find = |cx: &mut VisualTestContext, label: &str| {
+        cx.update(|window, _| window.try_find_by_label(label))
+    };
+    assert!(
+        find(cx, "Filter the runs: Show: All runs").is_some(),
+        "the board filter names itself and the active filter: {:?}",
+        cx.update(|window, _| window
+            .elements()
+            .iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .filter(|label| label.contains("Filter"))
+            .collect::<Vec<_>>()),
+    );
+
     // The filter menu is on the board header; choosing Landed narrows the
     // board, summary and count without touching the Runs list's totals.
     click(cx, "flow-runs-filter");
     assert!(cx.debug_bounds("flow-filter-menu").is_some());
     assert!(cx.debug_bounds("flow-filter-clear").is_none());
     click(cx, "flow-filter-landed");
+    assert!(
+        find(cx, "Filter the runs: Show: Landed").is_some(),
+        "the trigger's word follows the active filter"
+    );
     assert!(cx.debug_bounds("flow-card-repo-b-done").is_some());
     assert!(cx.debug_bounds("flow-card-repo-a-move").is_none());
     assert!(cx.debug_bounds("flow-card-repo-a-ask").is_none());
     assert!(
         cx.debug_bounds("flow-runs-repo-repo-a").is_some(),
         "the Runs list keeps every repository under a filter"
+    );
+    assert!(
+        find(cx, "Repositories:").is_some(),
+        "the scope caption is unchanged by a run filter"
+    );
+    assert!(
+        find(cx, "All repositories, 3").is_some(),
+        "the scope chips are unchanged by a run filter"
     );
     cx.update(|window, _| {
         assert_eq!(
@@ -1141,6 +1169,118 @@ fn waiting_and_blocked_cards_carry_attention_edges_and_running_cards_a_progress_
     );
     warpui_kit_core::motion::set_reduced(false);
     settle(cx);
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_board_filter_narrows_cards_and_the_scope_chips_narrow_repositories(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("filter-vs-scope");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    // Three repositories over two lanes: narrowing either control hides a
+    // different set, so a passing assertion cannot come from the other one.
+    let repo_a = seed_repo(&home, "repo-a");
+    seed_spec(&repo_a, "ask", "ready-for-agent", "An asking run", "Body.");
+    seed_run(&repo_a, "ask", "waiting", &[("review", "-", 1, "waiting")]);
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_spec(&repo_b, "done", "done", "A landed run", "Body.");
+    seed_run(&repo_b, "done", "merged", &[("merge", "-", 1, "merged")]);
+    let repo_c = seed_repo(&home, "repo-c");
+    seed_spec(&repo_c, "move", "ready-for-agent", "A moving run", "Body.");
+    seed_run(&repo_c, "move", "running", &[("code", "-", 1, "running")]);
+
+    let (handle, page) = open_app(cx, vec![repo_a, repo_b, repo_c]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let find = |cx: &mut VisualTestContext, label: &str| {
+        cx.update(|window, _| window.try_find_by_label(label).is_some())
+    };
+    assert!(
+        find(cx, "Repositories:"),
+        "the Runs scope control names the thing it scopes"
+    );
+    assert!(
+        find(cx, "Filter the runs: Show: All runs"),
+        "the board control names the thing it filters"
+    );
+
+    // Direction 1: the board filter narrows the cards and leaves the list's
+    // repositories and the selected scope alone.
+    click(cx, "flow-runs-filter");
+    click(cx, "flow-filter-need");
+    assert!(cx.debug_bounds("flow-card-repo-a-ask").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-done").is_none());
+    assert!(cx.debug_bounds("flow-card-repo-c-move").is_none());
+    for repo in ["repo-a", "repo-b", "repo-c"] {
+        assert!(
+            cx.debug_bounds(selector(&format!("flow-runs-repo-{repo}")))
+                .is_some(),
+            "the run filter leaves the repository row {repo} in the list"
+        );
+    }
+    assert!(
+        find(cx, "All repositories, 3"),
+        "the run filter does not move the scope chips"
+    );
+    assert!(
+        find(cx, "Filter the runs: Show: Needs you"),
+        "the trigger's word follows the filter"
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.selected_repo_for_probe(),
+            None,
+            "the run filter never selects a repository"
+        );
+    });
+
+    click(cx, "flow-runs-filter");
+    assert!(cx.debug_bounds("flow-filter-clear").is_some());
+    click(cx, "flow-filter-clear");
+    assert!(cx.debug_bounds("flow-card-repo-b-done").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-c-move").is_some());
+
+    // Direction 2: a scope chip narrows the repository rows and leaves every
+    // card where it was.
+    click(cx, "flow-runs-filter-favorites");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-a").is_none());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-b").is_none());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-c").is_none());
+    assert!(find(cx, "All repositories, 3"));
+    for card in [
+        "flow-card-repo-a-ask",
+        "flow-card-repo-b-done",
+        "flow-card-repo-c-move",
+    ] {
+        assert!(
+            cx.debug_bounds(selector(card)).is_some(),
+            "a scope chip leaves the card {card} on the board"
+        );
+    }
+    assert!(
+        find(cx, "Filter the runs: Show: All runs"),
+        "a scope chip does not move the board filter"
+    );
+    page.read_with(cx, |page, _| {
+        assert_eq!(
+            page.filter_for_probe(),
+            warp_flow::store::RunFilter::All,
+            "a scope chip never changes the run filter"
+        );
+    });
+
+    // Favorites has no repository, so Favorites stays drawn at 0: the user
+    // can see the control they are in and leave it.
+    click(cx, "flow-runs-filter-all");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-a").is_some());
+    assert!(
+        find(cx, "Favorites, 0"),
+        "the empty Favorites chip is still drawn"
+    );
 
     cleanup(home);
 }

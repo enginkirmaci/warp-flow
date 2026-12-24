@@ -91,13 +91,13 @@ fn seed_repo(home: &Path, name: &str) -> PathBuf {
     git(&repo, &["config", "commit.gpgsign", "false"]);
     fs::write(
         repo.join("README.md"),
-        "# Probe repo\n\nA probe repository for the new run page.\n",
+        "---\ntitle: Probe repo\n---\n# Probe repo\n\nA probe repository for the new run page.\n",
     )
     .expect("readme");
     fs::create_dir_all(repo.join("docs/nested")).expect("docs folders");
     fs::write(
         repo.join("docs/guide.md"),
-        "# User guide\n\nHow to use it.\n\n- [ ] unchecked step\n- [x] checked step\n",
+        "---\ntitle: User guide\n---\n# User guide\n\nHow to use it.\n\n- [ ] unchecked step\n- [x] checked step\n",
     )
     .expect("guide");
     fs::write(
@@ -853,7 +853,7 @@ fn new_run_writes_the_issue_folder_and_opens_the_run(cx: &mut TestAppContext) {
     let spec = fs::read_to_string(folder.join("spec.md")).expect("spec.md is written");
     assert_eq!(
         spec,
-        "# Probe the new run form\n\nCreate a run from the screen.\n"
+        "---\ntitle: Probe the new run form\n---\n# Probe the new run form\n\nCreate a run from the screen.\n"
     );
     let pin = warp_flow_core::layout::pinned_workflow(&folder);
     assert_eq!(
@@ -944,7 +944,7 @@ fn source_only_create_writes_title_slug_brief_and_copies_the_document(cx: &mut T
     let issue = repo.join(".scratch/user-guide");
     assert_eq!(
         fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-        "# User guide\n\nThis run was created from the selected source: `docs/guide.md`.\n\n## Attachments\n\n- [attachments/guide.md](attachments/guide.md) — text/plain\n"
+        "---\ntitle: User guide\n---\n# User guide\n\nThis run was created from the selected source: `docs/guide.md`.\n\n## Attachments\n\n- [attachments/guide.md](attachments/guide.md) — text/plain\n"
     );
     assert_eq!(
         fs::read(issue.join("attachments/guide.md")).expect("copied document"),
@@ -1089,7 +1089,7 @@ fn new_run_attaches_files_to_the_request(cx: &mut TestAppContext) {
     );
     assert_eq!(
         fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-        "# Probe the attached request\n\nCreate a run with attachments.\n\n## Attachments\n\n![](attachments/shot.png)\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
+        "---\ntitle: Probe the attached request\n---\n# Probe the attached request\n\nCreate a run with attachments.\n\n## Attachments\n\n![](attachments/shot.png)\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
     );
     assert_eq!(
         read_workflow(&warp_flow_core::layout::pinned_workflow(&issue)).name,
@@ -1319,7 +1319,7 @@ fn new_run_from_a_configured_subfolder_writes_at_the_git_root(cx: &mut TestAppCo
     let issue = root.join(".scratch/fix-the-nested-checkout");
     assert_eq!(
         fs::read_to_string(issue.join("spec.md")).expect("spec.md at the git root"),
-        "# Fix the nested checkout\n\nWrite the issue at the git root.\n"
+        "---\ntitle: Fix the nested checkout\n---\n# Fix the nested checkout\n\nWrite the issue at the git root.\n"
     );
     assert_eq!(
         read_workflow(&warp_flow_core::layout::pinned_workflow(&issue)).name,
@@ -1497,7 +1497,7 @@ fn new_run_flow_choice_lists_the_repository_flows_and_pins_the_chosen_one(cx: &m
     let issue = repo.join(".scratch/pin-the-review-flow");
     assert_eq!(
         fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-        "# Pin the review flow\n\nCreate a run pinned to the named flow.\n",
+        "---\ntitle: Pin the review flow\n---\n# Pin the review flow\n\nCreate a run pinned to the named flow.\n",
         "spec.md keeps its request and carries no flow field"
     );
     let pin = warp_flow_core::layout::pinned_workflow(&issue);
@@ -1651,7 +1651,7 @@ fn a_repository_without_flows_shows_the_empty_state_and_creates_unpinned(cx: &mu
     let issue = repo.join(".scratch/no-flow-run");
     assert_eq!(
         fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-        "# No flow run\n\nCreated without a flow.\n"
+        "---\ntitle: No flow run\n---\n# No flow run\n\nCreated without a flow.\n"
     );
     assert!(
         !issue.join("workflow.toml").exists(),

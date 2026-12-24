@@ -378,6 +378,8 @@ impl DocSlot {
 /// Where each card was painted, in window coordinates: `(run, bounds)` pairs the
 /// board's lanes fill during prepaint.
 type CardBounds = Rc<RefCell<Vec<(RunKey, Bounds<gpui::Pixels>)>>>;
+/// Where each repository row painted, for the Menu key's context menu.
+type RowBounds = Rc<RefCell<Vec<(PathBuf, Bounds<gpui::Pixels>)>>>;
 
 /// One in-app notice: the run, the event, and the two lines the card draws.
 pub(crate) struct Notice {
@@ -523,7 +525,7 @@ pub struct FlowApp {
     pub(crate) repo_menu_focus: FocusHandle,
     /// Where each repository row was painted, so the Menu key can open the
     /// context menu at its row.
-    pub(crate) repo_row_bounds: Rc<RefCell<Vec<(PathBuf, Bounds<gpui::Pixels>)>>>,
+    pub(crate) repo_row_bounds: RowBounds,
     /// The run whose detail pane is open.
     pub(crate) selected_run: Option<RunKey>,
     /// The board's keyboard cursor; distinct from the open run.

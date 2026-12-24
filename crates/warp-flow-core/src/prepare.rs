@@ -413,10 +413,26 @@ fn check_skills(workflow: &Workflow) -> Result<()> {
     Ok(())
 }
 
-/// The issue's title: `spec.md`'s first `# ` heading, else the folder name.
+/// The issue's title: `spec.md`'s front-matter `title:`, else its first
+/// `# ` heading, else the folder name.
+///
+/// The title is the run's identity and it is data, so it has one schema rather
+/// than "whatever heading the body opens with": a brief that starts
+/// `# Implementation plan` must not rename its run. A malformed front matter
+/// has no keys to read, so the body's heading is all that is left; a blank
+/// `title:` is no title, not an empty one.
 fn title_of(issue: &Path) -> String {
     let spec = fs::read_to_string(issue.join("spec.md")).unwrap_or_default();
-    let body = Document::parse(&spec).map_or(spec, |document| document.body);
+    let document = Document::parse(&spec).ok();
+    let titled = document
+        .as_ref()
+        .and_then(|document| document.front.get("title"))
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    if let Some(title) = titled {
+        return title.to_owned();
+    }
+    let body = document.map_or(spec, |document| document.body);
     body.lines()
         .find_map(|line| {
             line.strip_prefix("# ")
@@ -632,6 +648,59 @@ skill = "code"
         assert_eq!(config.repo.map(|repo| repo.root), Some(root));
         assert_eq!(config.issue, issue);
         assert_eq!(config.max_attempts, crate::run::DEFAULT_MAX_ATTEMPTS);
+    }
+
+    /// The run's title is data with a schema: `spec.md`'s front-matter
+    /// `title:` names it, else the first `# ` heading, else the folder id. A
+    /// section heading in the body never renames the run.
+    #[test]
+    fn a_specs_title_comes_from_its_front_matter_before_any_heading() {
+        let dir = TempDir::new();
+        let (_root, issue) = fixture(&dir);
+        fs::write(
+            issue.join("spec.md"),
+            "---\ntitle: Real title\nstatus: ready-for-agent\n---\n\n\
+             # Implementation plan\n\nBody.\n",
+        )
+        .expect("spec.md");
+
+        let prepared = prepare(&issue).expect("prepares");
+        assert_eq!(prepared.title, "Real title");
+    }
+
+    #[test]
+    fn a_spec_without_a_title_key_keeps_its_first_heading() {
+        let dir = TempDir::new();
+        let (_root, issue) = fixture(&dir);
+
+        let prepared = prepare(&issue).expect("prepares");
+        assert_eq!(prepared.title, "Tidy the rail");
+    }
+
+    #[test]
+    fn a_spec_with_no_title_and_no_heading_keeps_the_folder_name() {
+        let dir = TempDir::new();
+        let (_root, issue) = fixture(&dir);
+        fs::write(issue.join("spec.md"), "Just prose, no heading.\n").expect("spec.md");
+
+        let prepared = prepare(&issue).expect("prepares");
+        assert_eq!(prepared.title, "demo");
+    }
+
+    #[test]
+    fn a_malformed_front_matter_degrades_to_the_body_heading() {
+        let dir = TempDir::new();
+        let (_root, issue) = fixture(&dir);
+        // No closing fence: the document is malformed, so there is no front
+        // matter to read and the heading is all preparation has.
+        fs::write(
+            issue.join("spec.md"),
+            "---\ntitle: Real title\n\n# Tidy the rail\n",
+        )
+        .expect("spec.md");
+
+        let prepared = prepare(&issue).expect("prepares");
+        assert_eq!(prepared.title, "Tidy the rail");
     }
 
     #[test]

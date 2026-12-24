@@ -1798,11 +1798,11 @@ fn repos_list_summary_and_rows_count_flows_not_the_legacy_gate_count(cx: &mut Te
         "the Repos list has no summary line"
     );
     assert!(
-        has_label(&mut cx, "All 3"),
-        "All keeps the active repository count: {:?}",
+        has_label(&mut cx, "All repositories, 3"),
+        "All keeps the active repository count as a separate badge: {:?}",
         labels(&mut cx)
     );
-    for absent in ["Needs attention 0", "Favorites 0", "Archive 0"] {
+    for absent in ["Needs attention, 0", "Favorites, 0", "Archive, 0", "All 3"] {
         assert!(
             !has_label(&mut cx, absent),
             "the zero-count chip {absent:?} is hidden"

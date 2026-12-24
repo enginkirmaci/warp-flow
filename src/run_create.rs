@@ -992,6 +992,11 @@ fn write_attachments(issue: &Path, attachments: &[Attachment]) -> Result<(), Str
 /// The `spec.md` for `request`, whose first line is `title`, and the request's
 /// files when it has any.
 ///
+/// The document opens with a `title:` front-matter pair naming the run, then
+/// the `# <title>` heading, so the brief still reads as one: the title is the
+/// run's identity (the scan and the engine read that key first), and a
+/// section heading further down cannot rename it.
+///
 /// When the first line's [`heading`] is the title (nothing was cut), the line
 /// is not repeated: the body is the request after it. When the line was cut to
 /// [`TITLE_LIMIT`], the whole request stays as the body so nothing typed is
@@ -999,8 +1004,7 @@ fn write_attachments(issue: &Path, attachments: &[Attachment]) -> Result<(), Str
 /// follows the body as an `## Attachments` section — one line per file in
 /// attach order, an image embedded as `![](attachments/<name>)` and any other
 /// file linked as `[attachments/<name>](attachments/<name>) — <mime>` — and
-/// with none the document is byte for byte the one the form has always
-/// written.
+/// with none the document is the front matter and the brief, nothing else.
 pub fn spec_document(title: &str, request: &str, attachments: &[Attachment]) -> String {
     spec_document_for(title, request, &[], attachments)
 }
@@ -1023,15 +1027,18 @@ fn spec_document_for(
     } else {
         request
     };
-    let mut document = if body.is_empty() {
-        if source_labels.is_empty() {
-            format!("# {title}\n")
-        } else {
-            format!("# {title}\n\n{}\n", source_brief(source_labels))
+    let mut document = if let Some(front) = front_matter(title) {
+        format!("{front}\n# {title}\n")
+    } else {
+        format!("# {title}\n")
+    };
+    if body.is_empty() {
+        if !source_labels.is_empty() {
+            document.push_str(&format!("\n{}\n", source_brief(source_labels)));
         }
     } else {
-        format!("# {title}\n\n{body}\n")
-    };
+        document.push_str(&format!("\n{body}\n"));
+    }
     if !attachments.is_empty() {
         document.push_str("\n## Attachments\n\n");
         for attachment in attachments {
@@ -1048,6 +1055,30 @@ fn spec_document_for(
         }
     }
     document
+}
+
+/// The one `title:` front-matter line naming the run, or nothing when `title`
+/// is blank (a blank value would be written as no title at all, so the heading
+/// is the one name the document has).
+///
+/// Front matter is one `key: value` line per pair, so a line break would split
+/// it or inject a second pair; it is collapsed to a space. The title is stored
+/// as a plain single-line scalar that can never reach the fence or a second
+/// line: `---`, `:` and `#` cannot break the block, and the parser's own reader
+/// takes the whole rest of the line, so the value reads back as typed.
+fn front_matter(title: &str) -> Option<String> {
+    let title: String = title
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if title.is_empty() {
+        return None;
+    }
+    // The engine's parser keeps everything after the colon, so `#`, `"` and a
+    // trailing `# comment` all read back as written; the line is plain.
+    Some(format!("---\ntitle: {title}\n---"))
 }
 
 /// The one-line brief a source-only `spec.md` carries: the selected sources,
@@ -1262,7 +1293,10 @@ mod tests {
         assert_eq!(title_for(&request), title);
         assert_eq!(
             spec_document(&title_for(&request), &request, &[]),
-            format!("# {title}\n\n{}\n", request.trim())
+            format!(
+                "---\ntitle: {title}\n---\n# {title}\n\n{}\n",
+                request.trim()
+            )
         );
 
         let request = "x".repeat(80);
@@ -1270,7 +1304,7 @@ mod tests {
         assert_eq!(title_for(&request), title);
         assert_eq!(
             spec_document(&title_for(&request), &request, &[]),
-            format!("# {title}\n\n{request}\n")
+            format!("---\ntitle: {title}\n---\n# {title}\n\n{request}\n")
         );
     }
 
@@ -1313,7 +1347,8 @@ mod tests {
             .expect("spec.md");
         assert_eq!(
             spec,
-            "# Probe the new run form\n\nCreate a run from the screen.\n"
+            "---\ntitle: Probe the new run form\n---\n# Probe the new run form\n\n\
+             Create a run from the screen.\n"
         );
 
         // a first line that already is a heading is not doubled
@@ -1322,7 +1357,7 @@ mod tests {
         assert_eq!(key.id, "fix-the-login");
         assert_eq!(
             fs::read_to_string(repo.join(".scratch/fix-the-login/spec.md")).expect("spec.md"),
-            "# Fix the login\n\nBecause the retry loops.\n"
+            "---\ntitle: Fix the login\n---\n# Fix the login\n\nBecause the retry loops.\n"
         );
 
         // the same title again lands beside the first, never over it
@@ -1331,7 +1366,7 @@ mod tests {
         assert_eq!(
             fs::read_to_string(repo.join(".scratch/probe-the-new-run-form-2/spec.md"))
                 .expect("spec.md"),
-            "# Probe the new run form\n"
+            "---\ntitle: Probe the new run form\n---\n# Probe the new run form\n"
         );
 
         let error = create_issue(&repo, "  ", &[]).expect_err("an empty request is refused");
@@ -1463,11 +1498,52 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The written brief names the run in its front matter, so the scan and
+    /// the engine read one schema instead of guessing from the first heading.
+    #[test]
+    fn a_new_brief_names_the_run_in_its_front_matter() {
+        let spec = spec_document("Fix the login", "Fix the login", &[]);
+        assert_eq!(spec, "---\ntitle: Fix the login\n---\n# Fix the login\n");
+        let document = warp_flow_core::artifact::Document::parse(&spec).expect("parses");
+        assert_eq!(document.front.get("title"), Some("Fix the login"));
+        assert_eq!(
+            document.front.iter().count(),
+            1,
+            "the block holds the title only"
+        );
+        assert_eq!(
+            document.body, "# Fix the login\n",
+            "the brief still has its heading"
+        );
+
+        // A title with `:` or a line break cannot break the block: the pair is
+        // one line and the declared value is the whole title.
+        let spec = spec_document("Retry: the loop\nsecond line", "", &[]);
+        assert_eq!(
+            spec,
+            "---\ntitle: Retry: the loop second line\n---\n# Retry: the loop\nsecond line\n"
+        );
+        let document = warp_flow_core::artifact::Document::parse(&spec).expect("parses");
+        assert_eq!(
+            document.front.get("title"),
+            Some("Retry: the loop second line")
+        );
+
+        // `---` and `#` in a title are value text, not structure.
+        let spec = spec_document("Plan --- and # tags", "", &[]);
+        assert_eq!(
+            spec,
+            "---\ntitle: Plan --- and # tags\n---\n# Plan --- and # tags\n"
+        );
+        let document = warp_flow_core::artifact::Document::parse(&spec).expect("parses");
+        assert_eq!(document.front.get("title"), Some("Plan --- and # tags"));
+    }
+
     #[test]
     fn an_attachment_section_follows_an_empty_body() {
         assert_eq!(
             spec_document("A heading", "A heading", &[attachment("notes.txt")]),
-            "# A heading\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
+            "---\ntitle: A heading\n---\n# A heading\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
         );
     }
 
@@ -1481,7 +1557,7 @@ mod tests {
         };
         assert_eq!(
             spec_document("Shots", "Shots", &[shot, attachment("notes.txt")]),
-            "# Shots\n\n## Attachments\n\n![](attachments/shot%20%282%29.png)\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
+            "---\ntitle: Shots\n---\n# Shots\n\n## Attachments\n\n![](attachments/shot%20%282%29.png)\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
         );
     }
 
@@ -1518,7 +1594,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-            "# Attach the log\n\nSo the step can read it.\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n![](attachments/shot.png)\n"
+            "---\ntitle: Attach the log\n---\n# Attach the log\n\nSo the step can read it.\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n![](attachments/shot.png)\n"
         );
         assert_eq!(
             warp_flow_core::artifact::attachments(&issue),
@@ -1786,7 +1862,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-            "# Warp Flow\n\nThis run was created from the selected sources: `README.md`, `docs/guide.md`, `notes.txt`.\n\n## Attachments\n\n- [attachments/README.md](attachments/README.md) — text/plain\n- [attachments/guide.md](attachments/guide.md) — text/plain\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
+            "---\ntitle: Warp Flow\n---\n# Warp Flow\n\nThis run was created from the selected sources: `README.md`, `docs/guide.md`, `notes.txt`.\n\n## Attachments\n\n- [attachments/README.md](attachments/README.md) — text/plain\n- [attachments/guide.md](attachments/guide.md) — text/plain\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1883,7 +1959,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(issue.join("spec.md")).expect("spec"),
-            "# Fix the login\n\nBecause the retry loops.\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
+            "---\ntitle: Fix the login\n---\n# Fix the login\n\nBecause the retry loops.\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) — text/plain\n"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2187,7 +2263,7 @@ mod tests {
         assert_eq!(key.id, "pin-the-chosen-graph");
         assert_eq!(
             fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-            "# Pin the chosen graph\n",
+            "---\ntitle: Pin the chosen graph\n---\n# Pin the chosen graph\n",
             "spec.md carries no flow field"
         );
         let pin = warp_flow_core::layout::pinned_workflow(&issue);
@@ -2233,7 +2309,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-            "# Leave the run unpinned\n"
+            "---\ntitle: Leave the run unpinned\n---\n# Leave the run unpinned\n"
         );
 
         let key = create_issue_with_sources_and_flow(&repo, "Explicitly unpinned", &[], &[], None)
@@ -2325,8 +2401,8 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-            "# Pinned with sources\n\nThis run was created from the selected source: \
-             `README.md`.\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) \
+            "---\ntitle: Pinned with sources\n---\n# Pinned with sources\n\n\
+             This run was created from the selected source: `README.md`.\n\n## Attachments\n\n- [attachments/notes.txt](attachments/notes.txt) \
              — text/plain\n- [attachments/README.md](attachments/README.md) — text/plain\n"
         );
         let pinned =

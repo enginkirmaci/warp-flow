@@ -388,6 +388,13 @@ impl FlowApp {
                     .child(
                         div()
                             .debug_selector(|| "flow-run-title".into())
+                            // The run's own name is the page's one heading: a
+                            // screen reader announces it, and a probe can find
+                            // it by its real identity rather than a selector.
+                            .id("flow-run-heading")
+                            .role(gpui::Role::Heading)
+                            .aria_label(run.title.clone())
+                            .test_support()
                             .flex_1()
                             .min_w_0()
                             .whitespace_normal()

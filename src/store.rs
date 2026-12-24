@@ -1567,6 +1567,48 @@ depends_on = []
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// The run's title is data with a schema: `spec.md`'s front-matter
+    /// `title:` names it, else the first `# ` heading, else the folder id. A
+    /// section heading in the body never renames the run (audit F1).
+    #[test]
+    fn a_runs_title_reads_its_front_matter_then_the_heading_then_the_folder() {
+        let dir = scratch_dir("run-title");
+        let title_of = |spec: &str| {
+            let issue = dir.join(".scratch/demo");
+            let _ = fs::remove_dir_all(&issue);
+            fs::create_dir_all(&issue).expect("issue folder");
+            fs::write(issue.join("spec.md"), spec).expect("spec");
+            let snapshot = scan(std::slice::from_ref(&dir));
+            snapshot.repos[0].runs[0].title.clone()
+        };
+
+        assert_eq!(
+            title_of(
+                "---\ntitle: Real title\nstatus: ready-for-agent\n---\n\n\
+                 # Implementation plan\n\nBody.\n"
+            ),
+            "Real title",
+            "the front matter names the run, not the first section heading"
+        );
+        assert_eq!(
+            title_of("---\nstatus: ready-for-agent\n---\n\n# Tidy the rail\n\nBody.\n"),
+            "Tidy the rail",
+            "no `title:` and a normal heading reads exactly as before"
+        );
+        assert_eq!(
+            title_of("Just prose, no heading.\n"),
+            "demo",
+            "neither a title nor a heading keeps the folder id"
+        );
+        assert_eq!(
+            title_of("---\ntitle: Real title\n\n# Tidy the rail\n"),
+            "Tidy the rail",
+            "a malformed front matter degrades to the body's heading"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// A door wait is a warning about the environment, not a person's turn:
     /// the record says `waiting_for: warp-agent`, the run stays out of the
     /// attention lanes, and an older record without the field reads the same

@@ -718,3 +718,97 @@ fn a_wrapped_state_line_grows_the_all_repos_row_instead_of_clipping_it(cx: &mut 
 
     cleanup(home);
 }
+
+#[gpui_kit::gpui::test]
+fn the_runs_scope_chips_and_the_board_filter_are_different_controls(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("scope-vs-filter");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    // One repository per lane, so either control narrowing hides exactly one
+    // card and the two effects stay distinguishable.
+    let repo_a = seed_repo_with_running_run(&home, "repo-a");
+    seed_spec(&repo_a, "ask", "ready-for-agent", "An asking run", "Body.");
+    seed_run(&repo_a, "ask", "waiting", &[("review", "-", 1, "waiting")]);
+    let repo_b = seed_repo_with_running_run(&home, "repo-b");
+    let repo_c = seed_repo_with_running_run(&home, "repo-c");
+    let (handle, _page) = open_app(cx, vec![repo_a, repo_b, repo_c]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    // Grammar: the scope chips name their group and keep the count outside
+    // the word, the board filter names its filter and says "Show:".
+    assert!(
+        has_label(cx, "Repositories:"),
+        "the scope control is captioned as a repository control"
+    );
+    assert!(
+        has_label(cx, "All repositories, 3"),
+        "the All chip keeps its count as a separate badge"
+    );
+    assert!(
+        has_label(cx, "Filter the runs: Show: All runs"),
+        "the board filter names itself"
+    );
+    for stray in ["All 3", "Needs attention 3", "Show: All runs", "Sort:"] {
+        assert!(
+            !has_label(cx, stray),
+            "{stray:?} is not a label on the Runs screen"
+        );
+    }
+    assert!(
+        has_label(cx, "Sort repositories:"),
+        "the sort row names what it sorts"
+    );
+    assert!(has_label(cx, "Sort repositories: Attention first"));
+
+    // Shape: the two controls sit in different panes, so they cannot be read
+    // as one segmented control, and each keeps its own height band.
+    let scope = cx
+        .debug_bounds(selector("flow-runs-filters"))
+        .expect("the scope control");
+    let board_filter = cx
+        .debug_bounds(selector("flow-runs-filter"))
+        .expect("the board filter trigger");
+    assert!(
+        scope.right() <= list_bounds(cx).expect("the list").right(),
+        "the scope control stays in the Runs list's header: {scope:?}"
+    );
+    assert!(
+        board_filter.origin.x > scope.right(),
+        "the board filter sits in the board pane, not beside the chips: \
+         chips {scope:?} filter {board_filter:?}"
+    );
+
+    // Behaviour: the board filter narrows cards and leaves the rows; a scope
+    // chip narrows rows and leaves the cards.
+    click(cx, "flow-runs-filter");
+    click(cx, "flow-filter-need");
+    assert!(cx.debug_bounds("flow-card-repo-a-ask").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-a-work").is_none());
+    assert!(cx.debug_bounds("flow-card-repo-b-work").is_none());
+    for repo in ["repo-a", "repo-b", "repo-c"] {
+        assert!(
+            cx.debug_bounds(selector(&format!("flow-runs-repo-{repo}")))
+                .is_some(),
+            "the run filter leaves the repository {repo} in the list"
+        );
+    }
+    click(cx, "flow-runs-filter");
+    click(cx, "flow-filter-clear");
+
+    click(cx, "flow-runs-filter-favorites");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-b").is_none());
+    for card in ["flow-card-repo-a-ask", "flow-card-repo-b-work"] {
+        assert!(
+            cx.debug_bounds(selector(card)).is_some(),
+            "the scope chip leaves {card} on the board"
+        );
+    }
+    assert!(has_label(cx, "Filter the runs: Show: All runs"));
+    click(cx, "flow-runs-filter-all");
+
+    cleanup(home);
+}

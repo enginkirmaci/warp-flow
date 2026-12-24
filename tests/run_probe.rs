@@ -1117,6 +1117,66 @@ fn closing_the_run_returns_to_the_column_with_nothing_selected(cx: &mut TestAppC
     );
 }
 
+/// The run's head shows its title, not whatever heading the brief's body
+/// happens to start with: a spec that opens `# Implementation plan` keeps the
+/// name its front matter gives it, and a spec without that key keeps the
+/// heading it always read (audit F1).
+#[gpui_kit::gpui::test]
+fn the_run_head_names_the_specs_title_not_its_first_section(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("run-title");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo-a");
+    let titled = issue_dir(&repo, "run-titled");
+    std::fs::write(
+        titled.join("spec.md"),
+        "---\ntitle: Copy rendered images\nstatus: ready-for-agent\n---\n\n\
+         # Implementation plan\n\nStep one.\n",
+    )
+    .expect("spec.md");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let title_of = |id: &str| {
+        page.read_with(cx, |page, _| {
+            page.snapshot_for_probe()
+                .runs()
+                .find(|run| run.key.id == id)
+                .map(|run| run.title.clone())
+                .expect("the scan sees the seeded run")
+        })
+    };
+    assert_eq!(
+        title_of("run-titled"),
+        "Copy rendered images",
+        "the front matter names the run, not the brief's first section heading"
+    );
+
+    click(cx, "flow-card-repo-a-run-titled");
+    assert!(cx.debug_bounds("flow-run").is_some());
+    let labels = cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        labels.iter().any(|label| label == "Copy rendered images"),
+        "the head names the run by its title: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|label| label == "Implementation plan"),
+        "the brief's own section heading never becomes the run's name: {labels:?}"
+    );
+
+    cleanup(home);
+}
+
 #[gpui_kit::gpui::test]
 fn a_multi_question_joins_the_ticked_options(cx: &mut TestAppContext) {
     let _guard = hold_home();

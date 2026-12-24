@@ -130,6 +130,18 @@ fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
     cx.update(|window, _| window.try_find_by_label(label).is_some())
 }
 
+/// Every accessible label on screen, for a failure message that says what the
+/// frame actually carried.
+fn labels(cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|window, _| {
+        window
+            .elements()
+            .iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .collect()
+    })
+}
+
 fn right_click(cx: &mut VisualTestContext, name: &str) {
     let at = center(cx, name);
     cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
@@ -171,9 +183,11 @@ fn open_repos(cx: &mut VisualTestContext) {
 }
 
 fn save_settings(favorites: Vec<PathBuf>, archived: Vec<PathBuf>) {
-    let mut settings = store::Settings::default();
-    settings.favorites = favorites;
-    settings.archived = archived;
+    let settings = store::Settings {
+        favorites,
+        archived,
+        ..store::Settings::default()
+    };
     settings.save();
 }
 
@@ -453,7 +467,12 @@ fn the_repository_list_filters_by_attention_favorites_and_archive(cx: &mut TestA
         !has_label(cx, "2 of 3 need attention · 1 dirty · 0 flows"),
         "the Repos list no longer repeats aggregates in a summary line"
     );
-    for label in ["All 3", "Needs attention 2", "Favorites 1", "Archive 1"] {
+    for label in [
+        "All repositories, 3",
+        "Needs attention, 2",
+        "Favorites, 1",
+        "Archive, 1",
+    ] {
         assert!(has_label(cx, label), "the chip {label:?} is on screen");
     }
     assert!(has_label(cx, "Sort repositories: Attention first"));
@@ -568,7 +587,7 @@ fn a_repository_row_menu_archives_copies_and_opens_flows(cx: &mut TestAppContext
         cx.debug_bounds("flow-repo-repo-a").is_none(),
         "an archived row leaves All"
     );
-    assert!(has_label(cx, "Archive 1"));
+    assert!(has_label(cx, "Archive, 1"));
 
     click(cx, "flow-list-filter-archive");
     assert!(cx.debug_bounds("flow-repo-repo-a").is_some());
@@ -748,9 +767,27 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
         has_label(cx, "1 of 3 need attention · 3 runs · 1 dirty"),
         "the Runs summary counts active repos, attention, runs and dirty"
     );
-    for label in ["All 3", "Needs attention 2", "Favorites 1", "Archive 1"] {
+    // The Runs chips scope the repository list, not the run cards: the group
+    // says "Repositories:", and each chip keeps its count in a separate badge
+    // so no label reads as a sentence ("Needs attention 2").
+    assert!(
+        has_label(cx, "Repositories:"),
+        "the Runs scope row carries the visible caption: {:?}",
+        labels(cx)
+    );
+    for label in ["All repositories, 3", "Favorites, 1", "Archive, 1"] {
         assert!(has_label(cx, label), "the Runs chip {label:?} is on screen");
     }
+    for absent in ["All 3", "Needs attention 2", "Needs attention repositories"] {
+        assert!(
+            !has_label(cx, absent),
+            "the Runs scope control no longer spells {absent:?}"
+        );
+    }
+    assert!(
+        cx.debug_bounds("flow-runs-filter-attention").is_none(),
+        "the Runs list carries no attention chip: the All Repos row counts attention"
+    );
     assert!(
         has_label(cx, "All Repos, 3 runs, 1 waiting on you, 2 ready"),
         "All Repos counts only active runs"
@@ -785,22 +822,39 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
         "the dirty row names its reason"
     );
 
-    click(cx, "flow-runs-filter-attention");
-    assert!(cx.debug_bounds("flow-runs-repo-repo-waiting").is_some());
-    assert!(cx.debug_bounds("flow-runs-repo-repo-dirty").is_some());
-    assert!(cx.debug_bounds("flow-runs-repo-repo-clean").is_none());
+    // A Runs chip narrows the repository rows and never the board's cards: a
+    // repository it hides leaves the list but keeps its card in its row.
+    assert!(
+        cx.debug_bounds("flow-card-repo-clean-clean-run").is_some(),
+        "the clean repository's card is on the board before a chip"
+    );
     click(cx, "flow-runs-filter-archive");
     assert!(cx.debug_bounds("flow-runs-repo-repo-archived").is_some());
     assert!(cx.debug_bounds("flow-runs-repo-repo-waiting").is_none());
     click(cx, "flow-runs-filter-favorites");
     assert!(cx.debug_bounds("flow-runs-repo-repo-clean").is_some());
     assert!(cx.debug_bounds("flow-runs-repo-repo-dirty").is_none());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-waiting").is_none());
+    assert!(
+        cx.debug_bounds("flow-card-repo-dirty-dirty-run").is_some(),
+        "the scope chip leaves the board's cards alone"
+    );
+    assert!(
+        cx.debug_bounds("flow-card-repo-waiting-waiting-run")
+            .is_some(),
+        "a repository the list hides keeps its run on the board"
+    );
 
     click(cx, "flow-runs-sort-trigger");
     assert!(cx.debug_bounds("flow-runs-sort-menu").is_some());
     assert!(has_label(cx, "Sort repositories: Attention first"));
     click(cx, "flow-runs-sort-name");
     assert!(has_label(cx, "Sort repositories: Name"));
+    assert!(
+        has_label(cx, "Sort repositories:"),
+        "the visible sort row names what it sorts: {:?}",
+        labels(cx)
+    );
 
     // The filter and sort are shared with Repositories.
     open_repos(cx);
@@ -811,6 +865,10 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
     click(cx, "flow-rail-runs");
     assert!(cx.debug_bounds("flow-runs-repo-repo-waiting").is_some());
     assert!(cx.debug_bounds("flow-runs-repo-repo-archived").is_none());
+    assert!(
+        cx.debug_bounds("flow-card-repo-dirty-dirty-run").is_some(),
+        "returning to All leaves every card where it was"
+    );
 }
 
 #[gpui_kit::gpui::test]
