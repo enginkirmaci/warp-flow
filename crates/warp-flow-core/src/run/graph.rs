@@ -202,8 +202,8 @@ fn exhausted_failure(
 ///
 /// Idempotent: a worktree or branch that is already gone is skipped, so a
 /// resumed cleanup finishes what a failed one started. A branch is deleted with
-/// `-d`, which refuses an unmerged branch — but every task here is resolved, so
-/// its branch is on `main`.
+/// `-D`: every task here is resolved and landed on `main`, and a squash merge
+/// (K01) leaves no ancestry for `-d` to accept.
 pub(crate) fn run_cleanup(repo: &Repo, tasks: &[Task]) -> Result<StepOutcome> {
     let mut removed = 0usize;
     for task in tasks {
@@ -229,7 +229,7 @@ pub(crate) fn run_cleanup(repo: &Repo, tasks: &[Task]) -> Result<StepOutcome> {
             removed += 1;
             continue;
         }
-        let deleted = git(&repo.root, &["branch", "-d", "--", &branch])?;
+        let deleted = git(&repo.root, &["branch", "-D", "--", &branch])?;
         require_git(
             &deleted,
             &format!("delete the merged branch `{branch}`"),

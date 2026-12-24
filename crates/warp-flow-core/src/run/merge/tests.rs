@@ -549,19 +549,14 @@ fn a_cleanup_step_removes_merged_worktrees_and_branches() {
         fs::write(worktree.path.join(&name), "work\n").expect("work file");
         run_git(&worktree.path, &["add", name.as_str()]);
         run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
-        // A resolved task's branch is already on `main`, which is what lets
-        // the cleanup delete it with `-d` instead of forcing it.
+        // A squash merge, as the flow's merge queue lands a task (K01): the
+        // branch tip is not an ancestor of `main`, so cleanup must force-delete
+        // a branch it knows the task landed from.
         run_git(
             &root,
-            &[
-                "merge",
-                "--no-ff",
-                "--quiet",
-                "-m",
-                "land",
-                worktree.branch.as_str(),
-            ],
+            &["merge", "--squash", "--quiet", worktree.branch.as_str()],
         );
+        run_git(&root, &["commit", "--quiet", "-m", "land"]);
         worktrees.push(worktree);
     }
 
