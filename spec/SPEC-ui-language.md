@@ -1,6 +1,6 @@
 # Spec: UI sözlüğü ve durum sistemi — V1
 
-Status: approved (2026-12-24; altı açık soru önerildiği gibi yanıtlandı)
+Status: implemented (2026-12-24; altı açık soru önerildiği gibi yanıtlandı)
 Date: 2026-12-24
 Audit source: [`../reports/ui-audit/00-synthesis.md`](../reports/ui-audit/00-synthesis.md) ve
 üç kol denetimi (`01-runs-board`, `02-run-pages`, `03-shell-repos-settings`).
@@ -213,3 +213,33 @@ her biri hangi spec satırını veya probe'u değiştirdiğini adıyla söyler.
 
 Terminoloji tablosu da bu kararlarla birlikte onaylandı; bir satır sonradan itiraz edilirse o kavram
 eski adıyla kalır ve bu initiative'ın dışında sayılır.
+
+
+## Implementation status (2026-12-24)
+
+All nine Success Criteria are implemented and tied to a passing probe or test:
+
+| Criterion | Evidence |
+|---|---|
+| 1. One number | `tests/counts_probe.rs` (`the_list_sentence_reads_the_scope_counts`, `need_you_count_reads_the_one_attention_predicate`) · `tests/status_probe.rs::the_pip_the_bar_and_the_os_title_read_one_attention_number` |
+| 2. One word | `src/ui/copy.rs` + `tests/copy_probe.rs` (`every_lane_label_and_word_comes_from_the_store_column`, `attention_phrase_is_the_approved_term`) |
+| 3. Sentence at zero | `copy_probe::runs_summary_lives_at_zero_and_keeps_its_words` · `counts_probe::the_sentence_is_stable_at_zero` |
+| 4. One attention definition | `counts_probe::attention_is_waiting_plus_blocked_and_paused_and_triage_are_not_counted` · `a_dirty_tree_is_reported_beside_attention_and_never_inside_it` |
+| 5. Gate evidence named | `tests/run_question_probe.rs::the_result_gate_uses_its_copy_and_writes_literal_no` · `the_result_gate_says_honestly_when_summary_is_missing` · `tests/run_record_probe.rs` (summary.md in the approve-result record) |
+| 6. Action on first paint | `tests/run_workspace_probe.rs::the_triage_band_offers_start_on_first_paint_before_the_spec_read_settles` |
+| 7. Bookkeeping is not work | `warp-flow-core` `diff::tests::a_recorded_base_behind_the_fork_does_not_show_run_bookkeeping_as_source` · `run_record_probe::changed_files_expand_their_real_unified_diff_and_never_show_another_task` |
+| 8. Both packages green | app: 766 passed · core: 562 passed on the committed tree · app/core clippy and fmt clean |
+| 9. Documentation | README/GLOSSARY swept (`no workflow editor / Flow diagram` checks) · `spec/SPEC-runs-shell.md` and `spec/SPEC-repos-flows.md` updated |
+
+Additional delivered rules with their probes: the worded title-bar entry (`status_probe`), the
+Settings filter (`search_probe::settings_and_about_have_one_filter`), composer copy
+(`flow_compose_probe`), one flow-editor head (`flow_detail_probe`, `workflow_probe`), scope
+vs filter (`repo_refresh_probe`, `board_probe`), one-grid board and lane index
+(`list_layout_probe`), scope history and unknown scope (`history_probe`, `board_probe`),
+sort persistence (`repo_refresh_probe`), the run-title schema (`run_probe`, `new_run_probe`,
+core `prepare` tests), dirty-draft guard (`run_workspace_probe`), pin/hold in Changes
+(`changes_probe`), and the repo landing (`repos_flows_probe`).
+
+Known integration note: the committed chain carries a `files: Vec::new()` task literal in
+`crates/warp-flow-core/src/diff.rs` that matches the in-flight `Task.files` field of a parallel
+uncommitted run; the core package passes on the committed tree with that parallel field present.

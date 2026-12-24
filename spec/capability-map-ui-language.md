@@ -1,6 +1,6 @@
 # Capability Map: UI language and state system
 
-Status: **approved** (2026-12-24; altı açık soru önerildiği gibi yanıtlandı)
+Status: **implemented** (2026-12-24; altı açık soru önerildiği gibi yanıtlandı)
 Date: 2026-12-24
 Umbrella: [`SPEC-ui-language.md`](SPEC-ui-language.md) · Audit:
 [`../reports/ui-audit/00-synthesis.md`](../reports/ui-audit/00-synthesis.md)

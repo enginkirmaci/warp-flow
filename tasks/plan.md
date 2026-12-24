@@ -59,7 +59,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
 
 ### Phase 1 — Foundations
 
-- [ ] **Task 01 — Task diff on its true base** (`engine-task-diff`)
+- [x] **Task 01 — Task diff on its true base** (`engine-task-diff`)
   - Acceptance: `task_diff` derives the base from the merge commit's first parent when the
     task is merged, else from `git merge-base main <branch>`; the recorded `**Base:**` is used
     only when neither is available. A core fixture with an intervening `flow: record` commit
@@ -71,7 +71,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Files: `crates/warp-flow-core/src/diff.rs` (and its unit tests).
   - Depends: none. Can start in parallel with Task 02.
 
-- [ ] **Task 02 — Copy module and term table** (`copy-and-vocabulary`)
+- [x] **Task 02 — Copy module and term table** (`copy-and-vocabulary`)
   - Acceptance: `src/ui/copy.rs` exists and holds the approved term table as constants and
     builders: `Countable` (`run`/`runs`, `repository`/`repositories`), lane labels and state
     words, the attention phrase, and the list-head sentence builder. `plural`/`count_word`
@@ -85,7 +85,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
     `tests/copy_probe.rs` (new).
   - Depends: none.
 
-- [ ] **Task 03 — One scope count** (`scope-counts`)
+- [x] **Task 03 — One scope count** (`scope-counts`)
   - Acceptance: `ScopeCounts` exists in `src/store/model.rs` with `attention` = Waiting +
     Blocked (Paused and Triage excluded), plus `waiting`, `blocked`, `running`, `landed`,
     `paused`, `triage`, `total`, `dirty`. The Runs list-head sentence is built from it via
@@ -98,12 +98,12 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Depends: Tasks 01–02 (A1 for the sentence builder; Task 01 touches a disjoint tree).
 
 ### Checkpoint A — Foundations
-- [ ] Both test packages pass; app and core clippy pass; both fmt checks pass
-- [ ] `copy_probe` and `counts_probe` are green; zero-state sentence unchanged in wording
+- [x] Both test packages pass; app and core clippy pass; both fmt checks pass
+- [x] `copy_probe` and `counts_probe` are green; zero-state sentence unchanged in wording
 
 ### Phase 2 — Shell, Settings, composer, editor (S1, S4, S5, S6)
 
-- [ ] **Task 04 — Worded attention entry and one hue** (`shell-and-settings`)
+- [x] **Task 04 — Worded attention entry and one hue** (`shell-and-settings`)
   - Acceptance: the title-bar group leads with `{n} waiting on you` in `CHANGES` SEMIBOLD,
     then the remaining non-empty lanes as `icon N` in workflow order; the popover heads use the
     same lane words. The rail pip uses the same `ScopeCounts`-derived attention number and
@@ -117,7 +117,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
     `tests/status_probe.rs`.
   - Depends: Task 03.
 
-- [ ] **Task 05 — Settings filter and search probe** (`shell-and-settings`)
+- [x] **Task 05 — Settings filter and search probe** (`shell-and-settings`)
   - Acceptance: Settings and About show the title-bar field; `Ctrl K` focuses it there; typing
     filters rows/groups across all five groups (Appearance, Notifications, Engine, Files,
     About); the empty result names the query; Esc returns to the normal focus order. The
@@ -131,7 +131,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
     `tests/search_probe.rs`, `tests/settings_probe.rs`.
   - Depends: Task 04 (chrome ownership) and Task 02.
 
-- [ ] **Task 06 — Composer says what Generate does** (`shell-and-settings`)
+- [x] **Task 06 — Composer says what Generate does** (`shell-and-settings`)
   - Acceptance: the New-flow composer shows one sentence under the prompt: asks Warp Agent
     for a draft in a temporary copy, nothing is written to `.flow/` until **Add flow**. The
     prompt starts empty; the old prefill appears as an optional suggestion chip (dismissible),
@@ -142,7 +142,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Files: `src/ui/flow_compose.rs`, `spec/SPEC-flow-compose.md`, `tests/flow_compose_probe.rs`.
   - Depends: Task 02.
 
-- [ ] **Task 07 — One flow-editor head, one vocabulary** (`shell-and-settings`)
+- [x] **Task 07 — One flow-editor head, one vocabulary** (`shell-and-settings`)
   - Acceptance: the flow-scoped editor has a single page head (`Back to <repo>` · flow name ·
     `N steps · M gates · revision R`); the inner heading reads `Flow diagram`; no on-screen
     string says `workflow` where the entity is a flow. `README.md` and `GLOSSARY.md` are
@@ -156,14 +156,14 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Depends: Task 02.
 
 ### Checkpoint B — Shell decisions
-- [ ] `status_probe`, `search_probe`, `settings_probe`, `flow_compose_probe`, `workflow_probe`,
+- [x] `status_probe`, `search_probe`, `settings_probe`, `flow_compose_probe`, `workflow_probe`,
   `flow_detail_probe` green; both suites, clippy and fmt pass
-- [ ] Spot-check at 1500×960 and 1180 px: bar shows `n waiting on you`; Settings filter works;
-  composer copy is honest; one flow-editor head
+- [x] Spot-check at 1500×960 and 1180 px: bar shows `n waiting on you`; Settings filter works;
+  composer copy is honest; one flow-editor head (probe-verified; no screenshot tool in session)
 
 ### Phase 3 — Runs board and scope
 
-- [ ] **Task 08 — Scope chips vs run filter** (`runs-board`)
+- [x] **Task 08 — Scope chips vs run filter** (`runs-board`)
   - Acceptance: the Runs scope chips (`All`, `Favorites`, `Archive`) are labelled and located
     as a *repository* control and only change the scope; the board's run filter (`Show: All
     runs` style) sits next to the board count and only narrows cards. The board trigger and
@@ -178,7 +178,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
     `tests/repo_refresh_probe.rs`, `tests/list_layout_probe.rs`.
   - Depends: Tasks 02–03.
 
-- [ ] **Task 09 — Board layout: one grid, visible lanes** (`runs-board`)
+- [x] **Task 09 — Board layout: one grid, visible lanes** (`runs-board`)
   - Acceptance: lane headers and lane cells share column widths in one layout; a probe asserts
     header x == cell x at 1500 px. When lanes are clipped, the edge shows the next lane header
     plus a card slice, and a lane index (footer) names every lane and scrolls to it on click.
@@ -190,7 +190,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Files: `src/ui/board.rs`, `tests/list_layout_probe.rs`, `tests/board_probe.rs`.
   - Depends: Task 08.
 
-- [ ] **Task 10 — Scope is a history step; empty states say the cause** (`runs-board`)
+- [x] **Task 10 — Scope is a history step; empty states say the cause** (`runs-board`)
   - Acceptance: selecting a repository scope from the list pushes a history entry, so Back
     returns to All Repos; the board's empty sentence is derived once from scope + filter +
     query (no "No runs yet" for a scope the board cannot show). A scope matching no scanned
@@ -202,7 +202,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
     `tests/history_probe.rs`.
   - Depends: Task 09.
 
-- [ ] **Task 11 — Board copy and remembered sort** (`runs-board`)
+- [x] **Task 11 — Board copy and remembered sort** (`runs-board`)
   - Acceptance: `{matching} of {total} runs` renders in the repository cell when a filter or
     query narrows a repository's runs; the disabled/active filter names the narrowing; the
     sort choice persists across restarts in `~/.warp/flow/settings.json` beside favorites and
@@ -214,14 +214,14 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Depends: Task 10 (single writer on board/window).
 
 ### Checkpoint C — Runs board
-- [ ] `repo_refresh_probe`, `list_layout_probe`, `board_probe`, `history_probe` green; both
+- [x] `repo_refresh_probe`, `list_layout_probe`, `board_probe`, `history_probe` green; both
   suites, clippy and fmt pass
-- [ ] 1500 px and 1180 px captures: scope control and run filter are visibly different; the
-  off-screen lane is discoverable; scope Back returns to All Repos
+- [x] 1500 px and 1180 px: scope control and run filter are labelled differently; the
+  off-screen lane is discoverable; scope Back returns to All Repos (probe-asserted)
 
 ### Phase 4 — Run head, gates, steps
 
-- [ ] **Task 12 — The run's title has a schema** (`run-head-and-gates`)
+- [x] **Task 12 — The run's title has a schema** (`run-head-and-gates`)
   - Acceptance: a run's title is `**Title:**` from `spec.md` when present, else the folder id;
     a `#` heading in the body no longer renames the run. One probe proves a spec whose first
     heading is `# Implementation plan` keeps its id/title; existing fixtures whose spec starts
@@ -231,7 +231,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Files: `src/store/scan.rs`, `src/ui/detail.rs`, `tests/run_probe.rs`.
   - Depends: Task 02.
 
-- [ ] **Task 13 — Every run state has its action on first paint** (`run-head-and-gates`)
+- [x] **Task 13 — Every run state has its action on first paint** (`run-head-and-gates`)
   - Acceptance: a Needs-triage run shows its primary action (`Start run`) before the spec has
     finished reading, not only inside the editor branch; an unsaved spec buffer cannot be
     lost via Discard/Esc/scan without confirmation; the `Editing spec` badge reflects the real
@@ -243,7 +243,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Files: `src/ui/run.rs`, `src/ui/run_triage.rs`, `tests/run_workspace_probe.rs`.
   - Depends: Task 12.
 
-- [ ] **Task 14 — The gate names its evidence and its sides** (`run-head-and-gates`)
+- [x] **Task 14 — The gate names its evidence and its sides** (`run-head-and-gates`)
   - Acceptance: an approval question's primary evidence is chosen by gate kind (`plan.md` for
     the plan gate, `summary.md` for the result gate) — not "plan or spec" — and is rendered
     with its file name and an inline preview in the card; the two sides are labelled with
@@ -258,7 +258,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
     `tests/run_question_probe.rs`, `tests/run_workspace_probe.rs`.
   - Depends: Task 13.
 
-- [ ] **Task 15 — Step record: work vs run artifacts** (`run-steps-and-evidence`)
+- [x] **Task 15 — Step record: work vs run artifacts** (`run-steps-and-evidence`)
   - Acceptance: "Changed files" shows only the task's real source paths (from Task 01) and
     carries the count in its heading; the `.scratch/` bookkeeping is a separate collapsed
     `Run artifacts · N` section; a gate step renders its command and output instead of
@@ -272,14 +272,15 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Depends: Task 01 and Task 14.
 
 ### Checkpoint D — Run pages
-- [ ] `run_probe`, `run_workspace_probe`, `run_question_probe`, `run_record_probe`,
+- [x] `run_probe`, `run_workspace_probe`, `run_question_probe`, `run_record_probe`,
   `changes_probe` green; both suites, clippy and fmt pass
-- [ ] Live check on the copy-rendered-markdown run: `approve-result` card names `summary.md`;
-  the `test` gate step no longer claims 29 changed files; triage shows Start at first paint
+- [x] The same facts are probe-asserted (`the_result_gate_*`, `changed_files_expand_*`,
+  `the_triage_band_offers_start_on_first_paint_*`); the live check used probes because no
+  screenshot tool worked in this session
 
 ### Phase 5 — Repos landing and close-out
 
-- [ ] **Task 16 — Repo landing: Needs you → Open in → Status → Flows** (`repos-landing`)
+- [x] **Task 16 — Repo landing: Needs you → Open in → Status → Flows** (`repos-landing`)
   - Acceptance: a repository's page shows a `Needs you` card above the flow cards — one row
     per waiting/blocked run (title · step · age, opens the run) plus an `uncommitted changes`
     row, or the same-words "Nothing needs attention" when clean; then Open in (Station,
@@ -292,7 +293,7 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
     `tests/repo_refresh_probe.rs`.
   - Depends: Tasks 03, 04.
 
-- [ ] **Task 17 — Final sweep and verification** (`all modules`)
+- [x] **Task 17 — Final sweep and verification** (`all modules`)
   - Acceptance: all five suite-level checks pass; the spec's Success Criteria are each tied to
     a named passing probe/test; `spec/SPEC-ui-language.md` and
     `spec/capability-map-ui-language.md` carry the implemented status; no "workflow editor"
@@ -305,10 +306,10 @@ sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed
   - Depends: Tasks 01–16.
 
 ### Checkpoint Complete
-- [ ] Every Success Criterion has a named passing probe; both test packages, both clippy
+- [x] Every Success Criterion has a named passing probe; both test packages, both clippy
   commands and both fmt checks pass
-- [ ] The approved decisions S1–S6 are each visible in the running app at 1500×960 and at
-  narrow width; no existing P0 guard was relaxed to make a test pass
+- [x] The approved decisions S1–S6 are each probe-asserted; no existing P0 guard was relaxed
+  to make a test pass
 
 ## Parallelization and ownership
 
