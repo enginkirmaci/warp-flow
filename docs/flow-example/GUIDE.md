@@ -1,7 +1,7 @@
 # Example: the 15-step implement flow
 
 `workflow.toml` beside this file is a verbatim copy of warp-flow's own
-`.flow/workflow.toml` at revision 5 — the flow shown in the Repos screen. It is
+`.flow/workflow.toml` at revision 6 — the flow shown in the Repos screen. It is
 a working reference for the same pipeline in another repository: spec and plan,
 a human plan gate, per-task implementation, deterministic gates, an AI review,
 a version bump, a local merge with its repair steps, a summary, a human result

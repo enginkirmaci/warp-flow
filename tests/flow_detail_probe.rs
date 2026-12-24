@@ -658,7 +658,7 @@ fn flow_facts_name_the_flow_repository_file_revision_and_counts() {
         FlowSource::Legacy,
         "/work/repo/.flow/workflow.toml",
         Some(shipped),
-        Some(5),
+        Some(6),
         None,
     );
     let facts = flow_facts("repo", &legacy);
@@ -672,7 +672,7 @@ fn flow_facts_name_the_flow_repository_file_revision_and_counts() {
             ("flow", "implement"),
             ("repo", "repo"),
             ("path", ".flow/workflow.toml"),
-            ("revision", "5"),
+            ("revision", "6"),
             ("size", "15 steps · 5 gates"),
         ]
     );
@@ -1053,7 +1053,7 @@ fn detail_draws_twelve_and_fifteen_step_flows_with_facts_and_loops(cx: &mut Test
     );
     assert_eq!(legacy.steps, 15);
     assert_eq!(legacy.gates, 5);
-    assert_eq!(legacy.revision, Some(5));
+    assert_eq!(legacy.revision, Some(6));
     assert_eq!(delivery.steps, 12);
     assert_eq!(delivery.gates, 4);
     assert_eq!(delivery.revision, Some(7));
@@ -1117,7 +1117,7 @@ fn detail_draws_twelve_and_fifteen_step_flows_with_facts_and_loops(cx: &mut Test
     assert_label(cx, "Flow: implement");
     assert_label(cx, "Repository: repo");
     assert_label(cx, "File: .flow/workflow.toml");
-    assert_label(cx, "Revision: 5");
+    assert_label(cx, "Revision: 6");
     assert_label(cx, "Size: 15 steps · 5 gates");
 
     // The column grows to the picture, like the workflow editor's.

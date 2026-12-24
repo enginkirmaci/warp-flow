@@ -1,6 +1,6 @@
 schema = 3
 name = "implement"
-revision = 5
+revision = 6
 max_parallel = 2
 
 # ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════

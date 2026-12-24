@@ -8,7 +8,7 @@ description: Builds a warp-flow `.flow/workflow.toml` for a repository by sampli
 This skill carries a working reference for a complete warp-flow pipeline:
 
 - `workflow.toml` — verbatim copy of warp-flow's own `.flow/workflow.toml` at
-  revision 5, the 15-step flow shown in its Repos screen.
+  revision 6, the 15-step flow shown in its Repos screen.
 - `GUIDE.md` — what every step is, the invariants to keep, and what to change
   for the target repository. Read it in full before writing anything.
 
