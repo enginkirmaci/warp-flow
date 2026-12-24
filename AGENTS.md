@@ -95,19 +95,24 @@ deadline.
 - **A gate may act** — the bump moves the version and commits it on `main` —
   and its exit code is still all the engine reads (ADR-0019).
 - The engine commits the issue folder, only that folder, only on `main`, at
-  four points (`flow: issue`, `flow: record`, `flow: resolve task NN`,
-  `flow: done`). It never force-pushes. A dirty working tree outside `.scratch/`
-  is a refusal to start, not a warning.
+  two points (`flow: issue` before the first step and `flow: done` when the run
+  finishes) and inside each merge's squash commit. A task merge is one
+  `flow: merge task NN (branch)` squash commit carrying the issue folder's
+  record and the `Flow-Branch:`/`Flow-Tip:` trailers; there are no separate
+  `flow: record` or `flow: resolve task NN` commits. It never force-pushes. A
+  dirty working tree outside `.scratch/` is a refusal to start, not a warning.
 - **A merge is a barrier**: it waits for everything in flight and starts
   nothing. Do not relax the dirty check to make the queue faster — the barrier
   is what makes it correct. Only a merge that lands a commit resolves a task.
 - **A run cleans up after itself.** The engine owns the debris, so the template
   ends with a `cleanup` step rather than a repository script: it
-  removes each merged task's worktree, deletes the branch and prunes. It names
-  `approve-result`, which names `summary` — not the merge — so the closing
-  report is written and read while the branches it describes still exist, and
-  the branches go only after a person accepted the report (ADR-0021). Do not
-  make it a sibling of the summary again.
+  removes each merged task's worktree, force-deletes the branch it recorded
+  (`-D`: a squash merge leaves no ancestry for `git branch -d` to accept) and
+  prunes. It names `approve-result`, which names `summary` when that optional
+  step is enabled — not the merge — so the closing report is written and read
+  while the branches it describes still exist, and the branches go only after a
+  person accepted the report (ADR-0021). Do not make it a sibling of the
+  summary again.
 - **The two human gates are `approve-plan` and `approve-result`.** Both are
   `question` steps with no skill. `approve-plan` carries an `answer_no` edge
   back to `analyze`, so a rejected plan is rewritten rather than parked.
@@ -149,3 +154,10 @@ version; the run's `bump` gate owns the version on `main`.
 
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
+
+Gates run through `sh -c` with the environment of the flow process, not a
+login shell. A launcher whose `PATH` omits `~/.cargo/bin` — for example a
+headless tool shell whose `PATH` comes from mise — makes every `cargo` gate
+exit 127 although the binary exists: `sh -c` never sources `~/.bashrc` or
+`~/.cargo/env`. Run the flow with `~/.cargo/bin` on `PATH` (the desktop session
+includes it) or have the workflow's gate commands prepend it.
