@@ -850,6 +850,45 @@ fn changed_files_expand_their_real_unified_diff_and_never_show_another_task(
         "Changed files counts only the task's real work: {:?}",
         labels(cx)
     );
+    // The section's one labelled action sits at the head's right edge; the
+    // provenance line below is plain meta with no button at all.
+    let section = bounds(cx, "flow-record-changed-files");
+    let head_action = bounds(cx, "flow-record-open-changes");
+    assert!(
+        head_action.top() <= section.top() + px(44.)
+            && head_action.right() >= section.right() - px(30.),
+        "the Changes action sits at the section head's right edge: {head_action:?} in {section:?}"
+    );
+    assert_eq!(
+        role_of(cx, "Open in Changes"),
+        Some(Role::Button),
+        "the head action names its destination once"
+    );
+    let provenance = bounds(cx, "flow-record-changed-provenance");
+    assert!(
+        provenance.top() >= head_action.bottom() - px(1.),
+        "the provenance line sits below the head and carries no button"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_all_by_label("Open in Changes").len()),
+        1,
+        "the section says Open in Changes once, not per row"
+    );
+    // Each file row keeps its own quiet glyph, which names its file and sits
+    // inside the row ahead of the inline-diff chevron.
+    let file_row = bounds(cx, "flow-record-file-src-lib-rs");
+    let file_action = bounds(cx, "flow-record-file-open-src-lib-rs");
+    assert!(
+        file_action.top() >= file_row.top() - px(2.)
+            && file_action.bottom() <= file_row.bottom() + px(2.)
+            && file_action.right() < file_row.right(),
+        "the file's glyph sits inside its row: {file_action:?} in {file_row:?}"
+    );
+    assert_eq!(
+        role_of(cx, "Open src/lib.rs in Changes"),
+        Some(Role::Button),
+        "the file glyph names the file it opens"
+    );
     assert!(cx.debug_bounds("flow-record-file-src-lib-rs").is_some());
     assert!(
         cx.debug_bounds("flow-record-file-src-other-rs").is_none(),
@@ -946,8 +985,29 @@ fn changed_files_expand_their_real_unified_diff_and_never_show_another_task(
         "the context line carries both numbers: {labels:?}"
     );
 
-    // A changed file's Open in Changes selects the task and file in Changes
-    // as one history step; Back returns to the expanded Run record.
+    // The head action opens the whole task in Changes with no file picked.
+    let before_head = history_len(cx, &page);
+    click(cx, "flow-record-open-changes");
+    wait_for_bounds(cx, "flow-diff-patch");
+    assert_eq!(screen_of(cx, &page), Some(Screen::Changes));
+    assert_eq!(
+        page.read_with(cx, |page, _| {
+            let key = page.selected_run_for_probe().expect("a run is open");
+            page.view_state_for_probe().selected_task(key)
+        }),
+        Some(1),
+        "the head action opens the selected task in Changes"
+    );
+    assert_eq!(
+        history_len(cx, &page),
+        before_head + 1,
+        "the head action is one history step"
+    );
+    click(cx, "flow-back");
+    wait_for_bounds(cx, "flow-record-file-src-lib-rs-body");
+
+    // A changed file's own glyph opens Changes at that task and file as one
+    // history step; Back returns to the expanded Run record.
     let before_open = history_len(cx, &page);
     click(cx, "flow-record-file-open-src-lib-rs");
     assert_eq!(

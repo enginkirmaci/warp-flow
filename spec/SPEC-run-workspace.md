@@ -233,7 +233,14 @@ controls for other kinds may remain as fallback.
   4. **Changed files** — the selected task's real files via the shared
      `task_read`; each file expands its unified diff inline (no modal) with
      old/new line numbers and hunk headers; omit the section for steps/tasks
-     with no files. Only the selected task's files appear.
+     with no files. Only the selected task's files appear. The section carries
+     **one** labelled action: `Changes` (an arrow glyph and the word) at the
+     right edge of its head, opening the selected task in the Changes tab. The
+     provenance line below is plain meta with no button, and a file row's own
+     Changes action is a quiet arrow glyph that appears while the row is
+     hovered (or the glyph has keyboard focus), sitting inside the row before
+     the inline-diff chevron and naming its file in its tooltip and accessible
+     label. The row click stays the inline-diff toggle.
   5. **Artifacts** — other real documents/sessions for the step/task, each
      expanding inline as a reading panel; opening the full reader can switch
      to Documents for the same file. Sessions are real recorded session files.

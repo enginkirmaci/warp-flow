@@ -31,11 +31,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, Role, SharedString, Window, div, px, relative};
+use gpui::{
+    AnyElement, Context, FontWeight, MouseButton, Role, SharedString, Window, div, px, relative,
+};
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::artifact::Document as ArtifactDocument;
 use warp_flow_core::graph::StepKind;
-use warpui_kit_core::controls::{self, BtnKind};
+use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, icon, motion};
 
 use crate::store::{
@@ -1159,22 +1161,19 @@ impl FlowApp {
             "Changed files · {}",
             count_word(read.diff.files.len(), "file")
         );
-        let mut section = record_section_text(title, "flow-record-changed-files", true);
+        // The section's one labelled action sits in its head: the provenance
+        // line below is plain meta, and each file row reveals its own quiet
+        // glyph on hover, so the word is said once.
+        let open_changes = record_action(
+            "flow-record-open-changes",
+            "Changes",
+            "Open in Changes",
+            cx.listener(move |this, _, window, cx| {
+                this.open_run_changes(task, None, window, cx);
+            }),
+        );
+        let mut section = record_section_action(&title, "flow-record-changed-files", open_changes);
         let provenance = format!("Task {task:02} · {} → {}", read.diff.branch, read.diff.base);
-        let open_section = div()
-            .debug_selector(|| "flow-record-open-changes".into())
-            .flex_shrink_0()
-            .child(controls::button(
-                SharedString::from("flow-record-open-changes-button"),
-                "Open in Changes",
-                BtnKind::Chip,
-                theme::accent(),
-                theme::font_control(),
-                true,
-                cx.listener(move |this, _, window, cx| {
-                    this.open_run_changes(task, None, window, cx);
-                }),
-            ));
         section = section.child(
             div()
                 .flex()
@@ -1186,8 +1185,7 @@ impl FlowApp {
                     "flow-record-changed-provenance",
                     provenance.clone(),
                     provenance,
-                )))
-                .child(open_section),
+                ))),
         );
         for file in &read.diff.files {
             let key = artifact_key(&file.path);
@@ -1264,6 +1262,13 @@ impl FlowApp {
                             )
                         }),
                 )
+                .child(record_file_action(
+                    open_selector,
+                    file.path.clone(),
+                    task,
+                    open_path,
+                    cx,
+                ))
                 .child(icon(
                     if expanded {
                         "icons/icon-chevron-down.svg"
@@ -1273,31 +1278,14 @@ impl FlowApp {
                     px(theme::icon_tiny()),
                     theme::text_muted(),
                 ));
-            let open_selector_for_debug = open_selector.clone();
-            let open_file = div()
-                .id(SharedString::from(open_selector.clone()))
-                .debug_selector(move || open_selector_for_debug.clone())
-                .flex_shrink_0()
-                .pr(px(theme::scaled(12.)))
-                .child(controls::button(
-                    SharedString::from(format!("{open_selector}-button")),
-                    "Open in Changes",
-                    BtnKind::Chip,
-                    theme::accent(),
-                    theme::font_control(),
-                    true,
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_run_changes(task, Some(open_path.clone()), window, cx);
-                    }),
-                ));
             let row = div()
                 .w_full()
                 .flex()
                 .items_center()
                 .border_t_1()
                 .border_color(theme::border_light())
-                .child(row_body)
-                .child(open_file);
+                .group(CHANGED_FILE_ROW_GROUP)
+                .child(row_body);
             section = section.child(row);
             if expanded {
                 let mut body = div()
@@ -2534,6 +2522,149 @@ fn record_section_text(title: String, selector: &'static str, _framed: bool) -> 
         .border_b_1()
         .border_color(theme::hairline())
         .child(heading)
+}
+
+/// The hover group one changed-file row forms for its Changes glyph: the
+/// glyph is drawn only while the row is hovered (or the control is focused).
+const CHANGED_FILE_ROW_GROUP: &str = "flow-changed-file-row";
+
+/// The Changed files section with its one labelled head action: the shared
+/// heading row plus the action at its right edge.
+fn record_section_action(title: &str, selector: &'static str, action: AnyElement) -> gpui::Div {
+    let (label, detail) = match title.split_once(" · ") {
+        Some((label, detail)) => (label.to_owned(), Some(detail.to_owned())),
+        None => (title.to_owned(), None),
+    };
+    let mut heading = div()
+        .id(SharedString::from(format!("{selector}-heading")))
+        .role(Role::Heading)
+        .aria_label(title.to_owned())
+        .test_support()
+        .flex()
+        .flex_1()
+        .min_w(px(0.))
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child(label.to_uppercase()),
+        );
+    if let Some(detail) = detail {
+        heading = heading.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child(detail),
+        );
+    }
+    div()
+        .debug_selector(move || selector.into())
+        .flex()
+        .flex_col()
+        .w_full()
+        .bg(record_section_bg(selector))
+        .border_b_1()
+        .border_color(theme::hairline())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .min_h(px(theme::scaled(36.)))
+                .px(px(theme::scaled(20.)))
+                .pt(px(theme::scaled(10.)))
+                .pb(px(theme::scaled(6.)))
+                .child(heading)
+                .child(action),
+        )
+}
+
+/// A quiet head action: no fill until hovered, the accent glyph in front of
+/// its short word. The same shape a step row uses for its lanes.
+fn record_action(
+    selector: &'static str,
+    label: &'static str,
+    a11y_label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("{selector}-button")))
+        .debug_selector(move || selector.into())
+        .a11y_button(a11y_label.to_owned())
+        .test_support()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(theme::scaled(28.)))
+        .px(px(8.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .tab_index(0)
+        .text_size(px(theme::font_sub()))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text_dim())
+        .focus_visible(|style| style.bg(theme::raised()))
+        .hover(|style| style.bg(theme::raised()).text_color(theme::text()))
+        .on_click(on_click)
+        .child(icon(
+            "icons/icon-arrow-right.svg",
+            px(theme::icon_tiny()),
+            theme::accent(),
+        ))
+        .child(label)
+        .into_any_element()
+}
+
+/// One changed file's own Changes action: a quiet glyph that appears while
+/// its row is hovered (or the glyph is focused) and opens that file in the
+/// Changes tab. The row click stays the inline-diff toggle.
+fn record_file_action(
+    selector: String,
+    path: String,
+    task: u32,
+    open_path: String,
+    cx: &mut Context<FlowApp>,
+) -> AnyElement {
+    let tip = format!("Open {path} in Changes");
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .a11y_button(tip.clone())
+        .test_support()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(px(theme::scaled(24.)))
+        .h(px(theme::scaled(24.)))
+        .rounded(px(5.))
+        .cursor_pointer()
+        .tab_index(0)
+        .opacity(0.)
+        .group_hover(CHANGED_FILE_ROW_GROUP, |style| style.opacity(1.))
+        .focus_visible(|style| style.bg(theme::raised()).opacity(1.))
+        .hover(|style| style.bg(theme::panel()))
+        .tooltip(tooltip_text(tip))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_run_changes(task, Some(open_path.clone()), window, cx);
+        }))
+        .child(icon(
+            "icons/icon-arrow-right.svg",
+            px(theme::icon_tiny()),
+            theme::accent(),
+        ))
+        .into_any_element()
 }
 
 fn record_status(selector: &'static str, text: String, visible: String) -> AnyElement {
