@@ -795,13 +795,21 @@ impl FlowApp {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(if moving || (!waiting && !cleanup) {
-                    motion::spinner(
-                        "flow-run-focus-spinner",
-                        "icons/icon-spinner.svg",
-                        px(theme::icon_small()),
-                        color,
-                    )
+                .child(if moving {
+                    // Only this window's own worker makes the band spin: a
+                    // record that still says running with no worker behind it
+                    // is a takeover, and motion would claim what we cannot see.
+                    div()
+                        .id("flow-run-focus-spinner")
+                        .debug_selector(|| "flow-run-focus-spinner".into())
+                        .test_support()
+                        .child(motion::spinner(
+                            "flow-run-focus-spin",
+                            "icons/icon-spinner.svg",
+                            px(theme::icon_small()),
+                            color,
+                        ))
+                        .into_any_element()
                 } else {
                     icon(
                         if waiting {
@@ -867,6 +875,27 @@ impl FlowApp {
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::text_muted())
                     .child(format!("Next step {}", next.id)),
+            );
+        }
+        // A record that says running while this window drives nothing is a
+        // takeover, not a contradiction: say why Resume is the one verb, so
+        // the band never reads as "running" with an unexplained Resume.
+        if run.status.is_running()
+            && !moving
+            && !waiting
+            && !cleanup
+            && let Some(reason) = plan.primary_reason
+        {
+            band = band.child(
+                div()
+                    .id("flow-run-focus-note")
+                    .debug_selector(|| "flow-run-focus-note".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(reason.to_owned())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(reason.to_owned()),
             );
         }
         self.with_focus_action(band, run, plan, cx)

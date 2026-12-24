@@ -2484,6 +2484,23 @@ fn the_running_focus_names_the_current_step_task_and_graph_next(cx: &mut TestApp
     click(cx, "flow-card-repo-a-run-running");
 
     assert!(cx.debug_bounds("flow-run-focus-running").is_some());
+    // The record says running, but this window's host has no worker for the
+    // run: the band must not spin, and it says why Resume is the one verb.
+    assert!(
+        cx.debug_bounds("flow-run-focus-spinner").is_none(),
+        "a record that says running with no worker behind it is a takeover, not motion"
+    );
+    assert_eq!(
+        cx.update(|window, _| window
+            .find_by_label("Not driven by this window; Resume takes it over.")
+            .role()),
+        Some(Role::Status),
+        "the band says why Resume is offered beside Running"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-focus-resume").is_some(),
+        "the takeover offers Resume"
+    );
     let current = cx.update(|window, _| window.find_by_label("Current step: code task 02"));
     assert_eq!(current.role(), Some(Role::Status));
     let next = cx.update(|window, _| window.find_by_label("Next step: test"));
