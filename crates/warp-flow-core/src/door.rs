@@ -1223,6 +1223,16 @@ impl DoorHarness {
                 })
             }
             Status::Failed(message) => {
+                // A failed session must not keep spending its turn in the
+                // background while the scheduler retries the step: stop it
+                // best effort, then record the failure and drop the
+                // subscription. The error itself is still the step's reason.
+                let interrupt = json!({
+                    "harness": harness,
+                    "session": session,
+                    "directory": directory,
+                });
+                let _ = self.call("interrupt", interrupt);
                 let transcript = self.transcript_text(harness, &session, &directory);
                 let recorded = match &transcript {
                     Ok(text) => text.clone(),

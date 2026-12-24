@@ -72,6 +72,9 @@ enum Mode {
     PromptError,
     /// Complete the prompt turn but refuse the transcript request.
     TranscriptError,
+    /// Push a session-status `error` instead of an idle: the session failed
+    /// and must be interrupted before the retry starts.
+    StatusError,
     /// Complete the prompt turn's stream with `subscribe-overflow` instead of
     /// an idle status.
     SubscribeOverflow,
@@ -666,6 +669,14 @@ fn pushes(
             stream,
             "session-status",
             json!({"state": "idle"}),
+            subscription,
+        )?;
+    }
+    if matches!(mode, Mode::StatusError) {
+        push_event(
+            stream,
+            "session-status",
+            json!({"state": "error", "message": "the probe model failed"}),
             subscription,
         )?;
     }
@@ -1448,6 +1459,41 @@ fn a_prompt_error_after_create_interrupts_records_the_session_and_unsubscribes()
     );
     let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
     assert!(repair.contains("refused the prompt"), "{repair}");
+}
+
+#[test]
+fn a_failed_session_status_is_interrupted_before_the_retry() {
+    let scratch = Scratch::new();
+    let issue = issue_dir(&scratch);
+    let fake = FakeDoor::start(Mode::StatusError);
+    let mut runner = door_runner(&fake, &issue);
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let records = fake.records();
+    let interrupt = records
+        .iter()
+        .find(|record| {
+            record.cmd == "harness"
+                && record.method.as_deref() == Some("interrupt")
+                && record.params()["session"] == json!(SESSION)
+        })
+        .unwrap_or_else(|| panic!("the failed session was not interrupted: {records:#?}"));
+    assert_eq!(interrupt.params()["harness"], json!(HARNESS));
+
+    let session = Document::read(issue.join("sessions/code.md"))
+        .expect("the failed session was recorded for the scheduler");
+    assert_eq!(session.front.get("status"), Some("failed"));
+
+    let record = run_record(&issue);
+    assert_eq!(record.front.get("status"), Some("blocked"));
+    assert!(
+        record.body.contains("| code | - | 1 | blocked |"),
+        "{}",
+        record.body
+    );
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("status `error`"), "{repair}");
+    assert!(repair.contains("the probe model failed"), "{repair}");
 }
 
 #[test]
