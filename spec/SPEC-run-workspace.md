@@ -172,7 +172,11 @@ controls for other kinds may remain as fallback.
   names the task lanes actually in flight (`task 02 · task 04`), and a gate or
   merge keeps its own sentence ("running the gate", "merging the queue"). The
   selected-step header tile follows the same rule, and reduced motion keeps the
-  static glyph and the word. Skipped conditional/disabled steps read
+  static glyph and the word. Motion also requires **this window's own worker**
+  to be driving the run: a record that still says `running` with no worker
+  behind it is a takeover, so the rail row and the step tile keep their static
+  glyphs and the row shows the record's outcome word instead of the
+  live-lanes label. Skipped conditional/disabled steps read
   `skipped`, never `done`; unknown/not-run steps read "not run yet" or a real
   dependency wait derived through `Workflow::dependencies`.
 - Phase groups (Plan, Build, Verify, Merge, Close) are derived from the pinned

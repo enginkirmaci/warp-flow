@@ -1099,7 +1099,10 @@ impl FlowApp {
         // once). A gate's "running the gate" or a merge's own sentence still
         // names something the spinner cannot. Reduced motion turns the spinner
         // into a still glyph, so there the word stays.
-        let spin = running && !motion::reduced();
+        // The spinner claims motion, so it runs only while this window's own
+        // worker drives the run: a record that still says running with no
+        // worker behind it is a takeover and keeps the static glyph and word.
+        let spin = running && !motion::reduced() && self.run_driven(run);
         let lane_label = spin.then(|| running_lane_label(step)).flatten();
 
         let row_selector = format!("flow-rail-step-{}", step.id);
@@ -1488,17 +1491,25 @@ impl FlowApp {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select_rail_step(id_for_click.clone(), None, window, cx);
                         }))
-                        .child(if step.state == StepState::Running && !motion::reduced() {
-                            motion::spinner(
-                                SharedString::from(format!("flow-rail-mini-spinner-{}", step.id)),
-                                "icons/icon-spinner.svg",
-                                px(theme::icon_small()),
-                                color,
-                            )
-                        } else {
-                            icon(state_icon(step.state), px(theme::icon_small()), color)
-                                .into_any_element()
-                        }),
+                        .child(
+                            if step.state == StepState::Running
+                                && !motion::reduced()
+                                && self.run_driven(run)
+                            {
+                                motion::spinner(
+                                    SharedString::from(format!(
+                                        "flow-rail-mini-spinner-{}",
+                                        step.id
+                                    )),
+                                    "icons/icon-spinner.svg",
+                                    px(theme::icon_small()),
+                                    color,
+                                )
+                            } else {
+                                icon(state_icon(step.state), px(theme::icon_small()), color)
+                                    .into_any_element()
+                            },
+                        ),
                 );
             }
             list = list.child(group_div);

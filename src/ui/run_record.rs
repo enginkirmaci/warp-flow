@@ -446,19 +446,30 @@ impl FlowApp {
                             .justify_center()
                             .size(px(theme::scaled(40.)))
                             .bg(theme::tint(tone))
-                            .child(if state == StepState::Running && !motion::reduced() {
-                                // The selected step's tile is the same promise
-                                // the rail row keeps: motion, not a still glyph.
-                                motion::spinner(
-                                    "flow-record-state-spinner",
-                                    "icons/icon-spinner.svg",
-                                    px(theme::scaled(22.)),
-                                    tone,
-                                )
-                            } else {
-                                icon(state_icon(state), px(theme::scaled(22.)), tone)
-                                    .into_any_element()
-                            }),
+                            .child(
+                                if state == StepState::Running
+                                    && !motion::reduced()
+                                    && self.run_driven(run)
+                                {
+                                    // The selected step's tile is the same promise
+                                    // the rail row keeps: motion only while this
+                                    // window's worker drives the run.
+                                    div()
+                                        .id("flow-record-state-spinner")
+                                        .debug_selector(|| "flow-record-state-spinner".into())
+                                        .test_support()
+                                        .child(motion::spinner(
+                                            "flow-record-state-spin",
+                                            "icons/icon-spinner.svg",
+                                            px(theme::scaled(22.)),
+                                            tone,
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    icon(state_icon(state), px(theme::scaled(22.)), tone)
+                                        .into_any_element()
+                                },
+                            ),
                     )
                     .child(
                         div()

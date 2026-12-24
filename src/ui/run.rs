@@ -393,6 +393,16 @@ impl FlowApp {
         }
     }
 
+    /// Whether this window's host is actually driving `run`. A record that
+    /// says running while no worker here drives it is a takeover: nothing in
+    /// the window may claim motion over it, and the band says why Resume is
+    /// the one verb.
+    pub(crate) fn run_driven(&self, run: &Run) -> bool {
+        self.host_snapshot
+            .run(&run.dir)
+            .is_some_and(|host| host.phase.is_driving())
+    }
+
     /// The Run tab's workspace body, borrowed from the snapshot: the main
     /// column (state focus or waiting question, then the selected step's real
     /// record) beside the sticky Steps rail.

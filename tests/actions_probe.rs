@@ -378,6 +378,15 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
     pump_until_phase(cx, &page, &issue, "the run to be driven", |phase| {
         phase == Phase::Running
     });
+    pump_until_selector(cx, "flow-run-focus-running", "the driven run's focus band");
+    assert!(
+        cx.debug_bounds("flow-run-focus-spinner").is_some(),
+        "a driven run's focus band spins"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-focus-note").is_none(),
+        "a driven run has no takeover note"
+    );
     open_run_menu(cx);
     assert!(
         cx.debug_bounds("flow-run-pause").is_some(),

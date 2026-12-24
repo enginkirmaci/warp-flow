@@ -1498,20 +1498,26 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
         outcomes.iter().all(|role| *role == Some(Role::Status)),
         "the rail reports real outcomes and waits: {outcomes:?}"
     );
-    // A running step's row is the spinner's: the state word and the attention
-    // word would say the same thing twice, so the row names the task lane that
-    // is working instead.
+    // The record says build-all is running, but no worker in this window
+    // drives the run: a takeover keeps the static glyph and the record's word
+    // (motion would claim work nothing here is doing), and its task lanes are
+    // still sub-rows.
     assert!(
-        cx.debug_bounds("flow-rail-lanes-build-all").is_some(),
-        "the running row names its live task lanes"
+        cx.debug_bounds("flow-rail-spinner-build-all").is_none(),
+        "a record that says running with no worker behind it is a takeover, not motion"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("build-all: running").role()),
+        Some(Role::Status),
+        "the takeover row keeps the record's own word"
     );
     assert!(
-        cx.update(|window, _| window.try_find_by_label("build-all: running").is_none()),
-        "the bare running word is not repeated beside the spinner"
+        cx.debug_bounds("flow-rail-lanes-build-all").is_none(),
+        "the running word is not repeated as a live-lanes label"
     );
     assert!(
-        cx.debug_bounds("flow-rail-spinner-build-all").is_some(),
-        "the running step's glyph is the animated spinner"
+        cx.debug_bounds("flow-rail-lane-build-all-02").is_some(),
+        "the running task's lane is a sub-row"
     );
     assert!(
         cx.update(|window, _| window

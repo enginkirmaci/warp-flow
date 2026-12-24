@@ -678,11 +678,14 @@ fn a_many_task_run_keeps_its_rail_beside_the_tasks(cx: &mut TestAppContext) {
 
     cleanup(home);
 }
-/// A running step's rail row is the spinner's row: the state glyph turns,
-/// the bare word "running" is not repeated beside it, and a per-task step
-/// names the lanes that are actually in flight.
+/// A record that says running while no worker in this window drives the run
+/// is a takeover, not motion: the rail row and the record tile keep their
+/// static glyphs and the record's word, and the per-task step still shows its
+/// task lanes.
 #[gpui_kit::gpui::test]
-fn a_running_step_shows_a_spinner_and_its_live_task_lanes(cx: &mut TestAppContext) {
+fn a_record_that_says_running_without_a_worker_shows_static_glyphs_and_lanes(
+    cx: &mut TestAppContext,
+) {
     let _guard = hold_home();
     let home = scratch_home("running-spinner");
     cx.update(gpui_kit::init);
@@ -724,24 +727,33 @@ fn a_running_step_shows_a_spinner_and_its_live_task_lanes(cx: &mut TestAppContex
     click(cx, "flow-card-repo-a-run-spin");
 
     assert!(
-        cx.debug_bounds("flow-rail-spinner-code").is_some(),
-        "a running step's rail glyph is the animated spinner"
+        cx.debug_bounds("flow-rail-spinner-code").is_none(),
+        "a record that says running with no worker behind it is a takeover, not motion"
+    );
+    assert!(
+        cx.debug_bounds("flow-record-state-spinner").is_none(),
+        "the selected step's tile keeps its static glyph too"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("code: running").role()),
+        Some(gpui::Role::Status),
+        "the row keeps the record's own word beside the static glyph"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-outcome-code").is_some(),
+        "the takeover row shows the outcome line"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-lanes-code").is_none(),
+        "the bare running word is not repeated as a live-lanes label"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-lane-code-02").is_some(),
+        "the per-task step still shows its running task's lane as a sub-row"
     );
     assert!(
         cx.debug_bounds("flow-rail-spinner-analyze").is_none(),
         "a done step keeps its static check"
-    );
-    assert!(
-        cx.update(|window, _| window.try_find_by_label("code: running").is_none()),
-        "the row never repeats the bare running word the spinner carries"
-    );
-    assert!(
-        cx.debug_bounds("flow-rail-lanes-code").is_some(),
-        "the running row carries the live task lanes"
-    );
-    assert!(
-        cx.debug_bounds("flow-rail-outcome-code").is_none(),
-        "the bare running word is not drawn beside the spinner"
     );
     // The Plan group folds by default while another step is current; open it
     // to read the finished step's own row.
