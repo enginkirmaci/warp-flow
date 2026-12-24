@@ -459,6 +459,7 @@ fn kind_name(kind: StepKind) -> &'static str {
         StepKind::Gate => "gate",
         StepKind::Merge => "merge",
         StepKind::Question => "question",
+        StepKind::Summary => "summary",
         StepKind::Cleanup => "cleanup",
     }
 }

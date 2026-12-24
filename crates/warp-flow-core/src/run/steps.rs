@@ -4,6 +4,7 @@
 //! touches the issue folder; every write stays on the scheduler thread.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -342,6 +343,36 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         // An edge whose budget was spent with `on_exhausted =
                         // "block"` has already recorded the run's status.
                         StepRun::Stopped(status) => return Ok(status),
+                    }
+                    continue;
+                }
+
+                // The deterministic summary writes one file in the issue folder
+                // from the record the run already has; it runs inline like a
+                // question or a merge, with no session and no worker.
+                if step.kind == StepKind::Summary {
+                    if !jobs.is_empty() {
+                        break;
+                    }
+                    match self.run_step(&step, task.as_ref())? {
+                        StepRun::Done => {
+                            ran = true;
+                            self.mark_done(&step, task.as_ref());
+                            issue = Issue::open(&self.issue)?;
+                        }
+                        StepRun::Blocked => {
+                            self.status = RunStatus::Blocked;
+                            self.write_run()?;
+                            self.log_line("run blocked");
+                            return Ok(RunStatus::Blocked);
+                        }
+                        StepRun::Stopped(status) => return Ok(status),
+                        // The engine-written report has no question and no edge
+                        // to take; these arms keep the match exhaustive.
+                        StepRun::Waiting(_) | StepRun::Looped => {
+                            ran = true;
+                            issue = Issue::open(&self.issue)?;
+                        }
                     }
                     continue;
                 }
@@ -1405,6 +1436,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 return Ok(StepRun::Waiting(path));
             }
             StepKind::Merge => return self.run_merge_step(step, task),
+            StepKind::Summary => return self.run_summary_step(step, task),
             StepKind::Cleanup => {
                 return Err(Error::Run(
                     "a cleanup step is engine work and is dispatched, not run through the \
@@ -1503,6 +1535,57 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     ));
                     return Ok(StepRun::Blocked);
                 }
+            }
+        }
+    }
+
+    /// Write the deterministic closing report (`summary.md`) from the issue
+    /// folder's own records. The scheduler thread is the issue folder's only
+    /// writer, so the report is written here, inline, before the run marks the
+    /// step done.
+    fn run_summary_step(&mut self, step: &Step, task: Option<&Task>) -> Result<StepRun> {
+        if task.is_some() {
+            return Err(Error::Run(format!(
+                "summary step `{}` must not be per task",
+                step.id
+            )));
+        }
+        let started = timestamp(SystemTime::now());
+        let clock = Instant::now();
+        let produces = step.produces.as_deref().unwrap_or("summary.md");
+        let path = self.issue.join(produces);
+        let result = (|| -> Result<()> {
+            let text = crate::summary::render(&self.issue, &self.workflow, self.repo.as_ref())?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+            }
+            fs::write(&path, text).map_err(|error| Error::io(&path, error))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.attempts.insert((step.id.clone(), None), 1);
+                self.record_row(step, None, 1, "done")?;
+                let mut evidence = AttemptEvidence {
+                    started,
+                    ..AttemptEvidence::default()
+                };
+                self.write_inline_evidence(step, None, 1, "done", &clock, &mut evidence, None);
+                let line = format!(
+                    "{label} attempt 1: wrote {produces}",
+                    label = step_label(step, None)
+                );
+                self.log_line(&line);
+                Ok(StepRun::Done)
+            }
+            Err(error) => {
+                let failure = Failure {
+                    outcome: FailureOutcome::Blocked,
+                    summary: format!("the deterministic summary could not be written: {error}"),
+                    detail: None,
+                };
+                let _ = self.register_failure(step, None, 1, &failure, Retry::Never)?;
+                Ok(StepRun::Blocked)
             }
         }
     }

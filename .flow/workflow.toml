@@ -1,6 +1,6 @@
 schema = 3
 name = "implement"
-revision = 4
+revision = 5
 max_parallel = 2
 
 # ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════
@@ -71,7 +71,7 @@ max = 1
 id = "fmt"
 kind = "gate"
 enabled = true
-command = "cargo fmt --all --check && cargo fmt --all --manifest-path crates/warp-flow-core/Cargo.toml --check"
+command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo fmt --all --check && cargo fmt --all --manifest-path crates/warp-flow-core/Cargo.toml --check"
 cwd = "."
 timeout_secs = 300
 depends_on = ["version"]
@@ -87,7 +87,7 @@ max = 1
 id = "clippy"
 kind = "gate"
 enabled = true
-command = "cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings"
+command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings"
 cwd = "."
 timeout_secs = 1800
 depends_on = ["fmt"]
@@ -103,7 +103,7 @@ max = 2
 id = "test"
 kind = "gate"
 enabled = true
-command = "cargo test --locked && cargo test --locked -p warp-flow-core"
+command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo test --locked && cargo test --locked -p warp-flow-core"
 cwd = "."
 timeout_secs = 1800
 depends_on = ["clippy"]
@@ -188,16 +188,13 @@ per_task = true
 push = false
 
 # ═══ 6. ÖZET + SON İNSAN ONAYI ════════════════════════════════════════════
-# summary.md insana review paketi olmalı: diff stat, spec kabul kriterlerinin
-# karşılanma tablosu, gate sonuçları, kaç döngü döndüğü. Ham transcript değil.
+# summary.md motorun deterministik kapanış raporu: spec başlığı/risk, görevler
+# ve merge commit'leri, değişen dosyalar, gate kanıtı, review verdict'leri,
+# onarımlar, sorular ve deneme sayıları. Ham transcript değil; model çağrısı yok.
 [[step]]
 id = "summary"
-kind = "harness"
-enabled = false
-skill = "summary"
-harness = "opencode-v2-flow"
-model = "opencode-go/deepseek-v4.1-flash"
-effort = "high"
+kind = "summary"
+enabled = true
 depends_on = ["merge"]
 produces = "summary.md"
 per_task = false

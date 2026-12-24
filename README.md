@@ -320,7 +320,9 @@ menu: the shipped template's 15 steps in template order — `analyze`,
 `approve-plan`, `code`, `version`, `fmt`, `clippy`, `test`, `review`, `bump`,
 `merge`, `resolve-conflict`, `fix-gates`, `summary`, `approve-result`,
 `cleanup` — with every step off. The menu keeps both human gates and the
-`summary → approve-result → cleanup` close; its four check gates carry the
+`summary → approve-result → cleanup` close; `summary` is the engine's
+deterministic report (kind `summary`: it reads the issue folder and writes
+`summary.md`, never starts a session); its four check gates carry the
 repository-agnostic checks (`python3 scripts/version.py check`,
 `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`
 and `cargo test --locked`), the bump gate keeps `python3 scripts/bump.py`, and

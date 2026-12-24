@@ -894,6 +894,7 @@ pub(crate) fn step_kind_word(kind: StepKind) -> &'static str {
         StepKind::Gate => "gate",
         StepKind::Merge => "merge",
         StepKind::Question => "question",
+        StepKind::Summary => "summary",
         StepKind::Cleanup => "cleanup",
     }
 }

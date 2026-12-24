@@ -30,7 +30,7 @@ fn kind_color(kind: StepKind) -> gpui::Rgba {
         StepKind::Gate => theme::OK,
         StepKind::Question => theme::WARN,
         StepKind::Merge => theme::PR,
-        StepKind::Harness | StepKind::Cleanup => theme::text_dim(),
+        StepKind::Harness | StepKind::Cleanup | StepKind::Summary => theme::text_dim(),
     }
 }
 

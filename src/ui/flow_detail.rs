@@ -594,6 +594,7 @@ pub(crate) fn kind_glyph(kind: StepKind) -> &'static str {
         StepKind::Gate => "icons/icon-gate.svg",
         StepKind::Question => "icons/icon-help.svg",
         StepKind::Merge => "icons/icon-merge.svg",
+        StepKind::Summary => "icons/icon-file.svg",
         StepKind::Cleanup => "icons/icon-trash.svg",
     }
 }
@@ -605,6 +606,7 @@ fn kind_color(kind: StepKind) -> gpui::Rgba {
         StepKind::Gate => theme::OK,
         StepKind::Question => theme::WARN,
         StepKind::Merge => theme::PR,
+        StepKind::Summary => theme::text_muted(),
         StepKind::Cleanup => theme::text_muted(),
     }
 }

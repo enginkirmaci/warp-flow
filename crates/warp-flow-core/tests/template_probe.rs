@@ -272,6 +272,15 @@ fn the_repositorys_own_template_cleans_up_after_the_merge() {
     );
 
     let summary = graph.step("summary").expect("summary is in the template");
+    assert_eq!(summary.kind, StepKind::Summary);
+    assert!(
+        summary.enabled,
+        "the template ships the deterministic summary on"
+    );
+    assert!(
+        summary.skill.is_none(),
+        "a summary is engine work, not a session"
+    );
     assert_eq!(
         summary.depends_on.as_deref(),
         Some(&["merge".to_owned()][..]),

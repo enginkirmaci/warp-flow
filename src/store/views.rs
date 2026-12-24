@@ -342,6 +342,9 @@ fn step_detail(step: &Step) -> String {
     if step.kind == StepKind::Merge {
         parts.push("merge queue".to_owned());
     }
+    if step.kind == StepKind::Summary {
+        parts.push("deterministic report".to_owned());
+    }
     if step.kind == StepKind::Cleanup {
         parts.push("cleanup".to_owned());
     }

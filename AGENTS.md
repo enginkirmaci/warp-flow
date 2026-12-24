@@ -113,6 +113,12 @@ deadline.
   while the branches it describes still exist, and the branches go only after a
   person accepted the report (ADR-0021). Do not make it a sibling of the
   summary again.
+- **A summary is deterministic engine work**: kind `summary`, not per task and
+  never a harness session. It carries no skill, harness, model, effort, command,
+  edges or merge policy, writes its `produces` path (default `summary.md`) from
+  the issue folder's own records — spec title and risk, tasks and merged
+  commits, changed files, gate evidence, review verdicts, repairs, questions
+  and attempt counts — and the same folder always yields the same bytes.
 - **The two human gates are `approve-plan` and `approve-result`.** Both are
   `question` steps with no skill. `approve-plan` carries an `answer_no` edge
   back to `analyze`, so a rejected plan is rewritten rather than parked.

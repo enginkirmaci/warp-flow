@@ -39,6 +39,7 @@ impl WorkflowScreen {
             kit::Choice::new("gate", "gate", step.kind == StepKind::Gate),
             kit::Choice::new("question", "question", step.kind == StepKind::Question),
             kit::Choice::new("merge", "merge", step.kind == StepKind::Merge),
+            kit::Choice::new("summary", "summary", step.kind == StepKind::Summary),
             kit::Choice::new("cleanup", "cleanup", step.kind == StepKind::Cleanup),
         ];
         let segmented = div()
@@ -482,6 +483,14 @@ impl WorkflowScreen {
                 .debug_selector(|| "flow-step-edges".into())
                 .child(quiet_word(
                     "The run's housekeeping runs once, at the close.",
+                ))
+                .into_any_element();
+        }
+        if step.kind == StepKind::Summary {
+            return label_row("flow-step-edges", "Loops back", true)
+                .debug_selector(|| "flow-step-edges".into())
+                .child(quiet_word(
+                    "The closing report is written once from the run's record.",
                 ))
                 .into_any_element();
         }

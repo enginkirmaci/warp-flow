@@ -510,6 +510,7 @@ pub(crate) fn outcome_text(
                 }
             }
             Some(StepKind::Merge) => "merging the queue".to_owned(),
+            Some(StepKind::Summary) => "writing the closing report".to_owned(),
             Some(StepKind::Cleanup) => "removing the task worktrees".to_owned(),
             _ => latest.unwrap_or("running").to_owned(),
         },
@@ -559,6 +560,7 @@ fn done_outcome(
         },
         Some(StepKind::Merge) if tasks > 0 => format!("merged {tasks_word} into main"),
         Some(StepKind::Merge) => "merged into main".to_owned(),
+        Some(StepKind::Summary) => "wrote summary.md".to_owned(),
         Some(StepKind::Cleanup) if tasks > 0 => format!("removed {tasks_word} and branches"),
         Some(StepKind::Cleanup) => "removed worktrees and branches".to_owned(),
         None => latest.unwrap_or("done").to_owned(),

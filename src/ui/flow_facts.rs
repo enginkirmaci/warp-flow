@@ -374,7 +374,7 @@ pub fn step_reading(workflow: &Workflow, step: &Step) -> StepReading {
             title: "Merge",
             facts: merge_facts(step),
         }),
-        StepKind::Question | StepKind::Cleanup => {}
+        StepKind::Question | StepKind::Summary | StepKind::Cleanup => {}
     }
     sections.push(FactSection {
         key: "dependencies",

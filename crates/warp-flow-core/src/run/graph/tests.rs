@@ -1766,6 +1766,48 @@ produces = "spec.md"
 }
 
 #[test]
+fn a_summary_step_writes_the_deterministic_report_with_no_session() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("spec.md"),
+        "# A deterministic report\n\n**Risk:** low — records only.\n",
+    )
+    .expect("spec");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 5
+
+[[step]]
+id = "summary"
+kind = "summary"
+produces = "summary.md"
+"#,
+    );
+    let harness = FakeHarness::new();
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    let calls = runner.harness().calls();
+    assert!(calls.is_empty(), "no session runs for a summary step");
+    let report = fs::read_to_string(issue.join("summary.md")).expect("summary written");
+    assert!(
+        report.starts_with("# Summary — A deterministic report"),
+        "{report}"
+    );
+    assert!(report.contains("**Risk:** low"), "{report}");
+    assert_eq!(run_rows(&issue, &["summary"]), vec!["summary - 1 done"]);
+    assert!(
+        issue.join("steps/summary.md").is_file(),
+        "the summary step leaves its own evidence"
+    );
+}
+
+#[test]
 fn summary_done_without_summary_md_is_a_failed_attempt() {
     let dir = TempDir::new();
     let issue = issue(&dir);

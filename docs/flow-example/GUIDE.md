@@ -1,7 +1,7 @@
 # Example: the 15-step implement flow
 
 `workflow.toml` beside this file is a verbatim copy of warp-flow's own
-`.flow/workflow.toml` at revision 4 — the flow shown in the Repos screen. It is
+`.flow/workflow.toml` at revision 5 — the flow shown in the Repos screen. It is
 a working reference for the same pipeline in another repository: spec and plan,
 a human plan gate, per-task implementation, deterministic gates, an AI review,
 a version bump, a local merge with its repair steps, a summary, a human result
@@ -29,8 +29,8 @@ above it. That is why `bump`, `merge`, `summary`, `approve-result` and
 | 9 | `bump` | gate | `python3 scripts/bump.py` — moves the version and commits it on `main` | every step above |
 | 10 | `merge` | merge, `per_task` | Local merge; on a conflict names `resolve-conflict`, on red gates names `fix-gates` | every step above |
 | 11 | `resolve-conflict` | harness (`merge-conflict`), `per_task` | Resolves a merge conflict | `merge` |
-| 12 | `fix-gates` | harness (`code`), `per_task` | Repairs a branch the merge gate rejected | `merge` |
-| 13 | `summary` | harness (`summary`, `summary.md`) | Writes the human review package | `merge` |
+| 12 | `fix-gates` | harness (`fix-gates`), `per_task` | Repairs a branch the merge gate rejected | `merge` |
+| 13 | `summary` | summary (`summary.md`) | The engine writes the deterministic closing report from the issue folder | `merge` |
 | 14 | `approve-result` | question | Human accepts or holds the result | `summary`; no edges |
 | 15 | `cleanup` | cleanup | Removes merged worktrees and branches | `approve-result` |
 
@@ -47,11 +47,14 @@ above it. That is why `bump`, `merge`, `summary`, `approve-result` and
   are enabled in the same file.
 - Only `per_task` steps overlap; a workflow-level step (`analyze`,
   `approve-plan`, `bump`, `summary`, `approve-result`, `cleanup`) is
-  `per_task = false`.
+  `per_task = false`. A `summary` step carries no skill, harness, model,
+  effort, command, edges or merge policy and writes one report after every task.
 - A gate's exit code is all the engine reads; a gate may still act (the bump
   moves the version and commits it).
-- The skill names must be the five warp-flow ships: `analyze`, `code`,
-  `review`, `summary`, `merge-conflict`.
+- A harness step's skill must be one warp-flow ships: `analyze`, `code`,
+  `review`, `summary`, `merge-conflict` or `fix-gates`. The `summary` step
+  itself is engine work (`kind = "summary"`), not a harness step; the
+  `summary` skill remains for older harness-summary flows.
 - `harness`, `model` and `effort` must be names warp-agent publishes in its
   catalog; leave one out to let the engine choose.
 - `push = false` everywhere, with the merge in local mode.
@@ -67,7 +70,7 @@ above it. That is why `bump`, `merge`, `summary`, `approve-result` and
 | `timeout_secs` | Set each gate to what the repo's own CI allows. |
 | `harness`, `model`, `effort` | Pick from the catalog of the machine that will run the flow. `commandcode/deepseek/deepseek-v4.1-flash` may not exist there. |
 | `cwd` | `.` is the repository root. Change it only for commands that must run in a subfolder. |
-| `produces` | Free file names inside the issue folder; keep `spec.md`, `review.md` and `summary.md` unless the skills say otherwise. |
+| `produces` | Free file names inside the issue folder; keep `spec.md`, `review.md` and `summary.md` unless the skills say otherwise. A `summary` step writes its `produces` path (default `summary.md`). |
 
 If the target repo has no version-bump convention at all, the flow still works:
 drop `version` and `bump`, wire the remaining gates from `code`, and leave

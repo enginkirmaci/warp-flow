@@ -2049,6 +2049,7 @@ pub(crate) fn kind_icon(kind: Option<StepKind>) -> &'static str {
         Some(StepKind::Gate) => "icons/icon-gate.svg",
         Some(StepKind::Question) => "icons/icon-help.svg",
         Some(StepKind::Merge) => "icons/icon-merge.svg",
+        Some(StepKind::Summary) => "icons/icon-file.svg",
         Some(StepKind::Cleanup) => "icons/icon-trash.svg",
         None => "icons/icon-flow.svg",
     }
@@ -2060,6 +2061,7 @@ fn kind_word(kind: Option<StepKind>) -> &'static str {
         Some(StepKind::Gate) => "gate",
         Some(StepKind::Question) => "question",
         Some(StepKind::Merge) => "merge",
+        Some(StepKind::Summary) => "summary",
         Some(StepKind::Cleanup) => "cleanup",
         None => "step",
     }

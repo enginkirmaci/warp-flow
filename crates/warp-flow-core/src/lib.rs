@@ -35,6 +35,7 @@ pub mod review;
 pub mod run;
 mod session;
 pub mod skill;
+mod summary;
 pub mod worktree;
 
 #[cfg(test)]

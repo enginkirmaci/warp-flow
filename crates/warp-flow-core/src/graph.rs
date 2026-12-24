@@ -48,6 +48,12 @@ pub enum StepKind {
     /// A gate step carries its own `command`, `cwd` and `timeout_secs`: a gate
     /// is a step, not a separate document (ADR-0015).
     Gate,
+    /// The engine writes the deterministic closing report (`summary.md`).
+    ///
+    /// It reads the issue folder's own records — spec, tasks, gate evidence,
+    /// reviews, repairs and the run log — and never calls a harness. It is
+    /// engine work like `cleanup`: not per task, and it carries nothing to run.
+    Summary,
     /// The merge queue lands the task's branch into `main`.
     ///
     /// A merge step is always per task, and it carries no `skill` or `command`:
@@ -712,6 +718,45 @@ impl Workflow {
                     return Err(Error::Workflow(format!(
                         "cleanup step `{}` carries `{field}`; a cleanup step is the engine's own \
                          housekeeping and declares nothing to run",
+                        step.id
+                    )));
+                }
+            }
+            if step.kind == StepKind::Summary {
+                // A summary is engine work (K11): it runs once, writes the
+                // issue folder's `summary.md` from its own records, and
+                // declares nothing for a session or a command to do.
+                if step.per_task {
+                    return Err(Error::Workflow(format!(
+                        "summary step `{}` must not be per_task; a run writes one closing \
+                         report, after every task",
+                        step.id
+                    )));
+                }
+                let carried = [
+                    ("command", step.command.is_some()),
+                    ("skill", step.skill.is_some()),
+                    ("harness", step.declared_harness().is_some()),
+                    ("model", step.declared_model().is_some()),
+                    ("effort", step.declared_effort().is_some()),
+                    ("mode", step.mode.is_some()),
+                    ("push", step.push),
+                    ("edges", !step.edges.is_empty()),
+                    ("on_conflict", step.on_conflict.is_some()),
+                    ("on_gate_failed", step.on_gate_failed.is_some()),
+                ];
+                if let Some((field, _)) = carried.iter().find(|(_, carried)| *carried) {
+                    return Err(Error::Workflow(format!(
+                        "summary step `{}` carries `{field}`; a summary step is the engine's own \
+                         deterministic report and declares nothing to run",
+                        step.id
+                    )));
+                }
+                if step.produces.as_deref().is_some_and(|path| {
+                    path.trim().is_empty() || path.contains('\n') || path.contains('\r')
+                }) {
+                    return Err(Error::Workflow(format!(
+                        "summary step `{}` produces an empty or multi-line path",
                         step.id
                     )));
                 }
@@ -1551,6 +1596,7 @@ fn kind_word(kind: StepKind) -> &'static str {
         StepKind::Gate => "gate",
         StepKind::Merge => "merge",
         StepKind::Question => "question",
+        StepKind::Summary => "summary",
         StepKind::Cleanup => "cleanup",
     }
 }

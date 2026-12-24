@@ -8,7 +8,7 @@ description: Builds a warp-flow `.flow/workflow.toml` for a repository by sampli
 This skill carries a working reference for a complete warp-flow pipeline:
 
 - `workflow.toml` — verbatim copy of warp-flow's own `.flow/workflow.toml` at
-  revision 4, the 15-step flow shown in its Repos screen.
+  revision 5, the 15-step flow shown in its Repos screen.
 - `GUIDE.md` — what every step is, the invariants to keep, and what to change
   for the target repository. Read it in full before writing anything.
 
@@ -41,12 +41,16 @@ or, without the repository, copy this whole directory there under that name.
 4. **Keep the skeleton and its invariants** from `GUIDE.md`: the two human
    gates, `approve-plan` looping to `analyze` and `approve-result` with no
    outgoing edge, `cleanup` after `approve-result`, the merge barrier with its
-   enabled repair steps, `per_task` flags, `push = false`. The five skill names
-   are fixed (`analyze`, `code`, `review`, `summary`, `merge-conflict`).
+   enabled repair steps, `per_task` flags, `push = false`. The shipped harness
+   skill names are fixed (`analyze`, `code`, `review`, `summary`, `merge-conflict`,
+   `fix-gates`); the template's `summary` step is the engine's `kind = "summary"`, not a
+   harness step.
 5. **Fill the repo-specific fields.** `name`, `revision` (`1` for a new file),
    `max_parallel`, gate `command`/`cwd`/`timeout_secs`, `harness`/`model`/
    `effort` (names warp-agent publishes; ask the user if the catalog is not
-   available), and `produces` only if the skills need it.
+   available), and `produces` only if the skills need it. Do not put `skill`,
+   `harness`, `model` or `effort` on a `summary` step: it is deterministic engine
+   work and `validate` refuses them.
 6. **Write the draft.** In Warp Flow's isolated New flow session, write
    `.flow/workflow.toml` inside the session checkout; the app validates it and
    adds it as the new flow. When running this skill manually in a chat, write

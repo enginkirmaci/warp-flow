@@ -919,6 +919,7 @@ impl WorkflowScreen {
             "gate" => StepKind::Gate,
             "question" => StepKind::Question,
             "merge" => StepKind::Merge,
+            "summary" => StepKind::Summary,
             "cleanup" => StepKind::Cleanup,
             _ => StepKind::Harness,
         };
@@ -947,7 +948,10 @@ impl WorkflowScreen {
                 step.model = None;
                 step.effort = None;
             }
-            if matches!(kind, StepKind::Merge | StepKind::Cleanup) {
+            if matches!(
+                kind,
+                StepKind::Merge | StepKind::Summary | StepKind::Cleanup
+            ) {
                 step.edges.clear();
             } else {
                 // A trigger that does not fit the new kind would make Save
@@ -982,6 +986,26 @@ impl WorkflowScreen {
                 step.edges.clear();
                 step.on_conflict = None;
                 step.on_gate_failed = None;
+            }
+            if kind == StepKind::Summary {
+                // A summary is the engine's own deterministic report (K11):
+                // it runs once, writes an artifact and carries nothing to run.
+                step.per_task = false;
+                step.command = None;
+                step.cwd = None;
+                step.timeout_secs = None;
+                step.skill = None;
+                step.harness = None;
+                step.model = None;
+                step.effort = None;
+                step.mode = None;
+                step.push = false;
+                step.edges.clear();
+                step.on_conflict = None;
+                step.on_gate_failed = None;
+                if step.produces.is_none() {
+                    step.produces = Some("summary.md".to_owned());
+                }
             }
         });
     }

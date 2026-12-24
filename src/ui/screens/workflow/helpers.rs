@@ -98,6 +98,7 @@ pub(super) fn kind_glyph(kind: StepKind) -> &'static str {
         StepKind::Gate => "icons/icon-gate.svg",
         StepKind::Question => "icons/icon-help.svg",
         StepKind::Merge => "icons/icon-merge.svg",
+        StepKind::Summary => "icons/icon-file.svg",
         StepKind::Cleanup => "icons/icon-trash.svg",
     }
 }
@@ -454,13 +455,9 @@ pub(super) fn new_graph() -> Workflow {
     // is summary → approve-result → cleanup. `approve-result` deliberately has
     // no edge: the work is already on main, so a rejection blocks the run — and
     // with it the cleanup — for a person to look at.
-    steps.push(harness(
-        "summary",
-        "summary",
-        Some("summary.md"),
-        false,
-        Some(&["merge"]),
-    ));
+    let mut summary = new_step("summary", StepKind::Summary, Some(&["merge"]));
+    summary.produces = Some("summary.md".to_owned());
+    steps.push(summary);
     steps.push(new_step(
         "approve-result",
         StepKind::Question,

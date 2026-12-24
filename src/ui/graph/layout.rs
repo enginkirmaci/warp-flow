@@ -185,6 +185,7 @@ pub fn kind_word(kind: StepKind) -> &'static str {
         StepKind::Gate => "gate",
         StepKind::Question => "question",
         StepKind::Merge => "merge",
+        StepKind::Summary => "summary",
         StepKind::Cleanup => "cleanup",
     }
 }
