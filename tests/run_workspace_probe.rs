@@ -3285,20 +3285,32 @@ fn per_task_steps_fold_their_task_lanes_and_a_click_selects_that_task(cx: &mut T
         "the record's task strip marks the clicked task"
     );
 
-    // Every task of the strip is reachable at the 1500 px probe width: the
-    // strip wraps instead of clipping the tasks past the pane's edge.
+    // Every task of the strip is reachable at the 1500 px probe width, and
+    // each task is a full-width row: its title truncates at the pane's edge
+    // and its state word sits at the right.
     let strip = bounds(cx, "flow-record-task-selector");
+    let mut widths = Vec::new();
     for number in ["01", "02", "03"] {
         let tab = bounds(cx, &format!("flow-record-task-{number}"));
         assert!(
-            tab.right() <= strip.right() + px(1.) && tab.left() >= strip.left() - px(1.),
-            "task {number} stays inside the strip's pane: {tab:?} in {strip:?}"
+            tab.left() >= strip.left() + px(19.)
+                && tab.left() <= strip.left() + px(21.)
+                && tab.right() >= strip.right() - px(21.)
+                && tab.right() <= strip.right() - px(19.),
+            "task {number} fills the strip's row: {tab:?} in {strip:?}"
         );
         assert!(
             tab.size.height > px(0.) && tab.size.width > px(0.),
             "task {number} is laid out and clickable"
         );
+        widths.push(tab.size.width);
     }
+    assert!(
+        widths
+            .iter()
+            .all(|width| (*width - widths[0]).abs() <= px(1.)),
+        "every task row is the same full width: {widths:?}"
+    );
     click(cx, "flow-record-task-03");
     assert_eq!(
         selected_task(cx, "code"),

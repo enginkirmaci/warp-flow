@@ -901,15 +901,20 @@ fn the_record_task_selector_lists_real_tasks_and_selecting_scopes_history(cx: &m
         "Enter while the pane is open opens the run screen"
     );
 
-    // The task selector lists the real tasks in number order and the selected
-    // task's title and intent are shown below it.
+    // The task selector lists the real tasks in number order, one full-width
+    // row each, and the selected task's title and intent are shown below it.
     assert!(cx.debug_bounds("flow-record-task-selector").is_some());
     let task1 = bounds(cx, "flow-record-task-01");
     let task2 = bounds(cx, "flow-record-task-02");
     let task3 = bounds(cx, "flow-record-task-03");
     assert!(
-        task1.origin.x < task2.origin.x && task2.origin.x < task3.origin.x,
-        "the real tasks are listed in number order"
+        task1.origin.y < task2.origin.y && task2.origin.y < task3.origin.y,
+        "the real tasks are listed in number order, top to bottom"
+    );
+    assert!(
+        (task1.size.width - task2.size.width).abs() <= px(1.)
+            && (task2.size.width - task3.size.width).abs() <= px(1.),
+        "every task row is a full-width row of the same width"
     );
     assert!(
         cx.update(|window, _| window.try_find_by_label("Task 03: Three").is_some()),

@@ -495,13 +495,14 @@ impl FlowApp {
                 let mut selector = div()
                     .id("flow-record-task-selector")
                     .debug_selector(|| "flow-record-task-selector".into())
+                    // One task per full-width row instead of a clipped or
+                    // scrolled strip: a horizontal scroller has no visible
+                    // bar in this shell, so a task past the edge was
+                    // unreachable. Each row expands to the pane's width, so
+                    // its title truncates at the real edge and its state word
+                    // sits at the right even when the row is selected.
                     .flex()
-                    .items_stretch()
-                    // The tasks wrap instead of scrolling: a horizontal
-                    // scroller has no visible bar in this shell, so a task
-                    // past the edge was unreachable. Wrapping keeps every
-                    // task on screen and selectable.
-                    .flex_wrap()
+                    .flex_col()
                     .w_full()
                     .px(px(theme::scaled(20.)))
                     .bg(theme::window_chrome())
@@ -524,13 +525,20 @@ impl FlowApp {
                         .flex()
                         .items_center()
                         .gap(px(7.))
+                        .w_full()
                         .h(px(theme::scaled(42.)))
                         .px(px(14.))
-                        .when(selected, |tab| {
-                            tab.bg(theme::raised())
-                                .border_b_2()
-                                .border_color(theme::accent())
+                        // The selection is a vertical bar down the row's left
+                        // edge, the rail's marker, not a tab underline. The
+                        // border is reserved on every row so the text does not
+                        // shift by 2 px when the selection moves.
+                        .border_l_2()
+                        .border_color(if selected {
+                            theme::accent()
+                        } else {
+                            theme::window_chrome()
                         })
+                        .when(selected, |tab| tab.bg(theme::raised()))
                         .hover(|style| style.bg(theme::raised()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_run_record_task(step_id.clone(), number, cx);
@@ -549,11 +557,9 @@ impl FlowApp {
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.))
                                 .truncate()
-                                // A long title must not stretch its tab past
-                                // the pane; the cap keeps the strip wrapping
-                                // at a few tasks per row instead of one.
-                                .max_w(px(theme::scaled(220.)))
                                 .text_size(px(theme::font_sub()))
                                 .font_weight(if selected {
                                     FontWeight::SEMIBOLD

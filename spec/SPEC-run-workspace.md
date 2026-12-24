@@ -205,9 +205,12 @@ controls for other kinds may remain as fallback.
 - The header shows step id, real kind, per-task flag, pinned workflow revision
   and a real duration when available. For a per-task step with more than one
   task, a task selector lists real tasks (number/title), with the selected
-  task's intent below it; the selector wraps rather than clipping, so every
-  task stays reachable at any pane width and a long title never stretches its
-  tab past the pane. With one task (or non-per-task) no task selector is
+  task's intent below it; the selector is a vertical list of full-width task
+  rows rather than a clipped or scrolled strip, so every task stays reachable
+  at any pane width, a long title truncates at the pane's edge and the state
+  word sits at the right. The selected row carries the rail's vertical
+  accent bar on its left edge, not a tab underline. With one task (or
+  non-per-task) no task selector is
   needed. Task selection scopes every section and pushes history.
 - Sections appear only when real data exists, in the design's order/group
   surfaces:
