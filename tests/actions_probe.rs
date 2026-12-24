@@ -401,8 +401,8 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
         "the selected step's scoped live log appears with the host"
     );
     assert!(
-        cx.debug_bounds("flow-activity").is_some(),
-        "the title bar says a run is moving"
+        cx.debug_bounds("flow-activity").is_none(),
+        "the driven run is not restated as a title-bar chip"
     );
 
     click(cx, "flow-run-pause");

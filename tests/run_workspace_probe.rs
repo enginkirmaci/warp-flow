@@ -1480,7 +1480,6 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
         [
             window.find_by_label("draft: done").role(),
             window.find_by_label("sign-off: done").role(),
-            window.find_by_label("build-all: running").role(),
             window
                 .find_by_label("unit: waits for build-all, lint")
                 .role(),
@@ -1492,12 +1491,27 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
         outcomes.iter().all(|role| *role == Some(Role::Status)),
         "the rail reports real outcomes and waits: {outcomes:?}"
     );
+    // A running step's row is the spinner's: the state word and the attention
+    // word would say the same thing twice, so the row names the task lane that
+    // is working instead.
     assert!(
-        cx.update(|window, _| window.try_find_by_label("build-all: running").is_some()),
-        "the running step's outcome carries a status role"
+        cx.debug_bounds("flow-rail-lanes-build-all").is_some(),
+        "the running row names its live task lanes"
     );
-    let attention = cx.update(|window, _| window.find_by_label("build-all attention: running"));
-    assert_eq!(attention.role(), Some(Role::Status));
+    assert!(
+        cx.update(|window, _| window.try_find_by_label("build-all: running").is_none()),
+        "the bare running word is not repeated beside the spinner"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-spinner-build-all").is_some(),
+        "the running step's glyph is the animated spinner"
+    );
+    assert!(
+        cx.update(|window, _| window
+            .try_find_by_label("build-all attention: running")
+            .is_none()),
+        "the attention word is not drawn for a running step"
+    );
 
     // build-all's recorded evidence says it ran for five minutes. A step
     // with no evidence omits the duration instead of drawing a dash.

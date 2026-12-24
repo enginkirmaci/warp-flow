@@ -125,6 +125,21 @@ fn seed_repo_with_ends(home: &Path, name: &str) -> PathBuf {
     repo
 }
 
+/// One repository whose runs fill four lanes: waiting, running, triage and
+/// landed. At the 360 px Runs width the All Repos state line is wider than the
+/// row and wraps.
+fn seed_repo_with_every_lane(home: &Path, name: &str) -> PathBuf {
+    let repo = seed_repo(home, name);
+    seed_spec(&repo, "ask", "waiting", "A run waiting on you", "Body.");
+    seed_run(&repo, "ask", "waiting", &[("review", "-", 1, "waiting")]);
+    seed_spec(&repo, "work", "ready-for-agent", "A running run", "Body.");
+    seed_run(&repo, "work", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo, "new", "needs-triage", "A triage run", "Body.");
+    seed_spec(&repo, "landed", "done", "A landed run", "Body.");
+    seed_run(&repo, "landed", "merged", &[("merge", "-", 1, "merged")]);
+    repo
+}
+
 fn open_app_at(
     cx: &mut TestAppContext,
     repos: Vec<PathBuf>,
@@ -667,6 +682,38 @@ fn below_1180_the_board_keeps_seven_226px_lanes_and_horizontal_scroll(cx: &mut T
     assert!(
         landed.left() >= viewport.left() && landed.right() <= viewport.right() + px(1.),
         "the last lane's card is revealed in the narrow viewport: card {landed:?} viewport {viewport:?}"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_wrapped_state_line_grows_the_all_repos_row_instead_of_clipping_it(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("wrapped-stats");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo_with_every_lane(&home, "repo-a");
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    let row = cx
+        .debug_bounds(selector("flow-runs-all"))
+        .expect("the All Repos row");
+    let stats = cx
+        .debug_bounds(selector("flow-runs-all-stats"))
+        .expect("its state line");
+    assert!(
+        stats.bottom() <= row.bottom() + px(1.),
+        "the state line stays inside its row instead of spilling past the border: \
+         row {row:?} stats {stats:?}"
+    );
+    assert!(
+        row.size.height >= px(theme::ROW_HEIGHT),
+        "the row keeps the family's 64 as a floor: {row:?}"
     );
 
     cleanup(home);

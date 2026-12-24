@@ -1,55 +1,70 @@
-# Repositories — Add, flows and flow detail — task list
+# UI language and state system — task list
 
-Plan: [`plan.md`](plan.md) · Spec: [`../SPEC-repositories.md`](../SPEC-repositories.md)
-· Map: [`../spec/capability-map-repositories.md`](../spec/capability-map-repositories.md)
+Plan: [`plan.md`](plan.md) · Spec: [`../spec/SPEC-ui-language.md`](../spec/SPEC-ui-language.md)
+· Map: [`../spec/capability-map-ui-language.md`](../spec/capability-map-ui-language.md)
+· Decisions: [`../reports/ui-audit/findings/03-decisions.md`](../reports/ui-audit/findings/03-decisions.md)
+· Audit: [`../reports/ui-audit/00-synthesis.md`](../reports/ui-audit/00-synthesis.md)
+
+Approved 2026-12-24: S1 worded attention entry · S2 need_you = Waiting + Blocked ·
+S3 Repos landing · S4 composer says what Generate does · S5 one flow-editor head ·
+S6 Settings filter (search probe inverted in the same change).
 
 ## Phase 1 — Foundations
 
-- [x] 01 — Flow-set engine module (`flow-store`)
-- [x] 02 — Prepare with selected flow (`flow-store`)
-- [x] 03 — Store flow summaries and cache (`flow-store`)
-- [x] 04 — Repository facts model and parsers (`repo-facts`)
-- [x] 05 — Repository facts provider and cache (`repo-facts`)
+- [ ] 01 — Task diff on its true base (`engine-task-diff`)
+- [ ] 02 — Copy module and term table (`copy-and-vocabulary`)
+- [ ] 03 — One scope count (`scope-counts`)
 
 ### Checkpoint A — Foundations
-- [x] Both full test packages pass; build, clippy and both fmt checks pass
+- [ ] Both test packages, app+core clippy, both fmt checks pass
+- [ ] `copy_probe` and `counts_probe` green; zero-state sentence wording unchanged
 
-## Phase 2 — Runs and authoring backend
+## Phase 2 — Shell, Settings, composer, editor
 
-- [x] 06 — New run flow choice and create-time pin (`flow-run`)
-- [x] 07 — Host and CLI flow selection (`flow-run`)
-- [x] 08 — Authoring core draft module (`agent-author`)
-- [x] 09 — Authoring host and isolated draft worker (`agent-author`)
+- [ ] 04 — Worded attention entry and one hue (S1, S2)
+- [ ] 05 — Settings filter and search probe (S6)
+- [ ] 06 — Composer says what Generate does (S4)
+- [ ] 07 — One flow-editor head, one vocabulary (S5)
 
-### Checkpoint B — Runs and authoring backend
-- [x] New run pin, Host/CLI selection and authoring core/host pass with fake doors
-- [x] Target no-write/cleanup invariants proven; both suites, clippy and fmt pass
+### Checkpoint B — Shell decisions
+- [ ] `status_probe`, `search_probe`, `settings_probe`, `flow_compose_probe`,
+  `workflow_probe`, `flow_detail_probe` green; suites, clippy, fmt pass
+- [ ] Manual 1500×960 and 1180 px check: worded bar entry, Settings filter, composer copy,
+  single editor head
 
-## Phase 3 — Feature components
+## Phase 3 — Runs board and scope
 
-- [x] 10 — Add repository page component (`repos-add`)
-- [x] 11 — Flow detail presentation and screen (`flow-views`)
-- [x] 12 — Flow-scoped editor (`flow-views`)
-- [x] 13 — Example workflow picker and preview (`flow-compose`)
-- [x] 14 — Draft generation and Add flow (`flow-compose`)
-- [x] 15 — Repository flow view and list counts (`repos-flows`)
+- [ ] 08 — Scope chips vs run filter (D3)
+- [ ] 09 — Board layout: one grid, visible lanes (D4, D6)
+- [ ] 10 — Scope is a history step; empty states say the cause (D5)
+- [ ] 11 — Board copy and remembered sort
 
-### Checkpoint C — Feature components
-- [x] Component probes pass; both full suites, clippy and both fmt checks pass
+### Checkpoint C — Runs board
+- [ ] `repo_refresh_probe`, `list_layout_probe`, `board_probe`, `history_probe` green;
+  suites, clippy, fmt pass
+- [ ] 1500/1180 px: scope and filter visibly different; off-screen lane discoverable;
+  scope Back returns to All Repos
 
-## Phase 4 — Integration
+## Phase 4 — Run head, gates, steps
 
-- [x] 16 — Benim Repos route and Flow detail hand-off (`repos-flows`)
-- [x] 17 — Add repository route and entry (`repos-add`)
-- [x] 18 — Template hand-off, history and refresh integration (`repos-flows`)
-- [x] 19 — Regression probe sweep (all modules)
-- [x] 20 — Final verification and close-out (all modules)
+- [ ] 12 — The run's title has a schema (D7)
+- [ ] 13 — Every run state has its action on first paint (D9, D10)
+- [ ] 14 — The gate names its evidence and its sides (D8, D11, D12, D13)
+- [ ] 15 — Step record: work vs run artifacts (D1 UI, P2 cleanup-cleanup)
 
-### Checkpoint D — Integration
-- [x] Repos default, Add page, Flow detail, editor hand-off, Template/Back,
-  history/search and refresh are wired and covered
-- [x] Both suites, clippy and fmt pass; manual check at 1500×960 and ≤1180 px
+### Checkpoint D — Run pages
+- [ ] `run_probe`, `run_workspace_probe`, `run_question_probe`, `run_record_probe`,
+  `changes_probe` green; suites, clippy, fmt pass
+- [ ] Live check on the copy-rendered-markdown run: gate names `summary.md`; the test gate
+  no longer claims 29 files; triage shows Start at first paint
+
+## Phase 5 — Repos landing and close-out
+
+- [ ] 16 — Repo landing: Needs you → Open in → Status → Flows (S3)
+- [ ] 17 — Final sweep and verification
 
 ### Checkpoint Complete
-- [x] All tasks checked; both test packages, both clippy commands and both fmt
-  checks pass; specs/docs updated; no prototype/network/live-agent paths
+- [ ] Every Success Criterion has a named passing probe
+- [ ] Both test packages, both clippy commands and both fmt checks pass
+- [ ] S1–S6 visible in the running app at 1500×960 and at narrow width
+- [ ] No existing guard relaxed to make a test pass

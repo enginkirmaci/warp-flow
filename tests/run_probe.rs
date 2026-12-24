@@ -678,6 +678,81 @@ fn a_many_task_run_keeps_its_rail_beside_the_tasks(cx: &mut TestAppContext) {
 
     cleanup(home);
 }
+/// A running step's rail row is the spinner's row: the state glyph turns,
+/// the bare word "running" is not repeated beside it, and a per-task step
+/// names the lanes that are actually in flight.
+#[gpui_kit::gpui::test]
+fn a_running_step_shows_a_spinner_and_its_live_task_lanes(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("running-spinner");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-spin", "ready-for-agent", "Spinning", "Body.");
+    seed_run(
+        &repo,
+        "run-spin",
+        "running",
+        "code@02",
+        &[
+            ("analyze", "-", 1, "done"),
+            ("code", "01", 1, "done"),
+            ("code", "02", 1, "running"),
+        ],
+    );
+    seed_workflow(
+        &repo,
+        "run-spin",
+        "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\nproduces = \"spec.md\"\n\n\
+         [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n",
+    );
+    for number in 1..=3 {
+        seed_task(
+            &repo,
+            "run-spin",
+            number,
+            &format!("Task {number:02}"),
+            "ready-for-agent",
+            "None",
+        );
+    }
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-spin");
+
+    assert!(
+        cx.debug_bounds("flow-rail-spinner-code").is_some(),
+        "a running step's rail glyph is the animated spinner"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-spinner-analyze").is_none(),
+        "a done step keeps its static check"
+    );
+    assert!(
+        cx.update(|window, _| window.try_find_by_label("code: running").is_none()),
+        "the row never repeats the bare running word the spinner carries"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-lanes-code").is_some(),
+        "the running row carries the live task lanes"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-outcome-code").is_none(),
+        "the bare running word is not drawn beside the spinner"
+    );
+    // The Plan group folds by default while another step is current; open it
+    // to read the finished step's own row.
+    reveal_rail_step(cx, "plan", "analyze");
+    assert!(
+        cx.debug_bounds("flow-rail-outcome-analyze").is_some(),
+        "a finished step still carries its outcome sentence"
+    );
+
+    cleanup(home);
+}
 /// The shipped template: twelve steps, seven of them per task, over five tasks.
 /// The rail lists every pinned step once, in its derived phase, instead of the
 /// old twelve-row matrix with its thirty-five lane cells.

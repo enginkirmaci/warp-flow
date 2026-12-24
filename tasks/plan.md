@@ -1,417 +1,341 @@
-# Implementation Plan: Repositories — Add, flows and flow detail (Benim)
+# Implementation Plan: UI language and state system
 
-Source specs: [`SPEC-repositories.md`](../SPEC-repositories.md) and the module
-specs under [`spec/`](../spec/). Capability map:
-[`spec/capability-map-repositories.md`](../spec/capability-map-repositories.md).
+Source spec: [`spec/SPEC-ui-language.md`](../spec/SPEC-ui-language.md) · Map:
+[`spec/capability-map-ui-language.md`](../spec/capability-map-ui-language.md) ·
+Audit: [`reports/ui-audit/00-synthesis.md`](../reports/ui-audit/00-synthesis.md)
 
 ## Overview
 
-Implement the approved Benim Repositories surface in warp-flow with real engine
-and store data: Add repository as a page with offline repository facts; multiple
-named flows per repository with legacy compatibility; an inline New flow
-composer where Warp Agent drafts a validated flow (optionally from an existing
-repo flow as example) and only Add writes it; read-only Flow detail with the
-existing diagram, loops legend and complete inspector; a flow-scoped editor;
-flow choice on New run; and a Repos default view with flow cards. Work follows
-the capability map's dependency order using small vertical slices, with one
-integration owner for shared UI router files.
+Make warp-flow's UI say one thing consistently. Three independent audits of the app
+produced 17 P0, 22 P1 and 17 P2 findings whose common cause is that the same fact is named,
+counted and worded differently on each surface: three different "need attention" numbers on
+one screen, a control group that filters repositories while its lookalike filters runs, a
+result gate that never names the document it asks a person to weigh, and a "Changed files"
+panel whose 29 rows are 20 rows of run bookkeeping. This plan implements the approved
+decisions (S1–S6) and the spec's term table: one copy module, one count helper, one diff base,
+one page head, one filter, one worded attention entry.
+
+Work follows the capability map's dependency order in small vertical slices. Every rule lands
+with a probe that asserts it, and the existing guards (single action table, zero-state list
+sentence, focus/Esc discipline, triage save contract) are preserved, not relaxed.
 
 ## Architecture Decisions
 
-- **D1 — Legacy slot + named files, no manifest/schema change.** Keep
-  `Workflow` schema 3 and `<issue>/workflow.toml` as the pin. Existing
-  `.flow/workflow.toml` is the legacy/default flow and receives the first flow
-  of an empty repo; further flows are `.flow/<id>.toml` with `Workflow.name ==
-  id`, `workflow` reserved. Creation is create-if-absent at revision 1. The
-  engine (`flow-store`/`flows`) owns all paths, identity and resolution.
-- **D2 — Selected flow only while unpinned.** Unpinned resolution is selected →
-  legacy default → sole flow → ambiguity refusal; a broken default is an error.
-  An explicit selection differing from an existing pin is refused; pins are
-  never rewritten. No flow id is added to `run.md`.
-- **D3 — Store owns flow summaries.** The scanner exposes per-repo flow
-  summaries (id/source/path/revision/graph/steps/gates/problem) and stamps the
-  whole flow set. Repos list uses flow counts; gates live on cards/detail.
-- **D4 — Offline repository facts.** A new app provider probes local git,
-  manifests and README, caches per path with generation safety, and stays out of
-  the board door snapshot. No `gh`, network, Warp Station IPC/kit or repo write.
-- **D5 — Flow choice pins at New run creation.** New run preselects the
-  repository default from the store and pins the chosen graph into the new issue
-  folder before `spec.md` last. Host/CLI `--flow` selections work only for
-  unpinned issues; the Run page never offers a switch. Created pin survives
-  restart and later repository edits.
-- **D6 — Authoring is an isolated external session.** Use the existing
-  protocol-4 `DoorClient`/external-session sequence and the `docs/flow-example`
-  skill content composed into the prompt. The session runs in a temporary draft
-  checkout; Flow validates the TOML artifact (parse/validate, enabled step,
-  shipped skills, catalog names) and proposes its name to `flow-store`. Only an
-  explicit Generate action may `ensure_started`; no new door verb; the target
-  repo is unchanged until Add flow.
-- **D7 — Shared read-only presentation and flow-scoped editor.** Flow detail
-  reuses `ui::graph` and derives loops from `Workflow::edges()`; one shared
-  inspector/facts/legend presentation is used by detail and example preview.
-  `WorkflowScreen` gains a flow-scoped path/identity; Flow detail has no edit
-  controls. `based_on` remains transient.
-- **D8 — Benim is the Repos default.** Repos opens the repository flow view;
-  Flow detail is a new read-only screen; the editor is reached from detail or
-  the Run rail Template. History captures repo, flow and Add-page identity.
-  Shared router files (`window.rs`, `detail.rs`, `screens/mod.rs`) have one
-  owner per task wave; feature modules build standalone entities/components
-  first and integration tasks wire them.
-- **D9 — No dependency or protocol growth.** No new crates, no Warp Agent
-  changes and no schema change. Use existing kits/theme tokens; new logic is
-  pure and unit-tested; tests use fake hosts/doors, never a live agent.
+- **A1 — One copy module.** A new `src/ui/copy.rs` owns the approved term table, lane labels,
+  state words, countables and the list-head sentence builders. Screens read it; they do not
+  carry their own pluralisation or lane vocabulary. `ui::plural` moves there and is re-exported
+  so existing call sites keep compiling; `run::count_word` is replaced by it.
+- **A2 — One count per scope.** `ScopeCounts` (in `src/store/model.rs`) is computed once from
+  the scanned runs. `need_you` is **Waiting + Blocked only** (S2); Paused and Triage are not
+  attention; a dirty worktree is its own fact. The list sentence, the title-bar entry (S1), the
+  rail pip and the board's repo cell all read the same struct and the same hue.
+- **A3 — The task diff is the diff of the work.** `task_diff` bases the diff on the merge
+  commit's first parent when the task is merged, else on `merge-base(main, branch)`; the
+  recorded `**Base:**` is the fallback only when neither exists. Paths under `.scratch/` are
+  not source changes: they are returned separately as run artifacts and never rendered as
+  "Changed files". This fixes the verified 29-row case (20 bookkeeping, 9 real).
+- **A4 — The gate names its evidence.** An approval question's primary evidence is the
+  document it asks about (`plan.md` for the plan gate, `summary.md` for the result gate),
+  chosen by gate kind and rendered with its name and an inline preview — never a silent
+  "plan or spec" fallback. Its two sides are labelled with their consequences, and the safe
+  side is the default focus.
+- **A5 — One worded thing in the bar.** The title bar carries exactly one worded entry —
+  `{n} waiting on you` in `CHANGES` — then the other non-empty lanes as `icon N`. The existing
+  rule (the bar never restates the open run's state) stands; a lane name is not a run state.
+- **A6 — One filter everywhere.** Settings gains one filter over its five groups; `Ctrl K`
+  focuses it on Settings/About. The probe that asserts the field is *absent* there
+  (`tests/search_probe.rs:766-800`) is rewritten in the same task, never left failing.
+- **A7 — One head for the flow editor.** The flow-scoped editor has one page head
+  (`Back to <repo> · flow · 15 steps · 5 gates · revision 4`); the inner heading becomes
+  `Flow diagram`; `workflow` is not an on-screen word, and README/GLOSSARY are swept with it.
+- **A8 — One grid for the board.** Lane header and lane cells share column widths in one
+  layout so a count cannot drift from its cards; when the viewport clips lanes, the edge shows
+  the next lane's header plus one card slice, and a lane index names what is off-screen.
+- **A9 — Shared files, one writer.** `src/ui/window.rs`, `src/ui/mod.rs`, `src/ui/chrome.rs`,
+  `src/ui/runs.rs`, `src/ui/board.rs`, `src/ui/detail.rs` and the shared probes are written by
+  one task at a time; ordering below is sequential wherever two tasks touch the same file.
 
 ## Task List
 
 ### Phase 1 — Foundations
 
-- [x] **Task 01 — Flow-set engine module** (`flow-store`)
-  - Acceptance: `layout` provides legacy/named flow paths; a new `flows` module
-    validates file-safe unique ids (`workflow` reserved), discovers legacy +
-    valid named files with honest problems, resolves default/selected with
-    ambiguity/broken refusals, and creates a new flow create-if-absent at
-    revision 1 (legacy slot first for an empty repo). Unit tests cover legacy
-    only, named only, both, invalid/broken/unrelated files, collisions and
-    concurrent create. An ADR records the layout/identity/pin policy. `Workflow`
-    schema 3 and existing pinned behavior are unchanged.
-  - Verify: `cargo test --locked -p warp-flow-core` ; focused `flows::` tests.
-  - Files: `crates/warp-flow-core/src/layout.rs`,
-    `crates/warp-flow-core/src/flows.rs` (new),
-    `crates/warp-flow-core/src/lib.rs`,
-    `docs/adr/0028-multiple-flows-per-repository.md` (new).
-  - Depends: none. Can start in parallel with Task 04.
+- [ ] **Task 01 — Task diff on its true base** (`engine-task-diff`)
+  - Acceptance: `task_diff` derives the base from the merge commit's first parent when the
+    task is merged, else from `git merge-base main <branch>`; the recorded `**Base:**` is used
+    only when neither is available. A core fixture with an intervening `flow: record` commit
+    (touching `.scratch/`) proves the diff lists only the task's source paths (e.g. 9, never
+    29). `TaskDiff.files` contains no path under `.scratch/`; excluded paths are exposed as
+    run artifacts (new field or equivalent) so the UI can show them separately. Existing
+    merged/legacy/unmerged fixtures still pass.
+  - Verify: `cargo test --locked -p warp-flow-core` ; focused `diff::` tests.
+  - Files: `crates/warp-flow-core/src/diff.rs` (and its unit tests).
+  - Depends: none. Can start in parallel with Task 02.
 
-- [x] **Task 02 — Prepare with selected flow** (`flow-store`)
-  - Acceptance: `prepare_with_flow`/equivalent resolves an explicit flow for an
-    unpinned issue using Task 01; `prepare(issue)` keeps default resolution;
-    existing pinned copies always win and a conflicting selection is refused;
-    `Prepared` exposes the resolved source flow/path; validation/skill checks stay
-    identical. Core tests cover default/selected/ambiguous/broken/pin-refusal.
-  - Verify: `cargo test --locked -p warp-flow-core` ; focused prepare tests.
-  - Files: `crates/warp-flow-core/src/prepare.rs`,
-    `crates/warp-flow-core/src/flows.rs` (shared helpers only if needed).
-  - Depends: Task 01.
+- [ ] **Task 02 — Copy module and term table** (`copy-and-vocabulary`)
+  - Acceptance: `src/ui/copy.rs` exists and holds the approved term table as constants and
+    builders: `Countable` (`run`/`runs`, `repository`/`repositories`), lane labels and state
+    words, the attention phrase, and the list-head sentence builder. `plural`/`count_word`
+    move there with unchanged behaviour and are re-exported from `ui::mod`; `run::count_word`
+    is deleted and callers use the shared one. `tests/copy_probe.rs` asserts the zero-state
+    sentence keeps its words, singular/plural forms, and each lane label comes from `copy`.
+    No rendered page changes in this task.
+  - Verify: `cargo test --locked -p warp-flow --test copy_probe` ;
+    `cargo test --locked -p warp-flow` (existing probes stay green).
+  - Files: `src/ui/copy.rs` (new), `src/ui/mod.rs`, `src/ui/run.rs` (helper removal),
+    `tests/copy_probe.rs` (new).
+  - Depends: none.
 
-- [x] **Task 03 — Store flow summaries and cache** (`flow-store`)
-  - Acceptance: `RepoView`/snapshot expose flow summaries (id/source/path/
-    revision/graph/steps/gates/problem) from `flow-store`; scanning covers named
-    flows; cache stamps and run fallback cover the whole flow set while pinned
-    reads stay pinned-first; broken flows report problems. Existing `gates`
-    consumers stay compiling; the Repos list switch happens in Task 15. Tests
-    prove named-file edits invalidate summaries and existing single-flow repos
-    are unchanged.
-  - Verify: `cargo test --locked -p warp-flow` (store unit tests and current app
-    probes stay green); `cargo test --locked -p warp-flow-core`.
-  - Files: `src/store/model.rs`, `src/store/scan.rs`, `src/store/reads.rs`,
-    `src/store.rs`.
-  - Depends: Tasks 01, 02.
-
-- [x] **Task 04 — Repository facts model and parsers** (`repo-facts`)
-  - Acceptance: a new `repo_facts` module defines the honest facts model/state
-    and pure parsers/inference: remote/owner from HTTPS/SSH URLs, branch and
-    sync wording inputs, manifest language/build (Cargo, CMake, package.json,
-    go, MSBuild, Gradle, etc., unknown when no marker), last commit, README
-    candidate selection/cap, and display-independent facts. Unit tests cover
-    the pure cases.
-  - Verify: `cargo test --locked -p warp-flow` (focused `repo_facts` unit
-    tests); build.
-  - Files: `src/repo_facts.rs` (new), `src/lib.rs`.
-  - Depends: none. Can run in parallel with Tasks 01–03.
-
-- [x] **Task 05 — Repository facts provider and cache** (`repo-facts`)
-  - Acceptance: read-only provider runs local git/filesystem probes off the UI
-    thread for any candidate or configured path, resolves git root via existing
-    helpers, tolerates non-git folders, caches per path with bounded staleness
-    and a generation guard (late results cannot overwrite a new path), reports
-    errors/unknowns honestly and never runs `gh`, fetches or network. Tests use
-    scratch repos for branch/dirty/ahead/detached/no-commit/README cases, cache
-    races and no-write behavior.
-  - Verify: `cargo test --locked -p warp-flow --test repo_facts_probe`;
+- [ ] **Task 03 — One scope count** (`scope-counts`)
+  - Acceptance: `ScopeCounts` exists in `src/store/model.rs` with `attention` = Waiting +
+    Blocked (Paused and Triage excluded), plus `waiting`, `blocked`, `running`, `landed`,
+    `paused`, `triage`, `total`, `dirty`. The Runs list-head sentence is built from it via
+    `copy` and no longer counts a dirty tree as attention; `need_you_count` reads the same
+    predicate. A new `tests/counts_probe.rs` asserts: attention equals the lane words;
+    paused/triage excluded; dirty reported separately; the sentence is stable at zero.
+  - Verify: `cargo test --locked -p warp-flow --test counts_probe` ;
     `cargo test --locked -p warp-flow`.
-  - Files: `src/repo_facts.rs`, `tests/repo_facts_probe.rs` (new).
-  - Depends: Task 04.
+  - Files: `src/store/model.rs`, `src/ui/runs.rs`, `tests/counts_probe.rs` (new).
+  - Depends: Tasks 01–02 (A1 for the sentence builder; Task 01 touches a disjoint tree).
 
-#### Checkpoint A — Foundations
-- [x] Core flow-set/prepare tests and app store tests pass; both full test
-  packages are green; build, clippy and both fmt checks pass. Root verifies
-  before Phase 2.
+### Checkpoint A — Foundations
+- [ ] Both test packages pass; app and core clippy pass; both fmt checks pass
+- [ ] `copy_probe` and `counts_probe` are green; zero-state sentence unchanged in wording
 
-### Phase 2 — Runs and authoring backend
+### Phase 2 — Shell, Settings, composer, editor (S1, S4, S5, S6)
 
-- [x] **Task 06 — New run flow choice and create-time pin** (`flow-run`)
-  - Acceptance: New run lists only the selected repository's flows from the
-    store, preselects the default, resets when the repo changes, and shows an
-    honest no-flow state. Creating a run with a flow uses `flow-store` to pin
-    the validated graph into the new issue folder (`workflow.toml`) before
-    `spec.md` last; failure creates nothing and shows an inline error; no-flow
-    behavior stays unpinned. Existing sources/attachments/Back behavior stays;
-    `new_run_probe` assertions are updated deliberately.
-  - Verify: `cargo test --locked -p warp-flow --test new_run_probe`;
-    `cargo test --locked -p warp-flow`; `-p warp-flow-core`.
-  - Files: `src/ui/new_run.rs`, `src/run_create.rs`, `tests/new_run_probe.rs`.
-  - Depends: Tasks 01–03.
+- [ ] **Task 04 — Worded attention entry and one hue** (`shell-and-settings`)
+  - Acceptance: the title-bar group leads with `{n} waiting on you` in `CHANGES` SEMIBOLD,
+    then the remaining non-empty lanes as `icon N` in workflow order; the popover heads use the
+    same lane words. The rail pip uses the same `ScopeCounts`-derived attention number and
+    hue as the bar (no second population). Accessible name is unchanged in meaning. The
+    "no labels" line in `spec/SPEC-runs-shell.md` is rewritten to "exactly one label, on the
+    attention entry". `tests/status_probe.rs` asserts the first child text and the pip/bar
+    equality.
+  - Verify: `cargo test --locked -p warp-flow --test status_probe` ;
+    `cargo test --locked -p warp-flow`.
+  - Files: `src/ui/status_group.rs`, `src/ui/chrome.rs`, `spec/SPEC-runs-shell.md`,
+    `tests/status_probe.rs`.
+  - Depends: Task 03.
 
-- [x] **Task 07 — Host and CLI flow selection** (`flow-run`)
-  - Acceptance: Host can start an unpinned issue with an explicit flow via
-    Task 02; an existing pin wins and a conflicting selection is refused; resume/
-    retry never switches. `warp-flow-cli run --flow <id>` works before/after the
-    issue, pins on a real run, prints/resolves without pinning on `--dry-run`,
-    refuses unknown/ambiguous/conflicting flows, and keeps no-flag behavior.
-    Tests cover host and CLI.
-  - Verify: `cargo test --locked -p warp-flow --test host_probe`;
-    `cargo test --locked -p warp-flow`; core suite.
-  - Files: `src/host.rs`, `src/bin/warp-flow-cli.rs`, `tests/host_probe.rs`.
-  - Depends: Tasks 02, 03 (flow selection data).
+- [ ] **Task 05 — Settings filter and search probe** (`shell-and-settings`)
+  - Acceptance: Settings and About show the title-bar field; `Ctrl K` focuses it there; typing
+    filters rows/groups across all five groups (Appearance, Notifications, Engine, Files,
+    About); the empty result names the query; Esc returns to the normal focus order. The
+    search placeholder names what is actually searchable (no `gates` claim). The probe that
+    asserts the field is *absent* on Settings (`tests/search_probe.rs:766-800`) is rewritten in
+    this same task to assert the filter behaviour instead.
+  - Verify: `cargo test --locked -p warp-flow --test search_probe` ;
+    `cargo test --locked -p warp-flow --test settings_probe` ;
+    `cargo test --locked -p warp-flow`.
+  - Files: `src/ui/screens/settings.rs`, `src/ui/chrome.rs`, `src/ui/window.rs`,
+    `tests/search_probe.rs`, `tests/settings_probe.rs`.
+  - Depends: Task 04 (chrome ownership) and Task 02.
 
-- [x] **Task 08 — Authoring core draft module** (`agent-author`)
-  - Acceptance: new `warp-flow-core::author` types compose a prompt from the
-    embedded `docs/flow-example` skill/guide, target repo/flow context, optional
-    example TOML label and catalog choices; an artifact parser validates TOML,
-    schema/validation, at least one enabled step, shipped skills and catalog
-    harness/model/effort, delegating name/id checks to `flow-store` rules and
-    never trusting the model revision; a session wrapper drives the existing
-    protocol-4 external session in the established order, interrupts on cancel/
-    timeout, and never calls `ensure_started`, `run-prompt`, GUI or adoption
-    verbs. Unit and fake-door tests cover the contract/order/failures. ADR
-    records the authoring boundary.
-  - Verify: `cargo test --locked -p warp-flow-core` (author unit/probe tests).
-  - Files: `crates/warp-flow-core/src/author.rs` (new),
-    `crates/warp-flow-core/src/lib.rs`,
-    `crates/warp-flow-core/tests/author_probe.rs` (new),
-    `docs/adr/0029-warp-agent-flow-authoring.md` (new).
-  - Depends: Task 01 (flow id rules). Can run in parallel with Tasks 06–07.
+- [ ] **Task 06 — Composer says what Generate does** (`shell-and-settings`)
+  - Acceptance: the New-flow composer shows one sentence under the prompt: asks Warp Agent
+    for a draft in a temporary copy, nothing is written to `.flow/` until **Add flow**. The
+    prompt starts empty; the old prefill appears as an optional suggestion chip (dismissible),
+    not as field text. After an error the primary reads `Generate again` and the error band
+    says the draft survived. `spec/SPEC-flow-compose.md` carries the cost/no-write sentence.
+  - Verify: `cargo test --locked -p warp-flow --test flow_compose_probe` ;
+    `cargo test --locked -p warp-flow`.
+  - Files: `src/ui/flow_compose.rs`, `spec/SPEC-flow-compose.md`, `tests/flow_compose_probe.rs`.
+  - Depends: Task 02.
 
-- [x] **Task 09 — Authoring host and isolated draft worker** (`agent-author`)
-  - Acceptance: a background authoring worker runs off the UI thread for an
-    explicit Generate only, may call the shared `ensure_started` there (never in
-    UI/render/catalog/watch paths), creates an isolated temporary draft checkout
-    seeded from the repo/current `.flow/` outside the target tree, performs the
-    session, returns the validated `Workflow`, and cancels/interrupts/cleans up
-    on success/error/cancel/quit. Target working tree and `.flow/` hashes are
-    unchanged; one draft per repo; no GUI; source-scan/forbidden-verb probes are
-    updated intentionally. Tests use fake door/CLI.
-  - Verify: `cargo test --locked -p warp-flow --test flow_author_probe`;
-    existing `client_autostart_probe`/`host_probe`; both suites.
-  - Files: `src/author_host.rs` (new), `src/app.rs`, `src/lib.rs`,
-    `tests/flow_author_probe.rs` (new), and any source-scan probe that enumerates
-    ensure callers.
+- [ ] **Task 07 — One flow-editor head, one vocabulary** (`shell-and-settings`)
+  - Acceptance: the flow-scoped editor has a single page head (`Back to <repo>` · flow name ·
+    `N steps · M gates · revision R`); the inner heading reads `Flow diagram`; no on-screen
+    string says `workflow` where the entity is a flow. `README.md` and `GLOSSARY.md` are
+    swept (`workflow editor`/`workflow graph` → `flow editor`/`flow diagram`). A probe asserts
+    there is one detail-page head and the Back destination.
+  - Verify: `cargo test --locked -p warp-flow --test workflow_probe` ;
+    `cargo test --locked -p warp-flow --test flow_detail_probe` ;
+    `cargo test --locked -p warp-flow`.
+  - Files: `src/ui/screens/workflow/render.rs`, `src/ui/detail.rs`, `src/ui/flow_detail.rs`,
+    `README.md`, `GLOSSARY.md`.
+  - Depends: Task 02.
+
+### Checkpoint B — Shell decisions
+- [ ] `status_probe`, `search_probe`, `settings_probe`, `flow_compose_probe`, `workflow_probe`,
+  `flow_detail_probe` green; both suites, clippy and fmt pass
+- [ ] Spot-check at 1500×960 and 1180 px: bar shows `n waiting on you`; Settings filter works;
+  composer copy is honest; one flow-editor head
+
+### Phase 3 — Runs board and scope
+
+- [ ] **Task 08 — Scope chips vs run filter** (`runs-board`)
+  - Acceptance: the Runs scope chips (`All`, `Favorites`, `Archive`) are labelled and located
+    as a *repository* control and only change the scope; the board's run filter (`Show: All
+    runs` style) sits next to the board count and only narrows cards. The board trigger and
+    the list's chips use different shapes and different labels so they cannot be mistaken;
+    `Sort repositories: Attention first` names what it sorts. Repos keeps its chips working
+    (favorites/archive are real). Probes: chip changes scope, not cards; filter changes cards,
+    not scope.
+  - Verify: `cargo test --locked -p warp-flow --test repo_refresh_probe` ;
+    `cargo test --locked -p warp-flow --test board_probe` ;
+    `cargo test --locked -p warp-flow`.
+  - Files: `src/ui/runs.rs`, `src/ui/board.rs`, `src/ui/repos.rs`,
+    `tests/repo_refresh_probe.rs`, `tests/list_layout_probe.rs`.
+  - Depends: Tasks 02–03.
+
+- [ ] **Task 09 — Board layout: one grid, visible lanes** (`runs-board`)
+  - Acceptance: lane headers and lane cells share column widths in one layout; a probe asserts
+    header x == cell x at 1500 px. When lanes are clipped, the edge shows the next lane header
+    plus a card slice, and a lane index (footer) names every lane and scrolls to it on click.
+    Card titles clamp to two lines (full text in tooltip/a11y); the meta line carries the
+    current step/task when known and the age.
+  - Verify: `cargo test --locked -p warp-flow --test list_layout_probe` ;
+    `cargo test --locked -p warp-flow --test board_probe` ;
+    `cargo test --locked -p warp-flow`.
+  - Files: `src/ui/board.rs`, `tests/list_layout_probe.rs`, `tests/board_probe.rs`.
   - Depends: Task 08.
 
-#### Checkpoint B — Runs and authoring backend
-- [x] New run pin, Host/CLI selection and authoring core/host pass with fake
-  doors; target no-write/cleanup invariants proven; both full suites, clippy and
-  fmt pass. Root verifies before Phase 3.
-
-### Phase 3 — Feature components (standalone, before routing)
-
-- [x] **Task 10 — Add repository page component** (`repos-add`)
-  - Acceptance: a `repos_add` component/state renders the Add page (path input,
-    validation, facts-panel loading/ready/error via `repo-facts`, non-git note,
-    Enter/Cancel/Add actions, selectors/a11y). Pure validation helpers cover
-    empty/missing/duplicate/non-git; the component does not mutate settings or
-    touch files yet, and has no routing dependency.
-  - Verify: `cargo test --locked -p warp-flow` focused unit tests; build.
-  - Files: `src/ui/repos_add.rs` (new), `src/ui/mod.rs`.
-  - Depends: Tasks 04, 05.
-
-- [x] **Task 11 — Flow detail presentation and screen** (`flow-views`)
-  - Acceptance: shared read-only presentation (diagram via existing `ui::graph`,
-    loops legend from all declared `Workflow::edges()`, complete read-only step
-    facts, flow facts) plus a Flow detail entity usable in a standalone probe.
-    Node selection updates the inspector; no edit/save controls; broken/missing
-    flows show an honest error; preview selector prefix supported; selection
-    survives an unchanged refresh. Tests cover 12-/15-step flows and all fields.
-  - Verify: `cargo test --locked -p warp-flow --test flow_detail_probe` new
-    probe (or unit + probe); both suites.
-  - Files: `src/ui/flow_detail.rs` (new), `src/ui/flow_facts.rs` (new),
-    `src/ui/mod.rs`, `tests/flow_detail_probe.rs` (new).
-  - Depends: Task 03. Can run in parallel with Task 12.
-
-- [x] **Task 12 — Flow-scoped editor** (`flow-views`)
-  - Acceptance: `WorkflowScreen` has a flow-scoped show/load/save entry point
-    using `flow-store` identity/path; same-open/reload guards include flow
-    id/path; dirty, revision-append, external-change and broken-file rules are
-    preserved; `show_repository` resolves the default flow; header/facts name
-    the flow. New named-flow tests plus existing workflow tests pass.
-  - Verify: `cargo test --locked -p warp-flow --test workflow_probe`; both
-    suites.
-  - Files: `src/ui/screens/workflow.rs`,
-    `src/ui/screens/workflow/render.rs`, `tests/workflow_probe.rs`.
-  - Depends: Task 03. Can run in parallel with Task 11.
-
-- [x] **Task 13 — Example workflow picker and preview** (`flow-compose`)
-  - Acceptance: inline compose module holds an optional example picker listing
-    valid flows from all scanned repos grouped by repo (current first), labelled
-    `repo / flow` with steps/gates, `None`, and View; View opens the read-only
-    `flow-views` presentation with a preview selector prefix; Use as
-    example/None updates the transient Based-on label; no skill/template or
-    built-in example entry; broken flows omitted. Unit/probe tests cover the
-    dataset, grouping, preview node selection and no fixture flows.
-  - Verify: `cargo test --locked -p warp-flow --test flow_compose_probe`
-    (focused picker cases); build.
-  - Files: `src/ui/flow_compose.rs` (new), `src/ui/mod.rs`,
-    `tests/flow_compose_probe.rs` (new).
-  - Depends: Tasks 03, 11.
-
-- [x] **Task 14 — Draft generation and Add flow** (`flow-compose`)
-  - Acceptance: compose prompt is required; Generate invokes the authoring host
-    (via injectable/fake host in tests), shows progress/cancel, accepts only a
-    validated draft, renders the draft card (name, steps/gates, chain, transient
-    Based on, Add flow, Discard), adds through `flow-store` create-if-absent
-    (legacy slot first; named file; revision 1), closes/refreshes on success and
-    keeps the draft on errors. Discard/Cancel/leave cancel the session/drop the
-    draft; target repo is untouched on all non-Add paths; one draft at a time;
-    no transcript/fixture shown as a flow.
-  - Verify: `cargo test --locked -p warp-flow --test flow_compose_probe`;
+- [ ] **Task 10 — Scope is a history step; empty states say the cause** (`runs-board`)
+  - Acceptance: selecting a repository scope from the list pushes a history entry, so Back
+    returns to All Repos; the board's empty sentence is derived once from scope + filter +
+    query (no "No runs yet" for a scope the board cannot show). A scope matching no scanned
+    path names itself instead of promising "No runs yet".
+  - Verify: `cargo test --locked -p warp-flow --test history_probe` ;
+    `cargo test --locked -p warp-flow --test board_probe` ;
     `cargo test --locked -p warp-flow`.
-  - Files: `src/ui/flow_compose.rs`, `tests/flow_compose_probe.rs`.
-  - Depends: Tasks 09, 13.
+  - Files: `src/ui/window.rs`, `src/ui/board_model.rs`, `src/ui/board.rs`, `src/ui/runs.rs`,
+    `tests/history_probe.rs`.
+  - Depends: Task 09.
 
-- [x] **Task 15 — Repository flow view and list counts** (`repos-flows`)
-  - Acceptance: a `repo_flows` view renders repository head/facts strip
-    (`repo-facts`, README expanded when no flows), flow cards from the store
-    (name, steps/gates, chain, problem state, click callback), inline compose
-    placement with New flow, and auto-open compose for a no-flow repo. Repos list
-    header/rows use flow counts from `flow-store` instead of singular gates;
-    transient composer state survives unchanged refreshes; broken/empty states
-    are honest. Component-level tests; no router changes yet.
-  - Verify: `cargo test --locked -p warp-flow --test repos_flows_probe`
-    (component cases); both suites.
-  - Files: `src/ui/repo_flows.rs` (new), `src/ui/repos.rs`, `src/ui/mod.rs`,
-    `tests/repos_flows_probe.rs` (new).
-  - Depends: Tasks 03, 05, 11, 13, 14.
-
-#### Checkpoint C — Feature components
-- [x] All feature components compile and their focused probes pass; existing
-  app and core suites, clippy and both fmt checks pass. Root verifies before
-  routing integration.
-
-### Phase 4 — Integration
-
-- [x] **Task 16 — Benim Repos route and Flow detail hand-off** (`repos-flows`)
-  - Acceptance: Repos opens the repository flow view by default (not the
-    editor); selecting a repo (list/board) shows it; flow cards route to Flow
-    detail and Back returns; Flow detail's "Open in workflow editor" opens the
-    flow-scoped editor for the selected flow and returns correctly; Repos list
-    flow counts are visible; routing CSS/probes use new selectors. Update
-    `screens_probe`/`board_probe`/`repo_refresh_probe` expectations
-    deliberately; existing runs/Settings unaffected.
-  - Verify: `cargo test --locked -p warp-flow --test repos_flows_probe`;
-    `--test screens_probe`; `--test board_probe`; both suites.
-  - Files: `src/ui/window.rs`, `src/ui/detail.rs`, `src/ui/screens/mod.rs`,
-    `tests/repos_flows_probe.rs`, `tests/screens_probe.rs`,
+- [ ] **Task 11 — Board copy and remembered sort** (`runs-board`)
+  - Acceptance: `{matching} of {total} runs` renders in the repository cell when a filter or
+    query narrows a repository's runs; the disabled/active filter names the narrowing; the
+    sort choice persists across restarts in `~/.warp/flow/settings.json` beside favorites and
+    archive; a probe asserts the `of` form under an active filter and persistence.
+  - Verify: `cargo test --locked -p warp-flow --test board_probe` ;
+    `cargo test --locked -p warp-flow`.
+  - Files: `src/ui/board.rs`, `src/ui/board_model.rs`, `src/store.rs`, `src/ui/window.rs`,
     `tests/board_probe.rs`.
-  - Depends: Tasks 11, 12, 15.
+  - Depends: Task 10 (single writer on board/window).
 
-- [x] **Task 17 — Add repository route and entry** (`repos-add`)
-  - Acceptance: list `+` and the zero-repo empty state open the Add repository
-    page; old popover/state gone; Back/Cancel/Escape history works; add uses
-    existing settings/path/dedupe rules, clears/closes, selects the new repo and
-    lands on the flow view (visible from Task 16); facts preview uses
-    `repo-facts`; Ctrl-K cannot steal its focus; non-git note and error recovery
-    work. Probes cover zero/multiple repos, add persistence and existing add
-    tests; update affected history/status expectations.
-  - Verify: `cargo test --locked -p warp-flow --test repos_add_probe`;
-    `--test repo_refresh_probe`; both suites.
-  - Files: `src/ui/window.rs`, `src/ui/repos.rs`, `src/ui/detail.rs`,
-    `tests/repos_add_probe.rs` (new), `tests/repo_refresh_probe.rs`.
-  - Depends: Tasks 10, 16.
+### Checkpoint C — Runs board
+- [ ] `repo_refresh_probe`, `list_layout_probe`, `board_probe`, `history_probe` green; both
+  suites, clippy and fmt pass
+- [ ] 1500 px and 1180 px captures: scope control and run filter are visibly different; the
+  off-screen lane is discoverable; scope Back returns to All Repos
 
-- [x] **Task 18 — Template hand-off, history and refresh integration**
-  (`repos-flows`)
-  - Acceptance: Run rail Template opens the editor for the run's matching repo
-    flow or default (legacy behavior preserved) and Back restores the run;
-    ViewSnapshot/history restores Add page, repository, Flow detail and editor
-    correctly (Back/Alt←); scan refresh preserves composer/draft/prompt/
-    example/selected step; Ctrl-K guards composer and Add page; deleting/broken
-    flow while open degrades honestly; no stale selection. Update
-    `run_workspace_probe`, `history_probe`, `status_probe`, `search_probe`,
-    `repos_flows_probe`; no unrelated Runs behavior changes.
-  - Verify: `cargo test --locked -p warp-flow --test run_workspace_probe`;
-    `--test history_probe`; `--test status_probe`; `--test search_probe`;
-    `--test repos_flows_probe`; both suites.
-  - Files: `src/ui/window.rs`, `src/ui/screens/mod.rs`,
-    `tests/run_workspace_probe.rs`, `tests/history_probe.rs`,
-    `tests/status_probe.rs`, `tests/search_probe.rs`,
-    `tests/repos_flows_probe.rs`.
-  - Depends: Tasks 16, 17.
+### Phase 4 — Run head, gates, steps
 
-- [x] **Task 19 — Regression probe sweep** (`all modules`)
-  - Acceptance: every existing probe whose assumption changed is updated to the
-    new contract (not weakened): board repository navigation, workflow editor
-    tests, list layout, run workspace Template/Back, repo refresh, history/
-    status, source-scan probes allowing authoring ensure only in the host/CLI
-    and forbidden verbs; no stale `Screen::Workflow` default expectations.
-    Document any intentional behavior change in the specs. Full app probe range
-    run.
-  - Verify: `cargo test --locked -p warp-flow`; `cargo test --locked -p
-    warp-flow-core`; focused probes as needed.
-  - Files: `tests/board_reveal_probe.rs` / any remaining failing probe files
-    (`tests/list_layout_probe.rs`, `tests/workflow_probe.rs`, etc.);
-    `tests/*` only unless a production bug is found.
-  - Depends: Tasks 16–18.
+- [ ] **Task 12 — The run's title has a schema** (`run-head-and-gates`)
+  - Acceptance: a run's title is `**Title:**` from `spec.md` when present, else the folder id;
+    a `#` heading in the body no longer renames the run. One probe proves a spec whose first
+    heading is `# Implementation plan` keeps its id/title; existing fixtures whose spec starts
+    with a title heading still display the same text.
+  - Verify: `cargo test --locked -p warp-flow --test run_probe` ;
+    `cargo test --locked -p warp-flow-core`.
+  - Files: `src/store/scan.rs`, `src/ui/detail.rs`, `tests/run_probe.rs`.
+  - Depends: Task 02.
 
-- [x] **Task 20 — Final verification and close-out** (`all modules`)
-  - Acceptance: both full suites, both clippy commands and both fmt checks pass;
-    manual visual pass at 1500×960 and ≤1180 px covers Add page, facts strip,
-    cards, compose/example preview, Flow detail and flow-scoped editor; update
-    `README.md`/`AGENTS.md`/GLOSSARY and the flow-example docs where behavior
-    changed (multi-flow layout, authoring ensure boundary, flow counts); mark
-    `SPEC-repositories.md` and each module spec implemented (or record exact
-    deviations) and keep `Out of Scope` accurate. No prototype fixtures/network/
-    live-agent calls in the shipped paths.
-  - Verify: `cargo build --locked`; `cargo test --locked -p warp-flow`;
-    `cargo test --locked -p warp-flow-core`;
-    `cargo clippy --locked --all-targets -- -D warnings`;
-    `cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings`;
-    `cargo fmt --all --check`;
-    `cargo fmt --all --manifest-path crates/warp-flow-core/Cargo.toml --check`;
-    manual app pass.
-  - Files: `README.md`, `AGENTS.md` (if the ensure boundary needs updating),
-    `SPEC-repositories.md`, `spec/SPEC-*.md` (status/close-out),
-    `spec/capability-map-repositories.md` (status notes), docs/ADR.
-  - Depends: Task 19.
+- [ ] **Task 13 — Every run state has its action on first paint** (`run-head-and-gates`)
+  - Acceptance: a Needs-triage run shows its primary action (`Start run`) before the spec has
+    finished reading, not only inside the editor branch; an unsaved spec buffer cannot be
+    lost via Discard/Esc/scan without confirmation; the `Editing spec` badge reflects the real
+    dirty state; only the state's primary is filled. Probes cover triage first paint and the
+    dirty-draft guard.
+  - Verify: `cargo test --locked -p warp-flow --test run_workspace_probe` ;
+    `cargo test --locked -p warp-flow --test run_probe` ;
+    `cargo test --locked -p warp-flow`.
+  - Files: `src/ui/run.rs`, `src/ui/run_triage.rs`, `tests/run_workspace_probe.rs`.
+  - Depends: Task 12.
 
-#### Checkpoint D — Integration
-- [x] Repos default, Add page, Flow detail, editor hand-off, Template/Back,
-  history/search and refresh behavior are wired and covered; both suites, clippy
-  and fmt green. Manual check at 1500×960 and ≤1180 px.
+- [ ] **Task 14 — The gate names its evidence and its sides** (`run-head-and-gates`)
+  - Acceptance: an approval question's primary evidence is chosen by gate kind (`plan.md` for
+    the plan gate, `summary.md` for the result gate) — not "plan or spec" — and is rendered
+    with its file name and an inline preview in the card; the two sides are labelled with
+    their consequences (the destructive side says it removes worktrees), the safe side is
+    focused first, and the submit button states the selected side. The plan gate's prompt
+    field says what it does (empty prompt means no). Changes' review bar for a result gate
+    offers both approve and hold with the same words.
+  - Verify: `cargo test --locked -p warp-flow --test run_question_probe` ;
+    `cargo test --locked -p warp-flow --test run_workspace_probe` ;
+    `cargo test --locked -p warp-flow --test changes_probe`.
+  - Files: `src/ui/run_question.rs`, `src/ui/run_record.rs`, `src/ui/changes_model.rs`,
+    `tests/run_question_probe.rs`, `tests/run_workspace_probe.rs`.
+  - Depends: Task 13.
 
-#### Checkpoint Complete
-- [x] All tasks checked; both test packages, both clippy commands and both fmt
-  checks pass; specs/docs updated; no prototype/network/live-agent paths.
+- [ ] **Task 15 — Step record: work vs run artifacts** (`run-steps-and-evidence`)
+  - Acceptance: "Changed files" shows only the task's real source paths (from Task 01) and
+    carries the count in its heading; the `.scratch/` bookkeeping is a separate collapsed
+    `Run artifacts · N` section; a gate step renders its command and output instead of
+    repeating the task's file list. The doubled `Next step cleanup cleanup` is fixed to one
+    word. Sessions/attempts are named the same way as the rail.
+  - Verify: `cargo test --locked -p warp-flow --test run_record_probe` ;
+    `cargo test --locked -p warp-flow --test run_probe` ;
+    `cargo test --locked -p warp-flow-core`.
+  - Files: `src/ui/run_record.rs`, `src/ui/run.rs`, `src/ui/run_rail.rs`,
+    `tests/run_record_probe.rs`, `tests/run_probe.rs`.
+  - Depends: Task 01 and Task 14.
+
+### Checkpoint D — Run pages
+- [ ] `run_probe`, `run_workspace_probe`, `run_question_probe`, `run_record_probe`,
+  `changes_probe` green; both suites, clippy and fmt pass
+- [ ] Live check on the copy-rendered-markdown run: `approve-result` card names `summary.md`;
+  the `test` gate step no longer claims 29 changed files; triage shows Start at first paint
+
+### Phase 5 — Repos landing and close-out
+
+- [ ] **Task 16 — Repo landing: Needs you → Open in → Status → Flows** (`repos-landing`)
+  - Acceptance: a repository's page shows a `Needs you` card above the flow cards — one row
+    per waiting/blocked run (title · step · age, opens the run) plus an `uncommitted changes`
+    row, or the same-words "Nothing needs attention" when clean; then Open in (Station,
+    folder) and Status facts; then the flow list. The list row's `1 waiting · 1 blocked` is
+    now answered by the page. `Open in Station` is one name everywhere (menu row too).
+  - Verify: `cargo test --locked -p warp-flow --test repos_flows_probe` ;
+    `cargo test --locked -p warp-flow --test repo_refresh_probe` ;
+    `cargo test --locked -p warp-flow`.
+  - Files: `src/ui/repo_flows.rs`, `src/ui/repos.rs`, `tests/repos_flows_probe.rs`,
+    `tests/repo_refresh_probe.rs`.
+  - Depends: Tasks 03, 04.
+
+- [ ] **Task 17 — Final sweep and verification** (`all modules`)
+  - Acceptance: all five suite-level checks pass; the spec's Success Criteria are each tied to
+    a named passing probe/test; `spec/SPEC-ui-language.md` and
+    `spec/capability-map-ui-language.md` carry the implemented status; no "workflow editor"
+    copy remains in README/GLOSSARY; `tasks/todo.md` fully checked.
+  - Verify: `cargo test --locked -p warp-flow` ; `cargo test --locked -p warp-flow-core` ;
+    `cargo clippy --locked --all-targets -- -D warnings` ;
+    `cargo fmt --all --check` ; `cargo fmt --all --manifest-path
+    crates/warp-flow-core/Cargo.toml --check` ; `cargo build --locked`.
+  - Files: `spec/SPEC-ui-language.md`, `spec/capability-map-ui-language.md`, `tasks/todo.md`.
+  - Depends: Tasks 01–16.
+
+### Checkpoint Complete
+- [ ] Every Success Criterion has a named passing probe; both test packages, both clippy
+  commands and both fmt checks pass
+- [ ] The approved decisions S1–S6 are each visible in the running app at 1500×960 and at
+  narrow width; no existing P0 guard was relaxed to make a test pass
 
 ## Parallelization and ownership
 
-- **Safe parallel starts:** Task 01 and Task 04 touch disjoint trees; after
-  Task 02, Tasks 06/07 can run alongside Task 08; Tasks 10/11/12 are disjoint
-  component files; Task 13 needs Task 11 only.
-- **Sequential integration:** `src/ui/window.rs`, `src/ui/detail.rs`,
-  `src/ui/screens/mod.rs`, `src/ui/mod.rs`, `src/store/*` and shared probes
-  have one writer at a time. Feature subagents add new files and module-owned
-  changes; the root (or a named integration owner) wires shared router files
-  in Tasks 16–18. Do not let two agents edit the same shared file.
-- **Module ownership:** each task follows its module spec; a subagent implements
-  one task in its own scope and reports verification. Tasks 01–09 touch the
-  engine/store/host; Tasks 10–15 build standalone feature components; Tasks
-  16–20 integrate and verify.
-- **TDD/incremental rule:** each task starts by adding/updating the focused test
-  that describes its acceptance, then the smallest implementation, then runs
-  the focused probe plus the full suites at checkpoints.
+- **Safe parallel starts:** Task 01 (core `diff.rs`) and Task 02 (`copy.rs`, `ui/mod.rs`) touch
+  disjoint trees. After Task 02, Task 06 and Task 07 can start while Phase 3 is open (different
+  files), but Task 05 needs `chrome.rs` free.
+- **Sequential by shared files:** `chrome.rs` (Tasks 04 → 05), `runs.rs`/`board.rs` (Tasks 08
+  → 09 → 10 → 11), `run.rs` (Tasks 13 → 15). One writer at a time; a subagent claims one task,
+  edits only its Files list, and reports verification before the next task on the same file.
+- **Module ownership:** each task follows the module spec it belongs to and the term table in
+  `SPEC-ui-language.md`; a task may not add a new user-visible word that is not in the table.
+- **TDD/incremental rule:** each task first adds or updates the focused probe describing its
+  acceptance, then the smallest implementation, then the focused probe plus both full suites
+  at checkpoints.
 
 ## Risks and Mitigations
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Legacy `.flow/workflow.toml` repos or pinned runs change behavior | High | Tasks 01–03 keep legacy-first resolution and pinned-first reads; explicit tests for legacy-only and pin refusal; no migration. |
-| Flow collision/concurrent create corrupts a file | High | Engine create-if-absent, atomic writes, revision 1, collision tests; UI never builds paths. |
-| Authoring agent writes the target repo or leaks a session | High | Isolated temp checkout, target hash assertion, interrupt/timeout/quit cleanup, explicit ensure only; fail-closed errors. |
-| Authoring depends on manual skill/catalog state | Medium | Embed `docs/flow-example` in prompt; catalog validation; named errors; fake-door tests; no skill picker. |
-| Repository facts slow/wrong or introduce network | Medium | Off-thread provider with bounded cache/generation guard; offline only; unknown states; tests for path races and no writes. |
-| Repos routing/history regression in shared `window.rs` | High | Component work first; Tasks 16–18 single integration owner; update probes deliberately; Back/Alt←/Template tests. |
-| Flow detail duplicates editor state or omits fields | Medium | Shared read-only wording, `Workflow::edges()` legend, standalone probes for every field; no editor state reuse. |
-| GPUI probe brittleness/long runs | Medium | Standalone `ScreenHost`/component probes, fake host/door; focused commands during work and full suites at checkpoints. |
-| Scope creep (rename/delete, `based_on`, Station/GitHub) | Medium | Out-of-scope lists in specs; ask first before schema/door/Warp Agent changes. |
+| The copy sweep renames a term the user relied on | Medium | Term table is approved; any new row goes back to the user first (Boundaries: Ask first). |
+| `ScopeCounts` changes a count a probe hard-codes | Medium | Task 03 updates the probe in the same change; equality between surfaces is the new assertion. |
+| The `.scratch/` exclusion hides a real source path under `.scratch` | Low | Exclusion is prefix-based on the issue-folder paths, asserted by a core test that a `.scratch` file with code-like content is still excluded and listed as an artifact. |
+| The search probe inversion leaves CI red between tasks | High | Task 05 rewrites `search_probe.rs` in the same change as the filter (approved D6 note). |
+| Board layout rewrite regresses the 1500 px four-lane probe | Medium | Task 09 keeps the existing probe's intent and adds header-x == cell-x; captures at 1500 and 1180 px. |
+| Gate card changes break the held-result path | Medium | Task 14 covers both approve and hold on Run and Changes; `run_question_probe` and `changes_probe` gate the change. |
+| The engine diff change alters old runs' displayed diffs | Medium | Task 01 keeps recorded `Base:` as the fallback when no merge base exists; legacy fixtures are tested. |
+| Shared-file ordering slips in parallel work | Medium | Ownership list above; only one task per file at a time; integration sweep is Task 17. |
 
 ## Verification commands
 
@@ -424,8 +348,10 @@ integration owner for shared UI router files.
 - Core fmt: `cargo fmt --all --manifest-path crates/warp-flow-core/Cargo.toml --check`
 - Build: `cargo build --locked`
 
+(`cargo` is not on the default PATH in the agent shell; prefix with
+`PATH="$HOME/.cargo/bin:$PATH"`.)
+
 ## Open Questions
 
-None for the plan. The approved specs settle the user-facing decisions; any
-implementation detail that would change a spec boundary goes back to the user
-first.
+None for the plan. The six spec questions were approved as recommended (2026-12-24); any
+implementation detail that would change a spec boundary goes back to the user first.

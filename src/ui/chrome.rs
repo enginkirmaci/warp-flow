@@ -1,10 +1,12 @@
 //! The window's chrome: the title bar and the rail.
 //!
 //! The title bar is the family's 46: this app's mark and name, the family row,
-//! the one activity chip, the list toggle, the shared text
-//! size and palette controls, and the window buttons. The rail is the design's
-//! 76: the two work sections at the top, Settings pinned to the foot, and the
-//! one pip that says how many runs wait on a person.
+//! the section's search or the lane-status group, the list toggle and the
+//! window buttons. The rail is the design's 76: the two work sections at the
+//! top, Settings pinned to the foot, and the one pip that says how many runs
+//! wait on a person. No chip restates what is driving: an open run says that in
+//! its own head, and the OS title still carries the phrase for a window the
+//! person has left.
 
 use gpui::prelude::*;
 use gpui::{
@@ -15,7 +17,7 @@ use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::A11y as _;
 use warpui_kit_core::about::AppId;
 use warpui_kit_core::tooltip::tooltip_text;
-use warpui_kit_core::{field, icon, motion, shell};
+use warpui_kit_core::{field, icon, shell};
 
 use crate::theme;
 use crate::ui::window::{FlowApp, Section};
@@ -97,36 +99,10 @@ impl FlowApp {
         if let Some(status) = self.render_status_group(cx) {
             right = right.child(status);
         }
-        // The same phrase the OS title carries, so the two cannot disagree.
-        let activity = self
-            .host_snapshot
-            .driving_label()
-            .or_else(|| self.scanning.then(|| "Scanning".to_owned()));
-        if let Some(activity) = activity {
-            right = right.child(
-                div()
-                    .id("flow-activity")
-                    .debug_selector(|| "flow-activity".into())
-                    .role(gpui::Role::Status)
-                    .aria_label(activity.clone())
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(24.))
-                    .px(px(10.))
-                    .rounded_full()
-                    .bg(theme::raised())
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_dim())
-                    .child(motion::spinner(
-                        "flow-activity-spinner",
-                        "icons/icon-spinner.svg",
-                        px(theme::icon_tiny()),
-                        theme::accent_ink(),
-                    ))
-                    .child(activity),
-            );
-        }
+        // The window says what it is driving in its OS title only: the bar
+        // keeps its right side for the controls a person presses, and a
+        // phrase that restates the open run's own state is one more thing to
+        // read on a row already full of them.
         // The keyboard-shortcuts control is not on the bar: `Ctrl+/` opens
         // the sheet, and the bar keeps its right side for what the window
         // does. The text size and palette live in Settings for the same reason.

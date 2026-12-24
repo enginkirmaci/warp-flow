@@ -36,7 +36,7 @@ use gpui_kit::TestSupportExt as _;
 use warp_flow_core::artifact::Document as ArtifactDocument;
 use warp_flow_core::graph::StepKind;
 use warpui_kit_core::controls::{self, BtnKind};
-use warpui_kit_core::{A11y as _, icon};
+use warpui_kit_core::{A11y as _, icon, motion};
 
 use crate::store::{
     self, Repair, Run, RunKey, RunRow, StepEvidence, StepState, StepView, TaskRow, outcome_state,
@@ -260,7 +260,7 @@ impl FlowApp {
         let selection = selected_record(run, &self.view_state)?;
         let step = run.steps.iter().find(|step| step.id == selection.step)?;
         let state = scoped_state(run, step, selection.task);
-        let outcome = scoped_outcome(run, step, selection.task, state);
+        let outcome = outcome_line(run, step, selection.task, state);
         let data = self.run_ui.record.data.as_ref().filter(|data| {
             data.scope
                 .matches_selection(&run.key, &step.id, selection.task, selection.per_task)
@@ -326,7 +326,7 @@ impl FlowApp {
         // a once-per-run step needs no extra words.
         let flag = step.per_task.then_some("per task");
         let tone = state_color(state);
-        let outcome = scoped_outcome(run, step, selection.task, state);
+        let outcome = outcome_line(run, step, selection.task, state);
 
         let mut meta = div()
             .id("flow-selected-step-facts")
@@ -422,7 +422,19 @@ impl FlowApp {
                             .justify_center()
                             .size(px(theme::scaled(40.)))
                             .bg(theme::tint(tone))
-                            .child(icon(state_icon(state), px(theme::scaled(22.)), tone)),
+                            .child(if state == StepState::Running && !motion::reduced() {
+                                // The selected step's tile is the same promise
+                                // the rail row keeps: motion, not a still glyph.
+                                motion::spinner(
+                                    "flow-record-state-spinner",
+                                    "icons/icon-spinner.svg",
+                                    px(theme::scaled(22.)),
+                                    tone,
+                                )
+                            } else {
+                                icon(state_icon(state), px(theme::scaled(22.)), tone)
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         div()
@@ -613,12 +625,21 @@ impl FlowApp {
         outcome: &str,
     ) -> AnyElement {
         let mut body = div().flex().flex_col().gap(px(theme::scaled(6.))).w_full();
+        // The visible line drops the bare `running` word (the header's tile is
+        // the spinner), but the accessible name keeps the step's own state
+        // sentence: a screen reader has no motion to read.
+        let spoken = scoped_outcome(
+            run,
+            step,
+            selection.task,
+            scoped_state(run, step, selection.task),
+        );
         body = body.child(
             div()
                 .id("flow-selected-step-outcome")
                 .debug_selector(|| "flow-selected-step-outcome".into())
                 .role(Role::Status)
-                .aria_label(format!("Selected step {}: {outcome}", step.id))
+                .aria_label(format!("Selected step {}: {spoken}", step.id))
                 .test_support()
                 .text_size(px(theme::font_body()))
                 .font_weight(FontWeight::MEDIUM)
@@ -1707,6 +1728,22 @@ fn latest_row<'a>(run: &'a Run, step_id: &str, task: Option<u32>) -> Option<&'a 
 fn scoped_outcome(run: &Run, step: &StepView, task: Option<u32>, state: StepState) -> String {
     let latest = latest_row(run, &step.id, task).map(|row| row.outcome.as_str());
     run_rail::outcome_text(run, step, state, latest)
+}
+
+/// The outcome sentence the header and "What happened" both show.
+///
+/// A running step's state tile is `motion::spinner`, so the bare `running`
+/// word would say the same thing twice: the header names the task lanes in
+/// flight instead (a per-task step), while a gate's "running the gate" or a
+/// merge's own sentence still says something the spinner cannot. Reduced
+/// motion leaves a still glyph, so there the word stays.
+fn outcome_line(run: &Run, step: &StepView, task: Option<u32>, state: StepState) -> String {
+    let outcome = scoped_outcome(run, step, task, state);
+    if state == StepState::Running && outcome == "running" && !motion::reduced() {
+        run_rail::running_lane_label(step).unwrap_or(outcome)
+    } else {
+        outcome
+    }
 }
 
 /// The per-task tab's state word; the real engine has no `pending`, so an

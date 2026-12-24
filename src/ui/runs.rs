@@ -267,7 +267,11 @@ impl FlowApp {
             .flex_col()
             .justify_center()
             .gap(px(2.))
-            .h(px(theme::scaled(theme::ROW_HEIGHT)))
+            // A min, not a fixed height: the state line wraps to a second line
+            // once a lane has a count of its own, and a fixed 64 would cut the
+            // wrapped line off at the row's border. The repository rows below
+            // already grow this way.
+            .min_h(px(theme::scaled(theme::ROW_HEIGHT)))
             .pr(px(16.))
             .py(px(10.))
             .w_full()
@@ -314,7 +318,11 @@ impl FlowApp {
                             .child(plural(total, "run")),
                     ),
             )
-            .child(stats_line(&counts, false, None));
+            .child(
+                div()
+                    .debug_selector(|| "flow-runs-all-stats".into())
+                    .child(stats_line(&counts, false, None)),
+            );
         row.into_any_element()
     }
 

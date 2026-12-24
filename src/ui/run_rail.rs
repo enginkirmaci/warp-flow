@@ -13,7 +13,7 @@ use gpui::{AnyElement, Context, FontWeight, Role, SharedString, div, px, relativ
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::graph::{Step, StepKind, Workflow};
 use warpui_kit_core::tooltip::tooltip_text;
-use warpui_kit_core::{A11y as _, icon};
+use warpui_kit_core::{A11y as _, icon, motion};
 
 use crate::store::{Run, RunState, StepState, StepView, outcome_state};
 use crate::theme;
@@ -384,6 +384,26 @@ fn rail_icon_button(
 fn current_step_id(run: &Run) -> Option<String> {
     let (step, _) = run.current_step_and_task();
     (step != "—" && !step.is_empty()).then_some(step)
+}
+
+/// The task lanes a `per_task` step has in flight, as `task 02 · task 04`.
+///
+/// A running step's row says which tasks are actually working instead of
+/// repeating the state word the spinner already carries: two lanes of one
+/// step run in parallel, and the row is the only place the rail can name
+/// them. An empty answer means the record named the step without a task
+/// suffix, or the step is not per task.
+pub(crate) fn running_lane_label(step: &StepView) -> Option<String> {
+    if !step.per_task {
+        return None;
+    }
+    let numbers: Vec<String> = step
+        .lanes
+        .iter()
+        .filter(|lane| lane.state == StepState::Running)
+        .map(|lane| format!("task {:02}", lane.number))
+        .collect();
+    (!numbers.is_empty()).then(|| numbers.join(" · "))
 }
 
 /// The attention word a row carries, if any: running/waiting/failed steps,
@@ -1018,6 +1038,15 @@ impl FlowApp {
         let attention = step_attention(run, step);
         let is_selected = selected == Some(step.id.as_str());
         let color = state_color(step.state);
+        let running = step.state == StepState::Running;
+        // A running step's row is the spinner's job: the bare state word would
+        // say the same thing twice, and a per-task step's lanes are what a
+        // person actually needs to read (two tasks of one step can work at
+        // once). A gate's "running the gate" or a merge's own sentence still
+        // names something the spinner cannot. Reduced motion turns the spinner
+        // into a still glyph, so there the word stays.
+        let spin = running && !motion::reduced();
+        let lane_label = spin.then(|| running_lane_label(step)).flatten();
 
         let row_selector = format!("flow-rail-step-{}", step.id);
         let outcome_selector = format!("flow-rail-outcome-{}", step.id);
@@ -1025,7 +1054,7 @@ impl FlowApp {
         let attention_selector = format!("flow-rail-attention-{}", step.id);
         let id_for_click = step.id.clone();
 
-        let detail = div()
+        let mut detail = div()
             .flex()
             .flex_col()
             .gap(px(1.))
@@ -1039,8 +1068,23 @@ impl FlowApp {
                     .line_height(relative(1.3))
                     .text_color(theme::text())
                     .child(step.id.clone()),
-            )
-            .child(
+            );
+        if let Some(lanes) = lane_label.clone() {
+            let lanes_selector = format!("flow-rail-lanes-{}", step.id);
+            detail = detail.child(
+                div()
+                    .id(SharedString::from(lanes_selector.clone()))
+                    .debug_selector(move || lanes_selector.clone())
+                    .role(Role::Status)
+                    .aria_label(format!("{}: running {lanes}", step.id))
+                    .test_support()
+                    .truncate()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::BEHIND)
+                    .child(lanes),
+            );
+        } else if !spin || outcome != "running" {
+            detail = detail.child(
                 div()
                     .id(SharedString::from(outcome_selector.clone()))
                     .debug_selector({
@@ -1055,9 +1099,12 @@ impl FlowApp {
                     .text_color(theme::text_muted())
                     .child(outcome.clone()),
             );
+        }
 
         let mut right = div().flex().flex_shrink_0().items_center().gap(px(6.));
-        if let Some(word) = attention {
+        // `running` is the spinner's word; only a paused run still needs the
+        // attention text beside it.
+        if let Some(word) = attention.filter(|word| *word != "running") {
             let attention_color = match word {
                 "running" => theme::BEHIND,
                 "waiting" => theme::CHANGES,
@@ -1119,7 +1166,27 @@ impl FlowApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_run_step(id_for_click.clone(), cx);
             }))
-            .child(icon(state_icon(step.state), px(theme::icon_small()), color))
+            .child(if spin {
+                // The state glyph is the spinner: motion is what says the
+                // step is working, so the row never repeats the word beside
+                // it. The wrapper carries the selector a probe reads.
+                div()
+                    .id(SharedString::from(format!("flow-rail-spinner-{}", step.id)))
+                    .debug_selector({
+                        let selector = format!("flow-rail-spinner-{}", step.id);
+                        move || selector.clone()
+                    })
+                    .test_support()
+                    .child(motion::spinner(
+                        SharedString::from(format!("flow-rail-spin-{}", step.id)),
+                        "icons/icon-spinner.svg",
+                        px(theme::icon_small()),
+                        color,
+                    ))
+                    .into_any_element()
+            } else {
+                icon(state_icon(step.state), px(theme::icon_small()), color).into_any_element()
+            })
             .child(detail)
             .child(right)
             .into_any_element()
@@ -1225,7 +1292,17 @@ impl FlowApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_run_step(id_for_click.clone(), cx);
                         }))
-                        .child(icon(state_icon(step.state), px(theme::icon_small()), color)),
+                        .child(if step.state == StepState::Running && !motion::reduced() {
+                            motion::spinner(
+                                SharedString::from(format!("flow-rail-mini-spinner-{}", step.id)),
+                                "icons/icon-spinner.svg",
+                                px(theme::icon_small()),
+                                color,
+                            )
+                        } else {
+                            icon(state_icon(step.state), px(theme::icon_small()), color)
+                                .into_any_element()
+                        }),
                 );
             }
             list = list.child(group_div);
