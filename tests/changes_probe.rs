@@ -1521,9 +1521,30 @@ fn open_result_gate_approve_answers_the_run_question_once(cx: &mut TestAppContex
         "the task actions are hidden while the engine refuses them"
     );
     assert!(
-        has_label_containing(cx, "merged work is already on main"),
+        has_label_containing(cx, "Merged work is already on main"),
         "the helper says the merges are already on main: {:?}",
         labels(cx)
+    );
+    assert!(
+        has_label_containing(
+            cx,
+            "Approve result finishes the run and removes the task worktrees"
+        ),
+        "the helper names the approve outcome: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Hold the run keeps them for review"),
+        "the helper names the hold outcome: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label(cx, "Hold the run"),
+        "the open result gate offers the hold side with the Run card's words"
+    );
+    assert!(
+        cx.debug_bounds("flow-review-hold").is_some(),
+        "the hold side is a bar control"
     );
     assert!(
         cx.debug_bounds("flow-diff-patch").is_some(),
@@ -1719,6 +1740,122 @@ fn open_result_gate_approve_answers_the_run_question_once(cx: &mut TestAppContex
     settle(cx);
     assert!(
         cx.debug_bounds("flow-review-approve").is_none(),
+        "the Changes bar stops offering the answered gate after the scan"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn open_result_gate_hold_answers_no_through_the_same_answer_seam(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-open-gate-hold");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    cx.update(warp_flow::app::bind_keys);
+    let repo = seed_result_gate_repo(&home);
+    let question = repo.join(".scratch/demo/questions/01.md");
+    let run_before = fs::read_to_string(repo.join(".scratch/demo/run.md")).expect("run.md");
+
+    let handle = open_probe_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+    let base = history_len(handle, cx);
+
+    // The bar offers both sides: Approve result and Hold the run.
+    assert!(cx.debug_bounds("flow-review-approve").is_some());
+    assert!(cx.debug_bounds("flow-review-hold").is_some());
+    assert!(has_label(cx, "Hold the run"));
+
+    // Opening the hold confirmation pushes one step and sends nothing.
+    click(cx, "flow-review-hold");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_some(),
+        "the modal opens"
+    );
+    assert_eq!(history_len(handle, cx), base + 1, "opening pushes once");
+    assert!(
+        has_label_containing(cx, "Hold the result confirmation"),
+        "the confirmation is worded as the Run card's Hold side: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "nothing is sent until you confirm"),
+        "the modal says nothing is sent early: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "with no"),
+        "the modal says the answer is no: {:?}",
+        labels(cx)
+    );
+    assert!(
+        !fs::read_to_string(&question)
+            .expect("question")
+            .contains("answer:"),
+        "opening the confirmation writes nothing"
+    );
+
+    // Cancel writes nothing and consumes the step.
+    click(cx, "flow-review-cancel");
+    assert!(cx.debug_bounds("flow-review-modal").is_none());
+    assert_eq!(history_len(handle, cx), base);
+    assert!(
+        !fs::read_to_string(&question)
+            .expect("question")
+            .contains("answer:"),
+        "Cancel writes nothing"
+    );
+
+    // Confirm writes the literal no through Host::answer, exactly once.
+    click(cx, "flow-review-hold");
+    click(cx, "flow-review-confirm");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "confirm closes"
+    );
+    assert_eq!(
+        history_len(handle, cx),
+        base,
+        "confirm consumes its one step"
+    );
+    let answered = fs::read_to_string(&question).expect("question");
+    assert!(
+        answered.contains("answer: no"),
+        "hold writes the literal no: {answered}"
+    );
+    assert!(answered.contains("state: answered"), "{answered}");
+    assert_eq!(
+        answered.matches("answer: no").count(),
+        1,
+        "the question is answered exactly once:\n{answered}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".scratch/demo/run.md")).expect("run.md"),
+        run_before,
+        "the hold writes only the question, not the run record"
+    );
+    assert!(
+        cx.debug_bounds("flow-review-approve").is_none()
+            && cx.debug_bounds("flow-review-hold").is_none(),
+        "the answered gate is not offered twice before the scan"
+    );
+
+    // The Run card shares the same one-shot answer guard.
+    click(cx, "flow-nav-run");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-answer-pending").is_some(),
+        "the Run card knows the shared question was just answered"
+    );
+
+    advance_scan(cx);
+    click(cx, "flow-nav-changes");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-review-approve").is_none()
+            && cx.debug_bounds("flow-review-hold").is_none(),
         "the Changes bar stops offering the answered gate after the scan"
     );
 

@@ -80,7 +80,7 @@ small sort icon for `Attention first / Updated / Name`. Band headers appear
 only when the list has both Favorites and other repositories. A row's signal
 line names waiting/blocked runs, its flow count and `uncommitted` only when the
 tree is dirty, never a repeated `clean`. A right-click or the Menu key opens
-the row menu (Open in Warp Station — deep-linked to the repository — Open
+the row menu (Open in Station — deep-linked to the repository — Open
 flows, Copy folder path, Archive/Restore, Remove from repositories), and the
 arrow keys walk the visible rows. Every Open in Station action — the row menu,
 row hover, repository strip and flow-editor header — hands warp-station the

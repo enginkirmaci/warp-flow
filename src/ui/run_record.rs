@@ -124,6 +124,17 @@ struct RecordMissing {
     key: String,
 }
 
+/// A `.scratch/` bookkeeping path a task's branch touched, split out of the
+/// task's real Changed files: run bookkeeping, never the task's work.
+struct RecordRunArtifact {
+    path: PathBuf,
+    relative: String,
+    key: String,
+    label: String,
+    body: Option<String>,
+    note: Option<String>,
+}
+
 /// The result of one record read for one scope.
 struct RecordData {
     scope: RecordScope,
@@ -131,6 +142,7 @@ struct RecordData {
     primary: Vec<RecordPrimary>,
     primary_missing: Vec<RecordMissing>,
     artifacts: Vec<RecordArtifact>,
+    run_artifacts: Vec<RecordRunArtifact>,
     task: Option<Result<TaskRead, String>>,
 }
 
@@ -204,6 +216,13 @@ impl FlowApp {
                     );
                 }
                 for artifact in &data.artifacts {
+                    if let Some(body) = &artifact.body
+                        && self.view_state.artifact_expanded(key, &artifact.path)
+                    {
+                        ensure_record_slot(slots, key, issue_dir, &artifact.path, body, window, cx);
+                    }
+                }
+                for artifact in &data.run_artifacts {
                     if let Some(body) = &artifact.body
                         && self.view_state.artifact_expanded(key, &artifact.path)
                     {
@@ -297,6 +316,9 @@ impl FlowApp {
         }
         if let Some(changed) = self.render_record_changed_files(run, step, &selection, data, cx) {
             root = root.child(changed);
+        }
+        if let Some(artifacts) = self.render_record_run_artifacts(run, step, data, cx) {
+            root = root.child(artifacts);
         }
         if let Some(artifacts) = self.render_record_artifacts(run, data, cx) {
             root = root.child(artifacts);
@@ -1075,6 +1097,12 @@ impl FlowApp {
         data: Option<&RecordData>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // A gate step runs a command over the task's work; it does not own the
+        // task's files, so its record shows its own Gate section instead of
+        // repeating the task's Changed files list.
+        if step.kind == Some(StepKind::Gate) {
+            return None;
+        }
         if !step.per_task {
             return None;
         }
@@ -1266,6 +1294,133 @@ impl FlowApp {
                     .w_full()
                     .min_w_0();
                 body = body.child(render_file_diff(&key, file, &read.diff.patch));
+                section = section.child(body);
+            }
+        }
+        Some(section.into_any_element())
+    }
+
+    /// The selected task's `.scratch/` bookkeeping paths, in their own
+    /// collapsed section: run bookkeeping is the run's, never the task's work.
+    fn render_record_run_artifacts(
+        &self,
+        run: &Run,
+        step: &StepView,
+        data: Option<&RecordData>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if step.kind == Some(StepKind::Gate) || !step.per_task {
+            return None;
+        }
+        let data = data?;
+        if data.run_artifacts.is_empty() {
+            return None;
+        }
+        let title = format!(
+            "Run artifacts · {}",
+            count_word(data.run_artifacts.len(), "item")
+        );
+        let mut section = record_section_text(title, "flow-record-run-artifacts", true);
+        for artifact in &data.run_artifacts {
+            let key = artifact.key.clone();
+            let expanded = self.view_state.artifact_expanded(&run.key, &artifact.path);
+            let row_selector = format!("flow-record-run-artifact-{}", artifact.key);
+            let body_selector = format!("flow-record-run-artifact-body-{key}");
+            let toggle_path = artifact.path.clone();
+            let toggle_key = run.key.clone();
+            let row = div()
+                .id(SharedString::from(row_selector.clone()))
+                .debug_selector(move || row_selector.clone())
+                .a11y_toggle(format!("Run artifact {}", artifact.relative), expanded)
+                .aria_description(artifact.label.clone())
+                .test_support()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .min_h(px(theme::scaled(32.)))
+                .px(px(theme::scaled(20.)))
+                .py(px(theme::scaled(6.)))
+                .when(expanded, |row| row.bg(theme::raised()))
+                .border_t_1()
+                .border_color(theme::border_light())
+                .hover(|style| style.bg(theme::raised()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_state
+                        .toggle_artifact(&toggle_key, toggle_path.clone());
+                    cx.notify();
+                }))
+                .child(icon(
+                    "icons/icon-file.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_dim())
+                        .child(artifact.relative.clone()),
+                )
+                .child(icon(
+                    if expanded {
+                        "icons/icon-chevron-down.svg"
+                    } else {
+                        "icons/icon-chevron-right.svg"
+                    },
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ));
+            section = section.child(row);
+            if expanded {
+                let body = div()
+                    .id(SharedString::from(body_selector.clone()))
+                    .debug_selector(move || body_selector.clone())
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::scaled(6.)))
+                    .w_full()
+                    .min_w_0()
+                    .bg(theme::well())
+                    .border_t_1()
+                    .border_color(theme::border_light())
+                    .px(px(theme::scaled(20.)))
+                    .pt(px(theme::scaled(10.)))
+                    .pb(px(theme::scaled(14.)))
+                    .when_some(artifact.body.as_ref(), |body, text| {
+                        let rendered = match self.record_editor(&artifact.path) {
+                            Some(editor) => crate::ui::document::render_flush_document(
+                                editor,
+                                theme::font_sub(),
+                                cx,
+                            ),
+                            None => div()
+                                .whitespace_normal()
+                                .text_size(px(theme::font_sub()))
+                                .text_color(theme::text_dim())
+                                .child(text.clone())
+                                .into_any_element(),
+                        };
+                        let markdown_selector = format!("flow-record-run-artifact-markdown-{key}");
+                        body.child(
+                            div()
+                                .id(SharedString::from(markdown_selector.clone()))
+                                .debug_selector(move || markdown_selector.clone())
+                                .w_full()
+                                .min_w_0()
+                                .child(rendered),
+                        )
+                    })
+                    .when_some(artifact.note.as_ref(), |body, note| {
+                        body.child(status_text(
+                            format!("flow-record-run-artifact-note-{key}"),
+                            note.clone(),
+                        ))
+                    });
                 section = section.child(body);
             }
         }
@@ -1913,22 +2068,30 @@ fn build_record_data(
         }
     }
 
-    // A question step's primary evidence is the plan it asked about, else the
-    // specification it was planned from. The planning inputs and the question
-    // files themselves are artifacts beside it, as the design places them.
-    if step.is_some_and(|step| step.kind == Some(StepKind::Question)) {
-        let plan = folder.files.iter().find(|doc| {
-            doc.kind == DocumentKind::Produced
-                && Path::new(&doc.relative)
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    == Some("plan")
-        });
-        let spec = folder
-            .files
-            .iter()
-            .find(|doc| doc.kind == DocumentKind::Spec);
-        if let Some(document) = plan.or(spec) {
+    // A question step's primary evidence is chosen by gate kind: the result
+    // gate is the `summary.md` it asks a person to accept; the plan gate is
+    // the plan it asked about, else the specification it was planned from.
+    // The planning inputs and the question files themselves are artifacts
+    // beside it, as the design places them.
+    if let Some(step) = step.filter(|step| step.kind == Some(StepKind::Question)) {
+        let document = match step.id.as_str() {
+            "approve-result" => folder.files.iter().find(|doc| doc.relative == "summary.md"),
+            _ => {
+                let plan = folder.files.iter().find(|doc| {
+                    doc.kind == DocumentKind::Produced
+                        && Path::new(&doc.relative)
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                            == Some("plan")
+                });
+                let spec = folder
+                    .files
+                    .iter()
+                    .find(|doc| doc.kind == DocumentKind::Spec);
+                plan.or(spec)
+            }
+        };
+        if let Some(document) = document {
             add_primary(document, &mut primary, &mut seen_primary);
         }
     }
@@ -2088,12 +2251,62 @@ fn build_record_data(
         }
     }
 
+    // The selected task's source diff is its real work; the `.scratch/`
+    // paths the same branch touched are run bookkeeping and go in their own
+    // Run artifacts section. A gate step has no branch of its own to list.
+    let mut run_artifacts: Vec<RecordRunArtifact> = Vec::new();
+    let task_with_diff = task
+        .as_ref()
+        .and_then(|task| task.as_ref().ok())
+        .filter(|_| step.is_none_or(|step| step.kind != Some(StepKind::Gate)));
+    if let Some(read) = task_with_diff {
+        for relative in &read.diff.artifacts {
+            // The folder reader lists the issue folder's own relative paths
+            // (`notes.md` for a bookkeeping file the task branch added), while
+            // the diff names the repository path (`.scratch/<id>/notes.md`).
+            // Match by the absolute path they both resolve to, so the real
+            // document wins and the "not in this issue folder" note stays for
+            // files that are genuinely missing.
+            let absolute = run.key.repo.join(relative);
+            let folder_doc = folder
+                .files
+                .iter()
+                .find(|document| document.relative == *relative || document.path == absolute);
+            let path = folder_doc
+                .map(|document| document.path.clone())
+                .unwrap_or_else(|| run.key.repo.join(relative));
+            let (label, body, note) = match folder_doc {
+                Some(document) => (
+                    document.label.clone(),
+                    Some(parse_document(&document.text).0),
+                    None,
+                ),
+                None => (
+                    format!("Run artifact {}", file_stem(Path::new(relative))),
+                    None,
+                    Some(format!(
+                        "The artifact {relative} is not in this issue folder."
+                    )),
+                ),
+            };
+            run_artifacts.push(RecordRunArtifact {
+                path,
+                relative: relative.clone(),
+                key: artifact_key(relative),
+                label,
+                body,
+                note,
+            });
+        }
+    }
+
     RecordData {
         scope: scope.clone(),
         folder_error,
         primary,
         primary_missing: missing,
         artifacts,
+        run_artifacts,
         task,
     }
 }
@@ -2250,7 +2463,9 @@ fn record_section(title: &str, selector: &'static str, framed: bool) -> gpui::Di
 /// the band tones so each group reads without a rounded card or an outer border.
 fn record_section_bg(selector: &str) -> gpui::Rgba {
     match selector {
-        "flow-record-changed-files" | "flow-record-attempts" => theme::surface(),
+        "flow-record-changed-files" | "flow-record-run-artifacts" | "flow-record-attempts" => {
+            theme::surface()
+        }
         "flow-record-artifacts" | "flow-record-log" | "flow-record-primary" => {
             theme::window_chrome()
         }
@@ -2267,6 +2482,7 @@ fn record_section_text(title: String, selector: &'static str, _framed: bool) -> 
         .id(SharedString::from(format!("{selector}-heading")))
         .role(Role::Heading)
         .aria_label(title.clone())
+        .test_support()
         .flex()
         .items_center()
         .gap(px(8.))

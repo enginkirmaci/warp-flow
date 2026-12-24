@@ -1599,3 +1599,64 @@ fn a_door_wait_shows_a_warning_with_the_engine_reason(cx: &mut TestAppContext) {
 
     cleanup(home);
 }
+
+/// The running band's Next step line is one step id, not the id followed by
+/// its own kind word: a cleanup step reads `Next step cleanup`, never
+/// `Next step cleanup cleanup`.
+#[gpui_kit::gpui::test]
+fn the_next_step_band_names_one_step_id_without_repeating_its_kind(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("next-step");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-next", "running", "Next step", "Body.");
+    seed_run(
+        &repo,
+        "run-next",
+        "running",
+        "merge",
+        &[("merge", "01", 1, "running")],
+    );
+    seed_workflow(
+        &repo,
+        "run-next",
+        "[[step]]\nid = \"merge\"\nkind = \"merge\"\nper_task = true\n\n\
+         [[step]]\nid = \"cleanup\"\nkind = \"cleanup\"\nper_task = false\n\
+         depends_on = [\"merge\"]\n",
+    );
+    seed_task(
+        &repo,
+        "run-next",
+        1,
+        "First task",
+        "ready-for-agent",
+        "None",
+    );
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-next");
+
+    assert!(cx.debug_bounds("flow-run-focus-running").is_some());
+    let labels = cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .collect::<Vec<String>>()
+    });
+    assert!(
+        labels.iter().any(|label| label == "Next step: cleanup"),
+        "the Next step line names the cleanup step once: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .all(|label| !label.contains("cleanup cleanup")),
+        "the step id is not followed by its own kind word: {labels:?}"
+    );
+
+    cleanup(home);
+}

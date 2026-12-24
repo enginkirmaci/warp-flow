@@ -304,9 +304,10 @@ impl FlowApp {
         cx.notify();
 
         let outcome: std::result::Result<(), String> = match &action {
-            ReviewAction::ApproveResultOpen { question } => self
+            ReviewAction::ApproveResultOpen { question }
+            | ReviewAction::HoldResultOpen { question } => self
                 .host
-                .answer(&issue, question, "yes")
+                .answer(&issue, question, action.result_answer().unwrap_or("yes"))
                 .map(|_| ())
                 .map_err(|error| error.to_string()),
             ReviewAction::ApproveResultHeld => self
@@ -334,7 +335,8 @@ impl FlowApp {
         match outcome {
             Ok(()) => {
                 match &action {
-                    ReviewAction::ApproveResultOpen { question } => {
+                    ReviewAction::ApproveResultOpen { question }
+                    | ReviewAction::HoldResultOpen { question } => {
                         self.run_ui.answer_pending = Some(question.clone());
                         self.run_ui.answer_error = None;
                         self.screens.note_gate_answered(question.clone(), cx);

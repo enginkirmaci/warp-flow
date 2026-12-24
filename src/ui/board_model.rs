@@ -76,8 +76,12 @@ pub(crate) struct Board<'a> {
 
 /// Why a board has no visible cards. The exact sentences live here so the
 /// header, a probe and the model cannot drift apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EmptyReason {
+    /// The selected scope names a repository the scan does not hold. The name
+    /// is the scope path, so the sentence can name it rather than promise it
+    /// runs.
+    UnknownScope { name: String },
     /// A query matched no card in the selected scope.
     Search,
     /// The active filter passed no run in the selected scope.
@@ -88,11 +92,14 @@ pub(crate) enum EmptyReason {
 
 impl EmptyReason {
     /// The exact sentence the empty board prints.
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) fn message(&self) -> String {
         match self {
-            Self::Search => "No run matches this search.",
-            Self::Filter => "No runs match this filter.",
-            Self::NoRuns => "No runs yet. A new run starts in Triage.",
+            Self::UnknownScope { name } => {
+                format!("This repository is not in the current scan: {name}")
+            }
+            Self::Search => "No run matches this search.".to_owned(),
+            Self::Filter => "No runs match this filter.".to_owned(),
+            Self::NoRuns => "No runs yet. A new run starts in Triage.".to_owned(),
         }
     }
 }
@@ -103,7 +110,8 @@ impl EmptyReason {
 /// Rows keep the snapshot's repository order and exist only when a repository
 /// has at least one visible card. Cells follow [`Column::ALL`]; cards keep
 /// their snapshot order inside a cell. The empty reason names the first stage
-/// that leaves nothing: no runs in scope, then the filter, then the query.
+/// that leaves nothing: a scope the snapshot does not hold, then no runs in
+/// scope, then the filter, then the query.
 pub(crate) fn board<'a>(
     snapshot: &'a Snapshot,
     scope: Option<&Path>,
@@ -185,6 +193,15 @@ pub(crate) fn board_active<'a>(
     board.summary = summary;
     board.empty = if board.visible > 0 {
         None
+    } else if let Some(path) = scope
+        && snapshot.repo(path).is_none()
+    {
+        // A scope the scan does not hold (a stale selection, or a repository
+        // that left the scan) is not a repository with zero runs: name it
+        // instead of promising a new run starts there.
+        Some(EmptyReason::UnknownScope {
+            name: scope_name(path),
+        })
     } else if scope_runs == 0 {
         Some(EmptyReason::NoRuns)
     } else if filtered_runs == 0 {
@@ -193,6 +210,15 @@ pub(crate) fn board_active<'a>(
         Some(EmptyReason::Search)
     };
     board
+}
+
+/// The name an unknown scope is called by in the empty sentence and the
+/// header: the folder name, or the whole path when the path has none.
+pub(crate) fn scope_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// The board's rows alone, for a caller that does not need the header model.
@@ -332,6 +358,7 @@ mod tests {
             workflow_note: None,
             steps: Vec::new(),
             spec: String::new(),
+            result_summary: None,
             tasks: String::new(),
             sessions: Vec::new(),
             repairs: Vec::new(),
@@ -541,7 +568,12 @@ mod tests {
         let prefix = board(&snap, Some(Path::new("/repos/ap")), RunFilter::All, "");
         assert!(prefix.rows.is_empty());
         assert_eq!(prefix.visible, 0);
-        assert_eq!(prefix.empty, Some(EmptyReason::NoRuns));
+        assert_eq!(
+            prefix.empty,
+            Some(EmptyReason::UnknownScope {
+                name: "ap".to_owned()
+            })
+        );
 
         let missing = board(
             &snap,
@@ -550,7 +582,20 @@ mod tests {
             "run",
         );
         assert!(missing.rows.is_empty());
-        assert_eq!(missing.empty, Some(EmptyReason::NoRuns));
+        assert_eq!(
+            missing.empty,
+            Some(EmptyReason::UnknownScope {
+                name: "app".to_owned()
+            }),
+            "an unknown scope outranks the filter and the query"
+        );
+        assert_eq!(
+            EmptyReason::UnknownScope {
+                name: "app".to_owned()
+            }
+            .message(),
+            "This repository is not in the current scan: app"
+        );
     }
 
     #[test]

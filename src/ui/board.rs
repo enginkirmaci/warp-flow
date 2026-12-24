@@ -38,7 +38,7 @@ use warpui_kit_core::{controls, icon, motion};
 
 use crate::store::{Column, RunFilter, RunKey};
 use crate::theme;
-use crate::ui::board_model::{Board, BoardCard, BoardRow, board_active};
+use crate::ui::board_model::{Board, BoardCard, BoardRow, board_active, scope_name};
 use crate::ui::plural;
 use crate::ui::runs::state_hue;
 use crate::ui::screens::Screen;
@@ -89,7 +89,7 @@ impl FlowApp {
                 self.snapshot
                     .repo(path)
                     .map(|repo| repo.name.clone())
-                    .unwrap_or_else(|| repo_label(path))
+                    .unwrap_or_else(|| scope_name(path))
             })
             .unwrap_or_else(|| "All Repos".to_owned());
         let model = board_active(
@@ -145,24 +145,32 @@ impl FlowApp {
             .child(self.render_board_header(&scope_title, &model, cx));
 
         if let Some(reason) = model.empty {
+            let message = reason.message();
             root = root.child(
                 div()
                     .id("flow-board-empty")
                     .debug_selector(|| "flow-board-empty".into())
                     .role(gpui::Role::Status)
-                    .aria_label(reason.message())
+                    .aria_label(message.clone())
                     .test_support()
                     .px(px(theme::scaled(24.)))
                     .pb(px(theme::scaled(16.)))
                     .text_size(px(theme::font_body()))
                     .text_color(theme::text_muted())
-                    .child(reason.message()),
+                    .child(message),
             );
         }
 
         // One scroller moves the lane header row and every repository row on
         // both axes; the sticky column is corrected in each row and in the
         // header corner, so the header row scrolls with the cells.
+        //
+        // One grid: the header row and every data row are `w_full` rows inside
+        // one content that is at least `MIN_BOARD_WIDTH` wide, and each of them
+        // lays its repository spacer and its seven lanes out with the one rule
+        // in [`lane_cell`]. A row can therefore never give a lane a
+        // different width from the row above it, so a header's count stays over
+        // the cards it counts even when the board overflows.
         let mut content = div().flex().flex_col().w_full().min_w(px(MIN_BOARD_WIDTH));
 
         let mut header_row = div()
@@ -199,6 +207,7 @@ impl FlowApp {
             .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
             .child(content);
         root = root.child(scroller);
+        root = root.child(self.render_lane_index(&lane_counts, cx));
         // The filter menu is painted over the whole board as a deferred
         // popover anchored under its trigger; inside the header the scroller
         // would paint and hit-test over it.
@@ -407,15 +416,8 @@ impl FlowApp {
             let cell_selector = format!("flow-board-cell-{}-{}", row.repo.name, column.key());
             let keys: Vec<RunKey> = cards.iter().map(|card| card.run.key.clone()).collect();
             let recorded = Rc::clone(&self.card_bounds);
-            let mut cell = div()
-                .debug_selector(move || cell_selector.clone())
-                .flex_1()
-                .min_w(px(LANE_MIN_WIDTH))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .px(px(CELL_PAD))
-                .py(px(8.));
+            let mut cell =
+                lane_cell(div().debug_selector(move || cell_selector.clone())).py(px(8.));
             for card in cards {
                 cell = cell.child(self.render_board_card(row, column, card, cursor, focused, cx));
             }
@@ -460,6 +462,10 @@ impl FlowApp {
             Some(total) => format!("{} of {} runs", row.matching, total),
             None => plural(row.matching, "run"),
         };
+        // The count is also the cell's status word for assistive tech and for
+        // the probes: the narrowed form names the denominator, so a filter or
+        // query that hides runs in this repository is visible on the row.
+        let count_label = count.clone();
 
         let mut cell = div()
             .id(SharedString::from(selector.clone()))
@@ -544,7 +550,11 @@ impl FlowApp {
                     .text_color(theme::text_muted())
                     .child(
                         div()
+                            .id(SharedString::from(count_selector.clone()))
                             .debug_selector(move || count_selector.clone())
+                            .role(gpui::Role::Status)
+                            .aria_label(count_label)
+                            .test_support()
                             .flex_shrink_0()
                             .child(count),
                     )
@@ -563,10 +573,11 @@ impl FlowApp {
         cell.into_any_element()
     }
 
-    /// One card: title at 13.5/18 clamped to five lines, the lane cue and meta
-    /// line, the driving status when this window's engine is driving it, the
-    /// attention inset edge for Waiting/Blocked and the running progress line
-    /// for Running.
+    /// One card: title at 13.5/18 clamped to two lines with the whole title in
+    /// the card's tooltip and accessible name, the lane cue and meta line with
+    /// the current step and the run's age, the driving status when this
+    /// window's engine is driving it, the attention inset edge for
+    /// Waiting/Blocked and the running progress line for Running.
     fn render_board_card(
         &self,
         row: &BoardRow<'_>,
@@ -579,13 +590,18 @@ impl FlowApp {
         let run = card.run;
         let key = run.key.clone();
         let selector = format!("flow-card-{}-{}", repo_label(&key.repo), key.id);
+        let meta_text = match run.age() {
+            Some(age) => format!("{}, {age}", card.meta.text),
+            None => card.meta.text.clone(),
+        };
         let label = format!(
-            "Open {}, {}, {}, {}",
+            "Open {}, {}, {}, {meta_text}",
             run.title,
             row.repo.name,
             column.label(),
-            card.meta.text
         );
+        let title_selector = format!("flow-card-title-{}-{}", repo_label(&key.repo), key.id);
+        let meta_selector = format!("flow-card-meta-{}-{}", repo_label(&key.repo), key.id);
         let is_cursor = focused && cursor.as_ref() == Some(&key);
         let driving = self.driving(&key);
         let click_key = key.clone();
@@ -615,16 +631,28 @@ impl FlowApp {
             }))
             .child(
                 div()
+                    .id(SharedString::from(format!(
+                        "flow-card-title-node-{}-{}",
+                        repo_label(&key.repo),
+                        key.id
+                    )))
+                    .debug_selector(move || title_selector.clone())
                     .w_full()
                     .text_size(px(theme::font_control()))
                     .line_height(relative(1.3))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .line_clamp(5)
+                    .line_clamp(2)
+                    // The full title, which the two-line clamp may shorten on
+                    // screen. It sits on the title itself so the card can
+                    // still carry its run's note tooltip without a second one
+                    // on the same element.
+                    .tooltip(tooltip_text(run.title.clone()))
                     .child(run.title.clone()),
             );
 
         let mut meta = div()
+            .debug_selector(move || meta_selector.clone())
             .flex()
             .items_center()
             .gap(px(6.))
@@ -987,47 +1015,64 @@ fn step_horizontal(model: &Board<'_>, position: BoardPosition, right: bool) -> B
     position
 }
 
-/// One lane header: a state dot, the lane label and the visible count.
+/// The one column rule every row shares: a lane takes an equal share of the
+/// board's width but never less than [`LANE_MIN_WIDTH`]. The lane header row
+/// and every repository row lay their seven lanes out through this, so a
+/// lane's header and its cells always have the same x and the same width.
+fn lane_cell<E>(element: E) -> E
+where
+    E: Styled + ParentElement,
+{
+    element
+        .flex_1()
+        .min_w(px(LANE_MIN_WIDTH))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .px(px(CELL_PAD))
+}
+
+/// One lane header: a state dot, the lane label and the visible count, laid
+/// out by the same column rule as the lane's cells.
 fn render_lane_header(column: Column, count: usize) -> AnyElement {
     let selector = format!("flow-column-{}", column.key());
     let count_selector = format!("flow-column-{}-count", column.key());
     let id = format!("flow-lane-{}", column.key());
     let hue = state_hue(column);
-    div()
-        .id(SharedString::from(id))
-        .debug_selector(move || selector.clone())
-        .role(gpui::Role::ColumnHeader)
-        .aria_label(format!("{}: {count} visible", column.label()))
-        .test_support()
-        .flex_1()
-        .min_w(px(LANE_MIN_WIDTH))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .h(px(theme::scaled(theme::LANE_HEIGHT)))
-        .px(px(CELL_PAD))
-        .child(div().size(px(7.)).rounded_full().bg(hue))
-        .child(
-            div()
-                .text_size(px(theme::font_label()))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if column.is_attention() {
-                    hue
-                } else {
-                    theme::text_dim()
-                })
-                .child(column.label()),
-        )
-        .child(div().flex_1())
-        .child(
-            div()
-                .debug_selector(move || count_selector.clone())
-                .font_family(theme::code_font())
-                .text_size(px(theme::font_micro()))
-                .text_color(theme::text_muted())
-                .child(count.to_string()),
-        )
-        .into_any_element()
+    lane_cell(
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector.clone())
+            .role(gpui::Role::ColumnHeader)
+            .aria_label(format!("{}: {count} visible", column.label()))
+            .test_support(),
+    )
+    .items_center()
+    .flex_row()
+    .gap(px(8.))
+    .h(px(theme::scaled(theme::LANE_HEIGHT)))
+    .child(div().size(px(7.)).rounded_full().bg(hue))
+    .child(
+        div()
+            .text_size(px(theme::font_label()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if column.is_attention() {
+                hue
+            } else {
+                theme::text_dim()
+            })
+            .child(column.label()),
+    )
+    .child(div().flex_1())
+    .child(
+        div()
+            .debug_selector(move || count_selector.clone())
+            .font_family(theme::code_font())
+            .text_size(px(theme::font_micro()))
+            .text_color(theme::text_muted())
+            .child(count.to_string()),
+    )
+    .into_any_element()
 }
 
 /// The sticky corner over the repository column in the lane header row.
@@ -1050,6 +1095,162 @@ fn corner_cell(sticky_left: Pixels) -> AnyElement {
                 .child("Repository"),
         )
         .into_any_element()
+}
+
+impl FlowApp {
+    /// The lane index: one quiet chip per workflow lane under the scroller,
+    /// naming the lane and its visible count. A lane whose column sits wholly
+    /// or partly outside the board's horizontal viewport takes a dot and the
+    /// readable ink, so the lanes an overflow hides are named where the eye
+    /// ends rather than only beyond the right edge. Choosing a chip scrolls
+    /// that lane's column into the viewport.
+    fn render_lane_index(&self, lane_counts: &[usize; 7], cx: &mut Context<Self>) -> AnyElement {
+        let viewport = self.board_scroll.bounds();
+        let offset = self.board_scroll.offset();
+        let laid_out = viewport.size.width > px(0.);
+        // The board's lane columns in viewport coordinates: the sticky
+        // repository column covers the first `REPO_COLUMN_WIDTH` of the
+        // viewport, because it paints over whatever scrolls beneath it.
+        let lane_left = |index: usize| {
+            viewport.left() + px(REPO_COLUMN_WIDTH) + offset.x + px(LANE_MIN_WIDTH) * index as f32
+        };
+        let mut row = div()
+            .id("flow-board-lane-index")
+            .debug_selector(|| "flow-board-lane-index".into())
+            .role(gpui::Role::Group)
+            .aria_label("Lanes")
+            .test_support()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(theme::scaled(12.)))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(theme::hairline())
+            .text_size(px(theme::font_meta()))
+            .text_color(theme::text_muted());
+        for (index, column) in Column::ALL.into_iter().enumerate() {
+            let count = lane_counts[index];
+            let left = lane_left(index);
+            let clipped = laid_out
+                && (left < viewport.left() + px(REPO_COLUMN_WIDTH) - px(1.)
+                    || left + px(LANE_MIN_WIDTH) > viewport.right() + px(1.));
+            row = row.child(self.render_lane_chip(column, count, clipped, cx));
+        }
+        row.into_any_element()
+    }
+
+    /// One lane-index chip: the lane's hue dot, its label and count. A lane
+    /// outside the viewport takes a second, filled dot — a shape, not only a
+    /// colour — and the board's text ink.
+    fn render_lane_chip(
+        &self,
+        column: Column,
+        count: usize,
+        clipped: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("flow-board-lane-index-{}", column.key());
+        let label_selector = format!("flow-board-lane-index-label-{}", column.key());
+        let id = format!("flow-lane-index-{}", column.key());
+        let hue = state_hue(column);
+        let count = plural(count, "run");
+        let name = if clipped {
+            format!("{}, {count}, off screen", column.label())
+        } else {
+            format!("{}, {count}", column.label())
+        };
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector.clone())
+            .a11y_button(name)
+            .test_support()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .h(px(theme::scaled(theme::CHIP_HEIGHT)))
+            .px(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::raised()))
+            .tooltip(tooltip_text(format!("Show the {} lane", column.label())))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.reveal_lane(column);
+                cx.notify();
+            }))
+            .child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(hue))
+            .child(
+                div()
+                    .debug_selector(move || label_selector.clone())
+                    .flex_shrink_0()
+                    .text_color(if clipped {
+                        theme::text()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(column.label()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .font_family(theme::code_font())
+                    .child(count)
+                    .when(clipped, |count| count.child(off_screen_dot())),
+            )
+            .into_any_element()
+    }
+
+    /// Scroll the board horizontally so `column`'s lane is wholly inside the
+    /// viewport's lane area: the viewport left of the sticky repository
+    /// column through its right edge. Workflow order is the lane order, so
+    /// the lane's left edge is one [`LANE_MIN_WIDTH`] per lane past the
+    /// repository column of the board's content.
+    pub(crate) fn reveal_lane(&mut self, column: Column) {
+        let Some(index) = Column::ALL.iter().position(|lane| *lane == column) else {
+            return;
+        };
+        let viewport = self.board_scroll.bounds();
+        if viewport.size.width <= px(0.) {
+            // the board has not been laid out yet
+            return;
+        }
+        let offset = self.board_scroll.offset();
+        let max = self.board_scroll.max_offset();
+        // The content's own left edge in viewport coordinates, before any
+        // scroll: the viewport's left plus the repository column the lane
+        // must clear.
+        let content_left = viewport.left() + px(REPO_COLUMN_WIDTH);
+        let lane_left = content_left + offset.x + px(LANE_MIN_WIDTH) * index as f32;
+        let lane_width = px(LANE_MIN_WIDTH).min(viewport.size.width - px(REPO_COLUMN_WIDTH));
+        let mut next = offset;
+        if lane_left < content_left {
+            next.x = -px(LANE_MIN_WIDTH) * index as f32;
+        } else if lane_left + lane_width > viewport.right() {
+            next.x = -(px(LANE_MIN_WIDTH) * index as f32 + lane_width
+                - (viewport.size.width - px(REPO_COLUMN_WIDTH)));
+        }
+        next.x = next.x.clamp(-max.x, px(0.));
+        if next.x != offset.x {
+            self.board_scroll.set_offset(point(next.x, offset.y));
+        }
+    }
+}
+
+/// The dot a lane-index chip carries when its lane sits outside the board's
+/// horizontal viewport: a filled mark in the board's text ink, so the cue is a
+/// shape and not only a colour.
+fn off_screen_dot() -> gpui::Div {
+    div()
+        .debug_selector(|| "flow-board-lane-index-offscreen".into())
+        .flex_shrink_0()
+        .size(px(5.))
+        .rounded_full()
+        .bg(theme::text())
 }
 
 // ---- the filter menu --------------------------------------------------------

@@ -1,5 +1,21 @@
-//! The repository flow view: its own page header, the compact repository
-//! strip, the inline **New flow** composer and the flow cards.
+//! The repository flow view: its own page header, the landing body, the
+//! inline **New flow** composer and the flow cards.
+//!
+//! The landing body reads in the approved order (decision D3, `Needs you →
+//! Open in → Status → Flows`):
+//!
+//! - **Needs you** (`flow-repo-needs-you`) — one row per run in Waiting or
+//!   Blocked (`title · step · age`, the same [`crate::store::Column::is_attention`]
+//!   predicate the list row and the board lane read), each a button that emits
+//!   [`RepoFlowsEvent::OpenRun`] for that run, plus one informational
+//!   `uncommitted changes` row when the working tree is dirty. When nothing
+//!   needs a person the card says so in the same shape (`Nothing needs you ·
+//!   N flows · clean`).
+//! - **Open in** (`flow-repo-open-in`) — Station and folder: the one
+//!   **Open in Station** verb and the folder path with Copy folder path.
+//! - **Status** (`flow-repo-status`) — the repository facts strip, moved from
+//!   the page's first element to a reference card under the two action cards.
+//! - **Flows** — the composer and the existing flow cards.
 //!
 //! The view is a standalone GPUI entity composed for Task 16's repository
 //! route. It owns the repository's `RepoView` snapshot, the facts strip and
@@ -13,17 +29,19 @@
 //!   [`RepoFlowsEvent::BackToRepositories`]; the integration lands on the Runs
 //!   board with All Repos scope and pushes the view it leaves.
 //!
-//! - The **repository strip** renders the selected repository's real
+//! - The **Status** card renders the selected repository's real
 //!   [`crate::repo_facts`] reading. The blocking probe runs on the background
 //!   executor behind [`FactsProvider`]'s generation guard, after the
 //!   deterministic [`FACTS_SETTLE_DELAY`] window; a headless probe advances the
 //!   executor clock by that delay and then pumps until the reading settles.
 //!   Loading, ready and error are honest states. The ready strip has one row
 //!   with the folder path, branch, working-tree and (when meaningful) sync
-//!   pills and the **Open in Station** action, and a second row with
-//!   owner/repo, language/build and last commit. The README is not painted in
-//!   this view at all; a non-git folder reports the same note as the Add page
-//!   and only its real file facts (language/build).
+//!   pills, and a second row with owner/repo, language/build and last commit.
+//!   The README is not painted in this view at all; a non-git folder reports
+//!   the same note as the Add page and only its real file facts
+//!   (language/build). The strip keeps the `flow-repo-flows-facts` selector
+//!   inside the Status card. **Open in Station** lives once, in the Open in
+//!   card, and never in the facts strip.
 //! - The **flow cards** come from the scanned [`RepoView::flows`] and are
 //!   rendered from that snapshot only. A card shows the flow's name/id,
 //!   steps/gates, the chip chain derived from its valid graph and an honest
@@ -103,6 +121,10 @@
 //!   `flow-repo-flows-facts-idle`, `flow-repo-flows-non-git`,
 //!   `flow-repo-station`, `flow-repo-flows-fact-<key>` (`root`, `branch`,
 //!   `tree`, `sync`, `remote`, `language`, `commit`)
+//! - `flow-repo-needs-you`, `flow-repo-needs-you-nothing`,
+//!   `flow-repo-needs-you-dirty`, `flow-repo-card-needs-you-<run>` (the run's
+//!   issue folder name, slugged; a duplicate gets `-2`, `-3`, …),
+//!   `flow-repo-open-in`, `flow-repo-folder`, `flow-repo-status`
 //! - `flow-repo-flows-problem`, `flow-repo-flows-empty`,
 //!   `flow-repo-flows-compose`, `flow-repo-flows-cards`
 //! - `flow-repo-card-<key>` (a flow id, else its file stem, slugged; a
@@ -133,7 +155,7 @@ use crate::repo_facts::{
     self, Branch, FactsProvider, FactsRequest, FactsState, LanguageBuild, LastCommit, Remote,
     RepoFacts, Sync, WorkingTree,
 };
-use crate::store::{self, FlowView, RepoView, Snapshot};
+use crate::store::{self, FlowView, RepoView, RunKey, Snapshot};
 use crate::theme;
 use crate::ui::flow_chain::render_chain;
 use crate::ui::flow_compose::{FlowCompose, FlowComposeEvent};
@@ -173,6 +195,14 @@ pub enum RepoFlowsEvent {
         flow: Option<FlowRef>,
         /// The flow file the store read.
         path: PathBuf,
+    },
+    /// A **Needs you** row for a waiting/blocked run was activated. `key` is
+    /// the run's identity in the store (its configured repository path and
+    /// issue folder id). The parent opens that run with `FlowApp::open_run`,
+    /// which pushes the repository view once so Back returns to it.
+    OpenRun {
+        /// The run's identity: configured repository path and issue folder.
+        key: RunKey,
     },
     /// The composer added a flow through the engine's create-if-absent write.
     /// The composer has already closed and cleared its transient state. The
@@ -599,23 +629,221 @@ impl RepoFlowsView {
         header.into_any_element()
     }
 
+    /// The landing body below the page header, in the approved order
+    /// (decision D3): **Needs you** → **Open in** → **Status** → **Flows**.
+    /// Every card shares the composer/cards column width so the page reads as
+    /// one column.
+    fn render_landing(&self, repo: &RepoView, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .max_w(px(theme::scaled(CONTENT_MAX_WIDTH)))
+            .min_w_0()
+            .child(self.render_needs_you(repo, cx))
+            .child(self.render_open_in(repo, cx))
+            .child(self.render_status())
+            .child(self.render_flows(repo, cx))
+            .into_any_element()
+    }
+
+    /// **Needs you**: one row per run in Waiting or Blocked (the same
+    /// [`crate::store::Column::is_attention`] predicate the list and the board
+    /// lane read), plus the `uncommitted changes` row when the working tree is
+    /// dirty. When nothing needs a person the card says so in the same shape
+    /// (`Nothing needs you · N flows · clean`). A run row emits
+    /// [`RepoFlowsEvent::OpenRun`]; the dirty row is informational and draws no
+    /// click affordance.
+    fn render_needs_you(&self, repo: &RepoView, cx: &mut Context<Self>) -> AnyElement {
+        let attention: Vec<_> = repo
+            .runs
+            .iter()
+            .filter(|run| run.column.is_attention())
+            .collect();
+        let clean = attention.is_empty() && !repo.dirty;
+        let mut rows = div().flex().flex_col().gap(px(6.)).w_full().min_w_0();
+        if clean {
+            rows = rows.child(needs_you_nothing(repo.flow_count()));
+        } else {
+            for run in &attention {
+                rows = rows.child(self.render_needs_you_run(run, cx));
+            }
+            if repo.dirty {
+                rows = rows.child(needs_you_dirty());
+            }
+        }
+        card("flow-repo-needs-you", "Needs you", rows.into_any_element())
+    }
+
+    /// The stable selector token of a **Needs you** run row: the run's issue
+    /// folder name, slugged, with the `-2`, `-3` duplicate rule of
+    /// [`card_keys`]. The predicate is the one [`Self::render_needs_you`]
+    /// counts with, so a probe can name every row it draws.
+    fn needs_you_selector(&self, run: &crate::store::Run) -> String {
+        let siblings = self
+            .snapshot
+            .repo(&self.repo_path)
+            .map(|repo| repo.runs.as_slice())
+            .unwrap_or(&[]);
+        let base = slug(&run.key.id);
+        let mut ordinal = 0usize;
+        for other in siblings {
+            if slug(&other.key.id) != base {
+                continue;
+            }
+            ordinal += 1;
+            if other.key.id == run.key.id {
+                break;
+            }
+        }
+        if ordinal <= 1 {
+            format!("flow-repo-card-needs-you-{base}")
+        } else {
+            format!("flow-repo-card-needs-you-{base}-{ordinal}")
+        }
+    }
+
+    /// One **Needs you** row for a waiting/blocked run: `title · step · age`,
+    /// a plain button that emits [`RepoFlowsEvent::OpenRun`] for that run.
+    fn render_needs_you_run(&self, run: &crate::store::Run, cx: &mut Context<Self>) -> AnyElement {
+        let (step, _) = run.current_step_and_task();
+        let age = run
+            .age()
+            .or_else(|| store::age_words(run.updated))
+            .unwrap_or_else(|| "now".to_owned());
+        let title = run.title.clone();
+        let text = format!("{title} · {step} · {age}");
+        let accessible = format!("Open {title}, {step}, {age}");
+        let selector = self.needs_you_selector(run);
+        let id = selector.clone();
+        let click_key = run.key.clone();
+        let key_key = run.key.clone();
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector.clone())
+            .a11y_button(accessible)
+            .test_support()
+            .cursor_pointer()
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_w_0()
+            .px(px(theme::scaled(10.)))
+            .py(px(theme::scaled(7.)))
+            .rounded(px(theme::scaled(2.)))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::panel())
+            .hover(|style| style.bg(theme::raised()))
+            .focus_visible(|style| style.border_color(theme::accent()))
+            .on_click(cx.listener(move |_this, _, _, cx| {
+                cx.emit(RepoFlowsEvent::OpenRun {
+                    key: click_key.clone(),
+                });
+            }))
+            .on_key_down(cx.listener(move |_this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    cx.emit(RepoFlowsEvent::OpenRun {
+                        key: key_key.clone(),
+                    });
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text())
+                    .child(text),
+            )
+            .into_any_element()
+    }
+
+    /// **Open in**: the repository's two hand-off verbs, Station and folder.
+    /// Station deep-links through the sibling app's door; the folder action
+    /// writes the repository folder path to the clipboard (the same verb the
+    /// row menu's `Copy folder path` offers). Nothing here starts a run or an
+    /// agent.
+    fn render_open_in(&self, repo: &RepoView, cx: &mut Context<Self>) -> AnyElement {
+        let root = repo.root.clone().unwrap_or_else(|| repo.path.clone());
+        let folder = store::display_path(&root);
+        let folder_copy = folder.clone();
+        let station = station_action(&root, cx);
+        let folder_selector = "flow-repo-folder".to_owned();
+        let folder_id = folder_selector.clone();
+        let mut rows = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(8.))
+            .gap_y(px(4.))
+            .w_full()
+            .min_w_0()
+            .child(station)
+            .child(
+                div()
+                    .id(SharedString::from(folder_id))
+                    .debug_selector(move || folder_selector.clone())
+                    .a11y_button(format!("Copy folder path: {folder}"))
+                    .test_support()
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(theme::scaled(24.)))
+                    .px(px(theme::scaled(4.)))
+                    .rounded(px(6.))
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .hover(|style| style.text_color(theme::text()))
+                    .focus_visible(|style| style.bg(theme::raised()))
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(folder_copy.clone()));
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        "icons/icon-copy.svg",
+                        px(theme::scaled(12.)),
+                        theme::text_muted(),
+                    ))
+                    .child("Copy folder path"),
+            );
+        rows = rows.child(
+            div()
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_dim())
+                .min_w_0()
+                .max_w(px(theme::scaled(360.)))
+                .truncate()
+                .child(folder),
+        );
+        card("flow-repo-open-in", "Open in", rows.into_any_element())
+    }
+
+    /// **Status**: the existing repository facts strip, retitled from the
+    /// page's first element to a reference card (D3). The wrapper keeps the
+    /// `flow-repo-flows-facts` selector so the facts probes keep reading it.
+    fn render_status(&self) -> AnyElement {
+        card("flow-repo-status", "Status", self.render_facts())
+    }
+
     /// The compact repository strip: the real [`crate::repo_facts`] reading,
     /// or an honest loading/idle/error row. It never performs I/O and the
     /// cards below never wait on it.
-    fn render_facts(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_facts(&self) -> AnyElement {
         let path_display = store::display_path(&self.repo_path);
-        let station_path = self
-            .snapshot
-            .repo(&self.repo_path)
-            .map(|repo| repo.root.clone().unwrap_or_else(|| repo.path.clone()))
-            .unwrap_or_else(|| self.repo_path.clone());
         let state = match self.facts.state() {
-            None => facts_idle(&path_display, &station_path, cx),
-            Some(FactsState::Loading { path }) => facts_loading(path, &station_path, cx),
-            Some(FactsState::Ready(facts)) => facts_ready(facts, &station_path, cx),
-            Some(FactsState::Error { path, message }) => {
-                facts_error(path, message, &station_path, cx)
-            }
+            None => facts_idle(&path_display),
+            Some(FactsState::Loading { path }) => facts_loading(path),
+            Some(FactsState::Ready(facts)) => facts_ready(facts),
+            Some(FactsState::Error { path, message }) => facts_error(path, message),
         };
         div()
             .id("flow-repo-flows-facts")
@@ -625,11 +853,6 @@ impl RepoFlowsView {
             .gap(px(6.))
             .w_full()
             .min_w_0()
-            .px(px(theme::scaled(shell::DETAIL_PADDING)))
-            .py(px(theme::scaled(10.)))
-            .bg(theme::panel())
-            .border_b_1()
-            .border_color(theme::hairline())
             .child(state)
             .into_any_element()
     }
@@ -900,9 +1123,8 @@ impl Render for RepoFlowsView {
         let title = repo.name.clone();
         let count = repo.flow_count();
         let header = self.render_header(title, Some(count), cx);
-        let facts = self.render_facts(cx);
-        let flows = self.render_flows(repo, cx);
-        root.child(header).child(facts).child(
+        let body = self.render_landing(repo, cx);
+        root.child(header).child(
             div()
                 .id("flow-repo-flows-scroll")
                 .debug_selector(|| "flow-repo-flows-scroll".into())
@@ -914,7 +1136,7 @@ impl Render for RepoFlowsView {
                 .px(px(theme::scaled(shell::DETAIL_PADDING)))
                 .pt(px(theme::scaled(18.)))
                 .pb(px(theme::scaled(28.)))
-                .child(flows),
+                .child(body),
         )
     }
 }
@@ -1058,11 +1280,7 @@ fn station_action(station_path: &Path, cx: &mut Context<RepoFlowsView>) -> AnyEl
 
 /// The quiet state before a reading exists (the view normally requests one at
 /// construction).
-fn facts_idle(
-    path_display: &str,
-    station_path: &Path,
-    cx: &mut Context<RepoFlowsView>,
-) -> AnyElement {
+fn facts_idle(path_display: &str) -> AnyElement {
     let label = "Repository details have not been loaded.";
     div()
         .id("flow-repo-flows-facts-idle")
@@ -1083,13 +1301,11 @@ fn facts_idle(
                 .text_color(theme::text_muted())
                 .child(label),
         )
-        .child(div().flex_1())
-        .child(station_action(station_path, cx))
         .into_any_element()
 }
 
 /// The loading state for `path`, shown while the background probe runs.
-fn facts_loading(path: &Path, station_path: &Path, cx: &mut Context<RepoFlowsView>) -> AnyElement {
+fn facts_loading(path: &Path) -> AnyElement {
     let display = store::display_path(path);
     let label = format!("Reading repository details from {display}");
     div()
@@ -1111,18 +1327,11 @@ fn facts_loading(path: &Path, station_path: &Path, cx: &mut Context<RepoFlowsVie
                 .text_color(theme::text_muted())
                 .child("Reading repository details…"),
         )
-        .child(div().flex_1())
-        .child(station_action(station_path, cx))
         .into_any_element()
 }
 
 /// The honest failure state, compact. The cards and New flow never depend on it.
-fn facts_error(
-    path: &Path,
-    message: &str,
-    station_path: &Path,
-    cx: &mut Context<RepoFlowsView>,
-) -> AnyElement {
+fn facts_error(path: &Path, message: &str) -> AnyElement {
     let display = store::display_path(path);
     let summary = format!("Repository details could not be read for {display}.");
     let label = format!("{summary} {message}");
@@ -1145,9 +1354,7 @@ fn facts_error(
                 .gap(px(8.))
                 .w_full()
                 .min_w_0()
-                .child(path_fact(display))
-                .child(div().flex_1())
-                .child(station_action(station_path, cx)),
+                .child(path_fact(display)),
         )
         .child(
             div()
@@ -1170,11 +1377,7 @@ fn facts_error(
 }
 
 /// The ready reading: the design's two rows under the head.
-fn facts_ready(
-    facts: &RepoFacts,
-    station_path: &Path,
-    cx: &mut Context<RepoFlowsView>,
-) -> AnyElement {
+fn facts_ready(facts: &RepoFacts) -> AnyElement {
     let mut strip = div()
         .debug_selector(|| "flow-repo-flows-facts-ready".into())
         .flex()
@@ -1182,7 +1385,7 @@ fn facts_ready(
         .gap(px(5.))
         .w_full()
         .min_w_0()
-        .child(facts_row_one(facts, station_path, cx));
+        .child(facts_row_one(facts));
     if let Some(note) = facts_note(facts) {
         strip = strip.child(facts_banner(&note));
     }
@@ -1192,11 +1395,7 @@ fn facts_ready(
 
 /// The strip's first row: folder path, branch, working-tree and (when
 /// meaningful) sync pills, then the **Open in Station** action at the right.
-fn facts_row_one(
-    facts: &RepoFacts,
-    station_path: &Path,
-    cx: &mut Context<RepoFlowsView>,
-) -> AnyElement {
+fn facts_row_one(facts: &RepoFacts) -> AnyElement {
     let mut row = div()
         .flex()
         .items_center()
@@ -1224,9 +1423,6 @@ fn facts_row_one(
             ));
         }
     }
-    row = row
-        .child(div().flex_1())
-        .child(station_action(station_path, cx));
     row.into_any_element()
 }
 
@@ -1482,6 +1678,101 @@ fn facts_banner(note: &str) -> AnyElement {
                 .min_w_0()
                 .whitespace_normal()
                 .child(note.to_owned()),
+        )
+        .into_any_element()
+}
+
+// ---- Needs you / Open in / Status card pieces ------------------------------
+
+/// One landing card: a small heading (`Needs you`, `Open in`, `Status`) above
+/// its rows, in the same hairline panel the flow cards use. The heading is a
+/// heading role, not a status line, so a probe reads it by name.
+fn card(selector: &'static str, title: &'static str, body: AnyElement) -> AnyElement {
+    div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .w_full()
+        .min_w_0()
+        .px(px(theme::scaled(12.)))
+        .py(px(theme::scaled(10.)))
+        .rounded(px(theme::scaled(2.)))
+        .border_1()
+        .border_color(theme::hairline())
+        .bg(theme::panel())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{selector}-title")))
+                        .debug_selector(move || format!("{selector}-title"))
+                        .role(Role::Heading)
+                        .aria_label(title)
+                        .test_support()
+                        .text_size(px(theme::font_micro()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_muted())
+                        .child(title),
+                )
+                .into_any_element(),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+/// The whole-card sentence when nothing needs a person: `Nothing needs you ·
+/// N flows · clean` — attention word, flow count in the one plural rule, tree
+/// word.
+fn needs_you_nothing(flows: usize) -> AnyElement {
+    let label = format!("Nothing needs you · {} · clean", plural(flows, "flow"));
+    div()
+        .id("flow-repo-needs-you-nothing")
+        .debug_selector(|| "flow-repo-needs-you-nothing".into())
+        .role(Role::Status)
+        .aria_label(label.clone())
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .text_size(px(theme::font_sub()))
+        .text_color(theme::text_muted())
+        .child(label)
+        .into_any_element()
+}
+
+/// The `uncommitted changes` row: informational, never a button. The person
+/// cleans up in their editor or terminal; the Status card states the count.
+fn needs_you_dirty() -> AnyElement {
+    div()
+        .id("flow-repo-needs-you-dirty")
+        .debug_selector(|| "flow-repo-needs-you-dirty".into())
+        .role(Role::Status)
+        .aria_label("uncommitted changes")
+        .test_support()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .w_full()
+        .min_w_0()
+        .px(px(theme::scaled(10.)))
+        .py(px(theme::scaled(7.)))
+        .rounded(px(theme::scaled(2.)))
+        .border_1()
+        .border_color(theme::hairline())
+        .bg(theme::well())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(theme::font_sub()))
+                .text_color(theme::text())
+                .child("uncommitted changes"),
         )
         .into_any_element()
 }

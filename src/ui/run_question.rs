@@ -307,7 +307,9 @@ fn approve_copy(run: &Run, question: &Question) -> ApproveCopy {
             no_label: "Send it back to analyze",
             no_consequence: "Sends the plan back to analyze with your prompt.".to_owned(),
             no_cta: "Send prompt to analyze",
-            helper: "",
+            // A plan prompt is the literal answer `no`: say so where the
+            // person types, so typing a note cannot silently reject the plan.
+            helper: "What should analyze change? Sending this rejects the plan.",
         },
         GateKind::Result => ApproveCopy {
             body: "The result is ready. Approve to finish the run and clean up, or hold to keep the worktrees for review.",
@@ -398,6 +400,25 @@ fn graph_consequences(run: &Run, question: &Question) -> (String, String) {
     (yes, no)
 }
 
+/// The helper line under the answer controls. The plan gate's prompt is the
+/// literal answer `no` until the person picks `yes`, so the helper says so
+/// beside the field; once `yes` is picked a note is a note again and the
+/// helper goes quiet.
+fn approve_helper(
+    copy: Option<&ApproveCopy>,
+    question: &Question,
+    selected: Option<&str>,
+    plan_prompt: bool,
+) -> String {
+    let Some(copy) = copy else {
+        return generic_helper(&question.kind).to_owned();
+    };
+    if gate_kind(question) == GateKind::Plan && (selected == Some("yes") || plan_prompt) {
+        return String::new();
+    }
+    copy.helper.to_owned()
+}
+
 fn generic_helper(kind: &str) -> &'static str {
     match kind {
         "select" => "The chosen option is written as the answer.",
@@ -414,6 +435,231 @@ fn approve_side<'a>(question: &Question, picked: &'a [String]) -> Option<&'a str
         .iter()
         .map(String::as_str)
         .find(|choice| matches!(*choice, "yes" | "no"))
+}
+
+/// The shipped evidence one gate names on the card: the document's own file
+/// name and, when the scan read it, its body for the inline preview.
+struct GateEvidence<'a> {
+    /// The file name alone: `summary.md` or `spec.md`.
+    file: &'static str,
+    /// The word before it on the row: `Summary` or `Specification`.
+    word: &'static str,
+    /// The document's body (front matter stripped), `None` when the folder has
+    /// no readable copy. The plan gate's is `Run.spec`; the result gate's is
+    /// read by the scan into `Run.result_summary`.
+    body: Option<&'a str>,
+    /// What the action that opens the whole document says.
+    action: &'static str,
+}
+
+fn gate_evidence<'a>(run: &'a Run, question: &Question) -> Option<GateEvidence<'a>> {
+    match gate_kind(question) {
+        GateKind::Result => Some(GateEvidence {
+            file: "summary.md",
+            word: "Summary",
+            body: run.result_summary.as_deref(),
+            action: "Read the whole summary",
+        }),
+        GateKind::Plan => Some(GateEvidence {
+            file: "spec.md",
+            word: "Specification",
+            body: (!run.spec.trim().is_empty()).then_some(run.spec.as_str()),
+            action: "Read the whole brief",
+        }),
+        GateKind::Other => None,
+    }
+}
+
+/// The first few non-empty content lines of a gate document for the inline
+/// preview: any `# ` heading is skipped (the card's own title and the evidence
+/// row already name it), markdown list and emphasis marks are dropped, and
+/// the preview stops at six lines or 400 characters.
+fn evidence_preview(body: &str) -> Vec<String> {
+    const MAX_LINES: usize = 6;
+    const MAX_CHARS: usize = 400;
+    let mut lines: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("# ") {
+            continue;
+        }
+        let plain = trimmed
+            .trim_start_matches(['-', '*', '+', '>', ' '])
+            .trim_start_matches(['#', ' '])
+            .replace("**", "")
+            .replace(['`', '_'], "");
+        if plain.trim().is_empty() {
+            continue;
+        }
+        if lines.len() >= MAX_LINES {
+            break;
+        }
+        let remaining = MAX_CHARS.saturating_sub(total);
+        if remaining == 0 {
+            break;
+        }
+        let text = if plain.chars().count() > remaining {
+            let cut: String = plain.chars().take(remaining.saturating_sub(1)).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            plain
+        };
+        total += text.chars().count();
+        lines.push(text);
+        if total >= MAX_CHARS {
+            break;
+        }
+    }
+    lines
+}
+
+/// A document's body without its leading `---` front-matter block, when it
+/// has one. The scan's `Run.spec` is the parsed body, but `summary.md` and
+/// the brief's bodies arrive with their front matter, so the preview strips
+/// it before showing the first lines.
+fn skip_front_matter(body: &str) -> &str {
+    let Some(rest) = body.strip_prefix("---") else {
+        return body;
+    };
+    let Some(end) = rest.find("\n---") else {
+        return body;
+    };
+    let after = &rest[end + 4..];
+    after.strip_prefix('\n').unwrap_or(after)
+}
+
+/// The inline evidence of a shipped gate: the document's own file name with
+/// its file glyph, the first few lines of its body, and the action that opens
+/// the whole brief. Missing evidence is a sentence, never a fabricated panel.
+fn evidence_preview_element(
+    question: &Question,
+    evidence: &GateEvidence<'_>,
+    cx: &mut Context<FlowApp>,
+) -> AnyElement {
+    let mut block = div()
+        .id("flow-question-evidence-preview")
+        .debug_selector(|| "flow-question-evidence-preview".into())
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .w_full()
+        .py(px(theme::scaled(8.)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_shrink_0()
+                .child(icon(
+                    "icons/icon-file.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .id("flow-question-evidence-name")
+                        .debug_selector(|| "flow-question-evidence-name".into())
+                        .role(Role::Status)
+                        .aria_label(format!("{} · {}", evidence.word, evidence.file))
+                        .test_support()
+                        .text_size(px(theme::font_meta()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(format!("{} · {}", evidence.word, evidence.file)),
+                ),
+        );
+    match evidence.body {
+        Some(body) => {
+            let preview = evidence_preview(skip_front_matter(body));
+            if !preview.is_empty() {
+                let mut column = div()
+                    .id("flow-question-evidence-lines")
+                    .debug_selector(|| "flow-question-evidence-lines".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(theme::scaled(20.)))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.5))
+                    .text_color(theme::text_dim());
+                for (index, line) in preview.iter().enumerate() {
+                    column = column.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "flow-question-evidence-line-{index}"
+                            )))
+                            .debug_selector({
+                                let selector = format!("flow-question-evidence-line-{index}");
+                                move || selector.clone()
+                            })
+                            .truncate()
+                            .child(line.clone())
+                            .child(div().size(px(1.)).debug_selector(|| {
+                                format!("flow-question-evidence-line-text-{index}")
+                            })),
+                    );
+                }
+                block = block.child(column);
+            }
+        }
+        None => {
+            block = block.child(
+                div()
+                    .id("flow-question-evidence-missing")
+                    .debug_selector(|| "flow-question-evidence-missing".into())
+                    .role(Role::Status)
+                    .aria_label(format!(
+                        "{} is not in this issue folder yet.",
+                        evidence.file
+                    ))
+                    .test_support()
+                    .pl(px(theme::scaled(20.)))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(format!(
+                        "{} is not in this issue folder yet.",
+                        evidence.file
+                    )),
+            );
+        }
+    }
+    let question = question.clone();
+    let action = evidence.action;
+    block
+        .child(
+            div()
+                .id("flow-question-evidence-read")
+                .debug_selector(|| "flow-question-evidence-read".into())
+                .role(Role::Button)
+                .aria_label(action)
+                .test_support()
+                .flex_shrink_0()
+                .cursor_pointer()
+                // In the tab ring right after the evidence the action opens,
+                // before the radio sides, so it is reachable without Shift+Tab.
+                .tab_index(0)
+                .focus_visible(|style| style.border_color(theme::accent()).bg(theme::accent_soft()))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .h(px(theme::scaled(26.)))
+                .px(px(7.))
+                .rounded(px(6.))
+                .pl(px(theme::scaled(20.)))
+                .text_size(px(theme::font_meta()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::accent_ink())
+                .hover(|style| style.bg(theme::raised()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_brief(question.clone(), window, cx);
+                }))
+                .child(action),
+        )
+        .into_any_element()
 }
 
 impl FlowApp {
@@ -492,11 +738,10 @@ impl FlowApp {
                     .test_support()
                     .flex_shrink_0()
                     .cursor_pointer()
-                    // Open brief sits in the evidence row above the radio sides
-                    // but stays just before the title in the tab ring, so Tab
-                    // from the title still enters the answer controls and
-                    // Shift+Tab reaches the brief.
-                    .tab_index(-1)
+                    // The evidence row sits between the title and the radio
+                    // sides, so its action is in the tab ring right after the
+                    // title, before the choices.
+                    .tab_index(0)
                     .focus_visible(|style| {
                         style.border_color(theme::accent()).bg(theme::accent_soft())
                     })
@@ -751,6 +996,9 @@ impl FlowApp {
 
         if is_approve {
             card = card.child(self.render_question_evidence(run, question, cx));
+            if let Some(evidence) = gate_evidence(run, question) {
+                card = card.child(evidence_preview_element(question, &evidence, cx));
+            }
         }
 
         // Choices sit side by side when the question has two or three, as the
@@ -891,10 +1139,7 @@ impl FlowApp {
             card = card.child(div().mt(px(theme::scaled(10.))).w_full().child(options));
         }
 
-        let helper = copy.as_ref().map_or_else(
-            || generic_helper(&question.kind).to_owned(),
-            |copy| copy.helper.to_owned(),
-        );
+        let helper = approve_helper(copy.as_ref(), question, selected, plan_prompt);
 
         let submit_label = match (copy.as_ref(), selected) {
             (Some(copy), Some("yes")) => copy.yes_cta.to_owned(),
@@ -1795,4 +2040,39 @@ pub(super) fn question_markdown(body: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_preview_keeps_the_first_few_plain_lines() {
+        let body = concat!(
+            "---\ntitle: x\n---\n\n# Summary\n\n",
+            "See the heading above.\n\n",
+            "**Done:** the work `landed`.\n\n",
+            "- first item\n- second item\n- third item\n- fourth item\n",
+            "- fifth item\n- sixth item\n- seventh item\n",
+        );
+        let preview = evidence_preview(skip_front_matter(body));
+        assert_eq!(
+            preview,
+            vec![
+                "See the heading above.",
+                "Done: the work landed.",
+                "first item",
+                "second item",
+                "third item",
+                "fourth item",
+            ],
+            "the front matter and heading are skipped, marks are dropped and the preview stops at six lines"
+        );
+        assert!(evidence_preview(skip_front_matter("   \n\n   ")).is_empty());
+        let long = "x".repeat(600);
+        let preview = evidence_preview(&long);
+        assert_eq!(preview.len(), 1);
+        assert!(preview[0].chars().count() <= 400);
+        assert!(preview[0].ends_with('…'));
+    }
 }

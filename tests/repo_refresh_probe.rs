@@ -533,6 +533,76 @@ fn the_repository_list_sorts_attention_first_and_by_name(cx: &mut TestAppContext
         bounds(cx, "flow-repo-aaa-clean").origin.y < bounds(cx, "flow-repo-bbb-waiting").origin.y,
         "name order puts the clean repo above the waiting one"
     );
+
+    // The chosen sort is remembered in settings.json beside favorites and
+    // archive, and a fresh app opens on it.
+    let on_disk: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".warp/flow/settings.json")).expect("settings.json"),
+    )
+    .expect("settings.json is JSON");
+    assert_eq!(
+        on_disk["repo_sort"], "name",
+        "the chosen sort is written to settings.json"
+    );
+    assert_eq!(store::Settings::load().repo_sort, store::RepoSort::Name);
+    // Close this window and reopen from a fresh context: the second app reads
+    // the settings file the first one wrote.
+    let mut outer = cx.cx.clone();
+    let _ = handle;
+
+    let reopened = open_app(&mut outer, vec![clean.clone(), waiting.clone()]);
+    let cx = VisualTestContext::from_window(reopened.into(), &outer).into_mut();
+    settle(cx);
+    open_repos(cx);
+    assert!(
+        has_label(cx, "Sort repositories: Name"),
+        "a restarted app opens on the remembered sort: {:?}",
+        labels(cx)
+    );
+    assert!(
+        bounds(cx, "flow-repo-aaa-clean").origin.y < bounds(cx, "flow-repo-bbb-waiting").origin.y,
+        "the remembered sort orders the list on launch"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An older settings document that predates the sort key still loads, and
+/// reads the default Attention first.
+#[gpui_kit::gpui::test]
+fn an_older_settings_document_without_repo_sort_reads_attention_first(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-sort-old");
+    let settings_path = home.join(".warp/flow/settings.json");
+    std::fs::create_dir_all(settings_path.parent().expect("settings dir")).expect("settings dir");
+    std::fs::write(
+        &settings_path,
+        r#"{"schema_version":1,"repos":[],"reduce_motion":false,"favorites":[],"archived":[]}"#,
+    )
+    .expect("old settings.json");
+
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    assert_eq!(
+        store::Settings::load().repo_sort,
+        store::RepoSort::AttentionFirst,
+        "a document without the sort key reads the default"
+    );
+
+    let clean = seed_repo(&home, "aaa-clean", "clean-run");
+    let waiting = seed_repo(&home, "bbb-waiting", "waiting-run");
+    mark_waiting(&waiting, "waiting-run");
+    let handle = open_app(cx, vec![clean.clone(), waiting.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_repos(cx);
+    assert!(has_label(cx, "Sort repositories: Attention first"));
+    assert!(
+        bounds(cx, "flow-repo-bbb-waiting").origin.y < bounds(cx, "flow-repo-aaa-clean").origin.y,
+        "attention first is the sort an older document opens on"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[gpui_kit::gpui::test]
@@ -563,6 +633,12 @@ fn a_repository_row_menu_archives_copies_and_opens_flows(cx: &mut TestAppContext
             "the row menu offers {selector}"
         );
     }
+    // The row's Open in verb carries the one name the repository page's
+    // Open in card uses.
+    assert!(
+        cx.debug_bounds("flow-repo-menu-open-station").is_some(),
+        "the row menu's Open in Station row is present"
+    );
 
     click(cx, "flow-repo-menu-copy-path");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
@@ -934,6 +1010,10 @@ fn a_runs_row_menu_archives_globally_and_opens_flows(cx: &mut TestAppContext) {
             "the Runs row menu offers {selector}"
         );
     }
+    assert!(
+        cx.debug_bounds("flow-repo-menu-open-station").is_some(),
+        "the Runs row menu's Open in Station row is present"
+    );
     click(cx, "flow-repo-menu-archive");
     assert_eq!(
         store::Settings::load().archived,

@@ -60,8 +60,13 @@ impl FlowApp {
     // ---- entry points ------------------------------------------------------
 
     /// Close the run pane: the same thing `Escape` does, in the one place a
-    /// probe can also call.
+    /// probe can also call. A dirty triage draft is not dropped by leaving:
+    /// the one confirmation opens first and keeps the pane until the person
+    /// chooses.
     pub(crate) fn close_run_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.triage_guard_dirty(cx) {
+            return;
+        }
         self.screen = None;
         self.selected_run = None;
         self.run_ui.reset();
@@ -87,6 +92,11 @@ impl FlowApp {
                 window.focus(&self.run_focus, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+        if event.keystroke.key == "escape" && self.run_ui.triage.confirm.is_some() {
+            self.cancel_triage_confirm(cx);
+            cx.stop_propagation();
             return;
         }
         if event.keystroke.key == "escape" && self.run_ui.run_menu_open {
@@ -856,11 +866,7 @@ impl FlowApp {
                     .test_support()
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::text_muted())
-                    .child(format!(
-                        "Next step {} {}",
-                        next.id,
-                        run_rail::step_kind_word(next)
-                    )),
+                    .child(format!("Next step {}", next.id)),
             );
         }
         self.with_focus_action(band, run, plan, cx)
@@ -2387,6 +2393,7 @@ mod tests {
             workflow_note: None,
             steps: Vec::new(),
             spec: String::new(),
+            result_summary: None,
             tasks: String::new(),
             sessions: Vec::new(),
             repairs: Vec::new(),

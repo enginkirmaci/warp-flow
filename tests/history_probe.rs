@@ -982,6 +982,137 @@ fn add_page_and_the_flow_editor_restore_through_history(cx: &mut TestAppContext)
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[gpui_kit::gpui::test]
+fn a_runs_scope_change_is_one_history_step_and_back_returns_to_all_repos(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("scope-step");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    cx.update(warp_flow::app::bind_keys);
+    let repo_a = seed_repo(&home, "repo-a");
+    seed_run(&repo_a, "demo", "running", "code");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_run(&repo_b, "other", "running", "code");
+
+    let handle = open_app(cx, vec![repo_a.clone(), repo_b.clone()], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    assert_eq!(history_len(handle, cx), 0, "the first board is not a step");
+    assert!(cx.debug_bounds("flow-card-repo-a-demo").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-other").is_some());
+
+    // Selecting a repository from the Runs list is one history step, so the
+    // title-bar Back has somewhere to return.
+    click(cx, "flow-runs-repo-repo-a");
+    assert_eq!(
+        state(handle, cx, |app| app
+            .selected_repo_for_probe()
+            .map(Path::to_path_buf)),
+        Some(repo_a.clone())
+    );
+    assert_eq!(history_len(handle, cx), 1, "All Repos → repo-a pushes once");
+    assert!(cx.debug_bounds("flow-card-repo-a-demo").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-other").is_none());
+    assert!(
+        back_enabled(handle, cx),
+        "Back is available after the scope step"
+    );
+
+    // Reselecting the same scope is not navigation.
+    click(cx, "flow-runs-repo-repo-a");
+    assert_eq!(history_len(handle, cx), 1, "the same scope pushes nothing");
+
+    // One press returns to the All Repos board: scope and board together.
+    click(cx, "flow-back");
+    assert_eq!(
+        state(handle, cx, |app| app
+            .selected_repo_for_probe()
+            .map(Path::to_path_buf)),
+        None,
+        "Back restores the All Repos scope"
+    );
+    assert_eq!(
+        history_len(handle, cx),
+        0,
+        "Back consumes exactly one entry"
+    );
+    assert!(!back_enabled(handle, cx));
+    assert!(cx.debug_bounds("flow-board").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-a-demo").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-other").is_some());
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find_by_label("All Repos").role(),
+            Some(Role::Heading),
+            "the board header follows the restored scope"
+        );
+    });
+
+    // From the restored All Repos board, scope to repo-a and open its run;
+    // Back pops the repo-a board (the view the run opened over), and the next
+    // Back the All Repos scope, one press each.
+    click(cx, "flow-runs-repo-repo-a");
+    click(cx, "flow-card-repo-a-demo");
+    assert!(cx.debug_bounds("flow-run").is_some());
+    assert_eq!(history_len(handle, cx), 2, "opening the run pushes once");
+    click(cx, "flow-back");
+    assert!(cx.debug_bounds("flow-board").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app
+            .selected_repo_for_probe()
+            .map(Path::to_path_buf)),
+        Some(repo_a.clone()),
+        "Back from the run returns to the repo-a board"
+    );
+    assert_eq!(history_len(handle, cx), 1);
+    cx.simulate_keystrokes("alt-left");
+    settle(cx);
+    assert_eq!(
+        state(handle, cx, |app| app
+            .selected_repo_for_probe()
+            .map(Path::to_path_buf)),
+        None,
+        "Alt+← restores the All Repos scope"
+    );
+    assert!(cx.debug_bounds("flow-board").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-other").is_some());
+    assert_eq!(history_len(handle, cx), 0);
+
+    // A scope change while a run is open pushes that run view exactly once,
+    // never twice, and Back returns to the run.
+    click(cx, "flow-runs-repo-repo-a");
+    click(cx, "flow-card-repo-a-demo");
+    assert_eq!(history_len(handle, cx), 2);
+    click(cx, "flow-runs-repo-repo-b");
+    assert_eq!(
+        history_len(handle, cx),
+        3,
+        "the scope change while a run is open pushes once, not twice"
+    );
+    assert!(
+        cx.debug_bounds("flow-detail").is_none(),
+        "the out-of-scope run closed"
+    );
+    click(cx, "flow-back");
+    assert!(cx.debug_bounds("flow-run").is_some());
+    assert_eq!(
+        state(handle, cx, |app| app
+            .selected_run_for_probe()
+            .map(|key| key.id.clone())),
+        Some("demo".to_owned())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app
+            .selected_repo_for_probe()
+            .map(Path::to_path_buf)),
+        Some(repo_a.clone())
+    );
+    assert_eq!(history_len(handle, cx), 2);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn the_shortcut_sheet_lists_alt_left_and_keeps_the_existing_keys() {
     let rows = warp_flow::ui::shortcuts::shortcut_rows_for_probe();

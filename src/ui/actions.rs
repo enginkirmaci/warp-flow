@@ -310,6 +310,7 @@ mod tests {
             workflow_note: None,
             steps: Vec::new(),
             spec: String::new(),
+            result_summary: None,
             tasks: String::new(),
             sessions: Vec::new(),
             repairs: Vec::new(),

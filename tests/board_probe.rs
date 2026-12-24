@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use gpui::{Modifiers, Point, Role, TestAppContext, VisualTestContext, WindowHandle, px, size};
 use gpui_kit::test::TestQueryExt as _;
+use gpui_kit::test::TestWindowExt as _;
 use warp_flow::app::Launch;
 use warp_flow::store::Column;
 use warp_flow::theme;
@@ -282,9 +283,10 @@ fn the_board_draws_seven_ordered_lanes_and_repository_rows_with_cards(cx: &mut T
     assert_card_in_column(cx, "flow-card-repo-a-paused", Column::Paused);
     assert_card_in_column(cx, "flow-card-repo-b-landed", Column::Merged);
 
-    // The card's accessible name carries its real title, lane and meta line.
+    // The card's accessible name carries its real title, lane, step/task and
+    // age.
     cx.update(|window, _| {
-        let card = window.find_by_label("Open A moving run, repo-a, Running, code · task 02");
+        let card = window.find_by_label("Open A moving run, repo-a, Running, code · task 02, now");
         assert_eq!(card.role(), Some(Role::Button));
     });
 
@@ -741,6 +743,132 @@ fn filter_scope_and_query_show_the_contextual_empty_states_and_clear_filters(
                 .find_by_label("No runs yet. A new run starts in Triage.")
                 .role(),
             Some(Role::Status)
+        );
+    });
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn an_unknown_scope_names_itself_instead_of_promising_no_runs_yet(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("unknown-scope");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    seed_spec(&repo_a, "ask", "ready-for-agent", "An asking run", "Body.");
+    seed_run(&repo_a, "ask", "waiting", &[("review", "-", 1, "waiting")]);
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_spec(&repo_b, "done", "done", "A landed run", "Body.");
+    seed_run(&repo_b, "done", "merged", &[("merge", "-", 1, "merged")]);
+
+    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    let history =
+        |cx: &mut VisualTestContext| page.read_with(cx, |page, _| page.history_len_for_probe());
+    let find = |cx: &mut VisualTestContext, label: &str| {
+        cx.update(|window, _| window.try_find_by_label(label).is_some())
+    };
+
+    // The scan dropping the selected repository is the live unknown scope: the
+    // board names the scope instead of promising a new run starts there.
+    let unknown = home.join("repo-unknown");
+    assert!(
+        page.read_with(cx, |page, _| page
+            .snapshot_for_probe()
+            .repo(&unknown)
+            .is_none()),
+        "the fixture's scope path is not in the scan"
+    );
+    handle
+        .update(cx, |app, _, cx| {
+            app.set_scope_for_probe(Some(unknown.clone()), cx)
+        })
+        .expect("the window is open");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-board-empty").is_some());
+    assert!(
+        find(
+            cx,
+            "This repository is not in the current scan: repo-unknown"
+        ),
+        "an unknown scope names itself"
+    );
+    assert!(
+        !find(cx, "No runs yet. A new run starts in Triage."),
+        "an unknown scope never promises a new run starts there"
+    );
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find_by_label("repo-unknown").role(),
+            Some(Role::Heading),
+            "the header names the scope, not All Repos"
+        );
+    });
+    assert_eq!(history(cx), 0, "the scope itself is not a history push");
+    assert!(cx.debug_bounds("flow-board-row-repo-a").is_none());
+    assert!(cx.debug_bounds("flow-board-row-repo-b").is_none());
+
+    // A scan, filter or query change reconciles a stale scope back to All
+    // Repos rather than leaving the board on a repository the scan dropped.
+    // The ordering (an unknown scope outranks a filter and a query) is the
+    // model's own unit test; the window never reaches that shape because it
+    // reconciles the scope away first.
+    page.update(cx, |page, cx| {
+        page.set_filter_for_probe(warp_flow::store::RunFilter::Need, cx);
+        page.set_query_for_probe("zzz", cx);
+    });
+    settle(cx);
+    assert_eq!(
+        page.read_with(cx, |page, _| page
+            .selected_repo_for_probe()
+            .map(Path::to_path_buf)),
+        None,
+        "the stale scope is reconciled away"
+    );
+    assert!(find(cx, "No run matches this search."));
+    page.update(cx, |page, cx| {
+        page.set_filter_for_probe(warp_flow::store::RunFilter::All, cx);
+        page.set_query_for_probe("", cx);
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("flow-card-repo-a-ask").is_some());
+    assert!(cx.debug_bounds("flow-card-repo-b-done").is_some());
+
+    // An archived repository that is still in the snapshot keeps its own
+    // board: with no runs it reads the no-runs sentence under its own name.
+    let repo_empty = seed_repo(&home, "repo-empty");
+    let (handle2, page2) = open_app(cx, vec![repo_a.clone(), repo_empty.clone()]);
+    let cx = VisualTestContext::from_window(handle2.into(), cx).into_mut();
+    settle(cx);
+    page2.update(cx, |app, cx| {
+        app.set_archived_for_probe(repo_empty.clone(), true, cx);
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("flow-board-row-repo-a").is_some());
+    assert!(
+        cx.debug_bounds("flow-board-row-repo-empty").is_none(),
+        "an archived repository stays out of All Repos"
+    );
+    page2.update(cx, |app, cx| {
+        app.set_scope_for_probe(Some(repo_empty.clone()), cx);
+    });
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-board-row-repo-empty").is_none(),
+        "an archived scope with no runs shows no row"
+    );
+    assert!(cx.update(|window, _| {
+        window
+            .try_find_by_label("No runs yet. A new run starts in Triage.")
+            .is_some()
+    }));
+    cx.update(|window, _| {
+        assert_eq!(
+            window.find_by_label("repo-empty").role(),
+            Some(Role::Heading)
         );
     });
 
@@ -1285,6 +1413,86 @@ fn the_board_filter_narrows_cards_and_the_scope_chips_narrow_repositories(cx: &m
     cleanup(home);
 }
 
+/// A repository whose runs a filter or a query hides reads `matching of total
+/// runs` in its cell; with every run shown it reads the plain `N runs`. The
+/// cell's status label is the exact drawn text, so a passing assertion cannot
+/// come from a stale selector alone.
+#[gpui_kit::gpui::test]
+fn a_narrowed_repository_cell_reads_matching_of_total_runs(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("narrowed-count");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    // One repository, three runs: the filter leaves its single waiting run
+    // and the query leaves its single "ask" run, each 1 of 3.
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "ask", "ready-for-agent", "An asking run", "Body.");
+    seed_run(&repo, "ask", "waiting", &[("review", "-", 1, "waiting")]);
+    seed_spec(&repo, "move", "ready-for-agent", "A moving run", "Body.");
+    seed_run(&repo, "move", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo, "landed", "done", "A landed run", "Body.");
+    seed_run(&repo, "landed", "merged", &[("merge", "-", 1, "merged")]);
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let count_label = |cx: &mut VisualTestContext| -> String {
+        cx.update(|window, _| {
+            window
+                .try_find("flow-board-repo-count-repo-a")
+                .and_then(|element| element.label().map(str::to_owned))
+                .expect("the repository count is an observed element")
+        })
+    };
+    assert_eq!(
+        count_label(cx),
+        "3 runs",
+        "with every run shown, the plain count renders"
+    );
+
+    click(cx, "flow-runs-filter");
+    click(cx, "flow-filter-need");
+    assert_eq!(
+        count_label(cx),
+        "1 of 3 runs",
+        "a filter that hides runs names the total in the repository cell"
+    );
+    assert!(
+        cx.update(|window, _| window
+            .try_find_by_label("Filter the runs: Show: Needs you")
+            .is_some()),
+        "the trigger keeps naming the active filter that narrows the board"
+    );
+
+    click(cx, "flow-runs-filter");
+    assert!(cx.debug_bounds("flow-filter-clear").is_some());
+    click(cx, "flow-filter-clear");
+    assert_eq!(
+        count_label(cx),
+        "3 runs",
+        "clearing the filter restores the plain count"
+    );
+
+    page.update(cx, |page, cx| page.set_query_for_probe("ask", cx));
+    settle(cx);
+    assert_eq!(
+        count_label(cx),
+        "1 of 3 runs",
+        "a query that hides runs names the total in the repository cell"
+    );
+    page.update(cx, |page, cx| page.set_query_for_probe("", cx));
+    settle(cx);
+    assert_eq!(
+        count_label(cx),
+        "3 runs",
+        "clearing the query restores the plain count"
+    );
+
+    cleanup(home);
+}
+
 #[gpui_kit::gpui::test]
 fn a_repository_name_opens_repos_and_back_restores_the_board(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -1444,6 +1652,61 @@ fn the_list_pane_is_resizable_and_remembers_its_width(cx: &mut TestAppContext) {
         "the remembered width is the pane's: {:?}",
         list.size.width
     );
+
+    cleanup(home);
+}
+
+/// The lane header cell and the data cell of the same lane are laid out from
+/// one rule: same x, same width, in the same frame, even when the board
+/// scrolls horizontally. A count cannot drift off the cards it counts.
+#[gpui_kit::gpui::test]
+fn every_lane_header_shares_its_column_with_the_lane_cells(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("grid-columns");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "moving", "ready-for-agent", "A moving run", "Body.");
+    seed_run(&repo, "moving", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo, "landed", "done", "A landed run", "Body.");
+    seed_run(&repo, "landed", "merged", &[("merge", "-", 1, "merged")]);
+
+    let (handle, page) = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    let check = |cx: &mut VisualTestContext| {
+        for column in Column::ALL {
+            let header = cx
+                .debug_bounds(selector(&format!("flow-column-{}", column.key())))
+                .unwrap_or_else(|| panic!("lane {} header is missing", column.key()));
+            let cell = cx
+                .debug_bounds(selector(&format!(
+                    "flow-board-cell-repo-a-{}",
+                    column.key()
+                )))
+                .unwrap_or_else(|| panic!("cell {} is missing", column.key()));
+            assert!(
+                (header.left() - cell.left()).abs() <= px(1.)
+                    && (header.size.width - cell.size.width).abs() <= px(1.),
+                "lane {} header and cell share one column: header {header:?} cell {cell:?}",
+                column.key()
+            );
+        }
+    };
+    check(cx);
+
+    // The same after the board scrolls horizontally to the last lane.
+    let focus = page.read_with(cx, |page, _| page.board_focus_handle());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("end");
+    settle(cx);
+    let (offset, _viewport) = page.read_with(cx, |page, _| page.board_scroll_for_probe());
+    assert!(offset.x < px(0.), "End scrolled the board: {offset:?}");
+    check(cx);
 
     cleanup(home);
 }

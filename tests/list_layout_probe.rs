@@ -812,3 +812,311 @@ fn the_runs_scope_chips_and_the_board_filter_are_different_controls(cx: &mut Tes
 
     cleanup(home);
 }
+
+/// The lane header cell and every card cell of one lane share one width and
+/// one x: the visible counts cannot drift off the cards they count. The check
+/// runs before and after the lane index scrolls the clipped lanes into view.
+fn assert_lane_columns_align(cx: &mut VisualTestContext, repos: &[(&str, Column)]) {
+    let header_row = cx
+        .debug_bounds(selector("flow-board-lanes"))
+        .expect("the lane header row");
+    let frames: Vec<(Column, Bounds<Pixels>, Bounds<Pixels>)> = Column::ALL
+        .into_iter()
+        .map(|column| {
+            let header = cx
+                .debug_bounds(selector(&format!("flow-column-{}", column.key())))
+                .unwrap_or_else(|| panic!("lane {} header is missing", column.key()));
+            let count = cx
+                .debug_bounds(selector(&format!("flow-column-{}-count", column.key())))
+                .unwrap_or_else(|| panic!("lane {} count is missing", column.key()));
+            assert!(
+                count.top() >= header.top() && count.bottom() <= header.bottom() + px(1.),
+                "lane {} count sits inside its header: count {count:?} header {header:?}",
+                column.key()
+            );
+            assert!(
+                header.left() >= header_row.left() - px(1.)
+                    && header.right() <= header_row.right() + px(1.),
+                "lane {} header stays inside the scrolled header row: header {header:?} row {header_row:?}",
+                column.key()
+            );
+            for (repo, lane) in repos {
+                if *lane != column {
+                    continue;
+                }
+                let cell = cx
+                    .debug_bounds(selector(&format!(
+                        "flow-board-cell-{repo}-{}",
+                        column.key()
+                    )))
+                    .unwrap_or_else(|| panic!("cell {repo}/{} is missing", column.key()));
+                assert!(
+                    (header.left() - cell.left()).abs() <= px(1.)
+                        && (header.size.width - cell.size.width).abs() <= px(1.),
+                    "lane {} header and {repo}'s cell share one column: header {header:?} cell {cell:?}",
+                    column.key()
+                );
+                assert!(
+                    count.left() >= header.left() && count.right() <= header.right() + px(1.),
+                    "lane {} count stays inside its header at the same x: count {count:?} header {header:?}",
+                    column.key()
+                );
+            }
+            (column, header, header_row)
+        })
+        .collect();
+    // Workflow order survives the shared layout.
+    for pair in frames.windows(2) {
+        assert!(
+            pair[0].1.left() < pair[1].1.left(),
+            "lane {} precedes {}: {:?} vs {:?}",
+            pair[0].0.key(),
+            pair[1].0.key(),
+            pair[0].1,
+            pair[1].1
+        );
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn lane_headers_and_cells_share_one_grid_and_the_lane_index_reveals_clipped_lanes(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("grid-lanes");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    // Seven repositories, one run in each lane, every repository a board row.
+    let seeded = [
+        (
+            "repo-landed",
+            "merged",
+            "A landed run",
+            &[("merge", "-", 1, "merged")][..],
+            Column::Merged,
+        ),
+        (
+            "repo-triage",
+            "needs-triage",
+            "A triage run",
+            &[][..],
+            Column::Triage,
+        ),
+        (
+            "repo-ready",
+            "ready-for-agent",
+            "A ready run",
+            &[][..],
+            Column::Ready,
+        ),
+        (
+            "repo-running",
+            "running",
+            "A running run",
+            &[("code", "-", 1, "running")][..],
+            Column::Running,
+        ),
+        (
+            "repo-waiting",
+            "waiting",
+            "A waiting run",
+            &[("review", "-", 1, "waiting")][..],
+            Column::Waiting,
+        ),
+        (
+            "repo-blocked",
+            "blocked",
+            "A blocked run",
+            &[("code", "-", 1, "blocked")][..],
+            Column::Blocked,
+        ),
+        (
+            "repo-paused",
+            "paused",
+            "A paused run",
+            &[("review", "-", 1, "paused")][..],
+            Column::Paused,
+        ),
+    ];
+    let mut repos = Vec::new();
+    for (name, status, title, rows, _) in seeded {
+        let repo = seed_repo(&home, name);
+        seed_spec(&repo, "only", "ready-for-agent", title, "Body.");
+        if !rows.is_empty() {
+            seed_run(&repo, "only", status, rows);
+        }
+        repos.push(repo);
+    }
+    let lanes: Vec<(&str, Column)> = seeded
+        .iter()
+        .map(|(name, _, _, _, column)| (*name, *column))
+        .collect();
+
+    let (handle, page) = open_app(cx, repos);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    assert!(
+        (list_width(cx) - 360.).abs() <= 1.,
+        "the list is 360 px at 1500: {:?}",
+        list_width(cx)
+    );
+
+    // The 1500 px contract: Triage through Waiting on you fill the viewport,
+    // Blocked through Landed wait beyond its right edge.
+    let (offset, viewport, max) = page.read_with(cx, |page, _| {
+        let (offset, viewport) = page.board_scroll_for_probe();
+        (offset, viewport, page.board_max_offset_for_probe())
+    });
+    assert_eq!(offset, Point::default());
+    assert!(
+        max.x > px(0.),
+        "the board overflows horizontally at 1500 px with the 360 list: {max:?}"
+    );
+    let visible: Vec<Column> = Column::ALL
+        .into_iter()
+        .filter(|column| {
+            let bounds = cx
+                .debug_bounds(selector(&format!("flow-column-{}", column.key())))
+                .unwrap_or_else(|| panic!("lane {} is missing", column.key()));
+            bounds.left() >= viewport.left() - px(1.) && bounds.right() <= viewport.right() + px(1.)
+        })
+        .collect();
+    assert_eq!(
+        visible,
+        vec![
+            Column::Triage,
+            Column::Ready,
+            Column::Running,
+            Column::Waiting
+        ],
+        "at 1500 px the visible lanes are Triage through Waiting on you"
+    );
+
+    // One grid: every lane's header shares its x and width with its card cell.
+    assert_lane_columns_align(cx, &lanes);
+
+    // The lane index names every lane, in workflow order, with its count.
+    assert!(
+        cx.debug_bounds(selector("flow-board-lane-index")).is_some(),
+        "the lane index is on screen"
+    );
+    for column in Column::ALL {
+        let chip = cx
+            .debug_bounds(selector(&format!("flow-board-lane-index-{}", column.key())))
+            .unwrap_or_else(|| panic!("lane index chip {} is missing", column.key()));
+        let label = cx
+            .debug_bounds(selector(&format!(
+                "flow-board-lane-index-label-{}",
+                column.key()
+            )))
+            .unwrap_or_else(|| panic!("lane index label {} is missing", column.key()));
+        assert!(
+            label.left() >= chip.left() - px(1.) && label.right() <= chip.right() + px(1.),
+            "lane index chip {} carries its label: chip {chip:?} label {label:?}",
+            column.key()
+        );
+    }
+    assert!(
+        has_label(cx, "Blocked, 1 run, off screen"),
+        "the lane index names the clipped Blocked lane, its count and the cue"
+    );
+    assert!(
+        has_label(cx, "Landed, 1 run, off screen"),
+        "the lane index names Landed"
+    );
+    assert!(
+        has_label(cx, "Paused, 1 run, off screen"),
+        "the lane index names Paused"
+    );
+
+    // Clicking a clipped lane's chip scrolls its column fully into view.
+    click(cx, "flow-board-lane-index-blocked");
+    let (offset, viewport) = page.read_with(cx, |page, _| page.board_scroll_for_probe());
+    assert!(
+        offset.x < px(0.),
+        "the lane index scrolls the board horizontally: {offset:?}"
+    );
+    let blocked_header = cx
+        .debug_bounds(selector("flow-column-blocked"))
+        .expect("the Blocked lane header");
+    assert!(
+        blocked_header.left() >= viewport.left() - px(1.)
+            && blocked_header.right() <= viewport.right() + px(1.),
+        "the Blocked lane is fully inside the viewport after its chip: header {blocked_header:?} viewport {viewport:?}"
+    );
+    assert_lane_columns_align(cx, &lanes);
+    let blocked_card = cx
+        .debug_bounds(selector("flow-card-repo-blocked-only"))
+        .expect("the Blocked card is painted");
+    assert!(
+        blocked_card.left() >= viewport.left() && blocked_card.right() <= viewport.right() + px(1.),
+        "the Blocked card is revealed in the viewport: card {blocked_card:?} viewport {viewport:?}"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn card_title_clamps_to_two_lines_with_the_full_title_in_its_label_and_meta_carries_step_and_age(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("card-density");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo-a");
+    let long = "A deliberately long title that needs far more than two lines of the card width, \
+                so a five-line clamp would tower over the lanes while a two-line clamp keeps the \
+                meta line in the same frame";
+    seed_spec(&repo, "long", "ready-for-agent", long, "Body.");
+    seed_run(&repo, "long", "running", &[("code", "02", 1, "running")]);
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    // The full title survives in the accessible name, which now carries the
+    // age beside the step.
+    assert!(
+        has_label(
+            cx,
+            &format!("Open {long}, repo-a, Running, code · task 02, now")
+        ),
+        "the card's accessible name keeps the full title"
+    );
+
+    // The card's height is bounded by two title lines, the meta line and the
+    // card padding — not by five.
+    let card = cx.debug_bounds("flow-card-repo-a-long").expect("the card");
+    let title = cx
+        .debug_bounds("flow-card-title-repo-a-long")
+        .expect("the title");
+    let meta = cx
+        .debug_bounds("flow-card-meta-repo-a-long")
+        .expect("the meta line");
+    let title_line = f32::from(title.size.height) / 2.;
+    // 18 px on 1.3 line height; well under one line at the old five-line 18 px.
+    assert!(
+        title_line > 12. && title_line < 30.,
+        "the title holds two lines of text: {title:?}"
+    );
+    assert!(
+        card.size.height <= title.size.height + meta.size.height + px(60.),
+        "the card stays compact: card {card:?} title {title:?} meta {meta:?}"
+    );
+
+    // The meta line names the step/task and the age in the store's words; the
+    // full title travels in its tooltip.
+    let meta = cx
+        .debug_bounds("flow-card-meta-repo-a-long")
+        .expect("the meta line");
+    assert!(
+        meta.left() >= card.left() && meta.right() <= card.right() + px(1.),
+        "the meta line stays inside the card: meta {meta:?} card {card:?}"
+    );
+    cleanup(home);
+}

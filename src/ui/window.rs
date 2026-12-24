@@ -176,6 +176,11 @@ const MISSING_FLOW_PROBLEM: &str =
 /// the next frame, where it has the [`Window`] that history restore, focus and
 /// the flow view need.
 enum PendingNav {
+    /// A repository landing's Needs you row asked for one run: the parent
+    /// opens it through `FlowApp::open_run` next frame, where the window is
+    /// available, and `open_run` pushes the repository view once so Back
+    /// returns to it.
+    OpenRun { key: crate::store::RunKey },
     /// A flow card was activated: open the flow-scoped editor for that flow.
     OpenFlowEditor {
         repo: PathBuf,
@@ -757,6 +762,9 @@ impl FlowApp {
             || default_list_width(Section::Runs),
             shell::clamp_list_width,
         );
+        // The remembered sort opens restored, so the first frame already
+        // orders both lists the way the owner left them.
+        let settings_repo_sort = settings.repo_sort;
         let mut app = Self {
             settings,
             snapshot: Snapshot::default(),
@@ -800,7 +808,7 @@ impl FlowApp {
             pending_run: None,
             selected_repo: None,
             repo_filter: store::RepoFilter::default(),
-            repo_sort: store::RepoSort::default(),
+            repo_sort: settings_repo_sort,
             repo_cursor: None,
             repo_sort_open: false,
             repo_sort_anchor: Rc::new(RefCell::new(None)),
@@ -1339,6 +1347,11 @@ impl FlowApp {
     /// nothing when the stack is empty (Back is then disabled). An overlay's
     /// close path calls this same pop/consume seam.
     pub(crate) fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Back leaves the run pane like any other navigation: a dirty triage
+        // draft asks before the view that owns it is dropped.
+        if self.triage_guard_dirty(cx) {
+            return;
+        }
         let Some(saved) = self.history.back() else {
             return;
         };
@@ -2121,6 +2134,10 @@ impl FlowApp {
                 self.pending_nav = Some(PendingNav::BackToRepositories);
                 cx.notify();
             }
+            RepoFlowsEvent::OpenRun { key } => {
+                self.pending_nav = Some(PendingNav::OpenRun { key: key.clone() });
+                cx.notify();
+            }
             RepoFlowsEvent::OpenFlow { repo, flow, path } => {
                 self.pending_nav = Some(PendingNav::OpenFlowEditor {
                     repo: repo.clone(),
@@ -2324,6 +2341,16 @@ impl FlowApp {
         if leaving_flow_screen && !closed_add {
             self.push_history();
         }
+        // In the Runs section a scope change is one history step, from the
+        // Runs list or any other scope entry: the view being left is pushed
+        // once here and [`FlowApp::adopt_repo`] never pushes a second entry.
+        // Reselecting the same scope returned above, and a selection behind
+        // the Add page already has the view it replaced on the stack.
+        let runs_scope_step =
+            self.section == Section::Runs && self.selected_repo != repo && !closed_add;
+        if runs_scope_step {
+            self.push_history();
+        }
         self.repo_cursor = repo.clone();
         self.adopt_repo(repo, cx);
         if self.section == Section::Repos {
@@ -2344,16 +2371,12 @@ impl FlowApp {
     /// The repository list, the detail's head and the runs list's scope all
     /// read this one value. A repository added from the list's `+` is selected
     /// through this too, so the editor moves with the head it sits under.
+    /// This is the scope value itself, not a navigation step: callers that
+    /// move the scope push the view being left exactly once (the Runs list's
+    /// scope row through [`FlowApp::select_repo`], the board's repository name
+    /// through [`FlowApp::open_repo_from_board`]), so a scope change can never
+    /// land on the stack twice.
     pub(crate) fn adopt_repo(&mut self, repo: Option<PathBuf>, cx: &mut Context<Self>) {
-        // A scope change while a run is open is navigation: it may narrow the
-        // board out from under the open run. Pushing before the change lets
-        // Back restore the run, its scope and its selections together.
-        let scope_change_while_open = self.selected_repo != repo
-            && self.section == Section::Runs
-            && self.selected_run.is_some();
-        if scope_change_while_open {
-            self.push_history();
-        }
         self.selected_repo = repo;
         self.scope_cursor = self.selected_repo.clone();
         let visible = self.visible_keys();
@@ -2600,6 +2623,11 @@ impl FlowApp {
     }
 
     pub(crate) fn open_run(&mut self, key: RunKey, window: &mut Window, cx: &mut Context<Self>) {
+        // Switching to another run drops the triage draft of the open one: ask
+        // first when it is dirty. Opening the same run is never a draft loss.
+        if self.selected_run.as_ref() != Some(&key) && self.triage_guard_dirty(cx) {
+            return;
+        }
         self.status.open = false;
         if self.new_run.is_some() {
             self.new_run = None;
@@ -2632,6 +2660,9 @@ impl FlowApp {
     /// then clear it. A scan that loses the run calls [`FlowApp::clear_detail`]
     /// directly so a scan change never invents a history entry.
     pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
+        if self.triage_guard_dirty(cx) {
+            return;
+        }
         if self.selected_run.is_some() || self.run_tab().is_some() {
             self.push_history();
             self.clear_detail();
@@ -2892,6 +2923,14 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn selected_repo_for_probe(&self) -> Option<&Path> {
         self.selected_repo.as_deref()
+    }
+
+    /// Put the window's selected scope on `repo` without a navigation step, so
+    /// a probe can stand on a scope the scan does not hold (a stale selection
+    /// left after the repository left the scan). Pushes no history entry.
+    #[doc(hidden)]
+    pub fn set_scope_for_probe(&mut self, repo: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.adopt_repo(repo, cx);
     }
 
     /// The run screen's run, or `None` while the board is shown.
@@ -3195,6 +3234,9 @@ impl Render for FlowApp {
         // restore, focus and building the destination entity.
         if let Some(nav) = self.pending_nav.take() {
             match nav {
+                PendingNav::OpenRun { key } => {
+                    self.open_run(key, window, cx);
+                }
                 PendingNav::OpenFlowEditor { repo, flow, path } => {
                     self.open_flow_in_editor(repo, flow, path, window, cx);
                 }

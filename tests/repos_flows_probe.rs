@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, IntoElement, Modifiers, Point, Render, TestAppContext, VisualTestContext,
-    Window, WindowHandle, div, px, size,
+    App, Context, Entity, IntoElement, Modifiers, MouseButton, Point, Render, TestAppContext,
+    VisualTestContext, Window, WindowHandle, div, px, size,
 };
 use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
@@ -974,6 +974,46 @@ fn repository_view_renders_real_cards_facts_and_the_design_header(cx: &mut TestA
             .iter()
             .any(|label| label.starts_with("Last commit: ") && label.contains(" · probe")),
         "the last commit is the real one"
+    );
+
+    // D3 landing order: Needs you → Open in → Status → Flows.
+    let needs_you = bounds(&mut cx, "flow-repo-needs-you").expect("the Needs you card is drawn");
+    let open_in = bounds(&mut cx, "flow-repo-open-in").expect("the Open in card is drawn");
+    let status = bounds(&mut cx, "flow-repo-status").expect("the Status card is drawn");
+    let flows = bounds(&mut cx, "flow-repo-flows-cards").expect("the flow cards are drawn");
+    assert!(
+        needs_you.origin.y < open_in.origin.y
+            && open_in.origin.y < status.origin.y
+            && status.origin.y < flows.origin.y,
+        "the body reads Needs you → Open in → Status → Flows: {:?}",
+        [
+            needs_you.origin.y,
+            open_in.origin.y,
+            status.origin.y,
+            flows.origin.y
+        ]
+    );
+    assert_selector(&mut cx, "flow-repo-station");
+    assert_selector(&mut cx, "flow-repo-folder");
+    assert!(
+        has_label(&mut cx, "Needs you"),
+        "the card is named in the app's word: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        has_label(&mut cx, "Open in"),
+        "the Open in card is named: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        has_label(&mut cx, "Status"),
+        "the facts strip is the Status reference: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        has_label(&mut cx, "Nothing needs you · 3 flows · clean"),
+        "a clean repository carries the same-shape sentence: {:?}",
+        labels(&mut cx)
     );
 
     // Card content: name/id, counts, chip chain and problem state. The source
@@ -2776,8 +2816,9 @@ fn back_to_repositories_and_all_repos_open_the_runs_board_and_back_restores(
         })
         .expect("the window is open");
 
-    // The Runs list's own All Repos row keeps its existing behavior: it only
-    // changes the board scope, putting no extra entry on the Back stack.
+    // The Runs list's own All Repos row is a scope change in the Runs section:
+    // it puts one entry on the Back stack, so Back returns to the previous
+    // scope, and it does not leave the section.
     click(&mut cx, "flow-rail-runs");
     assert_selector(&mut cx, "flow-board");
     let before = handle
@@ -2790,6 +2831,16 @@ fn back_to_repositories_and_all_repos_open_the_runs_board_and_back_restores(
             assert_eq!(app.section_for_probe(), Section::Runs);
             assert_eq!(app.screen_for_probe(), None);
             assert_eq!(app.selected_repo_for_probe(), None);
+            assert_eq!(app.history_len_for_probe(), before + 1);
+        })
+        .expect("the window is open");
+    // Back undoes the scope move: the Runs board returns to repo-a's scope.
+    click(&mut cx, "flow-back");
+    assert_selector(&mut cx, "flow-board");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Runs);
+            assert_eq!(app.selected_repo_for_probe(), Some(repo_a.as_path()));
             assert_eq!(app.history_len_for_probe(), before);
         })
         .expect("the window is open");
@@ -2797,4 +2848,426 @@ fn back_to_repositories_and_all_repos_open_the_runs_board_and_back_restores(
         fake.attempts().is_empty(),
         "the navigation probes started no authoring session"
     );
+}
+
+// ---- Needs you (D3): the repository landing grows an attention card -------
+
+/// One attention row the landing shows: a waiting/blocked run, or the dirty
+/// working tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NeedsYouRow {
+    run: Option<warp_flow::store::RunKey>,
+    text: String,
+    clickable: bool,
+}
+
+/// The pure landing model, independent of GPUI. Reads the same predicate the
+/// list row and the board lane use (`Column::is_attention`) and returns the
+/// rows in store order, followed by the dirty row when the tree is dirty.
+fn needs_you_rows(repo: &warp_flow::store::RepoView) -> Vec<NeedsYouRow> {
+    let mut rows = Vec::new();
+    for run in &repo.runs {
+        if !run.column.is_attention() {
+            continue;
+        }
+        let (step, _) = run.current_step_and_task();
+        let age = run
+            .age()
+            .or_else(|| store::age_words(run.updated))
+            .unwrap_or_else(|| "now".to_owned());
+        rows.push(NeedsYouRow {
+            run: Some(warp_flow::store::RunKey {
+                repo: repo.path.clone(),
+                id: run.key.id.clone(),
+            }),
+            text: format!("{} · {step} · {age}", run.title),
+            clickable: true,
+        });
+    }
+    if repo.dirty {
+        rows.push(NeedsYouRow {
+            run: None,
+            text: "uncommitted changes".to_owned(),
+            clickable: false,
+        });
+    }
+    rows
+}
+
+/// The `Nothing needs you` sentence in the approved shape: attention word ·
+/// flow count · tree word.
+fn nothing_needs_you(flows: usize, dirty: bool) -> String {
+    format!(
+        "Nothing needs you · {} · {}",
+        plural(flows, "flow"),
+        if dirty { "uncommitted" } else { "clean" }
+    )
+}
+
+/// A seeded repository where the run is waiting on a person.
+fn seed_waiting_run(repo: &Path) {
+    let issue = repo.join(".scratch/waiting-run");
+    fs::create_dir_all(issue.join("issues")).expect("issue folder");
+    fs::write(
+        issue.join("spec.md"),
+        "---\nstatus: ready-for-agent\n---\n\n# A waiting run\n\nBody.\n",
+    )
+    .expect("spec.md");
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: waiting-run\nworkflow: implement\nrevision: 1\nstatus: waiting\n\
+         step: approve-plan\n---\n\n# Run\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | approve-plan | 01 | 1 | question | 12:00 |\n",
+    )
+    .expect("run.md");
+    fs::write(
+        warp_flow_core::layout::pinned_workflow(&issue),
+        "schema = 3\nname = \"implement\"\nrevision = 1\n\n[[step]]\nid = \"approve-plan\"\n\
+         kind = \"question\"\n",
+    )
+    .expect("workflow.toml");
+    fs::write(
+        issue.join("issues/01-task.md"),
+        "# 01: The one task\n\n**What to build:** a thing.\n**Blocked by:** None\n\
+         **Status:** ready-for-agent\n**Category:** feature\n",
+    )
+    .expect("task file");
+}
+
+#[test]
+fn needs_you_rows_use_the_attention_predicate_and_the_one_sentence() {
+    let scratch = Scratch::new("needs-you-model");
+    let repo_dir = scratch.root.join("model-repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    seed_waiting_run(&repo_dir);
+    seed_demo_run(&repo_dir);
+    let snapshot = store::scan(std::slice::from_ref(&repo_dir));
+    let view = snapshot.repo(&repo_dir).expect("the repo is scanned");
+
+    // The waiting run is the first row, named `title · step · age`, and its
+    // key points at the run the row opens.
+    let rows = needs_you_rows(view);
+    assert!(!rows.is_empty(), "a waiting run needs a person");
+    let first = &rows[0];
+    assert!(first.clickable, "a run row is a button");
+    assert_eq!(
+        first.run.as_ref().map(|key| key.id.as_str()),
+        Some("waiting-run"),
+        "the row names the waiting run"
+    );
+    let parts: Vec<&str> = first.text.split(" · ").collect();
+    assert_eq!(
+        parts.len(),
+        3,
+        "rows read title · step · age: {:?}",
+        first.text
+    );
+    assert_eq!(
+        parts[1], "approve-plan",
+        "the step is the run's current step"
+    );
+
+    // A clean repository with only landed runs has no rows; the sentence says
+    // so in the same shape and the count uses the one plural rule.
+    let mut clean = view.clone();
+    clean
+        .runs
+        .retain(|run| run.column == warp_flow::store::Column::Merged);
+    clean.dirty = false;
+    assert!(
+        needs_you_rows(&clean).is_empty(),
+        "landed and running runs need nobody"
+    );
+    assert_eq!(
+        nothing_needs_you(clean.flow_count(), clean.dirty),
+        format!(
+            "Nothing needs you · {} · clean",
+            plural(clean.flow_count(), "flow")
+        )
+    );
+    assert_eq!(
+        nothing_needs_you(1, false),
+        "Nothing needs you · 1 flow · clean"
+    );
+    assert_eq!(
+        nothing_needs_you(3, true),
+        "Nothing needs you · 3 flows · uncommitted"
+    );
+
+    // A dirty tree adds the `uncommitted changes` row, after the runs, and it
+    // is not a run row: no key and no button.
+    let mut dirty = view.clone();
+    dirty
+        .runs
+        .retain(|run| run.column == warp_flow::store::Column::Merged);
+    dirty.dirty = true;
+    let dirty_rows = needs_you_rows(&dirty);
+    assert_eq!(dirty_rows.len(), 1);
+    assert_eq!(dirty_rows[0].text, "uncommitted changes");
+    assert!(!dirty_rows[0].clickable, "the dirty row opens no run");
+    assert!(dirty_rows[0].run.is_none());
+}
+
+#[gpui_kit::gpui::test]
+fn a_waiting_run_needs_you_and_its_row_opens_the_run_and_back_returns_to_the_repo(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("needs-you-landing");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(
+        &scratch,
+        "repo-a",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    seed_waiting_run(&repo);
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-repo-a");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-needs-you");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert_selector(&mut cx, "flow-repo-card-needs-you-waiting-run");
+    assert_selector(&mut cx, "flow-repo-needs-you-dirty");
+    assert!(
+        has_label(&mut cx, "uncommitted changes"),
+        "a dirty working tree adds the uncommitted changes row: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        !has_label(&mut cx, "Nothing needs you · 1 flow · clean"),
+        "a repository with a waiting run does not claim it is clean: {:?}",
+        labels(&mut cx)
+    );
+    // The row names the run: `title · step · age`, title carried by the run
+    // heading the store read from spec.md.
+    let scanned = handle
+        .read_with(&cx, |app, _| {
+            let view = app
+                .snapshot_for_probe()
+                .repo(&repo)
+                .expect("the repo is scanned");
+            let run = view
+                .runs
+                .iter()
+                .find(|run| run.key.id == "waiting-run")
+                .expect("the waiting run is scanned");
+            (
+                run.title.clone(),
+                run.current_step_and_task().0,
+                run.age().unwrap_or_else(|| "now".to_owned()),
+            )
+        })
+        .expect("the window is open");
+    assert_eq!(scanned.1, "approve-plan", "the run waits at approve-plan");
+    let expected = format!("Open {}, {}, {}", scanned.0, scanned.1, scanned.2);
+    assert!(
+        has_label(&mut cx, &expected),
+        "the Needs you row is a button named {expected:?}: {:?}",
+        labels(&mut cx)
+    );
+    let before = handle
+        .read_with(&cx, |app, _| app.history_len_for_probe())
+        .expect("the window is open");
+
+    click(&mut cx, "flow-repo-card-needs-you-waiting-run");
+    assert_selector(&mut cx, "flow-run");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Runs);
+            assert_eq!(app.screen_for_probe(), Some(Screen::Run));
+            assert_eq!(
+                app.selected_run_for_probe().map(|key| key.id.as_str()),
+                Some("waiting-run"),
+                "the row opened that run"
+            );
+            assert_eq!(
+                app.history_len_for_probe(),
+                before + 1,
+                "opening the run pushed one entry"
+            );
+        })
+        .expect("the window is open");
+
+    // Back returns to the repository landing, not the board.
+    click(&mut cx, "flow-back");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-needs-you");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    handle
+        .read_with(&cx, |app, _| {
+            assert_eq!(app.section_for_probe(), Section::Repos);
+            assert_eq!(app.screen_for_probe(), Some(Screen::RepoFlows));
+            assert_eq!(app.selected_repo_for_probe(), Some(repo.as_path()));
+            assert_eq!(app.history_len_for_probe(), before);
+        })
+        .expect("the window is open");
+
+    // The list row's attention counts are now answered by the page: the row
+    // says `1 waiting`, and the page names that run.
+    assert!(
+        fake.attempts().is_empty(),
+        "the Needs you row and its run started no authoring session"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn a_clean_repository_says_nothing_needs_you_in_the_same_shape(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("needs-you-clean");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(
+        &scratch,
+        "repo-a",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-repo-a");
+    assert_selector(&mut cx, "flow-repo-needs-you");
+    assert_selector(&mut cx, "flow-repo-card-delivery");
+    assert!(
+        has_label(&mut cx, "Nothing needs you · 1 flow · clean"),
+        "a clean repository says so in the approved shape: {:?}",
+        labels(&mut cx)
+    );
+    assert_no_selector(&mut cx, "flow-repo-needs-you-dirty");
+    assert_no_selector(&mut cx, "flow-repo-card-needs-you-delivery");
+    // The composer and empty-flow behavior do not depend on the card: a
+    // zero-flow repository still opens the composer with the quiet line.
+    assert_no_selector(&mut cx, "flow-repo-flows-empty");
+}
+
+#[gpui_kit::gpui::test]
+fn open_in_station_is_one_name_in_the_row_menu_and_the_repo_page(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("one-open-in-name");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(
+        &scratch,
+        "repo-a",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+
+    click(&mut cx, "flow-rail-repos");
+    // Suppress the launch side effect: the menu row deep-links through the
+    // real open path, so the probe never presses it; it reads the label.
+    let row = bounds(&mut cx, "flow-repo-repo-a").expect("the repository row");
+    let center = Point {
+        x: row.origin.x + row.size.width / 2.,
+        y: row.origin.y + row.size.height / 2.,
+    };
+    cx.simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+    settle(&mut cx);
+    assert_selector(&mut cx, "flow-repo-menu");
+    // The row menu's Open in verb is the same name the repository page's
+    // Open in card uses: one label in the source, one visible word on screen.
+    assert_selector(&mut cx, "flow-repo-menu-open-station");
+    assert!(
+        !any_label_contains(&mut cx, "Open in Warp Station"),
+        "the old two-name wording is gone: {:?}",
+        labels(&mut cx)
+    );
+    // Escape closes the menu, then the page's Open in card carries the same
+    // label as a button.
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx);
+    click(&mut cx, "flow-repo-repo-a");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert!(
+        has_label(&mut cx, "Open in Station"),
+        "the page's Open in card uses the one name: {:?}",
+        labels(&mut cx)
+    );
+    assert!(
+        !any_label_contains(&mut cx, "Warp Station"),
+        "no surface carries the old wording: {:?}",
+        labels(&mut cx)
+    );
+    assert!(fake.attempts().is_empty());
+}
+
+#[gpui_kit::gpui::test]
+fn a_zero_flow_repository_keeps_the_composer_and_the_empty_sentence_under_needs_you(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("needs-you-empty");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe { std::env::set_var("HOME", &home) };
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(&scratch, "repo-a", &[], LONG_README, None);
+    let fake = Arc::new(FakeAuthor::new());
+    let authoring: Arc<dyn Authoring> = fake.clone();
+    let handle = open_flow_app(cx, vec![repo.clone()], authoring);
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-repo-a");
+    assert_selector(&mut cx, "flow-repo-flows");
+    assert_selector(&mut cx, "flow-repo-needs-you");
+    assert_selector(&mut cx, "flow-compose");
+    assert!(
+        has_label(&mut cx, "Nothing needs you · 0 flows · clean"),
+        "the sentence counts real flows at zero: {:?}",
+        labels(&mut cx)
+    );
+    // Cancelling the auto-opened composer shows the quiet empty line; the
+    // Needs you card stays above.
+    click(&mut cx, "flow-compose-cancel");
+    assert_no_selector(&mut cx, "flow-compose");
+    assert_selector(&mut cx, "flow-repo-flows-empty");
+    assert_selector(&mut cx, "flow-repo-needs-you");
+    assert!(fake.attempts().is_empty());
 }

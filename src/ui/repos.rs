@@ -657,6 +657,7 @@ impl FlowApp {
                 cx.listener(move |this, _, _, cx| {
                     this.repo_sort = sort;
                     this.repo_sort_open = false;
+                    store::Settings::update(|saved| saved.repo_sort = sort);
                     cx.notify();
                 }),
             ));
@@ -856,7 +857,7 @@ impl FlowApp {
         let open_path = menu.path.clone();
         card = card.child(controls::menu_row_with_icon(
             "flow-repo-menu-open-station",
-            "Open in Warp Station",
+            "Open in Station",
             "icons/icon-external.svg",
             theme::text_dim(),
             None,

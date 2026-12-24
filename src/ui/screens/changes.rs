@@ -1156,6 +1156,7 @@ impl ChangesScreen {
             ReviewAction::ApproveResultOpen { .. } | ReviewAction::ApproveResultHeld => {
                 "flow-review-approve"
             }
+            ReviewAction::HoldResultOpen { .. } => "flow-review-hold",
             ReviewAction::RequestChanges { .. } => "flow-review-request",
             ReviewAction::RestartFromCode { .. } => "flow-review-restart",
             ReviewAction::RestoreLastGood { .. } => "flow-review-restore",

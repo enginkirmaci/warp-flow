@@ -196,6 +196,12 @@ pub enum ReviewAction {
     ApproveResultOpen {
         question: PathBuf,
     },
+    /// Answer the open `approve-result` question with literal `no` through
+    /// `Host::answer` — the Run card's `Hold the run` side, so the bar and the
+    /// card write the same answer through the same seam.
+    HoldResultOpen {
+        question: PathBuf,
+    },
     /// Approve the durable held result through `Host::approve_held_result`.
     ApproveResultHeld,
     RequestChanges {
@@ -214,6 +220,7 @@ impl ReviewAction {
     pub fn label(&self) -> &'static str {
         match self {
             Self::ApproveResultOpen { .. } | Self::ApproveResultHeld => "Approve result",
+            Self::HoldResultOpen { .. } => "Hold the run",
             Self::RequestChanges { .. } => "Request changes",
             Self::RestartFromCode { .. } => "Restart from code",
             Self::RestoreLastGood { .. } => "Restore last good",
@@ -226,7 +233,9 @@ impl ReviewAction {
             Self::RequestChanges { task }
             | Self::RestartFromCode { task }
             | Self::RestoreLastGood { task } => Some(*task),
-            Self::ApproveResultOpen { .. } | Self::ApproveResultHeld => None,
+            Self::ApproveResultOpen { .. }
+            | Self::ApproveResultHeld
+            | Self::HoldResultOpen { .. } => None,
         }
     }
 
@@ -236,6 +245,17 @@ impl ReviewAction {
             self,
             Self::ApproveResultOpen { .. } | Self::ApproveResultHeld
         )
+    }
+
+    /// The literal answer this action writes to an open result question:
+    /// `yes` for Approve, `no` for Hold. `None` for actions that are not
+    /// answers to the open question.
+    pub fn result_answer(&self) -> Option<&'static str> {
+        match self {
+            Self::ApproveResultOpen { .. } => Some("yes"),
+            Self::HoldResultOpen { .. } => Some("no"),
+            _ => None,
+        }
     }
 
     /// Whether confirming requires a non-empty note.
@@ -480,8 +500,8 @@ pub fn review_bar(
             state: ReviewBarState::OpenResult,
             task: selected,
             scope: None,
-            helper: "Approve result answers the open result question and starts cleanup; \
-                     merged work is already on main."
+            helper: "Approve result finishes the run and removes the task worktrees; \
+                     Hold the run keeps them for review. Merged work is already on main."
                 .to_owned(),
             actions: Vec::new(),
             overflow: Vec::new(),
@@ -490,8 +510,18 @@ pub fn review_bar(
         if gate_pending {
             bar.helper = "Answer sent; waiting for the next scan to close the question.".to_owned();
         } else {
+            // Both sides of the open result gate, with the Run card's words:
+            // Approve answers yes and starts cleanup; Hold answers no and
+            // keeps the worktrees.
             bar.actions.push(BarAction {
                 action: ReviewAction::ApproveResultOpen {
+                    question: question.path.clone(),
+                },
+                enabled: true,
+                reason: None,
+            });
+            bar.actions.push(BarAction {
+                action: ReviewAction::HoldResultOpen {
                     question: question.path.clone(),
                 },
                 enabled: true,
@@ -662,6 +692,7 @@ pub fn confirmation(context: ConfirmContext<'_>) -> ConfirmContent {
     match context.action {
         ReviewAction::ApproveResultOpen { .. } => approve_content(&context, true),
         ReviewAction::ApproveResultHeld => approve_content(&context, false),
+        ReviewAction::HoldResultOpen { .. } => hold_content(&context),
         ReviewAction::RequestChanges { task } => request_changes_content(&context, *task),
         ReviewAction::RestartFromCode { task } => restart_content(&context, *task),
         ReviewAction::RestoreLastGood { task } => restore_content(&context, *task),
@@ -711,6 +742,62 @@ fn approve_content(context: &ConfirmContext<'_>, open: bool) -> ConfirmContent {
         } else {
             "The result is on hold; nothing is sent until you confirm.".to_owned()
         }),
+    }
+}
+
+/// The confirmation for the open result gate's hold side: the same words as
+/// the Run card's `Hold the result` / `Hold the run`, and the literal `no`
+/// it writes through the same answer seam as Approve.
+fn hold_content(context: &ConfirmContext<'_>) -> ConfirmContent {
+    let run = context.run;
+    let gate = approve_gate(
+        run,
+        context.action,
+        context.eligibility,
+        context.held_eligibility,
+    );
+    let rows = vec![
+        ConfirmRow {
+            label: "Scope",
+            value: result_scope(run, context.stats),
+        },
+        ConfirmRow {
+            label: "Will do",
+            value: match gate {
+                Some(gate) => {
+                    format!("Answers the open `{gate}` question with no; nothing is cleaned up.")
+                }
+                None => {
+                    "Answers the open result question with no; nothing is cleaned up.".to_owned()
+                }
+            },
+        },
+        ConfirmRow {
+            label: "Attempt",
+            value: approve_attempt_value(run),
+        },
+        ConfirmRow {
+            label: "Not touched",
+            value: "Merged work is already on main; nothing merged is touched.".to_owned(),
+        },
+        ConfirmRow {
+            label: "Then",
+            value: "The run blocks and keeps the task worktrees for review until a person \
+                    looks at it."
+                .to_owned(),
+        },
+    ];
+    ConfirmContent {
+        title: "Hold the result",
+        confirm_label: "Hold the run",
+        destructive: false,
+        note_required: false,
+        rows,
+        helper: Some(
+            "This is the same approve-result question the Run card answers with Hold; \
+             nothing is sent until you confirm."
+                .to_owned(),
+        ),
     }
 }
 
@@ -987,7 +1074,8 @@ fn approve_gate(
     held_eligibility: Option<&ApproveHeldResultEligibility>,
 ) -> Option<String> {
     match action {
-        ReviewAction::ApproveResultOpen { question } => run
+        ReviewAction::ApproveResultOpen { question }
+        | ReviewAction::HoldResultOpen { question } => run
             .open_questions
             .iter()
             .find(|open| &open.path == question)
@@ -1411,6 +1499,7 @@ mod tests {
             workflow_note: None,
             steps: Vec::new(),
             spec: String::new(),
+            result_summary: None,
             tasks: String::new(),
             sessions: Vec::new(),
             repairs: Vec::new(),
@@ -1571,15 +1660,26 @@ depends_on = ["approve-result"]
             false,
         );
         assert_eq!(bar.state, ReviewBarState::OpenResult);
-        assert_eq!(bar.actions.len(), 1);
+        assert_eq!(bar.actions.len(), 2, "both sides of the gate are offered");
         assert_eq!(
             bar.actions[0].action,
             ReviewAction::ApproveResultOpen {
                 question: PathBuf::from("/tmp/repo/.scratch/demo/questions/01.md")
             }
         );
-        assert!(bar.actions[0].enabled);
-        assert!(bar.helper.contains("merged work is already on main"));
+        assert_eq!(
+            bar.actions[1].action,
+            ReviewAction::HoldResultOpen {
+                question: PathBuf::from("/tmp/repo/.scratch/demo/questions/01.md")
+            },
+            "Hold answers the same question with the literal no"
+        );
+        assert_eq!(bar.actions[0].action.result_answer(), Some("yes"));
+        assert_eq!(bar.actions[1].action.result_answer(), Some("no"));
+        assert!(bar.actions.iter().all(|action| action.enabled));
+        assert!(bar.helper.contains("removes the task worktrees"));
+        assert!(bar.helper.contains("Hold the run keeps them for review"));
+        assert!(bar.helper.contains("Merged work is already on main"));
         let pending = review_bar(
             &open,
             Some(1),
@@ -1590,7 +1690,7 @@ depends_on = ["approve-result"]
         );
         assert!(
             pending.actions.is_empty(),
-            "an answered gate is not offered again"
+            "an answered gate is not offered again (neither side)"
         );
         assert!(pending.helper.contains("waiting for the next scan"));
 
@@ -1926,6 +2026,39 @@ depends_on = ["approve-result"]
         assert!(!row("Attempt").contains("of 3"));
         assert!(row("Not touched").contains("nothing merged is touched"));
         assert!(row("Then").contains("Answers the open result question with yes"));
+
+        // The hold side of the same gate: the Run card's words and the literal no.
+        let held_gate = confirmation(ConfirmContext {
+            run: &run,
+            action: &ReviewAction::HoldResultOpen {
+                question: PathBuf::from("/tmp/repo/.scratch/demo/questions/01.md"),
+            },
+            eligibility: None,
+            held_eligibility: None,
+            stats: &stats,
+            branches: &branches,
+        });
+        assert_eq!(held_gate.title, "Hold the result");
+        assert_eq!(held_gate.confirm_label, "Hold the run");
+        let held_row = |label: &str| {
+            held_gate
+                .rows
+                .iter()
+                .find(|row| row.label == label)
+                .map(|row| row.value.clone())
+                .unwrap_or_else(|| panic!("missing {label} row"))
+        };
+        assert!(held_row("Will do").contains("with no"));
+        assert!(held_row("Will do").contains("nothing is cleaned up"));
+        assert!(held_row("Not touched").contains("nothing merged is touched"));
+        assert!(held_row("Then").contains("keeps the task worktrees"));
+        assert!(
+            held_gate
+                .helper
+                .as_deref()
+                .is_some_and(|helper| helper.contains("Hold"))
+        );
+        assert!(!held_gate.destructive);
 
         let held = confirmation(ConfirmContext {
             run: &run,

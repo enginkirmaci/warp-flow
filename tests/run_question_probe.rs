@@ -385,6 +385,10 @@ fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
     cx.update(|window, _| window.try_find_by_label(label).is_some())
 }
 
+fn has_label_containing(cx: &mut VisualTestContext, needle: &str) -> bool {
+    labels(cx).iter().any(|label| label.contains(needle))
+}
+
 fn label_count(cx: &mut VisualTestContext, label: &str) -> usize {
     cx.update(|window, _| window.find_all_by_label(label).len())
 }
@@ -470,6 +474,27 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
         "the plan gate offers its brief"
     );
     assert!(
+        has_label(cx, "Specification · spec.md"),
+        "the plan gate names its evidence by file: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-question-evidence-line-text-0")
+            .is_some(),
+        "the plan gate previews its evidence inline: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label(cx, "Read the whole brief"),
+        "the evidence preview opens the whole brief: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Sending this rejects the plan."),
+        "the plan gate says the typed text sends the plan back: {:?}",
+        labels(cx)
+    );
+    assert!(
         cx.debug_bounds("flow-run-card-abandon").is_some(),
         "Abandon stays on the card"
     );
@@ -536,11 +561,23 @@ fn a_plan_approval_takes_yes_with_its_note(cx: &mut TestAppContext) {
     settle(cx);
     click(cx, "flow-card-repo-a-run-plan");
 
-    // Picking a side names the outcome but does not send on its own.
+    // Before a side is picked, the helper says a typed prompt sends the plan
+    // back. Picking `yes` names the outcome, keeps the note a note, and does
+    // not send on its own.
+    assert!(
+        has_label_containing(cx, "Sending this rejects the plan."),
+        "before a side is picked, typing a prompt would reject the plan: {:?}",
+        labels(cx)
+    );
     click(cx, "flow-answer-yes");
     assert!(
         has_label(cx, "Approve and start coding"),
         "the plan approval CTA names its outcome"
+    );
+    assert!(
+        !has_label_containing(cx, "Sending this rejects the plan."),
+        "picking `yes` clears the rejection warning from the field: {:?}",
+        labels(cx)
     );
     let text = fs::read_to_string(&question).expect("the question file");
     assert!(
@@ -682,12 +719,30 @@ fn a_plan_gate_is_keyboard_only_reachable_and_usable(cx: &mut TestAppContext) {
         title,
         "a new question focuses its title for announcement"
     );
-    cx.simulate_keystrokes("tab");
-    settle(cx);
+    // The evidence action sits in the tab ring between the title and the
+    // sides, so it is reachable by Tab, never only by Shift+Tab.
+    let mut after_title = Vec::new();
+    for _ in 0..3 {
+        cx.simulate_keystrokes("tab");
+        settle(cx);
+        let focused = cx.update(|window, cx| window.focused(cx));
+        if focused == no {
+            break;
+        }
+        after_title.push(focused);
+    }
+    assert!(
+        !after_title.contains(&yes),
+        "the right radio side is not reached before the left one"
+    );
     assert_eq!(
         cx.update(|window, cx| window.focused(cx)),
         no,
-        "Tab after the title reaches the left radio side first"
+        "Tab reaches the left radio side first among the sides"
+    );
+    assert!(
+        !after_title.is_empty(),
+        "the card's evidence action is in the tab ring after the title, before the sides"
     );
     cx.simulate_keystrokes("space");
     // `simulate_keystrokes` dispatches KeyDown only; GPUI's keyboard click is
@@ -773,6 +828,22 @@ fn the_result_gate_uses_its_copy_and_writes_literal_no(cx: &mut TestAppContext) 
         "each side names the consequence in the card"
     );
     assert!(
+        has_label(cx, "Summary · summary.md"),
+        "the result gate names summary.md by file: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-question-evidence-line-text-0")
+            .is_some(),
+        "the result gate previews summary.md inline: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label(cx, "Read the whole summary"),
+        "the evidence preview opens the whole summary: {:?}",
+        labels(cx)
+    );
+    assert!(
         !has_label(cx, "Approve the plan"),
         "the plan copy is not shown for the result gate"
     );
@@ -850,6 +921,10 @@ fn a_custom_approval_uses_neutral_labels_and_its_real_graph_consequences(cx: &mu
     assert!(
         !has_label(cx, "Open brief"),
         "a custom approval has no shipped plan/result brief"
+    );
+    assert!(
+        cx.debug_bounds("flow-question-evidence-preview").is_none(),
+        "a custom approval shows no shipped evidence preview"
     );
 
     click(cx, "flow-answer-yes");
@@ -1052,6 +1127,39 @@ fn open_brief_shows_real_plan_files_and_closes_through_one_history_step(cx: &mut
     click(cx, "flow-back");
     assert_eq!(screen(cx, &page), Some(Screen::Run));
     assert_eq!(history_len(cx, &page), base);
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_result_gate_says_honestly_when_summary_is_missing(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("result-missing-summary");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_result_repo(&home);
+    fs::remove_file(repo.join(".scratch/run-result/summary.md")).expect("remove summary.md");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-result");
+
+    assert!(
+        has_label(cx, "Summary · summary.md"),
+        "the result gate still names the file it weighs: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label(cx, "summary.md is not in this issue folder yet."),
+        "missing evidence is said honestly: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-question-evidence-line-text-0")
+            .is_none(),
+        "no preview line is invented when the document is absent"
+    );
 
     cleanup(home);
 }

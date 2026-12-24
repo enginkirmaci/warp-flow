@@ -543,11 +543,25 @@ fn seed_two_task_repo(home: &Path) -> PathBuf {
     run_git(&repo, &["checkout", "-b", "agent/01-first"]);
     write(&repo.join("src/lib.rs"), "alpha\nbeta\n");
     commit_all(&repo, "the first task's work");
+    // The task branch also carries a `.scratch/` bookkeeping file: it is a run
+    // artifact, never one of the task's changed files.
+    write(
+        &repo.join(".scratch/run-record/notes.md"),
+        "# Task 01 notes\n\nBookkeeping written on the task branch.\n",
+    );
+    commit_all(&repo, "task 01's scratch bookkeeping");
     run_git(&repo, &["checkout", "main"]);
     run_git(&repo, &["checkout", "-b", "agent/02-second"]);
     write(&repo.join("src/other.rs"), "gamma\ndelta\n");
     commit_all(&repo, "the second task's work");
     run_git(&repo, &["checkout", "main"]);
+    // The run's own bookkeeping file is in the issue folder (the branch added
+    // it, and later record commits keep it there), so the record can render
+    // its real text rather than a missing-file note.
+    write(
+        &repo.join(".scratch/run-record/notes.md"),
+        "# Task 01 notes\n\nBookkeeping written on the task branch.\n",
+    );
     repo
 }
 
@@ -825,16 +839,74 @@ fn changed_files_expand_their_real_unified_diff_and_never_show_another_task(
     cx.update(theme::apply_kit_theme);
     let repo = seed_two_task_repo(&home);
 
-    let (handle, page) = open_app(cx, vec![repo]);
+    let (handle, page) = open_app(cx, vec![repo.clone()]);
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
     click(cx, "flow-card-repo-a-run-record");
     click(cx, "flow-record-task-01");
     wait_for_bounds(cx, "flow-record-changed-files");
+    assert!(
+        has_label(cx, "Changed files · 1 file"),
+        "Changed files counts only the task's real work: {:?}",
+        labels(cx)
+    );
     assert!(cx.debug_bounds("flow-record-file-src-lib-rs").is_some());
     assert!(
         cx.debug_bounds("flow-record-file-src-other-rs").is_none(),
         "task 02's file is not in task 01's record"
+    );
+    assert!(
+        cx.debug_bounds("flow-record-file-scratch-run-record-notes-md")
+            .is_none(),
+        "the .scratch/ bookkeeping is not a Changed files row"
+    );
+    // The .scratch/ bookkeeping is its own collapsed section, separate from
+    // Changed files, and the path is named there rather than among the work.
+    wait_for_bounds(cx, "flow-record-run-artifacts");
+    assert_eq!(
+        role_of(cx, "Run artifacts · 1 item"),
+        Some(Role::Heading),
+        "Run artifacts is its own section heading: {:?}",
+        labels(cx)
+    );
+    let run_artifacts_row = cx.update(|window, _| {
+        window
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.label().is_some_and(|label| {
+                    label.starts_with("Run artifact ") && label.contains(".scratch")
+                })
+            })
+            .expect("a Run artifact row names the .scratch/ path")
+    });
+    assert_eq!(
+        run_artifacts_row.checked(),
+        Some(false),
+        "the row announces its collapsed state; the body stays folded"
+    );
+    assert!(
+        cx.debug_bounds("flow-record-run-artifact-body--scratch-run-record-notes-md")
+            .is_none(),
+        "Run artifacts starts collapsed"
+    );
+    let changed_region = bounds(cx, "flow-record-changed-files");
+    let artifacts_region = bounds(cx, "flow-record-run-artifacts");
+    assert!(
+        changed_region.origin.y < artifacts_region.origin.y,
+        "Run artifacts follows Changed files"
+    );
+    // Expanding the run artifact grows its real markdown inline.
+    click(cx, "flow-record-run-artifact--scratch-run-record-notes-md");
+    wait_for_bounds(
+        cx,
+        "flow-record-run-artifact-body--scratch-run-record-notes-md",
+    );
+    assert!(
+        cx.debug_bounds("flow-record-run-artifact-markdown--scratch-run-record-notes-md")
+            .is_some(),
+        "the expanded run artifact renders its real document: {:?}",
+        labels(cx)
     );
     assert!(
         has_label(cx, "Task 01 · agent/01-first → main"),
@@ -1475,6 +1547,7 @@ fn custom_step_ids_render_generically_and_empty_sections_are_omitted(cx: &mut Te
         "flow-record-primary",
         "flow-record-gate",
         "flow-record-changed-files",
+        "flow-record-run-artifacts",
         "flow-record-artifacts",
         "flow-record-attempts",
         "flow-record-log",
@@ -1838,6 +1911,18 @@ fn a_merged_run_shows_gate_output_evidence_and_opens_the_diff_in_changes(cx: &mu
     reveal_rail_step(cx, "verify", "test");
     click(cx, "flow-rail-step-test");
     wait_for_bounds(cx, "flow-record-gate-output");
+    assert!(
+        cx.debug_bounds("flow-record-changed-files").is_none(),
+        "a gate step renders its own command and output, never the task's file list"
+    );
+    assert!(
+        cx.debug_bounds("flow-record-file-src-lib-rs").is_none(),
+        "the gate's record has no per-file row"
+    );
+    assert!(
+        cx.debug_bounds("flow-record-run-artifacts").is_none(),
+        "a task branch with no .scratch/ bookkeeping omits Run artifacts"
+    );
     assert!(
         has_label(cx, "Gate output: all tests passed"),
         "the passing gate's recorded output is visible: {:?}",

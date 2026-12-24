@@ -20,7 +20,7 @@ use crate::theme;
 use crate::ui::view_state::RailView;
 use crate::ui::window::FlowApp;
 
-use super::{count_word, duration_ms_words, kind_word, state_color, state_icon};
+use super::{count_word, duration_ms_words, state_color, state_icon};
 
 /// The width the collapsed rail keeps: enough for one glyph and its progress.
 pub(crate) const MINI_RAIL_WIDTH: f32 = 56.;
@@ -1311,11 +1311,6 @@ impl FlowApp {
     }
 }
 
-/// The row's kind word, for a label that names what a step is.
-pub(crate) fn step_kind_word(step: &StepView) -> &'static str {
-    kind_word(step.kind)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1369,6 +1364,7 @@ mod tests {
             workflow_note: None,
             steps,
             spec: String::new(),
+            result_summary: None,
             tasks: String::new(),
             sessions: Vec::new(),
             repairs: Vec::new(),

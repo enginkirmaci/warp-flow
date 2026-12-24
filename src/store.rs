@@ -51,6 +51,14 @@ pub struct Settings {
     /// list leaves them out of All, the summary and attention, and shows them
     /// under the Archive chip only.
     pub archived: Vec<PathBuf>,
+    /// How the Repositories list and the Runs sidebar order their rows, as
+    /// last chosen. Additive, so an older document without the key reads as
+    /// the default Attention first.
+    #[serde(
+        serialize_with = "serialize_repo_sort",
+        deserialize_with = "deserialize_repo_sort"
+    )]
+    pub repo_sort: RepoSort,
     /// The list pane's dragged width, when the owner moved it. `None` is the
     /// design's 432; the shell clamps whatever is stored.
     pub list_width: Option<f32>,
@@ -62,6 +70,26 @@ pub struct Settings {
     /// Which run events the window announces, and whether the desktop hears
     /// about them too. Additive, so an older document reads the defaults.
     pub notifications: Notifications,
+}
+
+/// The remembered sort's stable key in `settings.json`: [`RepoSort::key`], so
+/// the document does not follow variant names. An unknown value reads as the
+/// default rather than refusing the whole document.
+fn serialize_repo_sort<S: serde::Serializer>(
+    sort: &RepoSort,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(sort.key())
+}
+
+fn deserialize_repo_sort<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RepoSort, D::Error> {
+    let key = String::deserialize(deserializer)?;
+    Ok(RepoSort::ALL
+        .into_iter()
+        .find(|sort| sort.key() == key)
+        .unwrap_or_default())
 }
 
 /// Serializes this process's read-modify-write updates. The kit's typed
@@ -2483,5 +2511,32 @@ depends_on = []
             StepState::Skipped,
             "a step the workflow switches off will never run, whatever the run is doing"
         );
+    }
+
+    #[test]
+    fn the_remembered_sort_round_trips_by_its_stable_key() {
+        for sort in RepoSort::ALL {
+            let settings = Settings {
+                repo_sort: sort,
+                ..Settings::default()
+            };
+            let json = serde_json::to_value(&settings).expect("settings serialize");
+            assert_eq!(
+                json["repo_sort"],
+                serde_json::Value::String(sort.key().to_owned()),
+                "the sort is written as its stable key"
+            );
+            let back: Settings = serde_json::from_value(json).expect("settings deserialize");
+            assert_eq!(back.repo_sort, sort);
+        }
+        // An older document without the key reads the default.
+        let older: Settings = serde_json::from_str(r#"{"schema_version":1,"repos":[]}"#)
+            .expect("an older settings document still reads");
+        assert_eq!(older.repo_sort, RepoSort::AttentionFirst);
+        // A key this build does not know reads the default rather than
+        // refusing the whole document.
+        let unknown: Settings = serde_json::from_str(r#"{"repo_sort":"sideways"}"#)
+            .expect("an unknown sort still reads");
+        assert_eq!(unknown.repo_sort, RepoSort::AttentionFirst);
     }
 }

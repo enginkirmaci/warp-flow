@@ -363,6 +363,13 @@ fn settle(cx: &mut VisualTestContext) {
     }
 }
 
+/// Paint the frame the state has right now, without running the executor: the
+/// triage band's background `spec.md` read is an executor task, so it is still
+/// in flight and the frame is exactly what a person sees first.
+fn paint(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
 fn selector(selector: &str) -> &'static str {
     Box::leak(selector.to_string().into_boxed_str())
 }
@@ -1957,7 +1964,7 @@ fn the_triage_brief_saves_the_whole_spec_and_holds_start_until_clean(cx: &mut Te
             .expect("the window is open"),
         "a saved brief releases Start"
     );
-    assert!(has_label_containing(cx, "Saved just now"));
+    assert!(has_label_containing(cx, "Saved"));
 
     // A scan after the save adopts the file without resetting the buffer.
     advance_scan(cx);
@@ -1980,6 +1987,7 @@ fn the_triage_brief_saves_the_whole_spec_and_holds_start_until_clean(cx: &mut Te
     settle(cx);
     assert!(cx.debug_bounds("flow-triage-dirty").is_some());
     click(cx, "flow-triage-discard");
+    click(cx, "flow-triage-confirm-discard");
     assert_eq!(
         editor.read_with(cx, |state, _| state.value().to_string()),
         edited,
@@ -2005,10 +2013,397 @@ fn the_triage_brief_saves_the_whole_spec_and_holds_start_until_clean(cx: &mut Te
     );
     assert!(cx.debug_bounds("flow-triage-dirty").is_some());
     click(cx, "flow-triage-discard");
+    click(cx, "flow-triage-confirm-discard");
     assert_eq!(
         editor.read_with(cx, |state, _| state.value().to_string()),
         edited,
         "Discard restores the saved text after a toolbar edit"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_triage_band_offers_start_on_first_paint_before_the_spec_read_settles(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-first-paint");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-triage",
+        "needs-triage",
+        "Triage",
+        "The real triage request.",
+    );
+    seed_workflow(
+        &repo,
+        "run-triage",
+        "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\n\
+         [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\n",
+    );
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let any = handle.into();
+    let cx = VisualTestContext::from_window(any, cx).into_mut();
+    settle(cx);
+    // The cursor starts on the only card. Enter opens it through the board's
+    // real key path, and the low-level dispatch does not park the executor:
+    // the background `spec.md` read has not landed, so no editor exists yet.
+    let focus = page.read_with(cx, |page, _| page.board_focus_handle());
+    cx.update(|window, cx| window.focus(&focus, cx));
+    cx.cx.dispatch_keystroke(
+        any,
+        gpui::Keystroke::parse("enter").expect("the enter keystroke"),
+    );
+    paint(cx);
+    assert!(
+        cx.debug_bounds("flow-triage-editor").is_none(),
+        "the spec read has not settled on the first frame"
+    );
+    assert!(
+        cx.debug_bounds("flow-triage-reading").is_some(),
+        "the band says it is reading the spec"
+    );
+    assert!(
+        cx.debug_bounds("flow-triage-start-bar").is_some(),
+        "the footer with the primary action is drawn before the spec read lands"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-start").is_some(),
+        "the primary action is on the first paint, not only in the editor branch"
+    );
+    assert!(
+        has_label_containing(cx, "Reading spec.md…"),
+        "the footer names why Start is blocked while the read is in flight"
+    );
+    assert!(
+        cx.debug_bounds("flow-triage-open-documents").is_some(),
+        "Open in Documents rides in the same first-paint footer"
+    );
+    assert!(
+        has_label_containing(cx, "2 steps planned · starts at analyze"),
+        "the plan line rides in the same first-paint footer"
+    );
+    assert!(
+        !handle
+            .read_with(cx, |page, _| page.triage_editor_for_probe())
+            .expect("the window is open")
+            .is_some(),
+        "no editor entity exists before the read lands"
+    );
+
+    // Once the read settles the same footer enables the action.
+    pump_until_bounds(cx, "flow-triage-editor", "the triage brief editor");
+    assert!(cx.debug_bounds("flow-run-start").is_some());
+    assert!(
+        !has_label_containing(cx, "Reading spec.md…"),
+        "the reading reason is gone once the editor is ready"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn discard_and_leaving_a_dirty_triage_draft_ask_first(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-guard");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-triage",
+        "needs-triage",
+        "Triage",
+        "The real triage request.",
+    );
+    seed_workflow(
+        &repo,
+        "run-triage",
+        "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n",
+    );
+    seed_spec(
+        &repo,
+        "run-other",
+        "ready-for-agent",
+        "Other",
+        "Another run.",
+    );
+    seed_workflow(
+        &repo,
+        "run-other",
+        "[[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\n",
+    );
+    let spec_path = repo.join(".scratch/run-triage/spec.md");
+    let original = std::fs::read_to_string(&spec_path).expect("spec.md");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-triage");
+    pump_until_bounds(cx, "flow-triage-editor", "the triage brief editor");
+    let editor = handle
+        .read_with(cx, |page, _| page.triage_editor_for_probe())
+        .expect("the window is open")
+        .expect("the triage band holds the spec editor");
+    let edited = format!("{original}\nUnsaved draft.\n");
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value(SharedString::from(edited.clone()), window, cx)
+        });
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("flow-triage-dirty").is_some());
+
+    // Discard with edits asks first, and Cancel keeps the draft.
+    click(cx, "flow-triage-discard");
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("Discard the spec.md edits?").role()),
+        Some(Role::Heading),
+        "Discard with edits opens the confirmation, not a silent reset"
+    );
+    assert!(
+        cx.update(|window, _| window.try_find_by_label("Cancel").is_some()),
+        "the confirmation offers Cancel"
+    );
+    click(cx, "flow-triage-confirm-cancel");
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        edited,
+        "Cancel keeps the unsaved draft"
+    );
+    assert!(cx.debug_bounds("flow-triage-dirty").is_some());
+
+    // Confirming Discard drops the draft back to the saved text.
+    click(cx, "flow-triage-discard");
+    click(cx, "flow-triage-confirm-discard");
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        original,
+        "Discard drops the draft after confirmation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&spec_path).expect("spec.md"),
+        original,
+        "Discard never writes"
+    );
+    assert!(cx.debug_bounds("flow-triage-dirty").is_none());
+
+    // A dirty draft then Escape on the pane (after the editor releases the
+    // keyboard) asks the same question instead of closing the run.
+    let draft = format!("{original}\nAnother unsaved draft.\n");
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value(SharedString::from(draft.clone()), window, cx)
+        });
+    });
+    settle(cx);
+    let focus = handle
+        .read_with(cx, |page, _| page.run_focus_handle())
+        .expect("the window is open");
+    cx.update(|window, cx| window.focus(&focus, cx));
+    settle(cx);
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-triage").is_some(),
+        "Escape with a dirty draft does not close the run"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("Discard the spec.md edits?").role()),
+        Some(Role::Heading),
+        "Escape with a dirty draft opens the same confirmation"
+    );
+    // Escape with the confirmation up cancels it, not the run.
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-triage").is_some(),
+        "Escape on the confirmation keeps the run"
+    );
+    assert!(
+        cx.update(|window, _| window
+            .try_find_by_label("Discard the spec.md edits?")
+            .is_none()),
+        "Escape closes the confirmation"
+    );
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        draft,
+        "Escape on the confirmation keeps the draft"
+    );
+
+    // The same confirmation's Cancel button keeps the draft too.
+    click(cx, "flow-triage-discard");
+    click(cx, "flow-triage-confirm-cancel");
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        draft,
+        "Cancel keeps the draft after Escape"
+    );
+
+    // Switching to another run with a dirty draft asks the same question and
+    // keeps the triage run open until the person chooses.
+    click(cx, "flow-status-group");
+    click(cx, "flow-status-run-repo-a-run-other");
+    assert!(
+        cx.debug_bounds("flow-run-triage").is_some(),
+        "a run switch with a dirty draft does not drop it silently"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("Discard the spec.md edits?").role()),
+        Some(Role::Heading),
+        "a run switch with a dirty draft opens the same confirmation"
+    );
+    click(cx, "flow-triage-confirm-cancel");
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        draft,
+        "Cancel keeps the draft on a run switch"
+    );
+
+    // The title-bar Back is the same navigation: it asks and keeps the run.
+    click(cx, "flow-back");
+    assert!(
+        cx.debug_bounds("flow-run-triage").is_some(),
+        "Back with a dirty draft does not close the run silently"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("Discard the spec.md edits?").role()),
+        Some(Role::Heading),
+        "Back with a dirty draft opens the same confirmation"
+    );
+    click(cx, "flow-triage-confirm-cancel");
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        draft,
+        "Cancel keeps the draft after Back"
+    );
+
+    // Discarding clears the draft; then a clean buffer leaves at once.
+    click(cx, "flow-triage-discard");
+    click(cx, "flow-triage-confirm-discard");
+    assert_eq!(
+        editor.read_with(cx, |state, _| state.value().to_string()),
+        original,
+        "confirming Discard clears the draft and stays on the run"
+    );
+    assert!(cx.debug_bounds("flow-run-triage").is_some());
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-triage").is_none(),
+        "Escape with a clean brief closes the run without a question"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_triage_badge_tracks_the_real_save_state(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("triage-badge");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-triage",
+        "needs-triage",
+        "Triage",
+        "The real triage request.",
+    );
+    seed_workflow(
+        &repo,
+        "run-triage",
+        "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n",
+    );
+    let spec_path = repo.join(".scratch/run-triage/spec.md");
+    let original = std::fs::read_to_string(&spec_path).expect("spec.md");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-triage");
+    pump_until_bounds(cx, "flow-triage-editor", "the triage brief editor");
+    let editor = handle
+        .read_with(cx, |page, _| page.triage_editor_for_probe())
+        .expect("the window is open")
+        .expect("the triage band holds the spec editor");
+    assert!(
+        cx.update(|window, _| window.find_by_label("Saved").role() == Some(Role::Status)),
+        "a clean brief's badge says it is saved"
+    );
+    assert!(
+        cx.update(|window, _| window.try_find_by_label("Editing spec").is_none()),
+        "the constant Editing spec badge is gone"
+    );
+    let edited = format!("{original}\nDraft.\n");
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value(SharedString::from(edited.clone()), window, cx)
+        });
+    });
+    settle(cx);
+    assert!(
+        cx.update(|window, _| window.find_by_label("Unsaved").role() == Some(Role::Status)),
+        "a dirty brief's badge says it is unsaved"
+    );
+    click(cx, "flow-triage-save");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(&spec_path).ok().as_deref() != Some(edited.as_str()) {
+        settle(cx);
+        assert!(Instant::now() < deadline, "Save timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    settle(cx);
+    assert!(
+        cx.update(|window, _| window.find_by_label("Saved").role() == Some(Role::Status)),
+        "after a successful write the badge says saved"
+    );
+
+    // A write that the filesystem refuses says so in the same badge.
+    let issue = spec_path.parent().expect("the issue folder");
+    let mut perms = std::fs::metadata(issue)
+        .expect("issue folder")
+        .permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        perms.set_mode(0o555);
+        std::fs::set_permissions(issue, perms).expect("lock the issue folder");
+    }
+    let failed = format!("{edited}\nRefused draft.\n");
+    cx.update(|window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value(SharedString::from(failed.clone()), window, cx)
+        });
+    });
+    settle(cx);
+    click(cx, "flow-triage-save");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !has_label_containing(cx, "Save failed") {
+        settle(cx);
+        assert!(Instant::now() < deadline, "the failed save timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut open = std::fs::metadata(issue)
+            .expect("issue folder")
+            .permissions();
+        open.set_mode(0o755);
+        let _ = std::fs::set_permissions(issue, open);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&spec_path).expect("spec.md"),
+        edited,
+        "a refused save leaves the file alone"
     );
 
     cleanup(home);

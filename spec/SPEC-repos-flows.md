@@ -64,12 +64,13 @@ selection; existing Runs/Template hand-offs keep working.
   both groups are present, and a single-band list draws its rows directly under
   the chips. No folder grouping.
 - Right-click or the Menu key opens the row context menu at the pointer:
-  `Open in Warp Station`, `Open flows`, `Copy folder path`, `Archive` / `Restore`
+  `Open in Station`, `Open flows`, `Copy folder path`, `Archive` / `Restore`
   and the two-step `Remove from repositories`. Every **Open in Station**
-  affordance in this module — the repository strip action, the flow-editor
-  header action, the row-hover action and the row menu's Open in Warp Station —
-  deep-links the repository through warp-station's `open_repo` door command (or
-  a cold launch with `--repo`); it never adds an unknown path silently.
+  affordance in this module — the repository page's Open in action, the
+  flow-editor header action, the row-hover action and the row menu's Open in
+  Station — carries that one name and deep-links the repository through
+  warp-station's `open_repo` door command (or a cold launch with `--repo`); it
+  never adds an unknown path silently.
   Warp-station resolves path aliases (for example a symlinked parent folder)
   before selecting, so the running window opens the matching repository even
   when the two apps spell the path differently. The existing row-hover
@@ -139,6 +140,35 @@ selection; existing Runs/Template hand-offs keep working.
   honest unreadable state or back to the list, never a crash or a stale graph.
   The read-only graph/inspector body from `flow-views` remains the example
   preview in `flow-compose`.
+
+### Repository landing: Needs you → Open in → Status → Flows
+
+Decision D3 (`SPEC-ui-language` S3) makes the repository page a landing. Above
+the flow cards, in this order:
+
+1. **Needs you** (`flow-repo-needs-you`) — one row per run in **Waiting or
+   Blocked** (`title · step · age`; the same `Column::is_attention` predicate
+   the Repos list row and the board lane read), each a button whose accessible
+   name is `Open <title>, <step>, <age>` and which opens that run. One extra
+   informational row (`uncommitted changes`, not a button) appears when the
+   working tree is dirty. When nothing needs a person the card says so in the
+   same sentence shape: `Nothing needs you · N flows · clean` (the flow count
+   through the one plural rule). The list row's `1 waiting · 1 blocked` is
+   therefore answered by the page it opens.
+2. **Open in** (`flow-repo-open-in`) — **Open in Station** and the folder path
+   with the existing `Copy folder path` verb (the same one the row menu
+   offers); no new capability is invented.
+3. **Status** (`flow-repo-status`) — the repository facts strip, moved from
+   the page's first element to a reference card below the two action cards.
+   Its loading/ready/error/non-git states and `flow-repo-flows-facts` selectors
+   are unchanged; the **Open in Station** action lives once, in the Open in
+   card, never in the strip.
+4. **Flows** — the existing composer and flow cards, unchanged: a zero-flow
+   repository still auto-opens the composer with the quiet empty sentence.
+
+Opening a run from a Needs you row lands on that run's Run tab; the history
+gets one push for the repository page, so title-bar Back returns to the
+repository landing.
 
 ### Routing, history and search
 

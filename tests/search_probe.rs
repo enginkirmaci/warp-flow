@@ -511,8 +511,8 @@ fn runs_search_filters_cards_header_and_counts_while_the_repository_list_stays_c
     });
     assert_eq!(
         history_len(handle, cx),
-        0,
-        "typing, clearing, filtering and scoping never push history"
+        2,
+        "typing, clearing and filtering never push history; the two scope moves each do"
     );
 
     cleanup(home);

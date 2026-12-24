@@ -547,6 +547,10 @@ fn scan_run(
         .as_ref()
         .map(|doc| doc.body.clone())
         .unwrap_or_default();
+    // summary.md: the result gate's own evidence. Read here so the gate card
+    // names and previews the document without touching the filesystem in a
+    // frame; an absent or unreadable file is simply no summary.
+    let result_summary = fs::read_to_string(dir.join("summary.md")).ok();
     let title = title_of(spec_doc.as_ref(), &id);
     let spec_status = spec_doc.as_ref().and_then(|doc| doc.value("status"));
 
@@ -675,6 +679,7 @@ fn scan_run(
         workflow_note,
         steps,
         spec,
+        result_summary,
         tasks: tasks_markdown,
         sessions,
         repairs,

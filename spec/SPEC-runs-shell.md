@@ -117,7 +117,7 @@ not auto-folded below 1180 px.
   its runs. Remove from repositories remains a two-step destructive action,
   separate from Archive.
 - A right-click on a row, or the Menu key on the scope cursor, opens the shared
-  context menu: Open in Warp Station, Open flows (from Runs this moves to the
+  context menu: Open in Station, Open flows (from Runs this moves to the
   Repositories section and opens that repository's flow view), Copy folder
   path, Archive / Restore and Remove from repositories. Escape closes the menu
   or the sort menu first.

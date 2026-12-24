@@ -633,6 +633,10 @@ pub struct Run {
     pub steps: Vec<StepView>,
     /// `spec.md`'s body, rendered read-only in the detail pane.
     pub spec: String,
+    /// `summary.md`'s body when the issue folder has one, read by the scan so
+    /// the result gate can name and preview its evidence without a filesystem
+    /// call in a frame. `None` when the folder has no readable summary.
+    pub result_summary: Option<String>,
     /// `tasks.md` when the run has one, else a markdown summary built from
     /// `issues/<NN>-*.md`.
     pub tasks: String,

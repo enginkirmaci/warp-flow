@@ -1324,6 +1324,7 @@ mod tests {
             }],
             stop_reason: Some("The harness step failed".to_owned()),
             spec: String::new(),
+            result_summary: None,
             tasks: String::new(),
             sessions: vec![Session {
                 session: "session-secret-id".to_owned(),
