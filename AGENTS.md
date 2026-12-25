@@ -168,7 +168,10 @@ The flow reviewer (`flow-review` on `opencode-v2-flow`) is read-only in source:
 the only edit it may make is its `review-NN.md` artifact under the issue
 folder's `.scratch/` in the main checkout — the absolute path the prompt
 names (the profile also allows `.scratch/` under a task worktree, but the
-engine reads only the main checkout's copy). Its shell is limited to the
+engine reads only the main checkout's copy). `external_directory` is open for
+both flow agents, so a reviewer can read a sibling project, the kit checkout
+or the cargo sources it needs to verify an API; its `edit` stays limited to
+`.scratch/`. Its shell is limited to the
 read-only git commands the review skill needs for branch, HEAD and diff
 (`git rev-parse`, `git branch --show-current`, `git diff`, `git status`,
 `git log`, `git show`). A failed harness session is interrupted best effort
