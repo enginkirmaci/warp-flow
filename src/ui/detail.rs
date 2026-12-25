@@ -8,6 +8,8 @@
 //! underline. The tab bodies are the screens: the Run tab is
 //! [`crate::ui::run`]'s, and Changes and Documents are their own entities.
 
+use std::time::SystemTime;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClipboardItem, Context, FontWeight, SharedString, Window, div, px, relative,
@@ -20,6 +22,7 @@ use warpui_kit_core::{A11y as _, controls, icon, shell};
 use crate::store::{self, Run, RunState};
 use crate::theme;
 use crate::ui::plural;
+use crate::ui::run_timing::RunTiming;
 use crate::ui::runs::{state_hue, state_icon};
 use crate::ui::screens::Screen;
 use crate::ui::view_state::RunTab;
@@ -109,6 +112,12 @@ impl FlowApp {
             .iter()
             .filter(|task| task.worktree.is_some())
             .count();
+        let timing = RunTiming::read(run, SystemTime::now());
+        let updated = match run.age() {
+            Some(age) if age == "now" => "Updated now".to_owned(),
+            Some(age) => format!("Updated {age} ago"),
+            None => "no timestamp".to_owned(),
+        };
 
         let mut facts = div()
             .flex()
@@ -221,18 +230,19 @@ impl FlowApp {
             }
             facts = facts.child(pill);
         }
-        facts = facts.child(div().flex_1()).child(
-            div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_size(px(theme::font_sub()))
-                .text_color(theme::text_dim())
-                .child(match run.age() {
-                    Some(age) if age == "now" => "Updated now".to_owned(),
-                    Some(age) => format!("Updated {age} ago"),
-                    None => "no timestamp".to_owned(),
-                }),
-        );
+        // The timing block owns the updated line when the record carries a
+        // start. A run with no readable `started:` keeps the old right-aligned
+        // age, so no head loses its freshness fact.
+        if timing.is_none() {
+            facts = facts.child(div().flex_1()).child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(updated.clone()),
+            );
+        }
 
         let copy_id = run.key.id.clone();
         let mut ids = div()
@@ -325,9 +335,25 @@ impl FlowApp {
             .flex_col()
             .gap(px(theme::scaled(5.)))
             .mt(px(theme::scaled(7.)))
+            .flex_1()
             .min_w_0()
             .child(facts)
             .child(ids);
+
+        // The left column keeps the chips and ids; the right column carries
+        // the tail of the heading: the elapsed total, its start/now line, the
+        // phase bar and the freshness fact. The status pill and the run's
+        // actions stay above both, in the title row.
+        let mut meta = div()
+            .debug_selector(|| "flow-run-meta-row".into())
+            .flex()
+            .items_start()
+            .gap(px(theme::scaled(20.)))
+            .min_w_0()
+            .child(sub);
+        if let Some(timing) = &timing {
+            meta = meta.child(run_timing_block(timing, &updated));
+        }
 
         let mut tabs = div()
             .debug_selector(|| "flow-run-tabs".into())
@@ -408,7 +434,7 @@ impl FlowApp {
                     .child(state_pill(run, self.driving(&run.key)))
                     .child(self.render_run_actions(run, cx)),
             )
-            .child(sub)
+            .child(meta)
             .child({
                 tabs = tabs.on_mouse_down(
                     gpui::MouseButton::Left,
@@ -604,6 +630,133 @@ impl FlowApp {
         self.selected_repo
             .clone()
             .or_else(|| self.snapshot.repos.first().map(|repo| repo.path.clone()))
+    }
+}
+
+/// The run head's timing block: the wall-clock total, its start/now line, the
+/// recorded phase bar and the freshness fact that used to sit in the facts
+/// row.
+fn run_timing_block(timing: &RunTiming, updated: &str) -> AnyElement {
+    let bar_width = theme::scaled(330.);
+    let total_phase_ms = timing
+        .phases
+        .iter()
+        .map(|phase| phase.ms)
+        .fold(0u64, u64::saturating_add);
+    let mut bar = div()
+        .id("flow-run-timing-bar")
+        .debug_selector(|| "flow-run-timing-bar".into())
+        .flex()
+        .items_center()
+        .gap(px(1.))
+        .w(px(bar_width))
+        .h(px(theme::scaled(4.)))
+        .mt(px(theme::scaled(7.)))
+        .rounded(px(theme::scaled(2.)))
+        .overflow_hidden()
+        .bg(theme::hairline());
+    if total_phase_ms > 0 {
+        let gaps = timing.phases.len().saturating_sub(1) as f32;
+        let available = (bar_width - gaps).max(1.);
+        for phase in &timing.phases {
+            let width = (available * (phase.ms as f32 / total_phase_ms as f32)).max(2.);
+            bar = bar.child(
+                div()
+                    .h_full()
+                    .w(px(width))
+                    .bg(timing_phase_color(&phase.name)),
+            );
+        }
+    }
+    let total = timing.total_words();
+    div()
+        .id("flow-run-timing")
+        .debug_selector(|| "flow-run-timing".into())
+        .role(gpui::Role::Status)
+        .aria_label(timing.aria_label())
+        .test_support()
+        .flex()
+        .flex_shrink_0()
+        .flex_col()
+        .items_end()
+        .w(px(bar_width))
+        .mt(px(theme::scaled(7.)))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .justify_end()
+                .gap(px(theme::scaled(8.)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::scaled(6.)))
+                        .child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .when(timing.live, |dot| dot.bg(theme::BEHIND))
+                                .when(!timing.live, |dot| dot.bg(theme::text_muted())),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(theme::font_micro()))
+                                .text_color(theme::text_muted())
+                                .child("TOTAL"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("flow-run-total")
+                        .debug_selector(|| "flow-run-total".into())
+                        .test_support()
+                        .whitespace_nowrap()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(theme::font_list_title()))
+                        .line_height(relative(1.1))
+                        .text_color(theme::text())
+                        .child(total),
+                ),
+        )
+        .child(
+            div()
+                .id("flow-run-span")
+                .debug_selector(|| "flow-run-span".into())
+                .test_support()
+                .mt(px(theme::scaled(3.)))
+                .whitespace_nowrap()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_dim())
+                .child(timing.span_words()),
+        )
+        .child(bar)
+        .child(
+            div()
+                .id("flow-run-timing-updated")
+                .debug_selector(|| "flow-run-timing-updated".into())
+                .test_support()
+                .mt(px(theme::scaled(5.)))
+                .whitespace_nowrap()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child(updated.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// The phase bar's steel family, derived from the live palette so a Copper
+/// window keeps its warm accent and a Gray one its muted steel.
+fn timing_phase_color(name: &str) -> gpui::Rgba {
+    match name {
+        "Plan" => theme::mix(theme::panel(), theme::accent(), 0.32),
+        "Build" => theme::mix(theme::panel(), theme::accent(), 0.55),
+        "Verify" => theme::accent_ink(),
+        "Merge" => theme::mix(theme::panel(), theme::accent(), 0.72),
+        "Close" => theme::mix(theme::panel(), theme::accent(), 0.18),
+        _ => theme::accent(),
     }
 }
 

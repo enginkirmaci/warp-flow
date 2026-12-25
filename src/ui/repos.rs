@@ -35,9 +35,7 @@ use warpui_kit_core::{A11y as _, controls, icon, shell};
 use crate::store::{self, Column};
 use crate::theme;
 use crate::ui::board::menu_option;
-use crate::ui::copy;
 use crate::ui::plural;
-
 use crate::ui::search;
 use crate::ui::window::FlowApp;
 
@@ -525,7 +523,7 @@ impl FlowApp {
         let selector = format!("{prefix}filter-{}", filter.key());
         // The count is part of the name but never of the word: a screen reader
         // hears "Favorites, 1", never a sentence that reads "Favorites one".
-        let aria = format!("{}, {count}", filter.chip_label());
+        let aria = format!("{}, {count}", filter.label());
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -551,7 +549,7 @@ impl FlowApp {
                 theme::text_muted()
             })
             .on_click(cx.listener(move |this, _, _, cx| this.set_repo_filter(filter, cx)))
-            .child(filter.chip_label())
+            .child(filter.label())
             // A quiet badge, not part of the word: the chip keeps its
             // group's selection even at 0, so clicking it again leaves.
             .child(
@@ -1007,24 +1005,6 @@ pub(crate) struct RepoTotals {
     pub(crate) dirty: usize,
     pub(crate) favorites: usize,
     pub(crate) archived: usize,
-}
-
-/// A scope filter's chip word. The store keeps the bare word every other
-/// surface reads (`filter.label()`); a chip needs "All repositories" rather
-/// than a bare "All" beside a caption, so the chip names the thing it picks.
-trait ChipLabel {
-    fn chip_label(&self) -> String;
-}
-
-impl ChipLabel for store::RepoFilter {
-    fn chip_label(&self) -> String {
-        match self {
-            Self::All => format!("All {}", copy::REPOSITORIES.many),
-            Self::Favorites => "Favorites".to_owned(),
-            Self::Archive => "Archive".to_owned(),
-            Self::Attention => store::RepoFilter::Attention.label().to_owned(),
-        }
-    }
 }
 
 /// Open a repository in Warp Station, selecting it in the running window when

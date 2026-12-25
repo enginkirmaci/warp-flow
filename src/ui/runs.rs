@@ -45,10 +45,6 @@ use crate::ui::new_run;
 use crate::ui::plural;
 use crate::ui::window::FlowApp;
 
-/// The Runs scope control's caption: the one line that says these chips pick
-/// repositories, not runs.
-const SCOPE_CAPTION: &str = "Repositories:";
-
 /// The sort row's caption: the visible words that name what the trigger
 /// orders. The trigger's accessible name is the full sentence
 /// (`Sort repositories: Attention first`), so both read the one phrase.
@@ -140,38 +136,19 @@ impl FlowApp {
                     .items_center()
                     .flex_wrap()
                     .gap(px(4.))
-                    // The group's caption is the control's own name: these
-                    // chips scope the repository list, they never narrow the
+                    // The same repository scope Warp Station draws: All,
+                    // Needs attention, Favorites, Archive in one row. These
+                    // chips scope the repository list; they never narrow the
                     // board's cards (that is the board's `Show:` menu).
-                    .child(
-                        div()
-                            .id("flow-runs-scope-caption")
-                            .debug_selector(|| "flow-runs-scope-caption".into())
-                            .role(gpui::Role::Label)
-                            .aria_label(SCOPE_CAPTION)
-                            .test_support()
-                            .flex_shrink_0()
-                            .mr(px(2.))
-                            .text_size(px(theme::font_row_meta()))
-                            .text_color(theme::text_dim())
-                            .child(SCOPE_CAPTION),
-                    )
-                    // The Runs list carries no attention chip: the All Repos
-                    // row's own state line counts attention, so the scope
-                    // control stays three ways (all, favorites, archive).
-                    .children(
-                        [RepoFilter::All, RepoFilter::Favorites, RepoFilter::Archive].map(
-                            |filter| {
-                                let count = match filter {
-                                    RepoFilter::All => totals.active,
-                                    RepoFilter::Attention => totals.attention,
-                                    RepoFilter::Favorites => totals.favorites,
-                                    RepoFilter::Archive => totals.archived,
-                                };
-                                self.repo_filter_chip(filter, count, "flow-runs-", cx)
-                            },
-                        ),
-                    ),
+                    .children(RepoFilter::ALL.map(|filter| {
+                        let count = match filter {
+                            RepoFilter::All => totals.active,
+                            RepoFilter::Attention => totals.attention,
+                            RepoFilter::Favorites => totals.favorites,
+                            RepoFilter::Archive => totals.archived,
+                        };
+                        self.repo_filter_chip(filter, count, "flow-runs-", cx)
+                    })),
             )
             .child(
                 div()

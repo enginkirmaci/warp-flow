@@ -23,7 +23,7 @@ mod views;
 pub use model::{
     Column, FlowSource, FlowView, LaneView, LogGroup, Question, Repair, RepoFilter, RepoSort,
     RepoView, Run, RunFilter, RunKey, RunRow, RunState, ScopeCounts, Session, Snapshot,
-    StepEvidence, StepState, StepView, TaskProgress, TaskRow, age_words,
+    StepEvidence, StepState, StepView, TaskProgress, TaskRow, age_words, parse_stamp,
 };
 pub use reads::{is_attempt_row, step_attempts};
 pub use scan::{Scanner, scan};

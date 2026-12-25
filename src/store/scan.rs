@@ -13,7 +13,7 @@ use warp_flow_core::graph::{StepKind, Workflow};
 use warp_flow_core::layout;
 use warp_flow_core::worktree::Repo;
 
-use super::model::{Column, FlowView, RepoView, Run, RunKey, RunState, Snapshot};
+use super::model::{Column, FlowView, RepoView, Run, RunKey, RunState, Snapshot, parse_stamp};
 use super::reads::{
     is_attempt_row, open_questions, read_doc, read_evidence, read_repairs, read_sessions,
     read_tasks, read_workflow, table_rows, title_of, workflow_name,
@@ -572,6 +572,10 @@ fn scan_run(
         run_doc.as_ref().and_then(|doc| doc.value("status")),
         spec_status,
     );
+    let started = run_doc
+        .as_ref()
+        .and_then(|doc| doc.value("started"))
+        .and_then(parse_stamp);
     let held_result = run_doc
         .as_ref()
         .and_then(|doc| doc.value("held_result"))
@@ -696,6 +700,7 @@ fn scan_run(
         repairs,
         evidence,
         note,
+        started,
         // the age a row shows: `run.md`'s own write, else the folder's
         updated: modified_at(&dir.join("run.md")).or_else(|| modified_at(dir)),
         scan_stamp,

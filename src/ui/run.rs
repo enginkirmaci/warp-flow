@@ -248,6 +248,24 @@ impl FlowApp {
         cx.notify();
     }
 
+    /// Delete an abandoned run for good after its confirmation. The store is
+    /// re-read at once so the folder leaves the board and the open detail in
+    /// the same breath as the delete.
+    pub(crate) fn delete_run(&mut self, key: crate::store::RunKey, cx: &mut Context<Self>) {
+        self.run_ui.delete_confirm = None;
+        let Some(run) = self.snapshot.find(&key).cloned() else {
+            return;
+        };
+        match crate::run_delete::RunDelete::from_run(&run).delete() {
+            Ok(_) => {
+                self.run_ui.action_error = None;
+                self.refresh_now(cx);
+            }
+            Err(error) => self.run_ui.action_error = Some(error),
+        }
+        cx.notify();
+    }
+
     // ---- rendering ---------------------------------------------------------
 
     /// Prepare the Run tab for `prep`: the host's key, the pick reset and the
@@ -1667,6 +1685,7 @@ impl FlowApp {
     pub(crate) fn close_run_menu(&mut self, cx: &mut Context<Self>) {
         self.run_ui.run_menu_open = false;
         self.run_ui.abandon_confirm = None;
+        self.run_ui.delete_confirm = None;
         cx.notify();
     }
 
@@ -1782,6 +1801,68 @@ impl FlowApp {
         ));
         if let Some(row) = self.render_explain_menu_row(run, host, cx) {
             menu = menu.child(row);
+        }
+
+        // An abandoned run is the one terminal record a person may delete:
+        // the run and the debris it left (worktrees and task branches) go
+        // together, so the action is armed once and then confirmed.
+        if run.status == RunState::Abandoned {
+            let armed = self.run_ui.delete_confirm.as_ref() == Some(&run.key);
+            let key = run.key.clone();
+            let stopping = host.is_some_and(|host| {
+                matches!(
+                    host.phase,
+                    Phase::Starting | Phase::Running | Phase::Pausing | Phase::Finishing
+                )
+            });
+            let row = controls::menu_row_with_icon(
+                "flow-run-delete",
+                if armed {
+                    "Click again to delete"
+                } else {
+                    "Delete run"
+                },
+                "icons/icon-trash.svg",
+                theme::DANGER,
+                None,
+                true,
+                theme::font_control(),
+                cx.listener(move |this, _, _, cx| {
+                    if stopping {
+                        return;
+                    }
+                    if this.run_ui.delete_confirm.as_ref() == Some(&key) {
+                        this.close_run_menu(cx);
+                        this.delete_run(key.clone(), cx);
+                    } else {
+                        this.run_ui.delete_confirm = Some(key.clone());
+                        cx.notify();
+                    }
+                }),
+            );
+            menu = menu
+                .child(div().my(px(4.)).h(px(1.)).w_full().bg(theme::hairline()))
+                .child(if stopping {
+                    div()
+                        .id("flow-run-delete-slot")
+                        .opacity(0.55)
+                        .tooltip(tooltip_text("The run is still stopping."))
+                        .child(row)
+                        .into_any_element()
+                } else {
+                    row
+                });
+            if armed {
+                menu = menu.child(
+                    div()
+                        .px(px(theme::scaled(10.)))
+                        .pb(px(theme::scaled(6.)))
+                        .max_w(px(theme::scaled(230.)))
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child("Removes the issue folder, its worktrees and branches."),
+                );
+            }
         }
 
         if let Some(abandon) = plan.abandon {
@@ -2492,6 +2573,7 @@ mod tests {
             repairs: Vec::new(),
             evidence: Vec::new(),
             note: None,
+            started: None,
             updated: None,
             scan_stamp: 0,
         }

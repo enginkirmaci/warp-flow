@@ -1364,6 +1364,7 @@ mod tests {
                 output: Some("cargo test failed\nassertion failed".to_owned()),
             }],
             note: None,
+            started: None,
             updated: None,
             scan_stamp: 0,
             rows: vec![RunRow {

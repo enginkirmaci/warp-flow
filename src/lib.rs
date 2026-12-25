@@ -13,6 +13,7 @@ pub mod notify;
 pub mod paths;
 pub mod repo_facts;
 pub mod run_create;
+pub mod run_delete;
 pub mod store;
 pub mod theme;
 pub mod ui;

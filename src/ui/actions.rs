@@ -341,6 +341,7 @@ mod tests {
             repairs: Vec::new(),
             evidence: Vec::new(),
             note: None,
+            started: None,
             updated: None,
             scan_stamp: 0,
         }

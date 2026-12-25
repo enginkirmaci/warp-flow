@@ -338,6 +338,9 @@ pub(crate) struct RunScreenState {
     pub action_error: Option<String>,
     /// The run whose Abandon is waiting for its one-step confirmation.
     pub abandon_confirm: Option<RunKey>,
+    /// The abandoned run whose Delete is waiting for its one-step
+    /// confirmation. It resets with the menu and the pane.
+    pub delete_confirm: Option<RunKey>,
     /// Whether the run head's overflow menu is open, and where its trigger
     /// painted last frame. It is part of the per-run view state and resets
     /// with the pane.
@@ -953,8 +956,16 @@ impl FlowApp {
         if !changed {
             // The snapshot is the only data compared, so an unchanged poll
             // keeps the frame — but the first reading still has to drop the
-            // "reading repositories" chrome it was armed with.
-            if was_scanning {
+            // "reading repositories" chrome it was armed with. An open live
+            // run also repaints on the same beat so the head's elapsed total
+            // and `Now` clock keep moving while no artifact changed.
+            let ticking = self.section == Section::Runs
+                && self.selected_run.as_ref().is_some_and(|key| {
+                    self.snapshot
+                        .find(key)
+                        .is_some_and(|run| !run.status.is_terminal())
+                });
+            if was_scanning || ticking {
                 cx.notify();
             }
             return;

@@ -2,7 +2,7 @@
 //! renders, and the records a scan fills them with.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use warp_flow_core::artifact::Status;
@@ -650,6 +650,9 @@ pub struct Run {
     pub evidence: Vec<StepEvidence>,
     /// The first artifact problem found while scanning this folder.
     pub note: Option<String>,
+    /// When `run.md` says the run started, in UTC. `None` for an older
+    /// record without `started:`; a run that has not started has none either.
+    pub started: Option<SystemTime>,
     /// When the folder last changed: the age the run row and the run strip
     /// show. `run.md`'s own timestamp when it exists, else the folder's.
     pub updated: Option<SystemTime>,
@@ -760,6 +763,51 @@ impl Run {
                 .any(|step| step.id == question.asked_by && step.kind == Some(StepKind::Question))
         })
     }
+}
+
+/// The UTC instant an RFC 3339 timestamp with second precision names.
+///
+/// `run.md` writes its `started:` in this dialect, the same second-precision
+/// UTC shape the engine's own writer uses. Anything else is `None`: a
+/// malformed or timezone-less stamp never becomes a made-up start for the
+/// elapsed total.
+pub fn parse_stamp(stamp: &str) -> Option<SystemTime> {
+    let (date, rest) = stamp.trim().split_once('T')?;
+    let rest = rest.strip_suffix('Z').unwrap_or(rest);
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut clock = rest.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second: i64 = clock.next()?.parse().ok()?;
+    if clock.next().is_some()
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..61).contains(&second)
+    {
+        return None;
+    }
+    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    u64::try_from(seconds)
+        .ok()
+        .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// Days since 1970-01-01 for a civil date, the inverse of the engine's own
+/// civil-date conversion.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let month_prime = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * month_prime + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// A timestamp as a row shows it: `now`, `3m`, `2h`, `5d`.

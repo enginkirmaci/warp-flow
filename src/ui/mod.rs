@@ -23,6 +23,7 @@ pub mod repos_add;
 pub mod review_modal;
 pub mod run;
 pub mod run_explain;
+pub mod run_timing;
 pub mod runs;
 pub mod screens;
 pub mod search;
