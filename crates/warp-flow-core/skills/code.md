@@ -48,6 +48,12 @@ directory; `main` is not yours to touch.
   `git checkout <other-ref> -- …`); they are not inputs to this run, and
   copying one invalidates it. The only history you need is your branch and
   `main`.
+- When a test opens two app probes (or anything else that holds a
+  process-global lock), drop the first probe before opening the second; the
+  second would wait on the same lock and the test would deadlock. If a test
+  command can hang, give the shell tool at most a 10-minute timeout so its
+  timeout returns to you before the engine's 15-minute silence window; isolate
+  a hanging probe by running one test at a time.
 - Touch only this task's files. Another task has its own worktree and its own
   branch.
 - Never weaken, skip or delete an existing test to make a change pass. If a

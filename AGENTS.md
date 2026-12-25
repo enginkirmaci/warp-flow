@@ -183,6 +183,13 @@ rewrites a review step's harness or agent. A failed harness session is
 interrupted best effort before the step's retry, so a provider error never
 leaves two sessions running beside each other.
 
+The harness door's silence window is 900 s, longer than the harness shell
+tool's 600 s timeout, so a hung command's own timeout returns to the session
+before the engine cuts the turn. A timeout repair names the last running tool
+and its command. Interrupt remains best effort: a shell tool that is already
+running may outlive the interrupt, so the timeout window is the first line of
+defence.
+
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
 

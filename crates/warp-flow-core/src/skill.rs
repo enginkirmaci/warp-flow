@@ -105,4 +105,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn the_code_skill_warns_about_double_held_probe_locks_and_long_test_timeouts() {
+        let code = document("code").expect("the code skill");
+        let text = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains("process-global lock"),
+            "a probe must release its shared guard before opening another"
+        );
+        assert!(
+            text.contains("10-minute timeout"),
+            "a test command must time out before the engine's silence window"
+        );
+        let review = document("review").expect("the review skill");
+        let review = review.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            review.contains("process-global guard"),
+            "a reviewer must check a probe that opens two app instances"
+        );
+    }
 }

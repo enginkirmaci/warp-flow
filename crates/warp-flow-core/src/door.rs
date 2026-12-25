@@ -70,14 +70,18 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 /// treated as stuck.
 ///
 /// Silence is the signal, not elapsed time: a working turn streams `part`,
-/// `message` and `tool` frames, so a session that is quiet for ten minutes is
-/// hung rather than thinking — long enough for one cold compile inside a tool
-/// call, which pushes nothing until it settles.
+/// `message` and `tool` frames, so a session that is quiet for fifteen minutes
+/// is hung rather than thinking — long enough for one cold compile inside a
+/// tool call, which pushes nothing until it settles.
+///
+/// It must outlast the harness shell tool's own ten-minute timeout: a hung
+/// command must return its timeout to the session so the session can act on
+/// it, instead of the engine cutting the turn first and retrying blind.
 ///
 /// This was 90 s measured on an idle wait that only counted `session-status
 /// idle`, which killed every real analysis at the cap while it was still
 /// pushing frames.
-const IDLE_SILENCE: Duration = Duration::from_secs(600);
+const IDLE_SILENCE: Duration = Duration::from_secs(900);
 
 /// The cap on one prompted turn, however busy the session looks.
 ///
@@ -1253,6 +1257,12 @@ impl DoorHarness {
                         self.timeouts.turn
                     ),
                 };
+                // Read the tool before interrupting: the interrupt may clear
+                // the part, and the repair needs the command that was hung.
+                let running_tool = self
+                    .last_running_tool(harness, &session, &directory)
+                    .ok()
+                    .flatten();
                 let mut interrupted = reason;
                 let interrupt = json!({
                     "harness": harness,
@@ -1264,6 +1274,9 @@ impl DoorHarness {
                     Err(error) => {
                         interrupted.push_str(&format!("; interrupt failed: {error}"));
                     }
+                }
+                if let Some(tool) = running_tool {
+                    interrupted.push_str(&format!("; last running tool: {tool}"));
                 }
                 let transcript = self.transcript_text(harness, &session, &directory);
                 let recorded = match &transcript {
@@ -1549,6 +1562,59 @@ impl DoorHarness {
             }
         }
         Ok(text)
+    }
+
+    /// The tool a timed-out session was still running, if the transcript
+    /// names one.
+    ///
+    /// The latest assistant message carries the tool part while a command is
+    /// in flight. Naming it in the repair is what tells the next attempt what
+    /// hung instead of leaving it to run the same command blind.
+    fn last_running_tool(
+        &self,
+        harness: &str,
+        session: &str,
+        directory: &str,
+    ) -> Result<Option<String>> {
+        let answer = self.call(
+            "transcript",
+            json!({"harness": harness, "session": session, "directory": directory}),
+        )?;
+        let messages = answer
+            .get("messages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                Error::Harness(
+                    "`harness transcript` answered without a `messages` array".to_owned(),
+                )
+            })?;
+        let Some(message) = messages
+            .iter()
+            .rev()
+            .find(|entry| message_role(entry) == Some("assistant"))
+        else {
+            return Ok(None);
+        };
+        let Some(parts) = message.get("parts").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        for part in parts.iter().rev() {
+            let Some(payload) = part.get("payload") else {
+                continue;
+            };
+            if payload.get("kind").and_then(Value::as_str) != Some("tool") {
+                continue;
+            }
+            let running = payload
+                .get("state")
+                .and_then(|state| state.get("kind"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "running" || kind == "pending");
+            if running {
+                return Ok(Some(running_tool_label(payload)));
+            }
+        }
+        Ok(None)
     }
 
     /// One `harness` method call.
@@ -2010,6 +2076,32 @@ fn with_partial_text(reason: String, transcript: Result<String>) -> String {
         Err(error) => reason.push_str(&format!("; transcript unavailable: {error}")),
     }
     reason
+}
+
+/// A tool part as the repair names it: the tool and, for a shell, its command.
+fn running_tool_label(payload: &Value) -> String {
+    let name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    match payload
+        .get("input")
+        .and_then(|input| input.get("command"))
+        .and_then(Value::as_str)
+    {
+        Some(command) => format!("`{name}` `{}`", one_line(command, 300)),
+        None => format!("`{name}`"),
+    }
+}
+
+/// Collapse whitespace and cap a reason excerpt at `limit` characters.
+fn one_line(text: &str, limit: usize) -> String {
+    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > limit {
+        line = line.chars().take(limit).collect();
+        line.push('…');
+    }
+    line
 }
 
 /// The role of one transcript entry.
@@ -2479,6 +2571,11 @@ mod tests {
         assert!(
             timeouts.idle >= Duration::from_secs(300),
             "the silence window must outlast one long model or tool call: {:?}",
+            timeouts.idle
+        );
+        assert!(
+            timeouts.idle > Duration::from_secs(600),
+            "the silence window must outlast the harness shell tool's 600 s timeout: {:?}",
             timeouts.idle
         );
         assert!(

@@ -27,6 +27,8 @@ commit. Report what you find; you may not widen the task.
    accessibility behaviour for UI.
 4. **Tests.** Do they assert the acceptance criteria, or something adjacent?
    Would they fail if the feature regressed?
+   A probe that opens two app instances must release the first instance's
+   process-global guard before the second; otherwise the test deadlocks.
 5. **Facts.** Check the facts the spec and the task file state: API
    signatures, syntax, paths, names, commands. A fact that is wrong is a
    finding: name where it is written, what it says, and what the code or the

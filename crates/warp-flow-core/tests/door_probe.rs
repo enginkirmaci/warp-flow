@@ -437,7 +437,18 @@ fn serve(
                         Mode::Streaming => "streamed",
                         _ => "ok",
                     };
-                    send(&mut writer, &transcript_answer(&id, &prompt, text))
+                    let answer = if matches!(mode, Mode::NeverIdle) {
+                        transcript_answer_with_tool(
+                            &id,
+                            &prompt,
+                            text,
+                            "shell",
+                            "cargo test --locked image_context_menu",
+                        )
+                    } else {
+                        transcript_answer(&id, &prompt, text)
+                    };
+                    send(&mut writer, &answer)
                 }
             }
             ("harness", Some("interrupt")) => send(&mut writer, &json!({"id": id, "ok": true})),
@@ -726,6 +737,32 @@ fn transcript_answer(id: &Value, prompt: &str, assistant: &str) -> Value {
             },
         ],
     })
+}
+
+/// The same transcript with a still-running tool part in the latest assistant
+/// message, as a timed-out shell command leaves it.
+fn transcript_answer_with_tool(
+    id: &Value,
+    prompt: &str,
+    assistant: &str,
+    tool: &str,
+    command: &str,
+) -> Value {
+    let mut answer = transcript_answer(id, prompt, assistant);
+    if let Some(parts) = answer["messages"][1]["parts"].as_array_mut() {
+        parts.push(json!({
+            "id": "dsh-1-1-tool",
+            "payload": {
+                "kind": "tool",
+                "name": tool,
+                "state": {"kind": "running"},
+                "input": {"command": command},
+                "title": null,
+                "metadata": null,
+            },
+        }));
+    }
+    answer
 }
 
 fn push_event(
@@ -1121,6 +1158,14 @@ fn a_session_that_never_idles_is_interrupted_and_reported_blocked() {
             assert!(
                 reason.contains("partial transcript"),
                 "the partial text is quoted: {reason}"
+            );
+            assert!(
+                reason.contains("last running tool"),
+                "the repair names the tool that was still running: {reason}"
+            );
+            assert!(
+                reason.contains("`shell` `cargo test --locked image_context_menu`"),
+                "the repair names the hung command: {reason}"
             );
         }
         other => panic!("expected Blocked, got {other:?}"),
