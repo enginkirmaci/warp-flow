@@ -28,7 +28,13 @@ directory; `main` is not yours to touch.
    crates they touched: in a flow run the gates already run fmt, clippy and the
    full suite after your commit. Run the full suite only when a repository
    instruction explicitly asks the flow's `code` step itself to.
-5. Commit on the task branch. The subject names the task; the body says what
+5. Before committing, walk every `Done when` line and every acceptance
+   criterion the task or spec names. For each one, name the test or probe case
+   that proves it and run that target; add the missing test yourself instead of
+   leaving the gap for the reviewer. Cover the failure path and the lifecycle,
+   notice or row details the task promises, not only the happy path. Report the
+   criterion-to-test mapping when you finish.
+6. Commit on the task branch. The subject names the task; the body says what
    changed and why. If the repository bumps its version on commit (a pre-commit
    hook) and the flow has a bump gate, commit with
    `WARP_VERSION_SKIP=1 git commit …`. The version belongs to the bump gate on
