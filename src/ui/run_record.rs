@@ -449,7 +449,7 @@ impl FlowApp {
                             .child(
                                 if state == StepState::Running
                                     && !motion::reduced()
-                                    && self.run_driven(run)
+                                    && self.run_active(run)
                                 {
                                     // The selected step's tile is the same promise
                                     // the rail row keeps: motion only while this
@@ -1249,37 +1249,52 @@ impl FlowApp {
                 )
                 .child(
                     div()
-                        .id(SharedString::from(meta_selector.clone()))
-                        .debug_selector(move || meta_selector.clone())
+                        .relative()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(5.))
-                        .font_family(theme::code_font())
-                        .text_size(px(theme::font_micro()))
-                        .when(file.binary, |meta| {
-                            meta.text_color(theme::text_muted()).child(stats.clone())
-                        })
-                        .when(!file.binary, |meta| {
-                            meta.child(
-                                div()
-                                    .text_color(theme::ADD)
-                                    .child(format!("+{}", file.added)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme::DANGER)
-                                    .child(format!("−{}", file.removed)),
-                            )
-                        }),
+                        .justify_end()
+                        .min_w(px(theme::scaled(24.)))
+                        .h(px(theme::scaled(24.)))
+                        .child(
+                            div()
+                                .id(SharedString::from(meta_selector.clone()))
+                                .debug_selector(move || meta_selector.clone())
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(5.))
+                                .font_family(theme::code_font())
+                                .text_size(px(theme::font_micro()))
+                                // Hovering the row swaps the counts for the
+                                // Changes glyph, which takes their right edge
+                                // instead of squeezing in beside them.
+                                .group_hover(CHANGED_FILE_ROW_GROUP, |style| style.opacity(0.))
+                                .when(file.binary, |meta| {
+                                    meta.text_color(theme::text_muted()).child(stats.clone())
+                                })
+                                .when(!file.binary, |meta| {
+                                    meta.child(
+                                        div()
+                                            .text_color(theme::ADD)
+                                            .child(format!("+{}", file.added)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme::DANGER)
+                                            .child(format!("−{}", file.removed)),
+                                    )
+                                }),
+                        )
+                        .child(record_file_action(
+                            open_selector,
+                            file.path.clone(),
+                            task,
+                            open_path,
+                            cx,
+                        )),
                 )
-                .child(record_file_action(
-                    open_selector,
-                    file.path.clone(),
-                    task,
-                    open_path,
-                    cx,
-                ))
                 .child(icon(
                     if expanded {
                         "icons/icon-chevron-down.svg"
@@ -2635,9 +2650,10 @@ fn record_action(
         .into_any_element()
 }
 
-/// One changed file's own Changes action: a quiet glyph that appears while
-/// its row is hovered (or the glyph is focused) and opens that file in the
-/// Changes tab. The row click stays the inline-diff toggle.
+/// One changed file's own Changes action: a quiet glyph that appears in the
+/// change counts' place while its row is hovered (or the glyph is focused)
+/// and opens that file in the Changes tab. The row click stays the
+/// inline-diff toggle.
 fn record_file_action(
     selector: String,
     path: String,
@@ -2651,8 +2667,10 @@ fn record_file_action(
         .debug_selector(move || selector.clone())
         .a11y_button(tip.clone())
         .test_support()
+        .absolute()
+        .right_0()
+        .top_0()
         .flex()
-        .flex_shrink_0()
         .items_center()
         .justify_center()
         .w(px(theme::scaled(24.)))

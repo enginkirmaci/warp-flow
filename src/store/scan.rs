@@ -266,6 +266,16 @@ impl Scanner {
             repo_path.as_path() != path || !dir.starts_with(&scratch) || seen.contains(dir)
         });
         runs.sort_by(|a, b| a.key.id.cmp(&b.key.id));
+        // One run per repository, across processes: a live holder of the
+        // repository's run lock is a driver this window can see (the CLI or
+        // another window), so the run screen can keep its motion and offer no
+        // Resume over work that is already continuing.
+        let driver = match root.as_deref() {
+            Some(root) => warp_flow_core::lock::run_driver(Some(root), &scan_root),
+            None => runs
+                .iter()
+                .find_map(|run| warp_flow_core::lock::run_driver(None, &run.dir)),
+        };
 
         RepoView {
             path: path.to_path_buf(),
@@ -276,6 +286,7 @@ impl Scanner {
             gates,
             flows,
             flows_problem,
+            driver,
             runs,
         }
     }

@@ -2528,6 +2528,159 @@ fn the_running_focus_names_the_current_step_task_and_graph_next(cx: &mut TestApp
 }
 
 #[gpui_kit::gpui::test]
+fn a_run_another_process_drives_keeps_its_motion_and_offers_no_resume(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("driven-elsewhere");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-elsewhere",
+        "ready-for-agent",
+        "Elsewhere",
+        "Body.",
+    );
+    seed_run(
+        &repo,
+        "run-elsewhere",
+        "running",
+        "code@02",
+        &[
+            ("analyze", "-", 1, "done", "2026-11-21T12:00:00Z"),
+            ("code", "02", 1, "running", "2026-11-21T12:05:00Z"),
+        ],
+    );
+    seed_workflow(
+        &repo,
+        "run-elsewhere",
+        "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\n\
+         [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n",
+    );
+    seed_task(&repo, "run-elsewhere", 1, "First task");
+    seed_task(&repo, "run-elsewhere", 2, "Second task");
+    // A git checkout, so the run lock lives in `.git/`, as it does for a
+    // real repository.
+    run_git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+
+    // Another warp-flow process — the CLI — holds the repository's run lock.
+    // The kernel lock is the liveness signal; the file's text names the owner.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(repo.join(".git/.warp-flow.lock"))
+        .expect("the run lock file");
+    lock.lock().expect("hold the run lock");
+    {
+        use std::io::Write as _;
+        let mut file = &lock;
+        writeln!(
+            file,
+            "pid 424242 · warp-flow test · since 2026-12-25T02:10:00Z"
+        )
+        .expect("write the owner line");
+    }
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-elsewhere");
+
+    assert!(
+        cx.debug_bounds("flow-run-focus-spinner").is_some(),
+        "a run another process is driving keeps its motion"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-spinner-code").is_some(),
+        "the rail's running step turns too"
+    );
+    assert!(
+        cx.debug_bounds("flow-record-state-spinner").is_some(),
+        "the selected step's tile turns too"
+    );
+    assert_eq!(
+        cx.update(|window, _| window
+            .find_by_label(
+                "Driven by another warp-flow process: pid 424242 · warp-flow test · \
+                 since 2026-12-25T02:10:00Z"
+            )
+            .role()),
+        Some(Role::Status),
+        "the band names the process driving the run"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-focus-resume").is_none(),
+        "a run that is continuing elsewhere offers no Resume"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-focus-note").is_none(),
+        "no takeover note over a live driver"
+    );
+
+    // The head's overflow offers no verb over work another process owns.
+    click(cx, "flow-run-overflow");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-menu-resume").is_none(),
+        "the menu offers no Resume over a driven run"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-abandon").is_none(),
+        "the menu offers no Abandon over a process this window cannot stop"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-pause").is_none(),
+        "the menu offers no Pause over a process this window cannot pause"
+    );
+    click(cx, "flow-run-overflow");
+    settle(cx);
+
+    // The driver exits and its lock releases; the same record is now a
+    // takeover this window resumes, with static glyphs and the note.
+    drop(lock);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        advance_scan(cx);
+        if cx.debug_bounds("flow-run-focus-resume").is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the takeover after the driver left"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        cx.debug_bounds("flow-run-focus-spinner").is_none(),
+        "the takeover band stops spinning"
+    );
+    assert!(
+        cx.debug_bounds("flow-rail-spinner-code").is_none(),
+        "the takeover rail stops spinning"
+    );
+    assert!(
+        cx.debug_bounds("flow-record-state-spinner").is_none(),
+        "the takeover step tile stops spinning"
+    );
+    assert_eq!(
+        cx.update(|window, _| window
+            .find_by_label("Not driven by this window; Resume takes it over.")
+            .role()),
+        Some(Role::Status),
+        "the takeover note explains the Resume verb"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-focus-driver").is_none(),
+        "the driver note leaves with the lock"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
 fn the_blocked_focus_quotes_the_real_repair_and_offers_retry(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("blocked");

@@ -403,6 +403,28 @@ impl FlowApp {
             .is_some_and(|host| host.phase.is_driving())
     }
 
+    /// The owner line of another warp-flow process driving a run in this
+    /// run's repository, when this window's host is not driving it: the
+    /// repository's run lock is held elsewhere (the CLI, another window), so
+    /// the record's `running` is live and the work is continuing there.
+    pub(crate) fn run_elsewhere(&self, run: &Run) -> Option<&str> {
+        if self.run_driven(run) {
+            return None;
+        }
+        self.snapshot
+            .repos
+            .iter()
+            .find(|repo| repo.path == run.key.repo)
+            .and_then(|repo| repo.driver.as_deref())
+    }
+
+    /// Whether the run is being driven at all — by this window's host or by
+    /// another warp-flow process holding the repository's run lock: the one
+    /// input that lets a spinner turn and a step's motion read true.
+    pub(crate) fn run_active(&self, run: &Run) -> bool {
+        self.run_driven(run) || self.run_elsewhere(run).is_some()
+    }
+
     /// The Run tab's workspace body, borrowed from the snapshot: the main
     /// column (state focus or waiting question, then the selected step's real
     /// record) beside the sticky Steps rail.
@@ -652,7 +674,7 @@ impl FlowApp {
         if run.waiting_for_door && !phase.is_some_and(phase_moves) {
             return Some(self.render_warning_focus(run, host, cx));
         }
-        let plan = actions::plan(run, phase);
+        let plan = actions::plan_with(run, phase, self.run_elsewhere(run));
         if run.status.is_running() {
             return Some(self.render_active_focus(run, host, plan, false, cx));
         }
@@ -787,7 +809,17 @@ impl FlowApp {
             "flow-run-focus-running"
         };
         let phase = host.map(|host| host.phase);
-        let moving = phase.is_some_and(phase_moves);
+        // A live driver can be this window's host or another warp-flow
+        // process holding the repository's run lock (the CLI, another window):
+        // both mean the work is continuing, so the band keeps its motion. No
+        // driver at all is the takeover the note and Resume pair explains.
+        let driven_here = phase.is_some_and(phase_moves);
+        let elsewhere = if run.status.is_running() && !driven_here && !waiting && !cleanup {
+            self.run_elsewhere(run)
+        } else {
+            None
+        };
+        let moving = driven_here || elsewhere.is_some();
         let title = if cleanup {
             "Cleaning up"
         } else if waiting {
@@ -908,6 +940,22 @@ impl FlowApp {
                     .child(reason.to_owned()),
             );
         }
+        // A run another process is driving is live, not a takeover: motion
+        // stays, the Resume verb is gone, and the band names the driver.
+        if let Some(owner) = elsewhere {
+            let note = format!("Driven by another warp-flow process: {owner}");
+            band = band.child(
+                div()
+                    .id("flow-run-focus-driver")
+                    .debug_selector(|| "flow-run-focus-driver".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(note.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(note),
+            );
+        }
         self.with_focus_action(band, run, plan, cx)
             .into_any_element()
     }
@@ -923,7 +971,7 @@ impl FlowApp {
         host: Option<&RunSnapshot>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let plan = actions::plan(run, host.map(|host| host.phase));
+        let plan = actions::plan_with(run, host.map(|host| host.phase), self.run_elsewhere(run));
         let reason = run
             .stop_reason
             .clone()
@@ -1026,7 +1074,7 @@ impl FlowApp {
         host: Option<&RunSnapshot>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let plan = actions::plan(run, host.map(|host| host.phase));
+        let plan = actions::plan_with(run, host.map(|host| host.phase), self.run_elsewhere(run));
         let clock = host
             .and_then(|host_run| host_run.finished.as_deref())
             .and_then(clock_word);
@@ -1404,7 +1452,7 @@ impl FlowApp {
 
         // The footer names the same verb the head shows: a harness block must
         // not read "Retry gate", and a run with no failing step continues.
-        let plan = actions::plan(run, host.map(|host| host.phase));
+        let plan = actions::plan_with(run, host.map(|host| host.phase), self.run_elsewhere(run));
         let retry_word = plan.primary.map_or("Resume", Primary::word);
         if let Some(action) = self.focus_action_element(run, plan, cx) {
             card = card.child(action);
@@ -1547,7 +1595,11 @@ impl FlowApp {
     /// a held result can never offer a verb the engine would refuse.
     pub(crate) fn render_run_actions(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
         let host_run = self.host_snapshot.run(&run.dir);
-        let plan = actions::plan(run, host_run.map(|host_run| host_run.phase));
+        let plan = actions::plan_with(
+            run,
+            host_run.map(|host_run| host_run.phase),
+            self.run_elsewhere(run),
+        );
         let open = self.run_ui.run_menu_open;
         let anchor = std::rc::Rc::clone(&self.run_ui.run_menu_anchor);
         let mut slot = div()

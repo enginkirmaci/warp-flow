@@ -962,6 +962,12 @@ pub struct RepoView {
     /// individual flows are broken. Not on the board door, as `flows`.
     #[serde(skip)]
     pub flows_problem: Option<String>,
+    /// The owner of the repository's live run lock when some warp-flow
+    /// process is driving a run here right now (`pid N · warp-flow V · since
+    /// …`), or `None` when no driver holds it. Read from the OS lock, so a
+    /// stale file left by a crash is not a driver. Not on the board door.
+    #[serde(skip)]
+    pub driver: Option<String>,
     pub runs: Vec<Run>,
 }
 

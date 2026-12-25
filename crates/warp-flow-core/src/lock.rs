@@ -23,6 +23,50 @@ use crate::{Error, Result, VERSION};
 /// The lock file's name inside the folder it guards.
 const LOCK_FILE: &str = ".warp-flow.lock";
 
+/// The folder a run's cross-process lock lives in, for the same choice the
+/// runner makes: the repository's `.git/` when the checkout has one, the
+/// repository's `.scratch/` otherwise, or the issue folder when there is no
+/// repository.
+fn lock_folder(repo: Option<&Path>, issue: &Path) -> PathBuf {
+    match repo {
+        Some(root) if root.join(".git").is_dir() => root.join(".git"),
+        Some(root) => root.join(".scratch"),
+        None => issue.to_path_buf(),
+    }
+}
+
+/// The owner of the live run lock for `issue`'s repository, or `None` when no
+/// process is driving a run there.
+///
+/// The answer is liveness, not the file's text: the check takes the lock for
+/// an instant and releases it, and the kernel releases a holder's lock when
+/// that process exits, however it exits. A stale file left by a crash reads
+/// as `None`, so a record that still says `running` with no holder is a
+/// takeover to resume. `Some` names the holder in the lock file's own words
+/// (`pid N · warp-flow V · since …`), so the window can say who is driving.
+pub fn run_driver(repo: Option<&Path>, issue: &Path) -> Option<String> {
+    let folder = lock_folder(repo, issue);
+    let path = folder.join(LOCK_FILE);
+    // Read-only for the caller: a check never creates the lock file.
+    let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            None
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let owner = fs::read_to_string(&path).unwrap_or_default();
+            let owner = owner.trim().replace('\n', " ");
+            Some(if owner.is_empty() {
+                "an unknown process".to_owned()
+            } else {
+                owner
+            })
+        }
+        Err(std::fs::TryLockError::Error(_)) => None,
+    }
+}
+
 /// An exclusive, process-wide claim on one run.
 ///
 /// Dropping it closes the file, which releases the operating-system lock.

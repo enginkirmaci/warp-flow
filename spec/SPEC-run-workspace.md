@@ -141,12 +141,17 @@ controls for other kinds may remain as fallback.
     existing Start run primary, unchanged.
   - Running: current step/task (from `Run::current_step_and_task`), what the
     graph says runs next from real dependencies/state, with motion unless
-    reduced motion is on — and motion only while **this window's own worker**
-    drives the run. A record that still says `running` with no worker behind
-    it is a takeover: the band shows the static glyph, keeps the record's word
-    and adds the plan's reason beside it (`Not driven by this window; Resume
-    takes it over.`), so "Running" with a Resume button never reads as a
-    contradiction.
+    reduced motion is on. Motion and the action plan follow the repository's
+    **run lock**, not just this window's host: this window's worker driving
+    the run, or another warp-flow process (the CLI, another window) holding
+    the lock, both mean the run is live — it keeps its spinner, and the band
+    names the driver (`Driven by another warp-flow process: pid … · warp-flow
+    … · since …`) while offering no Resume, Pause or Abandon over work this
+    window does not own. A record that still says `running` with **no** lock
+    holder is a takeover: the band shows the static glyph, keeps the record's
+    word and adds the plan's reason beside it (`Not driven by this window;
+    Resume takes it over.`), so "Running" with a Resume button never reads as
+    a contradiction.
   - Waiting: no separate generic focus card; the waiting card is the focus.
   - Blocked: the recorded failing line/repair and the existing Retry action;
     if the result is held, "The result is on hold" with the real reason and
@@ -172,11 +177,13 @@ controls for other kinds may remain as fallback.
   names the task lanes actually in flight (`task 02 · task 04`), and a gate or
   merge keeps its own sentence ("running the gate", "merging the queue"). The
   selected-step header tile follows the same rule, and reduced motion keeps the
-  static glyph and the word. Motion also requires **this window's own worker**
-  to be driving the run: a record that still says `running` with no worker
-  behind it is a takeover, so the rail row and the step tile keep their static
-  glyphs and the row shows the record's outcome word instead of the
-  live-lanes label. Skipped conditional/disabled steps read
+  static glyph and the word. Motion also requires a live driver: this
+  window's own worker, or another warp-flow process holding the repository's
+  run lock — the rail row, the mini rail and the selected-step tile animate
+  only then. A record that still says `running` with no lock holder is a
+  takeover, so they keep their static glyphs and the row shows the record's
+  outcome word instead of the live-lanes label. Skipped conditional/disabled
+  steps read
   `skipped`, never `done`; unknown/not-run steps read "not run yet" or a real
   dependency wait derived through `Workflow::dependencies`.
 - Phase groups (Plan, Build, Verify, Merge, Close) are derived from the pinned

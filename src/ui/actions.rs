@@ -126,6 +126,18 @@ impl Plan {
 /// The plan for `run`, reading the host's phase first because a driven run is
 /// the host's to describe and its record second.
 pub fn plan(run: &Run, phase: Option<Phase>) -> Plan {
+    plan_with(run, phase, None)
+}
+
+/// [`plan`] with the repository's live run-lock holder, when another
+/// warp-flow process is driving a run in the same repository right now.
+///
+/// A record that says running while another process holds the lock is a run
+/// that is **being driven elsewhere** — the CLI or another window — so this
+/// window's plan offers no Resume (there is nothing to take over) and no
+/// Abandon (it cannot stop that process). Only when nobody holds the lock is
+/// the running record a takeover for this window to resume.
+pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Plan {
     let driving = phase.is_some_and(Phase::is_driving);
     let starting = phase == Some(Phase::Starting);
     // The host's status is the engine's last word; the record is the folder's
@@ -243,8 +255,21 @@ pub fn plan(run: &Run, phase: Option<Phase>) -> Plan {
     }
 
     if run.status.is_running() {
+        if elsewhere.is_some() {
+            // Another process holds the repository's run lock: the run is
+            // being driven there and nothing here may offer to resume or
+            // abandon work this window does not own.
+            return Plan {
+                primary: None,
+                primary_reason: None,
+                abandon: None,
+                driving: false,
+                ..Plan::default()
+            };
+        }
         // The record says a worker is on it, but this window's host has no
-        // worker: resume is the takeover, and the head must not spin.
+        // worker and no other process holds the lock: resume is the takeover,
+        // and the head must not spin.
         return Plan {
             primary: Some(Primary::Resume),
             primary_reason: Some("Not driven by this window; Resume takes it over."),

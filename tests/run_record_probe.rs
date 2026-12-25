@@ -874,20 +874,38 @@ fn changed_files_expand_their_real_unified_diff_and_never_show_another_task(
         1,
         "the section says Open in Changes once, not per row"
     );
-    // Each file row keeps its own quiet glyph, which names its file and sits
-    // inside the row ahead of the inline-diff chevron.
+    // Each file row keeps its own quiet glyph, which names its file and, on
+    // hover, takes the change counts' place inside the row ahead of the
+    // inline-diff chevron. Counts and glyph share one right edge.
     let file_row = bounds(cx, "flow-record-file-src-lib-rs");
     let file_action = bounds(cx, "flow-record-file-open-src-lib-rs");
+    let file_meta = bounds(cx, "flow-record-file-src-lib-rs-meta");
     assert!(
         file_action.top() >= file_row.top() - px(2.)
             && file_action.bottom() <= file_row.bottom() + px(2.)
             && file_action.right() < file_row.right(),
         "the file's glyph sits inside its row: {file_action:?} in {file_row:?}"
     );
+    assert!(
+        (file_meta.right() - file_action.right()).abs() <= px(1.),
+        "the counts and the glyph share the row's right edge: {file_meta:?} vs {file_action:?}"
+    );
     assert_eq!(
         role_of(cx, "Open src/lib.rs in Changes"),
         Some(Role::Button),
         "the file glyph names the file it opens"
+    );
+    // Hovering replaces the counts with the glyph in the same slot: neither
+    // moves, so the row stays right-aligned instead of reflowing.
+    cx.simulate_mouse_move(file_row.center(), None, Modifiers::default());
+    settle(cx);
+    let hovered_meta = bounds(cx, "flow-record-file-src-lib-rs-meta");
+    let hovered_action = bounds(cx, "flow-record-file-open-src-lib-rs");
+    assert!(
+        (hovered_meta.right() - file_meta.right()).abs() <= px(1.)
+            && (hovered_action.right() - file_action.right()).abs() <= px(1.),
+        "hovering leaves the counts and glyph on the same right edge: {hovered_meta:?} / \
+         {hovered_action:?} vs {file_meta:?} / {file_action:?}"
     );
     assert!(cx.debug_bounds("flow-record-file-src-lib-rs").is_some());
     assert!(

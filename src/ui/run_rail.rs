@@ -1099,10 +1099,11 @@ impl FlowApp {
         // once). A gate's "running the gate" or a merge's own sentence still
         // names something the spinner cannot. Reduced motion turns the spinner
         // into a still glyph, so there the word stays.
-        // The spinner claims motion, so it runs only while this window's own
-        // worker drives the run: a record that still says running with no
-        // worker behind it is a takeover and keeps the static glyph and word.
-        let spin = running && !motion::reduced() && self.run_driven(run);
+        // The spinner claims motion, so it runs only while a live driver
+        // drives the run — this window's worker or another warp-flow process
+        // holding the run lock. A record that still says running with no
+        // driver behind it is a takeover and keeps the static glyph and word.
+        let spin = running && !motion::reduced() && self.run_active(run);
         let lane_label = spin.then(|| running_lane_label(step)).flatten();
 
         let row_selector = format!("flow-rail-step-{}", step.id);
@@ -1494,7 +1495,7 @@ impl FlowApp {
                         .child(
                             if step.state == StepState::Running
                                 && !motion::reduced()
-                                && self.run_driven(run)
+                                && self.run_active(run)
                             {
                                 motion::spinner(
                                     SharedString::from(format!(
