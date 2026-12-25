@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::{Modifiers, Point, TestAppContext, VisualTestContext, WindowHandle, px, size};
+use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
 use warp_flow::host::{self, Driver, DriverContext, Host, Phase};
 use warp_flow::store;
@@ -1540,6 +1541,67 @@ fn an_abandoned_run_is_deleted_after_one_confirmation(cx: &mut TestAppContext) {
     assert!(
         !issue.exists(),
         "the confirmed Delete removes the abandoned issue folder"
+    );
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_run_archives_from_its_menu_and_comes_back_through_the_archived_lens(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("archive-run");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let (repo, issue) = seed_repo(&home, "repo-a", true);
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: waiting\n---\n\n# Run\n",
+    )
+    .expect("waiting run.md");
+    let (handle, _page) = open_app(cx, vec![repo], fake_host());
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_run_screen(cx);
+    open_run_menu(cx);
+    assert!(
+        cx.debug_bounds("flow-run-archive").is_some(),
+        "a stopped run offers Archive in its menu"
+    );
+    click(cx, "flow-run-archive");
+    assert!(
+        issue.join(".archived").is_file(),
+        "archiving writes the marker in the issue folder"
+    );
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-archived").is_some(),
+        "the open run says it is archived"
+    );
+
+    click(cx, "flow-run-back");
+    assert!(
+        cx.debug_bounds("flow-card-repo-a-demo").is_none(),
+        "the ordinary board leaves the archived run out"
+    );
+    assert!(
+        cx.update(|window, _| window
+            .try_find_by_label("All Repos, 0 runs, 1 archived")
+            .is_some()),
+        "the scope row still tells the person that an archived run exists"
+    );
+    click(cx, "flow-runs-filter");
+    click(cx, "flow-filter-archived");
+    assert!(
+        cx.debug_bounds("flow-card-repo-a-demo").is_some(),
+        "the archived lens shows the archived run"
+    );
+    open_run_screen(cx);
+    open_run_menu(cx);
+    click(cx, "flow-run-archive");
+    assert!(
+        !issue.join(".archived").exists(),
+        "Restore removes the marker"
     );
     cleanup(home);
 }

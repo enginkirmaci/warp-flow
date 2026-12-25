@@ -266,6 +266,20 @@ impl FlowApp {
         cx.notify();
     }
 
+    /// Archive or restore the open run. The marker is in the issue folder, so
+    /// the effect travels with the record; a fresh scan updates the board and
+    /// leaves the open detail where it is, now showing the other verb.
+    pub(crate) fn archive_run(&mut self, issue: PathBuf, archived: bool, cx: &mut Context<Self>) {
+        match crate::run_archive::set_archived(&issue, archived) {
+            Ok(()) => {
+                self.run_ui.action_error = None;
+                self.refresh_now(cx);
+            }
+            Err(error) => self.run_ui.action_error = Some(error),
+        }
+        cx.notify();
+    }
+
     // ---- rendering ---------------------------------------------------------
 
     /// Prepare the Run tab for `prep`: the host's key, the pick reset and the
@@ -1803,6 +1817,50 @@ impl FlowApp {
             menu = menu.child(row);
         }
 
+        // Archiving is a reversible hide, so it sits above the destructive
+        // rows. A running run stays on the board: only a stopped, waiting or
+        // ignored record may be hidden, and Restore is always allowed.
+        let moving = run.status == RunState::Running
+            || host.is_some_and(|host| {
+                matches!(
+                    host.phase,
+                    Phase::Starting | Phase::Running | Phase::Pausing | Phase::Finishing
+                )
+            });
+        let can_archive = run.archived || !moving;
+        let issue = run.dir.clone();
+        let archived = run.archived;
+        let row = controls::menu_row_with_icon(
+            "flow-run-archive",
+            if archived {
+                "Restore run"
+            } else {
+                "Archive run"
+            },
+            "icons/icon-box.svg",
+            theme::text_dim(),
+            None,
+            false,
+            theme::font_control(),
+            cx.listener(move |this, _, _, cx| {
+                if !can_archive {
+                    return;
+                }
+                this.close_run_menu(cx);
+                this.archive_run(issue.clone(), !archived, cx);
+            }),
+        );
+        menu = menu.child(if can_archive {
+            row
+        } else {
+            div()
+                .id("flow-run-archive-slot")
+                .opacity(0.55)
+                .tooltip(tooltip_text("Pause the run before archiving."))
+                .child(row)
+                .into_any_element()
+        });
+
         // An abandoned run is the one terminal record a person may delete:
         // the run and the debris it left (worktrees and task branches) go
         // together, so the action is armed once and then confirmed.
@@ -2574,6 +2632,7 @@ mod tests {
             evidence: Vec::new(),
             note: None,
             started: None,
+            archived: false,
             updated: None,
             scan_stamp: 0,
         }

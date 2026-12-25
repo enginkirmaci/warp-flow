@@ -1005,14 +1005,14 @@ impl FlowApp {
         if !self.announce_ready {
             self.announce_ready = true;
             self.announced = next
-                .runs()
+                .active_runs()
                 .map(|run| (run.key.clone(), (run.status, run.question.is_some())))
                 .collect();
             return;
         }
         let preferences = store::Settings::load().notifications;
         let mut fresh = Vec::new();
-        for run in next.runs() {
+        for run in next.active_runs() {
             let now = (run.status, run.question.is_some());
             if self.announced.get(&run.key).copied() == Some(now) {
                 continue;
@@ -1998,7 +1998,9 @@ impl FlowApp {
 
     /// Every run in an active repository.
     pub(crate) fn active_runs(&self) -> impl Iterator<Item = &store::Run> {
-        self.active_repos().flat_map(|repo| repo.runs.iter())
+        self.active_repos()
+            .flat_map(|repo| repo.runs.iter())
+            .filter(|run| !run.archived)
     }
 
     /// The number of runs the global surfaces (All Repos, titlebar and the list

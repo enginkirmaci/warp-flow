@@ -315,8 +315,8 @@ impl FlowApp {
         head.into_any_element()
     }
 
-    /// The filter menu: All runs, Needs you, Running and Landed, plus Clear
-    /// filters while a filter is active.
+    /// The filter menu: All runs, Needs you, Running, Landed and Archived
+    /// runs, plus Clear filters while a filter is active.
     fn filter_button(&self, cx: &mut Context<Self>) -> AnyElement {
         // The popover's mouse-down-out closes the menu before the trigger's
         // click lands, so the click uses the state the trigger was drawn with.
@@ -349,8 +349,8 @@ impl FlowApp {
             .into_any_element()
     }
 
-    /// The filter menu's card: All runs, Needs you, Running and Landed, plus
-    /// Clear filters while a filter is active.
+    /// The filter menu's card: All runs, Needs you, Running, Landed and
+    /// Archived runs, plus Clear filters while a filter is active.
     fn render_filter_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut menu = controls::popover_card()
             .id("flow-filter-menu")

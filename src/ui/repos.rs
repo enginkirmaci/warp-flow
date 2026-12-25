@@ -264,7 +264,7 @@ impl FlowApp {
         let mut label = format!(
             "{}, {}, {}, {}",
             repo.name,
-            plural(repo.runs.len(), "run"),
+            plural(repo.active_runs().count(), "run"),
             plural(repo.flow_count(), "flow"),
             if attention {
                 "needs attention"

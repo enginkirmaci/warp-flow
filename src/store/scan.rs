@@ -636,6 +636,7 @@ fn scan_run(
     let sessions = read_sessions(&dir.join("sessions"), &mut note);
     let repairs = read_repairs(&dir.join("repairs"), &mut note);
     let evidence = read_evidence(&dir.join("steps"), &mut note);
+    let archived = crate::run_archive::is_archived(dir);
     // The budget is part of the run record (D5): the engine writes its effective
     // `max_attempts` in `run.md`, so the card reads the budget a resumed run
     // and its next repair will spend even before anything failed. An older
@@ -701,6 +702,7 @@ fn scan_run(
         evidence,
         note,
         started,
+        archived,
         // the age a row shows: `run.md`'s own write, else the folder's
         updated: modified_at(&dir.join("run.md")).or_else(|| modified_at(dir)),
         scan_stamp,

@@ -276,7 +276,8 @@ impl Column {
 }
 
 /// Which runs the run column shows. The design's filter menu: `All runs`,
-/// `Needs you`, `Running`, `Landed`, and a way back to all of them.
+/// `Needs you`, `Running`, `Landed`, and `Archived runs` (the archived lens),
+/// plus a way back to all of them. Archived is not a workflow lane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunFilter {
@@ -285,11 +286,21 @@ pub enum RunFilter {
     Need,
     Running,
     Landed,
+    /// The archived lens: only runs carrying the archive marker, in their own
+    /// lanes. It is not a workflow lane; the ordinary filters leave archived
+    /// runs out.
+    Archived,
 }
 
 impl RunFilter {
     /// Every filter, in the menu's order.
-    pub const ALL: [Self; 4] = [Self::All, Self::Need, Self::Running, Self::Landed];
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Need,
+        Self::Running,
+        Self::Landed,
+        Self::Archived,
+    ];
 
     /// A stable key for debug selectors and state.
     pub fn key(self) -> &'static str {
@@ -298,6 +309,7 @@ impl RunFilter {
             Self::Need => "need",
             Self::Running => "running",
             Self::Landed => "landed",
+            Self::Archived => "archived",
         }
     }
 
@@ -308,6 +320,7 @@ impl RunFilter {
             Self::Need => "Needs you",
             Self::Running => "Running",
             Self::Landed => "Landed",
+            Self::Archived => "Archived runs",
         }
     }
 
@@ -319,6 +332,9 @@ impl RunFilter {
             Self::Need => column.is_attention(),
             Self::Running => column == Column::Running,
             Self::Landed => column == Column::Merged,
+            // The archive lens has every lane open; `board_active` decides
+            // membership from the run's marker, not from its column.
+            Self::Archived => true,
         }
     }
 }
@@ -653,6 +669,10 @@ pub struct Run {
     /// When `run.md` says the run started, in UTC. `None` for an older
     /// record without `started:`; a run that has not started has none either.
     pub started: Option<SystemTime>,
+    /// Whether the issue folder carries the archive marker. An archived run
+    /// still exists in the scan and in the board's archived lens; ordinary
+    /// lanes and counts leave it out.
+    pub archived: bool,
     /// When the folder last changed: the age the run row and the run strip
     /// show. `run.md`'s own timestamp when it exists, else the folder's.
     pub updated: Option<SystemTime>,
@@ -1026,13 +1046,23 @@ impl RepoView {
         self.flows.len()
     }
 
+    /// The runs the ordinary lists and counts leave in: archived runs are
+    /// hidden from them until restored, and stay reachable through the board's
+    /// Archived lens (not through this reading).
+    pub fn active_runs(&self) -> impl Iterator<Item = &Run> {
+        self.runs.iter().filter(|run| !run.archived)
+    }
+
     /// Runs per state in the design's summary order: attention first, then
     /// work in flight, quiet lanes, and landed last.
     pub fn state_counts(&self) -> Vec<(Column, usize)> {
         Column::BOARD
             .into_iter()
             .map(|column| {
-                let count = self.runs.iter().filter(|run| run.column == column).count();
+                let count = self
+                    .active_runs()
+                    .filter(|run| run.column == column)
+                    .count();
                 (column, count)
             })
             .filter(|(_, count)| *count > 0)
@@ -1041,7 +1071,9 @@ impl RepoView {
 
     /// How many runs in this repository need a person.
     pub fn needs_attention(&self) -> usize {
-        self.runs.iter().filter(|run| run.needs_attention()).count()
+        self.active_runs()
+            .filter(|run| run.needs_attention())
+            .count()
     }
 
     /// Whether this repository wants a person: a waiting/blocked run or an
@@ -1053,7 +1085,7 @@ impl RepoView {
 
     /// The newest run write, for ordering the rows.
     pub fn newest_updated(&self) -> Option<SystemTime> {
-        self.runs.iter().filter_map(|run| run.updated).max()
+        self.active_runs().filter_map(|run| run.updated).max()
     }
 
     /// The age of this repository's newest run, for the row's right edge.
@@ -1123,12 +1155,24 @@ impl Snapshot {
         self.repos.iter().flat_map(|repo| repo.runs.iter())
     }
 
+    /// Every run the ordinary counts and lists read: archived runs are still
+    /// in the snapshot for the archived lens and for an open detail, but they
+    /// leave the global counts until restored.
+    pub fn active_runs(&self) -> impl Iterator<Item = &Run> {
+        self.runs().filter(|run| !run.archived)
+    }
+
     /// The runs for one repository, or every run when `repo` is `None`.
     pub fn runs_for(&self, repo: Option<&Path>) -> impl Iterator<Item = &Run> {
         self.repos
             .iter()
             .filter(move |view| repo.is_none_or(|path| view.path == path))
             .flat_map(|view| view.runs.iter())
+    }
+
+    /// [`Snapshot::runs_for`] without archived runs.
+    pub fn active_runs_for(&self, repo: Option<&Path>) -> impl Iterator<Item = &Run> {
+        self.runs_for(repo).filter(|run| !run.archived)
     }
 
     /// Every lane's count across the whole board, in workflow order, zeros
@@ -1138,7 +1182,10 @@ impl Snapshot {
         Column::ALL
             .into_iter()
             .map(|column| {
-                let count = self.runs().filter(|run| run.column == column).count();
+                let count = self
+                    .active_runs()
+                    .filter(|run| run.column == column)
+                    .count();
                 (column, count)
             })
             .collect()
@@ -1151,26 +1198,26 @@ impl Snapshot {
 
     /// How many runs the selected scope holds.
     pub fn run_count(&self, repo: Option<&Path>) -> usize {
-        self.runs_for(repo).count()
+        self.active_runs_for(repo).count()
     }
 
     /// How many runs in the selected scope wait on a person.
     pub fn waiting_count(&self, repo: Option<&Path>) -> usize {
-        self.runs_for(repo)
+        self.active_runs_for(repo)
             .filter(|run| run.column == Column::Waiting)
             .count()
     }
 
     /// How many runs in the selected scope are running right now.
     pub fn running_count(&self, repo: Option<&Path>) -> usize {
-        self.runs_for(repo)
+        self.active_runs_for(repo)
             .filter(|run| run.column == Column::Running)
             .count()
     }
 
     /// How many runs in the selected scope landed.
     pub fn landed_count(&self, repo: Option<&Path>) -> usize {
-        self.runs_for(repo)
+        self.active_runs_for(repo)
             .filter(|run| run.column == Column::Merged)
             .count()
     }
@@ -1184,7 +1231,7 @@ impl Snapshot {
             .filter(|view| repo.is_none_or(|path| view.path == path))
             .filter(|view| view.dirty)
             .count();
-        ScopeCounts::from_runs(self.runs_for(repo), dirty)
+        ScopeCounts::from_runs(self.active_runs_for(repo), dirty)
     }
 
     /// How many runs in the selected scope need a person: waiting on you or

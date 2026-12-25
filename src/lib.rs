@@ -12,6 +12,7 @@ pub mod logging;
 pub mod notify;
 pub mod paths;
 pub mod repo_facts;
+pub mod run_archive;
 pub mod run_create;
 pub mod run_delete;
 pub mod store;

@@ -1506,6 +1506,7 @@ mod tests {
             evidence: Vec::new(),
             note: None,
             started: None,
+            archived: false,
             updated: None,
             scan_stamp: 0,
         }

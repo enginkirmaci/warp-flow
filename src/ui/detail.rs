@@ -432,6 +432,7 @@ impl FlowApp {
                             .child(run.title.clone()),
                     )
                     .child(state_pill(run, self.driving(&run.key)))
+                    .when(run.archived, |row| row.child(archived_pill()))
                     .child(self.render_run_actions(run, cx)),
             )
             .child(meta)
@@ -758,6 +759,35 @@ fn timing_phase_color(name: &str) -> gpui::Rgba {
         "Close" => theme::mix(theme::panel(), theme::accent(), 0.18),
         _ => theme::accent(),
     }
+}
+
+/// The quiet pill that says an open run is archived. The ordinary board and
+/// counts leave it out, so the head has to say why its menu offers Restore.
+fn archived_pill() -> AnyElement {
+    div()
+        .id("flow-run-archived")
+        .debug_selector(|| "flow-run-archived".into())
+        .role(gpui::Role::Status)
+        .aria_label("Archived run")
+        .test_support()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .h(px(theme::scaled(theme::PILL_HEIGHT)))
+        .px(px(8.))
+        .rounded_full()
+        .bg(theme::raised())
+        .text_size(px(theme::font_meta()))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text_dim())
+        .child(icon(
+            "icons/icon-box.svg",
+            px(theme::icon_tiny()),
+            theme::text_muted(),
+        ))
+        .child("Archived")
+        .into_any_element()
 }
 
 /// The state pill: the lane's word in its hue, with the spinner only while

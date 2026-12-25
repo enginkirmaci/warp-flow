@@ -1365,6 +1365,7 @@ mod tests {
             }],
             note: None,
             started: None,
+            archived: false,
             updated: None,
             scan_stamp: 0,
             rows: vec![RunRow {

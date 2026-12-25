@@ -266,13 +266,27 @@ impl FlowApp {
         let selected = self.selected_repo.is_none();
         let total = self.active_run_count();
         let counts = state_summary(self.active_runs());
+        let archived = self
+            .active_repos()
+            .flat_map(|repo| repo.runs.iter())
+            .filter(|run| run.archived)
+            .count();
         let label = if counts.is_empty() {
-            format!("All Repos, {}", plural(total, "run"))
+            if archived > 0 {
+                format!("All Repos, {}, {archived} archived", plural(total, "run"),)
+            } else {
+                format!("All Repos, {}", plural(total, "run"))
+            }
         } else {
             format!(
-                "All Repos, {}, {}",
+                "All Repos, {}, {}{}",
                 plural(total, "run"),
-                state_phrase(&counts)
+                state_phrase(&counts),
+                if archived > 0 {
+                    format!(", {archived} archived")
+                } else {
+                    String::new()
+                }
             )
         };
         let is_cursor = focused && cursor.as_ref().is_some_and(|cursor| cursor.is_none());
@@ -338,7 +352,7 @@ impl FlowApp {
             .child(
                 div()
                     .debug_selector(|| "flow-runs-all-stats".into())
-                    .child(stats_line(&counts, false, None)),
+                    .child(stats_line(&counts, false, None, archived)),
             );
         row.into_any_element()
     }
@@ -366,18 +380,22 @@ impl FlowApp {
             format!("Add {} to favorites", repo.name)
         };
         let counts = repo.state_counts();
+        let archived = repo.runs.iter().filter(|run| run.archived).count();
+        let active = repo.active_runs().count();
         let dirty_selector = format!("flow-runs-repo-dirty-{}", repo.name);
         let states = if counts.is_empty() {
-            "No runs yet".to_owned()
+            if archived > 0 {
+                "No active runs".to_owned()
+            } else {
+                "No runs yet".to_owned()
+            }
         } else {
             state_phrase(&counts)
         };
-        let mut label = format!(
-            "{}, {}, {}",
-            repo.name,
-            plural(repo.runs.len(), "run"),
-            states
-        );
+        let mut label = format!("{}, {}, {}", repo.name, plural(active, "run"), states);
+        if archived > 0 {
+            label.push_str(&format!(", {archived} archived"));
+        }
         if repo.dirty {
             label.push_str(", uncommitted");
         }
@@ -495,7 +513,7 @@ impl FlowApp {
                         )
                     }),
             );
-        if counts.is_empty() {
+        if counts.is_empty() && archived == 0 {
             row = row.child(
                 div()
                     .debug_selector(move || empty_selector.clone())
@@ -505,7 +523,12 @@ impl FlowApp {
                     .child("No runs yet"),
             );
         } else {
-            row = row.child(stats_line(&counts, repo.dirty, Some(dirty_selector)));
+            row = row.child(stats_line(
+                &counts,
+                repo.dirty,
+                Some(dirty_selector),
+                archived,
+            ));
         }
         if let Some(note) = &repo.note {
             row = row.child(
@@ -671,6 +694,7 @@ fn stats_line(
     counts: &[(Column, usize)],
     dirty: bool,
     dirty_selector: Option<String>,
+    archived: usize,
 ) -> AnyElement {
     let mut line = div()
         .flex()
@@ -681,7 +705,11 @@ fn stats_line(
         .text_size(px(theme::font_row_meta()))
         .text_color(theme::text_muted());
     if counts.is_empty() {
-        line = line.child("No runs yet");
+        line = line.child(if archived > 0 {
+            "No active runs"
+        } else {
+            "No runs yet"
+        });
     }
     for (column, count) in counts {
         let hue = state_hue(*column);
@@ -708,6 +736,21 @@ fn stats_line(
             badge = badge.debug_selector(move || selector.clone());
         }
         line = line.child(badge);
+    }
+    if archived > 0 {
+        line = line.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_color(theme::text_muted())
+                .child(icon(
+                    "icons/icon-box.svg",
+                    px(theme::icon_tiny()),
+                    theme::text_muted(),
+                ))
+                .child(format!("{archived} archived")),
+        );
     }
     line.into_any_element()
 }
@@ -785,6 +828,7 @@ impl RunFilter {
             Self::Need => "icons/icon-shield.svg",
             Self::Running => "icons/icon-arc.svg",
             Self::Landed => "icons/icon-check.svg",
+            Self::Archived => "icons/icon-box.svg",
         }
     }
 

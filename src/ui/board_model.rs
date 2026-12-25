@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::store::{Column, RepoView, Run, RunFilter, Snapshot};
+use crate::store::{Column, RepoView, Run, RunFilter, Snapshot, age_words};
 
 /// One visible card: the scanned run and the meta line the board draws for it.
 #[derive(Clone, Debug)]
@@ -86,6 +86,10 @@ pub(crate) enum EmptyReason {
     Search,
     /// The active filter passed no run in the selected scope.
     Filter,
+    /// The archived lens has no run in the selected scope.
+    NoArchived,
+    /// The scope has archived runs but no active one.
+    NoActiveRuns,
     /// The selected scope has no runs at all.
     NoRuns,
 }
@@ -99,6 +103,10 @@ impl EmptyReason {
             }
             Self::Search => "No run matches this search.".to_owned(),
             Self::Filter => "No runs match this filter.".to_owned(),
+            Self::NoArchived => "No archived runs.".to_owned(),
+            Self::NoActiveRuns => {
+                "No active runs. Archived runs are under Show: Archived runs.".to_owned()
+            }
             Self::NoRuns => "No runs yet. A new run starts in Triage.".to_owned(),
         }
     }
@@ -133,6 +141,18 @@ pub(crate) fn board_active<'a>(
 ) -> Board<'a> {
     let query = query.trim();
     let narrowed = filter != RunFilter::All || !query.is_empty();
+    let archived_lens = filter == RunFilter::Archived;
+    // Ordinary lenses leave an archived run out; the archived lens reads only
+    // archived runs, in the lanes they still have. It is a lens over the same
+    // board, never an eighth lane.
+    let eligible = |run: &Run| {
+        if archived_lens {
+            run.archived
+        } else {
+            !run.archived
+        }
+    };
+    let passes = |run: &Run| eligible(run) && (archived_lens || filter.passes(run.column));
     let mut board = Board {
         rows: Vec::new(),
         visible: 0,
@@ -141,26 +161,26 @@ pub(crate) fn board_active<'a>(
     };
     let mut scope_runs = 0usize;
     let mut filtered_runs = 0usize;
+    let mut archived_runs = 0usize;
 
     for repo in snapshot.repos.iter().filter(|repo| match scope {
         Some(path) => repo.path == path,
         None => !archived.iter().any(|path| path == &repo.path),
     }) {
-        scope_runs += repo.runs.len();
-        filtered_runs += repo
-            .runs
-            .iter()
-            .filter(|run| filter.passes(run.column))
-            .count();
+        scope_runs += repo.runs.iter().filter(|run| eligible(run)).count();
+        archived_runs += repo.runs.iter().filter(|run| run.archived).count();
+        filtered_runs += repo.runs.iter().filter(|run| passes(run)).count();
 
         let cells: [Vec<BoardCard<'a>>; 7] = std::array::from_fn(|index| {
             let column = Column::ALL[index];
-            if !filter.passes(column) {
+            if !archived_lens && !filter.passes(column) {
                 return Vec::new();
             }
             repo.runs
                 .iter()
-                .filter(|run| run.column == column && matches_query(run, &repo.name, query))
+                .filter(|run| {
+                    run.column == column && passes(run) && matches_query(run, &repo.name, query)
+                })
                 .map(|run| BoardCard {
                     run,
                     meta: card_meta(run),
@@ -175,8 +195,14 @@ pub(crate) fn board_active<'a>(
         board.rows.push(BoardRow {
             repo,
             matching,
-            total: narrowed.then_some(repo.runs.len()),
-            latest_age: repo.newest_age(),
+            total: narrowed.then_some(repo.runs.iter().filter(|run| eligible(run)).count()),
+            latest_age: repo
+                .runs
+                .iter()
+                .filter(|run| eligible(run))
+                .filter_map(|run| run.updated)
+                .max()
+                .and_then(|at| age_words(Some(at))),
             cells,
         });
     }
@@ -203,7 +229,13 @@ pub(crate) fn board_active<'a>(
             name: scope_name(path),
         })
     } else if scope_runs == 0 {
-        Some(EmptyReason::NoRuns)
+        Some(if archived_lens {
+            EmptyReason::NoArchived
+        } else if archived_runs > 0 {
+            EmptyReason::NoActiveRuns
+        } else {
+            EmptyReason::NoRuns
+        })
     } else if filtered_runs == 0 {
         Some(EmptyReason::Filter)
     } else {
@@ -365,6 +397,7 @@ mod tests {
             evidence: Vec::new(),
             note: None,
             started: None,
+            archived: false,
             updated: None,
             scan_stamp: 0,
         }
@@ -1052,5 +1085,64 @@ mod tests {
         assert_eq!(all_ids(&scoped), vec!["b"]);
         assert_eq!(scoped.visible, 1);
         assert_eq!(scoped.summary, vec![(Column::Waiting, 1)]);
+    }
+
+    #[test]
+    fn archived_runs_leave_the_ordinary_board_and_counts_for_the_archived_lens() {
+        let alpha = repo_path("alpha");
+        let mut archived = run(&alpha, "old", "Old run", RunState::Done, "");
+        archived.archived = true;
+        let active = run(&alpha, "new", "New run", RunState::Running, "");
+        let snap = snapshot(vec![repo("alpha", vec![active, archived])]);
+
+        let all = board(&snap, None, RunFilter::All, "");
+        assert_eq!(all.visible, 1, "All leaves the archived run out");
+        assert_eq!(all_ids(&all), vec!["new"]);
+        assert_eq!(all.summary, vec![(Column::Running, 1)]);
+
+        let archived_lens = board(&snap, None, RunFilter::Archived, "");
+        assert_eq!(archived_lens.visible, 1);
+        assert_eq!(all_ids(&archived_lens), vec!["old"]);
+        assert_eq!(archived_lens.summary, vec![(Column::Merged, 1)]);
+        assert_eq!(
+            archived_lens.rows[0].total,
+            Some(1),
+            "the archived lens names its own one run, not the two on disk"
+        );
+
+        let merged = snap
+            .lane_counts()
+            .into_iter()
+            .find(|(column, _)| *column == Column::Merged)
+            .expect("merged lane")
+            .1;
+        assert_eq!(merged, 0, "global counts leave the archived run out");
+        assert_eq!(snap.active_runs().count(), 1);
+        assert_eq!(snap.scope_counts(None).total, 1);
+        assert_eq!(snap.repo(&alpha).expect("repo").active_runs().count(), 1);
+        assert_eq!(
+            snap.repo(&alpha).expect("repo").state_counts(),
+            vec![(Column::Running, 1)]
+        );
+
+        let no_archive = snapshot(vec![repo(
+            "alpha",
+            vec![run(&alpha, "new", "New run", RunState::Running, "")],
+        )]);
+        assert_eq!(
+            board(&no_archive, None, RunFilter::Archived, "").empty,
+            Some(EmptyReason::NoArchived)
+        );
+
+        // The helper's run is active; mark a fresh one archived for this case.
+        let mut only_archived = snapshot(vec![repo(
+            "alpha",
+            vec![run(&alpha, "old", "Old run", RunState::Done, "")],
+        )]);
+        only_archived.repos[0].runs[0].archived = true;
+        assert_eq!(
+            board(&only_archived, None, RunFilter::All, "").empty,
+            Some(EmptyReason::NoActiveRuns)
+        );
     }
 }
