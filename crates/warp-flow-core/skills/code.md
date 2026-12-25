@@ -42,6 +42,12 @@ directory; `main` is not yours to touch.
 
 ## Rules
 
+- **Scope.** Work from this task's worktree and the issue folder only. Never
+  read other branches, remotes, stashes, reflogs, sibling repositories or an
+  earlier run's solution (`git show <other-branch>:…`, `git log --all`,
+  `git checkout <other-ref> -- …`); they are not inputs to this run, and
+  copying one invalidates it. The only history you need is your branch and
+  `main`.
 - Touch only this task's files. Another task has its own worktree and its own
   branch.
 - Never weaken, skip or delete an existing test to make a change pass. If a

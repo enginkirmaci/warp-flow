@@ -32,6 +32,11 @@ you do not push.
 
 ## Rules
 
+- **Scope.** Work from this task's worktree and the issue folder only. Never
+  read other branches, remotes, stashes, reflogs, sibling repositories or an
+  earlier run's solution (`git show <other-branch>:…`, `git log --all`,
+  `git checkout <other-ref> -- …`); they are not inputs to this run. The only
+  history you need is your branch and `main`.
 - Touch nothing the failure does not point at. No refactor, no cleanup, no new
   feature, no change to another task.
 - Never weaken, skip, ignore or delete a test or a lint to make a gate pass.

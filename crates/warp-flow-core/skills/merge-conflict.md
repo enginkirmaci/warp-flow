@@ -45,6 +45,9 @@ only there.
 
 ## Rules
 
+- **Scope.** Work only in this task's worktree. Never read other branches
+  beyond `main` (which the rebase replays), remotes, stashes, reflogs, sibling
+  repositories or an earlier run's solution; they are not inputs to this run.
 - Commit nothing else. No new commit of your own, no amend, no squash, no
   `git add -A` that sweeps in a stray file; the commits the rebase replays are
   the branch, and anything more is a change the task's review never saw.

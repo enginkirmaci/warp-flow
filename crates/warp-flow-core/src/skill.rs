@@ -85,4 +85,24 @@ mod tests {
             "analyze, code, review, summary, merge-conflict, fix-gates"
         );
     }
+
+    #[test]
+    fn every_reading_skill_forbids_other_branches_and_repositories() {
+        for name in ["analyze", "code", "review", "merge-conflict", "fix-gates"] {
+            let document = document(name).expect("a shipped document");
+            let text = document.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                text.contains("other branches"),
+                "`{name}` must forbid reading other branches"
+            );
+            assert!(
+                text.contains("sibling repositories"),
+                "`{name}` must forbid reading sibling repositories"
+            );
+            assert!(
+                text.contains("earlier run's solution"),
+                "`{name}` must forbid copying an earlier run's solution"
+            );
+        }
+    }
 }

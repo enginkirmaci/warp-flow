@@ -149,6 +149,12 @@ questions.
 
 ## Rules
 
+- **Scope.** Work from this checkout and the issue folder only. Never read
+  other branches, remotes, stashes, reflogs, sibling repositories or an
+  earlier run's solution (`git show <other-branch>:…`, `git log --all`,
+  `git checkout <other-ref> -- …`); they are not inputs to this run, and
+  copying one invalidates it. The only history you need is the current tree
+  and `main`.
 - Do not edit source files, gates, `.flow/workflow.toml` or `run.md`.
 - The spec is the contract: a task does not re-decide it, weaken an acceptance
   criterion to make itself smaller, or add scope the spec left out. If a

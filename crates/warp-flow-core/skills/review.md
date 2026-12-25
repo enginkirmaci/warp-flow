@@ -39,6 +39,12 @@ commit. Report what you find; you may not widen the task.
 
 ## Do
 
+- **Scope.** Work from this task's worktree and the issue folder only. Never
+  read other branches, remotes, stashes, reflogs, sibling repositories or an
+  earlier run's solution (`git show <other-branch>:…`, `git log --all`,
+  `git checkout <other-ref> -- …`); they are not inputs to this run, and
+  copying one invalidates it. The only history you need is this branch and
+  `main`.
 - Do not fix anything yourself, not even small things: no edits, no new
   files, no commits on the task branch. Report every problem, small or large,
   as a finding with the file, the line and what to do. The fix happens in the
