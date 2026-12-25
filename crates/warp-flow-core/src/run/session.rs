@@ -678,9 +678,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
         step: &Step,
         task: Option<u32>,
         attempt: u32,
+        history: u32,
         record: &SessionRecord,
     ) {
-        if let Err(error) = crate::session::write(&self.issue, &step.id, task, attempt, record) {
+        if let Err(error) =
+            crate::session::write_attempt(&self.issue, &step.id, task, attempt, history, record)
+        {
             let line = format!(
                 "session `{}` for `{}` could not be written: {error}",
                 record.session, step.id
@@ -698,6 +701,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         step: &Step,
         task: Option<u32>,
         attempt: u32,
+        history: u32,
         outcome: &str,
         evidence: &AttemptEvidence,
     ) {
@@ -717,13 +721,42 @@ impl<H: Harness + Send + 'static> Runner<H> {
             commit: evidence.commit.clone(),
             output: evidence.output.clone(),
         };
-        if let Err(error) = record.write(&self.issue) {
+        if let Err(error) = record.write_attempt(&self.issue, history) {
             let line = format!(
                 "step evidence for `{}` could not be written: {error}",
                 step.id
             );
             self.log_line(&line);
         }
+    }
+
+    /// Keep this attempt's copy of a produced artifact, best effort.
+    ///
+    /// The newest file stays at the artifact's own path; the copy under
+    /// `attempts/` is written only when this attempt changed the file, so a
+    /// failed attempt that never rewrote it cannot relabel an older artifact.
+    pub(crate) fn archive_artifact(
+        &mut self,
+        step: &Step,
+        task: Option<u32>,
+        history: u32,
+        before: Option<&str>,
+    ) {
+        let Some(name) = artifact_name_for(step, task) else {
+            return;
+        };
+        if let Err(error) = crate::evidence::archive_produced(&self.issue, &name, history, before) {
+            let line = format!(
+                "attempt artifact for `{}` could not be written: {error}",
+                step.id
+            );
+            self.log_line(&line);
+        }
+    }
+
+    /// The 1-based history number of the attempt about to be recorded.
+    pub(crate) fn next_history_attempt(&self, step: &str, task: Option<u32>) -> u32 {
+        crate::evidence::attempt_high_water(&self.issue, step, task) + 1
     }
 
     /// Write one repair record and return its path.

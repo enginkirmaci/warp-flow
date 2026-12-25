@@ -75,6 +75,13 @@ pub(crate) struct StepReport {
     /// A harness step only asked when a question appears or changes during its
     /// attempt; a file left open by another run is not this attempt's ask.
     pub(crate) questions_before: Option<std::collections::BTreeMap<PathBuf, Vec<u8>>>,
+    /// The produced artifact's contents before the session started, when the
+    /// step declares `produces`.
+    ///
+    /// The scheduler compares it with the file after the attempt, so an older
+    /// artifact that a failed attempt never rewrote is not archived as this
+    /// attempt's output.
+    pub(crate) artifact_before: Option<String>,
     /// The attempt's durable evidence facts: timing, gate command/exit/tail,
     /// session id. Written by the scheduler, never by the worker.
     pub(crate) evidence: AttemptEvidence,
@@ -694,7 +701,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     };
                     let mut gate_duration = None;
                     let failure_outcome = job.work.failure_outcome();
-                    let (result, session, questions_before) = match job.work {
+                    let (result, session, questions_before, artifact_before) = match job.work {
                         StepWork::Gate { gate } => {
                             evidence.command = Some(gate.command.clone());
                             let result = gate.run().map(|outcome| match outcome {
@@ -727,13 +734,18 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                     }
                                 }
                             });
-                            (result, None, None)
+                            (result, None, None, None)
                         }
                         StepWork::Harness { prompt } => {
                             // The harness leaves its session here; the scheduler
                             // writes the file, because it is the issue folder's
                             // only writer.
                             let questions_before = crate::run::session::snapshot_questions(&issue);
+                            let artifact_before = artifact_name_for(
+                                &job.step,
+                                job.task.as_ref().map(|task| task.number),
+                            )
+                            .and_then(|name| std::fs::read_to_string(issue.join(name)).ok());
                             let slot = Arc::new(Mutex::new(None));
                             let result = match factory.build() {
                                 Ok(mut harness) => harness.run(&StepRequest {
@@ -751,10 +763,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .take();
-                            (result, record, Some(questions_before))
+                            (result, record, Some(questions_before), artifact_before)
                         }
                         StepWork::Cleanup { repo, tasks } => {
-                            (run_cleanup(&repo, &tasks), None, None)
+                            (run_cleanup(&repo, &tasks), None, None, None)
                         }
                     };
                     evidence.finished = timestamp(SystemTime::now());
@@ -778,6 +790,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         result,
                         session,
                         questions_before,
+                        artifact_before,
                         evidence,
                     });
                 });
@@ -881,12 +894,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let Some(step) = self.workflow.step(&report.step).cloned() else {
             return Ok(None);
         };
+        let history = self.next_history_attempt(&step.id, report.task);
         // A session's transcript is written here, on the scheduler thread,
         // before the report moves the record: the worker may not have been
         // able to open a session at all, and a failed attempt's transcript is
         // what the next one reads.
         if let Some(session) = &report.session {
-            self.write_session(&step, report.task, report.attempt, session);
+            self.write_session(&step, report.task, report.attempt, history, session);
         }
         // A door that is unavailable before a session exists is not the
         // step's failure: the run waits for warp-agent to return, with no
@@ -923,8 +937,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
             &step,
             report.task,
             report.attempt,
+            history,
             evidence_outcome,
             &report.evidence,
+        );
+        self.archive_artifact(
+            &step,
+            report.task,
+            history,
+            report.artifact_before.as_deref(),
         );
         // A per-task report that names no task, or names one whose file has
         // gone, cannot be applied to the graph: marking the step done without
@@ -980,6 +1001,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         &step,
                         report.task,
                         report.attempt,
+                        history,
                         "waiting",
                         &report.evidence,
                     );
@@ -1236,10 +1258,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
             commit,
             ..AttemptEvidence::default()
         };
+        let history = self.next_history_attempt(&step.id, Some(task.number));
         self.write_inline_evidence(
             step,
             Some(task.number),
             attempt,
+            history,
             outcome_word,
             clock,
             &mut evidence,
@@ -1583,7 +1607,17 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     started,
                     ..AttemptEvidence::default()
                 };
-                self.write_inline_evidence(step, None, 1, "done", &clock, &mut evidence, None);
+                let history = self.next_history_attempt(&step.id, None);
+                self.write_inline_evidence(
+                    step,
+                    None,
+                    1,
+                    history,
+                    "done",
+                    &clock,
+                    &mut evidence,
+                    None,
+                );
                 let line = format!(
                     "{label} attempt 1: wrote {produces}",
                     label = step_label(step, None)
@@ -1695,6 +1729,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         step: &Step,
         task: Option<u32>,
         attempt: u32,
+        history: u32,
         outcome: &str,
         clock: &Instant,
         evidence: &mut AttemptEvidence,
@@ -1708,7 +1743,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 evidence.session = Some(id.to_owned());
             }
         }
-        self.write_evidence(step, task, attempt, outcome, evidence);
+        self.write_evidence(step, task, attempt, history, outcome, evidence);
     }
 
     /// Record a question step's evidence: the ask and its waiting state, or,
@@ -1752,7 +1787,8 @@ impl<H: Harness + Send + 'static> Runner<H> {
             }
         };
         let task_number = task.map(|task| task.number);
-        self.write_evidence(step, task_number, 1, outcome, &evidence);
+        let history = self.next_history_attempt(&step.id, task_number);
+        self.write_evidence(step, task_number, 1, history, outcome, &evidence);
     }
 
     pub(crate) fn attempt_harness(
@@ -1767,6 +1803,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // the prompt below names it (ADR-0025).
         self.consume_answer(step, task)?;
         let task_number = task.map(|task| task.number);
+        let history = self.next_history_attempt(&step.id, task_number);
         let started = timestamp(SystemTime::now());
         let clock = Instant::now();
         let mut evidence = AttemptEvidence {
@@ -1798,6 +1835,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     step,
                     task_number,
                     attempt,
+                    history,
                     failure.outcome.as_str(),
                     &clock,
                     &mut evidence,
@@ -1807,12 +1845,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
             }
         };
         let questions_before = crate::run::session::snapshot_questions(&self.issue);
+        let artifact_before = artifact_name(step, task)
+            .and_then(|name| std::fs::read_to_string(self.issue.join(name)).ok());
         let outcome = match harness.run(&request) {
             Ok(outcome) => outcome,
             Err(error) if door_unavailable_reason(&error).is_some() => {
                 return Ok(Attempt::Unavailable(error));
             }
             Err(error) => {
+                self.archive_artifact(step, task_number, history, artifact_before.as_deref());
                 let failure = Failure {
                     outcome: FailureOutcome::Blocked,
                     summary: error.to_string(),
@@ -1822,6 +1863,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     step,
                     task_number,
                     attempt,
+                    history,
                     failure.outcome.as_str(),
                     &clock,
                     &mut evidence,
@@ -1830,12 +1872,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 return Ok(Attempt::Failed(failure));
             }
         };
+        self.archive_artifact(step, task_number, history, artifact_before.as_deref());
         let record = session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(record) = &record {
-            self.write_session(step, task_number, attempt, record);
+            self.write_session(step, task_number, attempt, history, record);
         }
         // A session that could not decide writes a question and stops. That is
         // a wait, not a failure and not a done: the step is not marked, and
@@ -1846,6 +1889,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     step,
                     task_number,
                     attempt,
+                    history,
                     "waiting",
                     &clock,
                     &mut evidence,
@@ -1867,6 +1911,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     step,
                     task_number,
                     attempt,
+                    history,
                     failure.outcome.as_str(),
                     &clock,
                     &mut evidence,
@@ -1881,6 +1926,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     step,
                     task_number,
                     attempt,
+                    history,
                     "done",
                     &clock,
                     &mut evidence,
@@ -1898,6 +1944,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     step,
                     task_number,
                     attempt,
+                    history,
                     failure.outcome.as_str(),
                     &clock,
                     &mut evidence,

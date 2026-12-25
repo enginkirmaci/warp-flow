@@ -59,8 +59,18 @@ operator answering a gate while it runs.
 
 - The scheduler writes one markdown evidence file per step and task — or per
   step when it runs once — at `steps/<step>[-task-NN].md`, the same naming
-  shape as `sessions/`. The newest attempt rewrites it; earlier attempts remain
-  in `run.md`, `repairs/` and `sessions/`.
+  shape as `sessions/`. The newest attempt rewrites it; every attempt's own
+  copy is kept at `attempts/<step>[-task-NN]-a<N>.md`. `N` counts that step and
+  task's attempts over the whole run, including attempts that took a
+  `verdict_changes` edge; the engine's `attempt` front-matter field remains the
+  window attempt, which resets after a send-back.
+- Every harness attempt's session record is likewise copied to
+  `attempts/<step>[-task-NN]-a<N>-session.md`. An artifact a harness step
+  produced (`produces`, for example `review-01.md`) is copied to
+  `attempts/<artifact>-a<N>.md` when that attempt changed it; a failed
+  attempt that never rewrote the artifact does not create a copy. The
+  canonical `sessions/<step>[-task-NN].md` and produced artifact keep
+  describing the newest attempt.
 - The file has front matter for the latest attempt: `step`, `task` (per task),
   `kind`, `attempt`, `outcome`, `started`, `finished`, `duration_ms`,
   `waited_ms` (question steps), `command`, `exit_code` (gates), `session`
@@ -121,6 +131,11 @@ operator answering a gate while it runs.
   code 0, a positive real duration and the last 20 lines of its output; a
   failing gate writes the same with its exit code and tail. A harness run
   writes its measured duration and session id; a question step writes its wait.
+- A second attempt keeps the first attempt's step evidence, session record and
+  produced artifact under `attempts/`, while `steps/`, `sessions/` and the
+  produced artifact show the newest attempt; a failed attempt that never
+  rewrote the artifact does not create a copy for that attempt. The summary
+  stays byte-identical because it still reads only the canonical records.
 - A temporary repository with a recorded base, a task commit and a merge
   commit returns a non-empty task diff after the worktree and branch are
   removed; a legacy merged branch without a base is recovered from its merge

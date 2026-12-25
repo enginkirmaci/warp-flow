@@ -5,7 +5,8 @@
 //! becomes markdown a person (and the engine's own record) can read. One file
 //! per step and task, rewritten on every attempt — a session replaces its
 //! previous attempt, it never appends to it, so the file always describes the
-//! session `run.md`'s newest row names.
+//! session `run.md`'s newest row names. Every attempt's own copy is kept under
+//! `attempts/` as `attempts/<step>[-task-NN]-a<attempt>-session.md`.
 //!
 //! The **scheduler thread** calls [`write`], never the harness: the engine is
 //! the issue folder's only writer, and a session is one more record it writes
@@ -41,21 +42,36 @@ pub(crate) fn path(issue: &Path, step: &str, task: Option<u32>) -> PathBuf {
     issue.join("sessions").join(name)
 }
 
-/// Write `record` as the session file for one step attempt.
+/// Where one attempt's own copy of a session record lives.
+pub(crate) fn attempt_path(issue: &Path, step: &str, task: Option<u32>, attempt: u32) -> PathBuf {
+    let name = match task {
+        Some(task) => format!("{step}-task-{task:02}"),
+        None => step.to_owned(),
+    };
+    issue
+        .join(crate::evidence::ATTEMPTS_DIR)
+        .join(format!("{name}-a{attempt}-session.md"))
+}
+
+/// Write the session file and its `attempts/` copy under an explicit history
+/// number, shared with the step evidence and produced artifact of the attempt.
 ///
-/// The write is atomic, and the file is replaced rather than appended: the
-/// newest attempt is the session the run's log names, and an older transcript
-/// beside it would be read as a second session that never happened.
+/// The write is atomic, and the canonical file is replaced rather than
+/// appended: the newest attempt is the session the run's log names, and an
+/// older transcript beside it would be read as a second session that never
+/// happened. The attempt's own copy under `attempts/` keeps that older
+/// transcript readable.
 ///
 /// Only the last [`TRANSCRIPT_BYTES`] of the transcript are kept. The body
 /// opens with a marker saying how much was dropped and naming the harness's own
 /// session id, because that id is where the whole transcript still lives: the
 /// file is the run's readable record, not a second copy of the harness's log.
-pub(crate) fn write(
+pub(crate) fn write_attempt(
     issue: &Path,
     step: &str,
     task: Option<u32>,
     attempt: u32,
+    history: u32,
     record: &SessionRecord,
 ) -> Result<PathBuf> {
     let path = path(issue, step, task);
@@ -87,7 +103,9 @@ pub(crate) fn write(
         body.push_str(kept);
         body.push('\n');
     }
-    Document::new(front, body).write_atomic(&path)?;
+    let document = Document::new(front, body);
+    document.write_atomic(&path)?;
+    document.write_atomic(&attempt_path(issue, step, task, history))?;
     Ok(path)
 }
 
@@ -140,10 +158,11 @@ mod tests {
     #[test]
     fn a_session_becomes_markdown_in_the_issue_folder() {
         let issue = scratch("shape");
-        let path = write(
+        let path = write_attempt(
             &issue,
             "code",
             Some(2),
+            1,
             1,
             &record("done", "I added the offset."),
         )
@@ -165,11 +184,11 @@ mod tests {
     }
 
     #[test]
-    fn a_second_attempt_replaces_the_first_session_file() {
+    fn a_second_attempt_replaces_the_session_file_and_keeps_both_attempts() {
         let issue = scratch("replace");
-        let first = write(&issue, "code", None, 1, &record("failed", "first try"))
+        let first = write_attempt(&issue, "code", None, 1, 1, &record("failed", "first try"))
             .expect("the first attempt writes");
-        let second = write(&issue, "code", None, 2, &record("done", "second try"))
+        let second = write_attempt(&issue, "code", None, 2, 2, &record("done", "second try"))
             .expect("the second attempt writes");
         assert_eq!(first, second, "the same step replaces its own session file");
         let text = std::fs::read_to_string(&second).expect("the file");
@@ -177,6 +196,16 @@ mod tests {
         assert!(
             !text.contains("first try"),
             "the old attempt is gone: {text}"
+        );
+        let first_attempt =
+            std::fs::read_to_string(issue.join("attempts/code-a1-session.md")).expect("first kept");
+        let second_attempt = std::fs::read_to_string(issue.join("attempts/code-a2-session.md"))
+            .expect("second kept");
+        assert!(first_attempt.contains("first try"), "{first_attempt}");
+        assert!(second_attempt.contains("second try"), "{second_attempt}");
+        assert_eq!(
+            attempt_path(&issue, "code", Some(2), 3),
+            issue.join("attempts/code-task-02-a3-session.md")
         );
         let _ = std::fs::remove_dir_all(&issue);
     }
@@ -193,8 +222,8 @@ mod tests {
             text.push_str("a middle line that pads the transcript out\n");
         }
         text.push_str("the closing line that must survive\n");
-        let path =
-            write(&issue, "code", None, 1, &record("done", &text)).expect("the session is written");
+        let path = write_attempt(&issue, "code", None, 1, 1, &record("done", &text))
+            .expect("the session is written");
 
         let written = std::fs::read_to_string(&path).expect("the file");
         assert!(
@@ -227,8 +256,15 @@ mod tests {
     #[test]
     fn a_short_transcript_is_written_whole_without_a_marker() {
         let issue = scratch("short");
-        let path = write(&issue, "code", None, 1, &record("done", "short and sweet"))
-            .expect("the session is written");
+        let path = write_attempt(
+            &issue,
+            "code",
+            None,
+            1,
+            1,
+            &record("done", "short and sweet"),
+        )
+        .expect("the session is written");
         let written = std::fs::read_to_string(&path).expect("the file");
         assert!(written.contains("short and sweet"), "{written}");
         assert!(!written.contains("Transcript clipped:"), "{written}");

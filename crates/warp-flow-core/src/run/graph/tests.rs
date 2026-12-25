@@ -2141,6 +2141,25 @@ fn a_per_task_rework_writes_one_artifact_per_task() {
             "the session is told the path the engine reads: {artifact}"
         );
     }
+    for task in [1u32, 2] {
+        for (attempt, verdict) in [(1, "changes"), (2, "ready")] {
+            let artifact = issue.join(format!("attempts/review-{task:02}-a{attempt}.md"));
+            assert_eq!(
+                Document::read(&artifact)
+                    .unwrap_or_else(|error| panic!("{}: {error}", artifact.display()))
+                    .front
+                    .get("verdict"),
+                Some(verdict),
+                "the artifact of attempt {attempt} for task {task:02} is kept"
+            );
+            assert!(
+                issue
+                    .join(format!("attempts/review-task-{task:02}-a{attempt}.md"))
+                    .is_file(),
+                "the step evidence of attempt {attempt} for task {task:02} is kept"
+            );
+        }
+    }
 }
 
 #[test]

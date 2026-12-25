@@ -4,9 +4,10 @@
 //! The scheduler writes one markdown file per step and task under `steps/`,
 //! named like the session record: `steps/<step>.md`, or
 //! `steps/<step>-task-NN.md` for a per-task step. The newest attempt rewrites
-//! the same file; earlier attempts remain in `run.md`, repairs and sessions.
-//! Front matter carries the machine-readable facts and the body is a readable
-//! receipt, with a gate's last 20 output lines under a fixed heading.
+//! the same file; every attempt's own copy is kept under `attempts/` as
+//! `attempts/<step>[-task-NN]-a<attempt>.md`. Front matter carries the
+//! machine-readable facts and the body is a readable receipt, with a gate's
+//! last 20 output lines under a fixed heading.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,13 @@ pub const OUTPUT_HEADING: &str = "## Output (last 20 lines)";
 
 /// The directory an issue folder keeps step evidence in.
 pub const DIR: &str = "steps";
+
+/// The directory an issue folder keeps every attempt's own copies in.
+///
+/// `steps/`, `sessions/` and a step's produced artifact keep describing the
+/// newest attempt; the files here are the per-attempt history that a later
+/// review, an audit or a re-run can read without the harness's own database.
+pub const ATTEMPTS_DIR: &str = "attempts";
 
 /// One step attempt's durable receipt, as written to `steps/`.
 ///
@@ -65,6 +73,17 @@ impl StepEvidence {
             None => format!("{step}.md"),
         };
         issue.join(DIR).join(name)
+    }
+
+    /// Where this attempt's own copy lives under `issue`.
+    pub fn attempt_path(issue: &Path, step: &str, task: Option<u32>, attempt: u32) -> PathBuf {
+        let name = match task {
+            Some(task) => format!("{step}-task-{task:02}"),
+            None => step.to_owned(),
+        };
+        issue
+            .join(ATTEMPTS_DIR)
+            .join(format!("{name}-a{attempt}.md"))
     }
 
     /// Read one evidence file for the store's scan.
@@ -151,8 +170,22 @@ impl StepEvidence {
 
     /// Write the evidence file atomically and return its path.
     ///
-    /// The newest attempt replaces the previous file for the same step/task.
+    /// The newest attempt replaces the previous file for the same step/task,
+    /// and the same bytes are kept as this attempt's copy under `attempts/`,
+    /// numbered by the attempt's place in this step/task's history.
     pub fn write(&self, issue: &Path) -> Result<PathBuf> {
+        let history = attempt_high_water(issue, &self.step, self.task) + 1;
+        self.write_attempt(issue, history)
+    }
+
+    /// Write the evidence and its `attempts/` copy under an explicit history
+    /// number.
+    ///
+    /// The engine passes the number it computed for the whole attempt, so the
+    /// step evidence, session record and produced artifact of one attempt all
+    /// carry the same suffix even when the engine's own attempt number resets
+    /// after a send-back.
+    pub fn write_attempt(&self, issue: &Path, history: u32) -> Result<PathBuf> {
         let path = Self::path(issue, &self.step, self.task);
         let mut front = FrontMatter::new();
         front.set("step", self.step.clone());
@@ -233,9 +266,92 @@ impl StepEvidence {
                 body.push('\n');
             }
         }
-        Document::new(front, body).write_atomic(&path)?;
+        let document = Document::new(front, body);
+        document.write_atomic(&path)?;
+        document.write_atomic(&Self::attempt_path(issue, &self.step, self.task, history))?;
         Ok(path)
     }
+}
+
+/// The highest attempt number already archived for this step/task.
+///
+/// The number is read from `attempts/` itself, so a resumed run continues the
+/// numbering instead of overwriting an earlier attempt's copy. Both the step
+/// evidence (`<name>-a<N>.md`) and the session record
+/// (`<name>-a<N>-session.md`) are read; a produced artifact is not, because
+/// its name is the artifact's, not the step's.
+pub fn attempt_high_water(issue: &Path, step: &str, task: Option<u32>) -> u32 {
+    let prefix = match task {
+        Some(task) => format!("{step}-task-{task:02}-a"),
+        None => format!("{step}-a"),
+    };
+    let Ok(entries) = fs::read_dir(issue.join(ATTEMPTS_DIR)) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let rest = name.strip_prefix(&prefix)?;
+            let number = rest
+                .strip_suffix("-session.md")
+                .or_else(|| rest.strip_suffix(".md"))?;
+            if number.is_empty() || !number.chars().all(|character| character.is_ascii_digit()) {
+                return None;
+            }
+            number.parse::<u32>().ok()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Where one attempt's copy of a produced artifact lives under `issue`.
+///
+/// `review-02.md` becomes `attempts/review-02-a1.md`; a folder in the artifact
+/// path is kept under `attempts/` so two artifacts with the same stem in
+/// different folders cannot collide.
+pub fn artifact_attempt_path(issue: &Path, artifact: &str, attempt: u32) -> PathBuf {
+    let path = Path::new(artifact);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("artifact");
+    let name = match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) => format!("{stem}-a{attempt}.{extension}"),
+        None => format!("{stem}-a{attempt}"),
+    };
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => issue.join(ATTEMPTS_DIR).join(parent).join(name),
+        None => issue.join(ATTEMPTS_DIR).join(name),
+    }
+}
+
+/// Archive `artifact` as this attempt's copy when the attempt changed it.
+///
+/// `before` is the artifact's contents before the attempt started, or `None`
+/// when it did not exist. A failed attempt that never rewrote the artifact
+/// leaves the previous attempt's file in place; comparing the contents keeps
+/// that older file from being mislabelled as this attempt's output.
+pub(crate) fn archive_produced(
+    issue: &Path,
+    artifact: &str,
+    attempt: u32,
+    before: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    let source = issue.join(artifact);
+    let Ok(after) = fs::read_to_string(&source) else {
+        return Ok(None);
+    };
+    if before == Some(after.as_str()) {
+        return Ok(None);
+    }
+    let path = artifact_attempt_path(issue, artifact, attempt);
+    crate::artifact::write_atomic(&path, &after)?;
+    Ok(Some(path))
 }
 
 /// The raw output after the fixed heading, or `None` when the body has no
@@ -302,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_attempt_rewrites_the_same_step_file() {
+    fn a_newer_attempt_rewrites_the_step_file_and_keeps_both_attempts() {
         let dir = TempDir::new();
         let first = StepEvidence {
             outcome: "failed".to_owned(),
@@ -328,6 +444,84 @@ mod tests {
         let read = StepEvidence::read(&second_path).expect("read the evidence");
         assert_eq!(read.attempt, 2);
         assert_eq!(read, second);
+
+        let first_attempt = dir.path().join("attempts/test-task-01-a1.md");
+        let second_attempt = dir.path().join("attempts/test-task-01-a2.md");
+        let kept_first = fs::read_to_string(&first_attempt).expect("the first attempt is kept");
+        let kept_second = fs::read_to_string(&second_attempt).expect("the second attempt is kept");
+        assert!(kept_first.contains("old failure"), "{kept_first}");
+        assert!(kept_second.contains("new success"), "{kept_second}");
+        assert_eq!(
+            StepEvidence::read(&first_attempt).expect("first attempt reads"),
+            first
+        );
+        assert_eq!(
+            StepEvidence::read(&second_attempt).expect("second attempt reads"),
+            second
+        );
+    }
+
+    #[test]
+    fn attempt_paths_keep_the_task_number_and_attempt() {
+        let dir = TempDir::new();
+        assert_eq!(
+            StepEvidence::attempt_path(dir.path(), "code", Some(2), 3),
+            dir.path().join("attempts/code-task-02-a3.md")
+        );
+        assert_eq!(
+            StepEvidence::attempt_path(dir.path(), "analyze", None, 1),
+            dir.path().join("attempts/analyze-a1.md")
+        );
+        assert_eq!(
+            artifact_attempt_path(dir.path(), "review-02.md", 2),
+            dir.path().join("attempts/review-02-a2.md")
+        );
+        assert_eq!(
+            artifact_attempt_path(dir.path(), "reviews/review.md", 1),
+            dir.path().join("attempts/reviews/review-a1.md")
+        );
+    }
+
+    #[test]
+    fn a_changed_artifact_is_archived_and_an_unchanged_one_is_not() {
+        let dir = TempDir::new();
+        let artifact = dir.path().join("review-01.md");
+        fs::write(&artifact, "---\nverdict: changes\n---\nfirst").expect("first artifact");
+        let first = archive_produced(dir.path(), "review-01.md", 1, None)
+            .expect("archive reads")
+            .expect("the first attempt is archived");
+        assert_eq!(first, dir.path().join("attempts/review-01-a1.md"));
+        assert_eq!(
+            fs::read_to_string(&first).expect("archived"),
+            "---\nverdict: changes\n---\nfirst"
+        );
+
+        // An attempt that failed before rewriting the artifact leaves the old
+        // bytes in place: they must not be relabelled as attempt 2.
+        let unchanged = archive_produced(
+            dir.path(),
+            "review-01.md",
+            2,
+            Some("---\nverdict: changes\n---\nfirst"),
+        )
+        .expect("archive reads");
+        assert_eq!(unchanged, None);
+        assert!(!dir.path().join("attempts/review-01-a2.md").exists());
+
+        fs::write(&artifact, "---\nverdict: ready\n---\nsecond").expect("second artifact");
+        let third = archive_produced(
+            dir.path(),
+            "review-01.md",
+            3,
+            Some("---\nverdict: changes\n---\nfirst"),
+        )
+        .expect("archive reads")
+        .expect("the changed artifact is archived");
+        assert_eq!(third, dir.path().join("attempts/review-01-a3.md"));
+        assert_eq!(
+            fs::read_to_string(&third).expect("archived"),
+            "---\nverdict: ready\n---\nsecond"
+        );
     }
 
     #[test]

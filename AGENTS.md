@@ -134,6 +134,15 @@ deadline.
   task file's `**Branch:**` line and every later lookup reads that line.
 - **The scheduler thread is the only writer of the issue folder**; workers do
   the session or the gate command and report back.
+- **Every attempt keeps its own evidence.** `steps/`, `sessions/` and a step's
+  produced artifact describe the newest attempt; the scheduler also copies
+  each attempt's step evidence, session record and (when the attempt changed
+  it) produced artifact under `attempts/` as `<name>-a<attempt>.md`,
+  `<name>-a<attempt>-session.md` and `<artifact>-a<attempt>.md`. The summary
+  still reads only the canonical records, so it stays deterministic. The
+  suffix counts that step/task's attempts over the whole run, so a review that
+  sends work back and runs again gets a new suffix even though the engine's
+  window attempt resets to 1.
 - **The prompt names the issue folder by its absolute path.** A per-task
   session runs in its task worktree, so a relative `.scratch/<slug>` path would
   resolve there and a reviewer's artifact would land in the worktree instead of
