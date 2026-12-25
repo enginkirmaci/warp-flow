@@ -738,21 +738,32 @@ fn the_runs_scope_chips_and_the_board_filter_are_different_controls(cx: &mut Tes
     cx.update(|window, _| window.activate_window());
     settle(cx);
 
-    // Grammar: the scope chips name their group and keep the count outside
-    // the word, the board filter names its filter and says "Show:".
+    // Grammar: the scope row mirrors Warp Station — All, Needs attention,
+    // Favorites, Archive, each count outside the word — and the board filter
+    // names itself and says "Show:".
     assert!(
-        has_label(cx, "Repositories:"),
-        "the scope control is captioned as a repository control"
+        has_label(cx, "All, 3"),
+        "the All chip keeps its count as a separate badge"
     );
     assert!(
-        has_label(cx, "All repositories, 3"),
-        "the All chip keeps its count as a separate badge"
+        has_label(cx, "Needs attention, 3"),
+        "the Needs attention chip is the repository scope, not the run filter"
+    );
+    assert!(
+        !has_label(cx, "Repositories:"),
+        "the scope row carries no caption, like Warp Station"
     );
     assert!(
         has_label(cx, "Filter the runs: Show: All runs"),
         "the board filter names itself"
     );
-    for stray in ["All 3", "Needs attention 3", "Show: All runs", "Sort:"] {
+    for stray in [
+        "All 3",
+        "Needs attention 3",
+        "All repositories, 3",
+        "Show: All runs",
+        "Sort:",
+    ] {
         assert!(
             !has_label(cx, stray),
             "{stray:?} is not a label on the Runs screen"

@@ -1500,6 +1500,51 @@ fn a_driven_run_is_marked_on_its_board_card(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
+fn an_abandoned_run_is_deleted_after_one_confirmation(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("delete-abandoned");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let (repo, issue) = seed_repo(&home, "repo-a", true);
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: abandoned\n---\n\n# Run\n",
+    )
+    .expect("abandoned run.md");
+    let (handle, _page) = open_app(cx, vec![repo], fake_host());
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_run_screen(cx);
+    open_run_menu(cx);
+    assert!(
+        cx.debug_bounds("flow-run-delete").is_some(),
+        "an abandoned run offers Delete in its menu"
+    );
+    click(cx, "flow-run-delete");
+    assert!(
+        cx.debug_bounds("flow-run-menu").is_some(),
+        "the first press arms Delete and keeps the menu open"
+    );
+    assert!(
+        issue.exists(),
+        "the first press has not deleted anything yet"
+    );
+
+    click(cx, "flow-run-delete");
+    assert!(
+        cx.debug_bounds("flow-run-menu").is_none(),
+        "the confirmed Delete closes the menu"
+    );
+    assert!(
+        !issue.exists(),
+        "the confirmed Delete removes the abandoned issue folder"
+    );
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
 fn a_refused_start_shows_the_engines_own_line(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("refused");

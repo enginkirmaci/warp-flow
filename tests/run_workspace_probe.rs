@@ -1539,6 +1539,92 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
 }
 
 #[gpui_kit::gpui::test]
+fn the_run_head_shows_the_elapsed_total_and_its_phase_bar(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("timing");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-timing", "ready-for-agent", "Timing", "Body.");
+    seed_run(
+        &repo,
+        "run-timing",
+        "running",
+        "build-all@02",
+        &[
+            ("draft", "-", 1, "done", "2026-11-21T11:03:25Z"),
+            ("sign-off", "-", 1, "done", "2026-11-21T11:03:54Z"),
+            ("build-all", "01", 1, "done", "2026-11-21T11:06:29Z"),
+            ("build-all", "02", 1, "running", "2026-11-21T11:10:15Z"),
+        ],
+    );
+    seed_workflow(&repo, "run-timing", PHASED_WORKFLOW);
+    seed_task(&repo, "run-timing", 1, "First task");
+    seed_task(&repo, "run-timing", 2, "Second task");
+    for (step, task, duration_ms, waited_ms) in [
+        ("draft", None, 205_000, None),
+        ("sign-off", None, 0, Some(29_000)),
+        ("build-all", Some(2), 226_000, None),
+    ] {
+        StepEvidence {
+            step: step.to_owned(),
+            task,
+            kind: if step == "sign-off" {
+                "question".to_owned()
+            } else {
+                "harness".to_owned()
+            },
+            attempt: 1,
+            outcome: "done".to_owned(),
+            started: "2026-11-21T11:00:00Z".to_owned(),
+            finished: "2026-11-21T11:03:45Z".to_owned(),
+            duration_ms,
+            waited_ms,
+            command: None,
+            exit_code: None,
+            session: None,
+            commit: None,
+            output: None,
+        }
+        .write(&issue_dir(&repo, "run-timing"))
+        .expect("step evidence");
+    }
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-timing");
+
+    assert!(
+        cx.debug_bounds("flow-run-timing").is_some(),
+        "the head carries the elapsed total when run.md names a start"
+    );
+    assert!(cx.debug_bounds("flow-run-total").is_some());
+    assert!(cx.debug_bounds("flow-run-span").is_some());
+    assert!(cx.debug_bounds("flow-run-timing-updated").is_some());
+    assert!(
+        cx.debug_bounds("flow-run-timing-bar").is_some(),
+        "the phase bar is drawn beside the total"
+    );
+
+    let timing = bounds(cx, "flow-run-timing");
+    let meta = bounds(cx, "flow-run-meta");
+    let head = bounds(cx, "flow-run-head");
+    assert!(
+        timing.origin.x >= meta.origin.x + meta.size.width,
+        "the timing block sits to the right of the chips and ids"
+    );
+    assert!(
+        timing.origin.x + timing.size.width <= head.origin.x + head.size.width,
+        "the timing block stays inside the head"
+    );
+    assert!(
+        timing.origin.y > head.origin.y,
+        "the timing block sits below the title row"
+    );
+}
+
+#[gpui_kit::gpui::test]
 fn selecting_a_rail_step_selects_it_in_the_main_column_and_pushes_history(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("select");

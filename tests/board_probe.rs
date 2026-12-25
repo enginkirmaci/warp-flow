@@ -670,11 +670,7 @@ fn filter_scope_and_query_show_the_contextual_empty_states_and_clear_filters(
         "the Runs list keeps every repository under a filter"
     );
     assert!(
-        find(cx, "Repositories:").is_some(),
-        "the scope caption is unchanged by a run filter"
-    );
-    assert!(
-        find(cx, "All repositories, 3").is_some(),
+        find(cx, "All, 3").is_some(),
         "the scope chips are unchanged by a run filter"
     );
     cx.update(|window, _| {
@@ -1328,8 +1324,8 @@ fn the_board_filter_narrows_cards_and_the_scope_chips_narrow_repositories(cx: &m
         cx.update(|window, _| window.try_find_by_label(label).is_some())
     };
     assert!(
-        find(cx, "Repositories:"),
-        "the Runs scope control names the thing it scopes"
+        find(cx, "All, 3"),
+        "the Runs scope control is Warp Station's repository scope"
     );
     assert!(
         find(cx, "Filter the runs: Show: All runs"),
@@ -1351,7 +1347,7 @@ fn the_board_filter_narrows_cards_and_the_scope_chips_narrow_repositories(cx: &m
         );
     }
     assert!(
-        find(cx, "All repositories, 3"),
+        find(cx, "All, 3"),
         "the run filter does not move the scope chips"
     );
     assert!(
@@ -1378,7 +1374,7 @@ fn the_board_filter_narrows_cards_and_the_scope_chips_narrow_repositories(cx: &m
     assert!(cx.debug_bounds("flow-runs-repo-repo-a").is_none());
     assert!(cx.debug_bounds("flow-runs-repo-repo-b").is_none());
     assert!(cx.debug_bounds("flow-runs-repo-repo-c").is_none());
-    assert!(find(cx, "All repositories, 3"));
+    assert!(find(cx, "All, 3"));
     for card in [
         "flow-card-repo-a-ask",
         "flow-card-repo-b-done",

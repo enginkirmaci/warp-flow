@@ -467,12 +467,7 @@ fn the_repository_list_filters_by_attention_favorites_and_archive(cx: &mut TestA
         !has_label(cx, "2 of 3 need attention · 1 dirty · 0 flows"),
         "the Repos list no longer repeats aggregates in a summary line"
     );
-    for label in [
-        "All repositories, 3",
-        "Needs attention, 2",
-        "Favorites, 1",
-        "Archive, 1",
-    ] {
+    for label in ["All, 3", "Needs attention, 2", "Favorites, 1", "Archive, 1"] {
         assert!(has_label(cx, label), "the chip {label:?} is on screen");
     }
     assert!(has_label(cx, "Sort repositories: Attention first"));
@@ -843,26 +838,26 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
         has_label(cx, "1 of 3 need attention · 3 runs · 1 dirty"),
         "the Runs summary counts active repos, attention, runs and dirty"
     );
-    // The Runs chips scope the repository list, not the run cards: the group
-    // says "Repositories:", and each chip keeps its count in a separate badge
-    // so no label reads as a sentence ("Needs attention 2").
-    assert!(
-        has_label(cx, "Repositories:"),
-        "the Runs scope row carries the visible caption: {:?}",
-        labels(cx)
-    );
-    for label in ["All repositories, 3", "Favorites, 1", "Archive, 1"] {
+    // The Runs scope row is Warp Station's: All, Needs attention, Favorites,
+    // Archive in one row, no caption, each count as its own badge. The chips
+    // still scope the repository list and never narrow the board's cards.
+    for label in ["All, 3", "Needs attention, 2", "Favorites, 1", "Archive, 1"] {
         assert!(has_label(cx, label), "the Runs chip {label:?} is on screen");
     }
-    for absent in ["All 3", "Needs attention 2", "Needs attention repositories"] {
+    for absent in [
+        "Repositories:",
+        "All repositories, 3",
+        "Needs attention 2",
+        "Needs attention repositories",
+    ] {
         assert!(
             !has_label(cx, absent),
             "the Runs scope control no longer spells {absent:?}"
         );
     }
     assert!(
-        cx.debug_bounds("flow-runs-filter-attention").is_none(),
-        "the Runs list carries no attention chip: the All Repos row counts attention"
+        cx.debug_bounds("flow-runs-filter-attention").is_some(),
+        "the Runs list carries Warp Station's Needs attention chip"
     );
     assert!(
         has_label(cx, "All Repos, 3 runs, 1 waiting on you, 2 ready"),
@@ -911,6 +906,10 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
     assert!(cx.debug_bounds("flow-runs-repo-repo-clean").is_some());
     assert!(cx.debug_bounds("flow-runs-repo-repo-dirty").is_none());
     assert!(cx.debug_bounds("flow-runs-repo-repo-waiting").is_none());
+    click(cx, "flow-runs-filter-attention");
+    assert!(cx.debug_bounds("flow-runs-repo-repo-waiting").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-dirty").is_some());
+    assert!(cx.debug_bounds("flow-runs-repo-repo-clean").is_none());
     assert!(
         cx.debug_bounds("flow-card-repo-dirty-dirty-run").is_some(),
         "the scope chip leaves the board's cards alone"
@@ -934,8 +933,9 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
 
     // The filter and sort are shared with Repositories.
     open_repos(cx);
-    assert!(cx.debug_bounds("flow-repo-repo-clean").is_some());
-    assert!(cx.debug_bounds("flow-repo-repo-dirty").is_none());
+    assert!(cx.debug_bounds("flow-repo-repo-waiting").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-dirty").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-clean").is_none());
     assert!(has_label(cx, "Sort repositories: Name"));
     click(cx, "flow-list-filter-all");
     click(cx, "flow-rail-runs");
