@@ -69,10 +69,6 @@ pub enum StepKind {
     Cleanup,
 }
 
-/// The flow-only opencode v2 profile harness (K03).
-pub const FLOW_HARNESS: &str = "opencode-v2-flow";
-/// The strict read-only reviewer agent of the flow profile (K08).
-pub const FLOW_REVIEW_AGENT: &str = "flow-review";
 /// The skill that marks a review step.
 pub const REVIEW_SKILL: &str = "review";
 
@@ -110,9 +106,8 @@ pub struct Step {
     /// variants. Unset means the model's own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// The harness agent a harness step's session runs as, such as
-    /// `flow-review`. Unset means the harness default. The engine sets it on
-    /// `review` steps while `reviewer_read_only` is on (K08).
+    /// The harness agent a harness step's session runs as. Unset means the
+    /// harness default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     /// The shell command a gate step runs.
@@ -420,11 +415,10 @@ pub struct Workflow {
         skip_serializing_if = "crate::repo_map::RepoMapConfig::is_default"
     )]
     pub repo_map: crate::repo_map::RepoMapConfig,
-    /// `REVIEWER_READ_ONLY` (K08): whether `review` steps run as the strict
-    /// read-only `flow-review` agent of the `opencode-v2-flow` profile.
-    /// Default `true`: the reviewer cannot edit or write source files, and
-    /// findings go back to `code` through `verdict_changes`. Set
-    /// `reviewer_read_only = false` to let review run as before.
+    /// Retired read-only reviewer switch. The `opencode-v2-flow` profile and
+    /// its `flow-review` agent are gone; review steps now run with the harness
+    /// and agent they declare. The field stays accepted, with no effect, so a
+    /// workflow written by an earlier release still parses.
     #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
     pub reviewer_read_only: bool,
 }
@@ -443,40 +437,9 @@ impl Workflow {
     ///
     /// TOML's or serde's own error.
     pub fn parse(text: &str) -> Result<Self> {
-        let mut workflow: Self =
+        let workflow: Self =
             toml::from_str(text).map_err(|error| Error::Workflow(error.to_string()))?;
-        workflow.apply_reviewer_read_only();
         Ok(workflow)
-    }
-
-    /// Locks `review` steps to the strict read-only reviewer (K08).
-    ///
-    /// While `reviewer_read_only` is on (the default), every enabled harness
-    /// step whose skill is `review` and whose harness is an opencode v2
-    /// harness (`opencode-v2`, `opencode-v2-flow`, or unset) runs in the
-    /// flow-only `opencode-v2-flow` profile as its `flow-review` agent,
-    /// unless the step already names another agent.
-    fn apply_reviewer_read_only(&mut self) {
-        if !self.reviewer_read_only {
-            return;
-        }
-        for step in &mut self.steps {
-            if step.kind != StepKind::Harness || !step.enabled {
-                continue;
-            }
-            if step.skill.as_deref() != Some(REVIEW_SKILL) {
-                continue;
-            }
-            let opencode_v2 = matches!(
-                step.harness.as_deref(),
-                None | Some("opencode-v2") | Some(FLOW_HARNESS)
-            );
-            if !opencode_v2 || step.agent.is_some() {
-                continue;
-            }
-            step.harness = Some(FLOW_HARNESS.to_owned());
-            step.agent = Some(FLOW_REVIEW_AGENT.to_owned());
-        }
     }
 
     /// Read a workflow from `path`.
@@ -3111,18 +3074,14 @@ produces = "review.md"
 "#;
 
     #[test]
-    fn review_is_strict_read_only_by_default() {
+    fn review_keeps_the_harness_and_agent_it_declares() {
         let workflow = Workflow::parse(REVIEW_FLOW).expect("parses");
-        assert!(
-            workflow.reviewer_read_only,
-            "REVIEWER_READ_ONLY defaults on"
-        );
         let review = workflow.steps.iter().find(|s| s.id == "review").unwrap();
-        assert_eq!(review.harness.as_deref(), Some(FLOW_HARNESS));
-        assert_eq!(review.agent.as_deref(), Some(FLOW_REVIEW_AGENT));
+        assert_eq!(review.harness.as_deref(), Some("opencode-v2"));
+        assert_eq!(review.agent, None);
         let code = workflow.steps.iter().find(|s| s.id == "code").unwrap();
         assert_eq!(code.harness.as_deref(), Some("opencode-v2"));
-        assert_eq!(code.agent, None, "only review is locked");
+        assert_eq!(code.agent, None);
     }
 
     #[test]

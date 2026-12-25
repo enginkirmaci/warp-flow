@@ -793,8 +793,7 @@ struct Choice {
     model: String,
     /// The reasoning effort the session asks for, when the step names one.
     effort: Option<String>,
-    /// The harness agent the session runs as, when the step names one
-    /// (`flow-review` for a read-only review, K08).
+    /// The harness agent the session runs as, when the step names one.
     agent: Option<String>,
 }
 
@@ -2549,14 +2548,14 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_review_names_flow_review_on_create_and_prompt() {
+    fn a_named_agent_reaches_create_and_prompt() {
         let mut review = step("review");
         review.skill = Some("review".to_owned());
-        review.agent = Some("flow-review".to_owned());
+        review.agent = Some("reviewer".to_owned());
         let choice = choose(&catalog(), &review).expect("chosen");
-        assert_eq!(choice.agent.as_deref(), Some("flow-review"));
+        assert_eq!(choice.agent.as_deref(), Some("reviewer"));
         let prompt = prompt_params(&choice, "ses_1", "/tmp/repo", "review it");
-        assert_eq!(prompt["agent"], json!("flow-review"));
+        assert_eq!(prompt["agent"], json!("reviewer"));
 
         let plain = choose(&catalog(), &step("code")).expect("chosen");
         assert_eq!(plain.agent, None);

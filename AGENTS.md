@@ -164,19 +164,15 @@ The run's gates run fmt, clippy and the full suite after the commit, so the
 `WARP_VERSION_SKIP=1 git commit …`, so the pre-commit hook does not bump the
 version; the run's `bump` gate owns the version on `main`.
 
-The flow reviewer (`flow-review` on `opencode-v2-flow`) is read-only in source:
-the only edit it may make is its `review-NN.md` artifact under the issue
-folder's `.scratch/` in the main checkout — the absolute path the prompt
-names (the profile also allows `.scratch/` under a task worktree, but the
-engine reads only the main checkout's copy). `external_directory` is open for
-both flow agents, so a reviewer can read a sibling project, the kit checkout
-or the cargo sources it needs to verify an API; its `edit` stays limited to
-`.scratch/`. Its shell is limited to the
-read-only git commands the review skill needs for branch, HEAD and diff
-(`git rev-parse`, `git branch --show-current`, `git diff`, `git status`,
-`git log`, `git show`). A failed harness session is interrupted best effort
-before the step's retry, so a provider error never leaves two sessions running
-beside each other.
+Flow harness steps run on the shared `opencode-v2` harness and its configured
+agents; there is no flow-specific opencode profile or read-only reviewer
+agent. The review skill still tells a reviewer to stay read-only and write only
+its `review-NN.md` artifact under the issue folder's `.scratch/` in the main
+checkout — the absolute path the prompt names. The retired
+`reviewer_read_only` workflow field is accepted for old files but no longer
+rewrites a review step's harness or agent. A failed harness session is
+interrupted best effort before the step's retry, so a provider error never
+leaves two sessions running beside each other.
 
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
