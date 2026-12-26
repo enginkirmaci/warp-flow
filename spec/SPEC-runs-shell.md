@@ -93,8 +93,9 @@ not auto-folded below 1180 px.
 ### Repository scope list (Runs list pane)
 
 - List pane header: "Runs", Refresh and the one filled primary **New run**, then
-  the triage summary `A of M need attention · R runs · D dirty`, the repository
-  filter chips `All / Needs attention / Favorites / Archive` with counts, and
+  the triage summary `A of M need attention · R runs · D dirty`, Warp Station's
+  segmented repository scope `All / Needs attention / Favorites / Archive`
+  with counts (all four segments always drawn), and
   the `Sort: Attention first / Updated / Name` control. The filter and sort
   state is shared with the Repositories list; the default is Attention first.
   The default width is 360 px on Runs (432 elsewhere until a manual resize

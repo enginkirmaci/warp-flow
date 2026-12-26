@@ -493,6 +493,17 @@ fn the_repository_list_filters_by_attention_favorites_and_archive(cx: &mut TestA
     assert!(cx.debug_bounds("flow-repo-repo-clean").is_some());
     assert!(cx.debug_bounds("flow-repo-repo-waiting").is_none());
 
+    // Warp Station's segmented scope is single-select: pressing the active
+    // Favorites segment leaves it for All.
+    click(cx, "flow-list-filter-favorites");
+    assert!(cx.debug_bounds("flow-repo-repo-waiting").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-dirty").is_some());
+    assert!(cx.debug_bounds("flow-repo-repo-clean").is_some());
+    assert!(
+        cx.debug_bounds("flow-repo-repo-archived").is_none(),
+        "leaving Favorites for All keeps archived rows out"
+    );
+
     click(cx, "flow-list-filter-all");
     assert!(cx.debug_bounds("flow-repo-repo-waiting").is_some());
     assert!(cx.debug_bounds("flow-repo-repo-archived").is_none());

@@ -1,5 +1,5 @@
 //! The Repos section's list pane: the repositories under a compact header,
-//! contextual filter chips and a compact sort trigger, with Favorites first
+//! Warp Station's segmented repository scope and a compact sort trigger, with Favorites first
 //! and the rest after; band headers appear only when both groups are present.
 //! It has no All Repos row; that scope door belongs to the Runs list.
 //!
@@ -43,8 +43,8 @@ use crate::ui::window::FlowApp;
 const ROW_GROUP: &str = "flow-repo-row";
 
 impl FlowApp {
-    /// The Repos section's list pane: the compact head, the useful filter
-    /// chips, the sort icon and the visible repository rows.
+    /// The Repos section's list pane: the compact head, the segmented
+    /// repository scope, the sort icon and the visible repository rows.
     pub(crate) fn render_list_pane(
         &mut self,
         window: &Window,
@@ -57,23 +57,8 @@ impl FlowApp {
         let totals = self.repo_totals();
         // Band headers exist to tell two groups apart. A repository list with
         // only Favorites or only the rest draws its rows directly under the
-        // chips instead of repeating a heading.
+        // scope instead of repeating a heading.
         let split_bands = !favorites.is_empty() && !rest.is_empty();
-        // Only categories with something to show appear; the selected chip
-        // stays visible even when its count drops to zero so it can be exited.
-        let filters: Vec<(store::RepoFilter, usize)> = store::RepoFilter::ALL
-            .into_iter()
-            .filter_map(|filter| {
-                let count = match filter {
-                    store::RepoFilter::All => totals.active,
-                    store::RepoFilter::Attention => totals.attention,
-                    store::RepoFilter::Favorites => totals.favorites,
-                    store::RepoFilter::Archive => totals.archived,
-                };
-                (filter == store::RepoFilter::All || count > 0 || self.repo_filter == filter)
-                    .then_some((filter, count))
-            })
-            .collect();
         let targets = self.repo_targets_for(&rows);
         let cursor = self
             .repo_cursor
@@ -203,18 +188,11 @@ impl FlowApp {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(4.))
-                            .children(filters.into_iter().map(|(filter, count)| {
-                                self.repo_filter_chip(filter, count, "flow-list-", cx)
-                            })),
-                    )
+                    .child(div().flex_1().min_w_0().child(self.repo_scope_row(
+                        "flow-list-",
+                        &totals,
+                        cx,
+                    )))
                     .child(self.repo_sort_trigger("flow-list-", true, cx)),
             );
         head = head.child(div().debug_selector(|| "flow-list-head-end".into()));
@@ -512,7 +490,34 @@ impl FlowApp {
         }
     }
 
-    pub(crate) fn repo_filter_chip(
+    /// Warp Station's segmented repository scope: one trough of the four
+    /// segments, each with its live count, always drawn even at zero so the
+    /// whole control stays in place. Both repository lists draw this.
+    pub(crate) fn repo_scope_row(
+        &self,
+        prefix: &str,
+        totals: &RepoTotals,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_0p5()
+            .min_h(px(36.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(theme::well())
+            .children(
+                store::RepoFilter::ALL.map(|filter| {
+                    self.repo_scope_segment(filter, totals.count(filter), prefix, cx)
+                }),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn repo_scope_segment(
         &self,
         filter: store::RepoFilter,
         count: usize,
@@ -531,32 +536,41 @@ impl FlowApp {
             .test_support()
             .flex()
             .flex_shrink_0()
+            .flex_row()
             .items_center()
             .gap(px(5.))
-            .h(px(theme::scaled(24.)))
-            .px(px(theme::scaled(8.)))
-            .rounded(px(theme::scaled(6.)))
+            .h(px(30.))
+            .px(px(7.))
+            .rounded(px(6.))
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(|style| style.bg(theme::raised()))
-            .when(selected, |chip| chip.bg(theme::raised()))
-            .hover(|style| style.bg(theme::raised()))
-            .text_size(px(theme::font_control()))
+            .text_size(px(theme::font_row_meta()))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(if selected {
-                theme::text()
-            } else {
-                theme::text_muted()
+            .when(selected, |segment| {
+                segment
+                    .bg(theme::raised())
+                    .text_color(theme::text())
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!selected, |segment| {
+                segment
+                    .text_color(theme::text_dim())
+                    .hover(|style| style.text_color(theme::text()))
             })
             .on_click(cx.listener(move |this, _, _, cx| this.set_repo_filter(filter, cx)))
             .child(filter.label())
-            // A quiet badge, not part of the word: the chip keeps its
-            // group's selection even at 0, so clicking it again leaves.
+            // A quiet badge, not part of the word: the segment keeps its
+            // selection even at 0, so clicking it again leaves.
             .child(
                 div()
                     .debug_selector(|| "flow-chip-count".into())
                     .flex_shrink_0()
-                    .text_color(theme::text_muted())
+                    .text_color(if selected {
+                        theme::accent_ink()
+                    } else {
+                        theme::text_muted()
+                    })
                     .child(format!("{count}")),
             )
             .into_any_element()
@@ -690,7 +704,17 @@ impl FlowApp {
     }
 
     pub(crate) fn set_repo_filter(&mut self, filter: store::RepoFilter, cx: &mut Context<Self>) {
-        self.repo_filter = filter;
+        // Warp Station's segmented scope is single-select: a press on the
+        // active Favorites or Archive segment leaves it for All.
+        self.repo_filter = if self.repo_filter == filter
+            && matches!(
+                filter,
+                store::RepoFilter::Favorites | store::RepoFilter::Archive
+            ) {
+            store::RepoFilter::All
+        } else {
+            filter
+        };
         self.repo_sort_open = false;
         self.repo_menu = None;
         let targets = self.repo_targets();
@@ -998,13 +1022,26 @@ impl FlowApp {
 }
 
 /// The header's counts. Only active (non-archived) repositories feed the
-/// summary and the All/Attention/Favorites chips; Archive has its own chip.
+/// summary and the All / Needs attention / Favorites segments; Archive has
+/// its own segment.
 pub(crate) struct RepoTotals {
     pub(crate) active: usize,
     pub(crate) attention: usize,
     pub(crate) dirty: usize,
     pub(crate) favorites: usize,
     pub(crate) archived: usize,
+}
+
+impl RepoTotals {
+    /// The count a scope segment carries for `filter`.
+    pub(crate) fn count(&self, filter: store::RepoFilter) -> usize {
+        match filter {
+            store::RepoFilter::All => self.active,
+            store::RepoFilter::Attention => self.attention,
+            store::RepoFilter::Favorites => self.favorites,
+            store::RepoFilter::Archive => self.archived,
+        }
+    }
 }
 
 /// Open a repository in Warp Station, selecting it in the running window when

@@ -1831,8 +1831,9 @@ fn repos_list_summary_and_rows_count_flows_not_the_legacy_gate_count(cx: &mut Te
         "the legacy gate count differs from the flow count, so the assertion is real"
     );
 
-    // The focused Repos sidebar has no aggregate summary, no zero-count
-    // filter categories and no redundant Repositories band header.
+    // The focused Repos sidebar has no aggregate summary and no redundant
+    // Repositories band header. Its scope is Warp Station's segmented control:
+    // all four categories are always drawn, a zero count included.
     assert!(
         cx.debug_bounds("flow-list-summary").is_none(),
         "the Repos list has no summary line"
@@ -1842,12 +1843,16 @@ fn repos_list_summary_and_rows_count_flows_not_the_legacy_gate_count(cx: &mut Te
         "All keeps the active repository count as a separate badge: {:?}",
         labels(&mut cx)
     );
-    for absent in ["Needs attention, 0", "Favorites, 0", "Archive, 0", "All 3"] {
+    for present in ["Needs attention, 0", "Favorites, 0", "Archive, 0"] {
         assert!(
-            !has_label(&mut cx, absent),
-            "the zero-count chip {absent:?} is hidden"
+            has_label(&mut cx, present),
+            "the zero-count segment {present:?} stays drawn like Warp Station's"
         );
     }
+    assert!(
+        !has_label(&mut cx, "All 3"),
+        "the count stays a separate badge outside the word"
+    );
     assert!(
         cx.debug_bounds("flow-list-band-repositories").is_none(),
         "the Repositories band header is omitted when it is the only band"

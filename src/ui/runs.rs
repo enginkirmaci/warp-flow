@@ -2,7 +2,7 @@
 //!
 //! The pane carries "Runs", Refresh and the one filled primary New run, then
 //! the triage summary `A of M need attention · R runs · D dirty`, the shared
-//! repository filter chips and the sort menu. Below it the default All Repos
+//! segmented repository scope and the sort menu. Below it the default All Repos
 //! row shows the active total and the attention-first state summary; Favorites
 //! and the rest band follow in the shared filter/sort order. A repository row
 //! carries its star, name with the latest age, states as icon + full word +
@@ -134,21 +134,13 @@ impl FlowApp {
                     .debug_selector(|| "flow-runs-filters".into())
                     .flex()
                     .items_center()
-                    .flex_wrap()
                     .gap(px(4.))
-                    // The same repository scope Warp Station draws: All,
-                    // Needs attention, Favorites, Archive in one row. These
-                    // chips scope the repository list; they never narrow the
-                    // board's cards (that is the board's `Show:` menu).
-                    .children(RepoFilter::ALL.map(|filter| {
-                        let count = match filter {
-                            RepoFilter::All => totals.active,
-                            RepoFilter::Attention => totals.attention,
-                            RepoFilter::Favorites => totals.favorites,
-                            RepoFilter::Archive => totals.archived,
-                        };
-                        self.repo_filter_chip(filter, count, "flow-runs-", cx)
-                    })),
+                    // Warp Station's segmented repository scope: All, Needs
+                    // attention, Favorites, Archive in one trough, counts
+                    // included. It scopes the repository list; it never
+                    // narrows the board's cards (that is the board's `Show:`
+                    // menu).
+                    .child(self.repo_scope_row("flow-runs-", &totals, cx)),
             )
             .child(
                 div()
@@ -833,7 +825,7 @@ impl RunFilter {
     }
 
     /// The trigger's own word: `Show: All runs`. It says the control filters
-    /// runs, so it cannot be read as the list's repository scope chips; the
+    /// runs, so it cannot be read as the list's segmented repository scope; the
     /// filter's name itself stays in the store, where the menu's rows read it.
     pub(crate) fn trigger_label(self) -> String {
         format!("Show: {}", self.label())

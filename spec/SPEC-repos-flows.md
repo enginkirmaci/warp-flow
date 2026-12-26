@@ -41,10 +41,11 @@ selection; existing Runs/Template hand-offs keep working.
   summary unchanged. Search narrows the repository rows by name or path; chip
   counts stay unfiltered totals.
 - The header is compact and focused: title `Repositories` with Add and Refresh
-  icons on one row, then a filter row with only useful categories. `All` is
-  always present; `Needs attention`, `Favorites` and `Archive` appear when
-  their count is non-zero or that filter is selected (so a selected empty
-  category can still be left). A compact icon trigger at the end of that row
+  icons on one row, then Warp Station's segmented scope control — `All`,
+  `Needs attention`, `Favorites` and `Archive` in one trough with live counts,
+  all four segments always drawn (a zero count included, so the control keeps
+  its shape). It is single-select; pressing the active `Favorites` or `Archive`
+  segment leaves it for `All`. A compact icon trigger at the end of that row
   opens the sort menu with `Attention first`, `Updated` and `Name`; there is no
   visible `Sort:` label row and no Tag control.
 - Attention means a waiting/blocked run or a dirty working tree. Archived
