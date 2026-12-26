@@ -954,7 +954,7 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
         harness: chosen.id.clone(),
         model: model.key.clone(),
         effort,
-        agent: step.agent.clone().filter(|agent| !agent.trim().is_empty()),
+        agent: step.declared_agent().map(str::to_owned),
     })
 }
 
@@ -2659,5 +2659,16 @@ mod tests {
         assert_eq!(plain.agent, None);
         let prompt = prompt_params(&plain, "ses_1", "/tmp/repo", "do it");
         assert!(prompt.get("agent").is_none(), "no agent leaves the default");
+    }
+
+    #[test]
+    fn a_declared_agent_is_trimmed_before_create_and_prompt() {
+        let mut review = step("review");
+        review.skill = Some("review".to_owned());
+        review.agent = Some("  reviewer  ".to_owned());
+        let choice = choose(&catalog(), &review).expect("chosen");
+        assert_eq!(choice.agent.as_deref(), Some("reviewer"));
+        let prompt = prompt_params(&choice, "ses_1", "/tmp/repo", "review it");
+        assert_eq!(prompt["agent"], json!("reviewer"));
     }
 }

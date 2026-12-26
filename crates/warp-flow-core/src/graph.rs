@@ -34,6 +34,12 @@ const DEFAULT_CWD: &str = ".";
 /// The timeout a gate step gets when it does not name one.
 const DEFAULT_TIMEOUT_SECS: u64 = 900;
 
+/// The longest harness agent name a step may declare, in bytes.
+///
+/// It is the same bound a flow-owned agent id stays inside, so an agent the
+/// isolation policy installs can always be named by a step.
+const MAX_AGENT_NAME_LEN: usize = 64;
+
 /// How many times an edge may be taken when the file does not say.
 pub const DEFAULT_EDGE_MAX: u32 = 1;
 
@@ -337,6 +343,24 @@ fn declared(value: Option<&str>) -> Option<&str> {
     value.filter(|name| !name.trim().is_empty())
 }
 
+/// Whether `name` is a valid harness agent name.
+///
+/// A valid name starts with an ASCII letter or digit and continues with ASCII
+/// letters, digits, `.`, `_` or `-`, at most [`MAX_AGENT_NAME_LEN`]
+/// characters. The door hands the name to a harness's session create, so the
+/// grammar is checked here, before a run starts, rather than at the door.
+pub(crate) fn is_valid_agent_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    name.len() <= MAX_AGENT_NAME_LEN
+        && first.is_ascii_alphanumeric()
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+        })
+}
+
 impl Step {
     /// The harness this step declares, with an empty value read as unset.
     pub(crate) fn declared_harness(&self) -> Option<&str> {
@@ -351,6 +375,12 @@ impl Step {
     /// The effort this step declares, with an empty value read as unset.
     pub(crate) fn declared_effort(&self) -> Option<&str> {
         declared(self.effort.as_deref())
+    }
+
+    /// The harness agent this step declares, with an empty value read as
+    /// unset and surrounding whitespace ignored.
+    pub(crate) fn declared_agent(&self) -> Option<&str> {
+        declared(self.agent.as_deref()).map(str::trim)
     }
 
     /// The steps this one names, with an omitted set read as empty.
@@ -583,7 +613,11 @@ impl Workflow {
     ///   inside the tree it measures, a step that is not a harness step names
     ///   no harness, model or
     ///   effort and carries no skill (an empty harness, model or effort counts
-    ///   as unset), a merge policy lives on a merge step, a cleanup step is not
+    ///   as unset), a step that is not a harness step carries no agent, a
+    ///   harness step's agent name starts with an ASCII letter or digit,
+    ///   continues with ASCII letters, digits, `.`, `_` or `-` and is at most
+    ///   64 characters (surrounding whitespace and an empty value count as
+    ///   unset), a merge policy lives on a merge step, a cleanup step is not
     ///   per task and carries nothing to run, a step declares each trigger at
     ///   most once across its edges, the step a merge names as its conflict or
     ///   gate-failure step has the shape ADR-0020 and ADR-0024 require and is
@@ -806,10 +840,21 @@ impl Workflow {
             if step.kind != StepKind::Harness
                 && (step.declared_harness().is_some()
                     || step.declared_model().is_some()
-                    || step.declared_effort().is_some())
+                    || step.declared_effort().is_some()
+                    || step.declared_agent().is_some())
             {
                 return Err(Error::Workflow(format!(
-                    "step `{}` names a harness, model or effort but is not a harness step",
+                    "step `{}` names a harness, model, effort or agent but is not a harness step",
+                    step.id
+                )));
+            }
+            if let Some(agent) = step.declared_agent()
+                && !is_valid_agent_name(agent)
+            {
+                return Err(Error::Workflow(format!(
+                    "step `{}` names the agent `{agent}`, which is not a valid agent name; use \
+                     ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, at \
+                     most {MAX_AGENT_NAME_LEN} characters",
                     step.id
                 )));
             }
@@ -2189,6 +2234,106 @@ depends_on = ["code"]
             error.to_string().contains("is not a harness step"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_non_harness_step_carries_no_agent() {
+        for kind in [
+            StepKind::Gate,
+            StepKind::Question,
+            StepKind::Merge,
+            StepKind::Cleanup,
+        ] {
+            let mut candidate = step("agented", kind, &[]);
+            candidate.per_task = kind == StepKind::Merge;
+            candidate.agent = Some("build".to_owned());
+            let error = workflow(vec![candidate])
+                .validate()
+                .expect_err("a non-harness step has no session to run an agent in");
+            let text = error.to_string();
+            assert!(
+                text.contains("agent") && text.contains("is not a harness step"),
+                "{kind:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_harness_step_may_name_an_agent() {
+        let mut harness = step("code", StepKind::Harness, &[]);
+        harness.agent = Some("build".to_owned());
+        workflow(vec![harness]).validate().expect("valid");
+    }
+
+    #[test]
+    fn an_agent_name_outside_the_grammar_is_refused() {
+        for agent in [
+            "build reviewer",
+            "build/reviewer",
+            "build:reviewer",
+            "@build",
+            ".build",
+            "-build",
+            "build!",
+            "büild",
+            &"a".repeat(65),
+        ] {
+            let mut harness = step("agented", StepKind::Harness, &[]);
+            harness.agent = Some(agent.to_owned());
+            let error = workflow(vec![harness])
+                .validate()
+                .expect_err("an agent name outside the grammar is refused");
+            let text = error.to_string();
+            assert!(
+                text.contains("`agented`") && text.contains("agent"),
+                "{agent:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_agent_name_is_trimmed_and_an_empty_one_is_unset() {
+        let mut harness = step("code", StepKind::Harness, &[]);
+        harness.agent = Some("  warp-flow-demo  ".to_owned());
+        workflow(vec![harness.clone()])
+            .validate()
+            .expect("surrounding whitespace is ignored");
+        assert_eq!(harness.declared_agent(), Some("warp-flow-demo"));
+
+        let mut harness = step("code", StepKind::Harness, &[]);
+        harness.agent = Some("   ".to_owned());
+        workflow(vec![harness])
+            .validate()
+            .expect("an empty agent names nothing");
+
+        let mut gate = step("check", StepKind::Gate, &[]);
+        gate.agent = Some(String::new());
+        workflow(vec![gate])
+            .validate()
+            .expect("an empty agent names nothing on a gate either");
+    }
+
+    #[test]
+    fn an_agent_round_trips_through_toml() {
+        let workflow = parse(
+            r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "warp-flow-demo-7f3a"
+"#,
+        );
+        workflow.validate().expect("valid");
+        let text = toml::to_string_pretty(&workflow).expect("serializes");
+        assert!(text.contains(r#"agent = "warp-flow-demo-7f3a""#), "{text}");
+        let again = Workflow::parse(&text).expect("re-parses");
+        assert_eq!(again.steps[0].agent.as_deref(), Some("warp-flow-demo-7f3a"));
+        assert_eq!(again, workflow);
     }
 
     #[test]
