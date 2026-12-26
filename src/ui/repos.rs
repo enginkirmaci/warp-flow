@@ -34,7 +34,6 @@ use warpui_kit_core::{A11y as _, controls, icon, shell};
 
 use crate::store::{self, Column};
 use crate::theme;
-use crate::ui::board::menu_option;
 use crate::ui::plural;
 use crate::ui::search;
 use crate::ui::window::FlowApp;
@@ -585,7 +584,14 @@ impl FlowApp {
         let anchor = Rc::clone(&self.repo_sort_anchor);
         let open = self.repo_sort_open;
         let label = self.repo_sort.label().to_owned();
-        let aria = format!("Sort repositories: {label}");
+        let aria = if compact {
+            format!("Sort repositories: {label}")
+        } else {
+            // The wide trigger reads "Sort: Attention first" on screen, like
+            // Warp Station's tools row; the compact icon keeps the word
+            // "repositories" because it has no visible caption.
+            format!("Sort: {label}")
+        };
         let selector = format!("{prefix}sort-trigger");
         let mut trigger = div()
             .id(SharedString::from(selector.clone()))
@@ -594,14 +600,12 @@ impl FlowApp {
             .test_support()
             .flex()
             .items_center()
-            .h(px(theme::scaled(24.)))
             .rounded(px(theme::scaled(6.)))
             .cursor_pointer()
             .tab_index(0)
             .focus_visible(|style| style.bg(theme::raised()))
             .when(open, |trigger| trigger.bg(theme::raised()))
             .hover(|style| style.bg(theme::raised()))
-            .text_color(theme::text())
             .on_prepaint(move |bounds, _, _| {
                 *anchor.borrow_mut() = Some(bounds);
             })
@@ -614,7 +618,9 @@ impl FlowApp {
             trigger = trigger
                 .justify_center()
                 .gap(px(2.))
+                .h(px(theme::scaled(24.)))
                 .w(px(theme::scaled(24.)))
+                .text_color(theme::text())
                 .tooltip(tooltip_text(format!("Sort: {label}")))
                 .child(icon(
                     "icons/icon-list.svg",
@@ -628,12 +634,22 @@ impl FlowApp {
                 ));
         } else {
             trigger = trigger
-                .gap(px(4.))
-                .px(px(theme::scaled(7.)))
-                .child(label)
+                .flex_shrink_0()
+                .gap(px(6.))
+                .h(px(30.))
+                .px(px(10.))
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_dim())
+                .child("Sort:")
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child(label),
+                )
                 .child(icon(
                     "icons/icon-chevron-down.svg",
-                    px(theme::icon_small()),
+                    px(theme::icon_tiny()),
                     theme::text_muted(),
                 ));
         }
@@ -649,7 +665,10 @@ impl FlowApp {
             .debug_selector(move || menu_selector.clone())
             .role(gpui::Role::Menu)
             .aria_label("Sort repositories")
-            .min_w(px(theme::scaled(190.)))
+            .w(px(200.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -657,22 +676,35 @@ impl FlowApp {
                 cx.notify();
             }));
         for sort in store::RepoSort::ALL {
-            menu = menu.child(menu_option(
-                &format!("{prefix}sort-{}", sort.key()),
-                sort.label(),
-                match sort {
-                    store::RepoSort::AttentionFirst => "icons/icon-shield.svg",
-                    store::RepoSort::Updated => "icons/icon-clock.svg",
-                    store::RepoSort::Name => "icons/icon-list.svg",
-                },
-                self.repo_sort == sort,
-                cx.listener(move |this, _, _, cx| {
-                    this.repo_sort = sort;
-                    this.repo_sort_open = false;
-                    store::Settings::update(|saved| saved.repo_sort = sort);
-                    cx.notify();
-                }),
-            ));
+            let active = self.repo_sort == sort;
+            let selector = format!("{prefix}sort-{}", sort.key());
+            // Warp Station's sort rows: the word alone, the active order
+            // marked by the arrow at the right edge.
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .a11y_toggle(sort.label(), active)
+                    .cursor_pointer()
+                    .rounded(px(6.))
+                    .h(px(32.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(theme::font_control()))
+                    .text_color(theme::text())
+                    .hover(|row| row.bg(theme::HOVER))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.repo_sort = sort;
+                        this.repo_sort_open = false;
+                        store::Settings::update(|saved| saved.repo_sort = sort);
+                        cx.notify();
+                    }))
+                    .child(sort.label())
+                    .when(active, |row| row.child("↓")),
+            );
         }
         menu.into_any_element()
     }

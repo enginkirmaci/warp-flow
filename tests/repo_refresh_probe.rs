@@ -933,12 +933,12 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
 
     click(cx, "flow-runs-sort-trigger");
     assert!(cx.debug_bounds("flow-runs-sort-menu").is_some());
-    assert!(has_label(cx, "Sort repositories: Attention first"));
+    assert!(has_label(cx, "Sort: Attention first"));
     click(cx, "flow-runs-sort-name");
-    assert!(has_label(cx, "Sort repositories: Name"));
+    assert!(has_label(cx, "Sort: Name"));
     assert!(
-        has_label(cx, "Sort repositories:"),
-        "the visible sort row names what it sorts: {:?}",
+        !has_label(cx, "Sort repositories:"),
+        "the Runs trigger names its own sort without a separate caption: {:?}",
         labels(cx)
     );
 

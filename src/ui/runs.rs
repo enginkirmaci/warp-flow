@@ -45,11 +45,6 @@ use crate::ui::new_run;
 use crate::ui::plural;
 use crate::ui::window::FlowApp;
 
-/// The sort row's caption: the visible words that name what the trigger
-/// orders. The trigger's accessible name is the full sentence
-/// (`Sort repositories: Attention first`), so both read the one phrase.
-const SORT_CAPTION: &str = "Sort repositories:";
-
 /// The Runs list pane: the header, the scope rows and the resize edge.
 impl FlowApp {
     pub(crate) fn render_runs_pane(
@@ -147,18 +142,10 @@ impl FlowApp {
                     .debug_selector(|| "flow-runs-sort-row".into())
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .text_size(px(theme::font_row_meta()))
-                    .text_color(theme::text_muted())
-                    .child(
-                        div()
-                            .id("flow-runs-sort-caption")
-                            .debug_selector(|| "flow-runs-sort-caption".into())
-                            .role(gpui::Role::Label)
-                            .aria_label(SORT_CAPTION)
-                            .test_support()
-                            .child(SORT_CAPTION),
-                    )
+                    // Warp Station's tools row: the scope sits above it and
+                    // the sort trigger keeps the right edge; warp-flow has no
+                    // Tag control to draw on the left.
+                    .justify_end()
                     .child(self.repo_sort_trigger("flow-runs-", false, cx)),
             );
 

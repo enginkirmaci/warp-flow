@@ -762,7 +762,6 @@ fn the_runs_scope_chips_and_the_board_filter_are_different_controls(cx: &mut Tes
         "Needs attention 3",
         "All repositories, 3",
         "Show: All runs",
-        "Sort:",
     ] {
         assert!(
             !has_label(cx, stray),
@@ -770,16 +769,34 @@ fn the_runs_scope_chips_and_the_board_filter_are_different_controls(cx: &mut Tes
         );
     }
     assert!(
-        has_label(cx, "Sort repositories:"),
-        "the sort row names what it sorts"
+        has_label(cx, "Sort: Attention first"),
+        "the sort trigger reads Sort: Attention first like Warp Station's tools row"
     );
-    assert!(has_label(cx, "Sort repositories: Attention first"));
+    assert!(
+        !has_label(cx, "Sort repositories:"),
+        "the Runs sort keeps no separate caption: the trigger names itself"
+    );
 
     // Shape: the two controls sit in different panes, so they cannot be read
     // as one segmented control, and each keeps its own height band.
     let scope = cx
         .debug_bounds(selector("flow-runs-filters"))
         .expect("the scope control");
+    let sort = cx
+        .debug_bounds(selector("flow-runs-sort-trigger"))
+        .expect("the sort trigger");
+    let sort_row = cx
+        .debug_bounds(selector("flow-runs-sort-row"))
+        .expect("the tools row");
+    assert!(
+        sort.origin.x + sort.size.width + px(1.) >= sort_row.origin.x + sort_row.size.width,
+        "the sort trigger keeps the right edge of its row under the scope: \
+         sort {sort:?} row {sort_row:?}"
+    );
+    assert!(
+        sort.origin.y >= scope.bottom(),
+        "the sort row sits under the scope row: sort {sort:?} scope {scope:?}"
+    );
     let board_filter = cx
         .debug_bounds(selector("flow-runs-filter"))
         .expect("the board filter trigger");

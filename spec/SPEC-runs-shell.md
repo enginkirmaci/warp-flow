@@ -95,9 +95,11 @@ not auto-folded below 1180 px.
 - List pane header: "Runs", Refresh and the one filled primary **New run**, then
   the triage summary `A of M need attention · R runs · D dirty`, Warp Station's
   segmented repository scope `All / Needs attention / Favorites / Archive`
-  with counts (all four segments always drawn), and
-  the `Sort: Attention first / Updated / Name` control. The filter and sort
-  state is shared with the Repositories list; the default is Attention first.
+  with counts (all four segments always drawn), then a tools row holding only
+  the right-aligned `Sort: Attention first / Updated / Name` trigger — there is
+  no Tag control. Its menu lists `Attention first`, `Updated` and `Name` as
+  plain rows, the active order marked with `↓`. The filter and sort state is
+  shared with the Repositories list; the default is Attention first.
   The default width is 360 px on Runs (432 elsewhere until a manual resize
   override is set; the existing resizer and persisted override remain).
 - All Repos is the default scope row: active runs at the right and the state

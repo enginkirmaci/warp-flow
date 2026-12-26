@@ -92,8 +92,10 @@ counts are deliberately not shown: warp-flow does not scan them here.
 `Runs` is the repository scope list beside the seven-lane board. It is headed
 by Runs, Refresh and the one filled **New run**, then the real `A of M need
 attention · R runs · D dirty` line, the same `All / Needs attention / Favorites /
-Archive` segmented scope and `Attention first / Updated / Name` sort as the Repositories
-list (the two lists share that filter and sort state). An All Repos row, then
+Archive` segmented scope, and a tools row under it holding only the right-aligned
+`Sort: Attention first / Updated / Name` trigger (no Tag control; its menu lists
+the three orders with the active one marked `↓`), like Warp Station's. The two
+lists share that filter and sort state. An All Repos row, then
 Favorites and Repositories bands hold the active repositories — one with no
 runs says so, one whose scan failed shows its note — with its star, latest age
 and state counts in words; a dirty repository adds `⚠ uncommitted`. Clicking
