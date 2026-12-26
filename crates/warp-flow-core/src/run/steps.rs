@@ -2087,9 +2087,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         .iter()
                         .map(|(key, value)| format!("`{key}={value}`"))
                         .collect();
+                    let rule = if self.workflow.env.contains_key("PATH") {
+                        "`PATH` is prepended to the inherited PATH; every other key overrides the \
+                         inherited value"
+                    } else {
+                        "every key overrides the inherited value"
+                    };
                     prompt.push_str(&format!(
-                        "Every gate runs with this environment, overriding the inherited one: \
-                         {}.\n",
+                        "Every gate runs with this environment ({rule}): {}.\n",
                         env.join(", ")
                     ));
                 }
