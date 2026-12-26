@@ -20,9 +20,11 @@ use gpui::{
     Window, div, px,
 };
 use gpui_kit::TestSupportExt as _;
-use warpui_kit_core::{motion, settings as kit, shell};
+use warp_flow_core::isolation::materialize::AgentState;
+use warpui_kit_core::{controls, motion, settings as kit, shell};
 
 use crate::door;
+use crate::isolation_install;
 use crate::paths::AppPaths;
 use crate::store::{self, display_path};
 use crate::theme;
@@ -41,6 +43,8 @@ pub enum SettingsGroup {
     Notifications,
     /// The door, and the run it drives.
     Engine,
+    /// Flow agents installed on this machine, including orphaned installs.
+    Agents,
     /// Where the app keeps its files, and this build.
     Files,
     /// The installed family, this build and the license. Its page is
@@ -61,12 +65,28 @@ struct NotificationRow {
     set: fn(&mut store::Notifications, bool),
 }
 
+/// The Agents group's searchable row, shared by the group table and the page
+/// so the row drawn and the words that keep it cannot drift.
+const AGENTS_ROW: (&str, &str) = (
+    "Agent installs",
+    "Flow agents this machine installed under ~/.warp/flow/agents. An install whose flow no \
+     longer has its agent policy is listed as an orphan with Remove.",
+);
+
+/// One machine install as the Agents group lists it: the recorded state and,
+/// when its flow no longer carries the policy, why it is orphaned.
+struct InstalledAgent {
+    state: AgentState,
+    orphan: Option<String>,
+}
+
 impl SettingsGroup {
     /// Every group, in the list's order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Notifications,
         Self::Engine,
+        Self::Agents,
         Self::Files,
         Self::About,
     ];
@@ -77,6 +97,7 @@ impl SettingsGroup {
             Self::Appearance => "appearance",
             Self::Notifications => "notifications",
             Self::Engine => "engine",
+            Self::Agents => "agents",
             Self::Files => "files",
             Self::About => "about",
         }
@@ -88,6 +109,7 @@ impl SettingsGroup {
             Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
             Self::Engine => "Engine",
+            Self::Agents => "Agents",
             Self::Files => "Files",
             Self::About => "About",
         }
@@ -101,6 +123,7 @@ impl SettingsGroup {
                 "Which run events the window announces, and whether the desktop hears them."
             }
             Self::Engine => "The door warp-agent reads, and the runs this window drives.",
+            Self::Agents => "Flow agents installed on this machine and any orphaned installs.",
             Self::Files => "Where the settings and logs live, and this build.",
             Self::About => "The installed family, this build and the license.",
         }
@@ -178,6 +201,7 @@ impl SettingsGroup {
                 "Warp Flow's door",
                 "warp-agent's Flow sheet reads this door to show what waits on you.",
             )],
+            Self::Agents => &[(AGENTS_ROW.0, AGENTS_ROW.1)],
             Self::Files => &[
                 (
                     "This app's folder",
@@ -212,6 +236,12 @@ pub struct SettingsScreen {
     group: Option<SettingsGroup>,
     /// The door's live port, read on every `show`: `None` is "not published".
     door_port: Option<u16>,
+    /// The flow agents installed on this machine, with any orphan reason.
+    agents: Vec<InstalledAgent>,
+    agents_error: Option<String>,
+    agents_notice: Option<String>,
+    /// The agent whose explicit Remove is running off the UI thread.
+    agents_busy: Option<String>,
     /// The title-bar query as it applies to this screen: view state only, set
     /// by the window before each frame from its one search field. Never saved.
     filter: String,
@@ -250,11 +280,16 @@ impl SettingsScreen {
         // call happens before this screen exists; the persisted choice and the
         // desktop's own preference are applied here instead, once.
         motion::set_reduced(settings.reduce_motion || motion::system_prefers_reduced());
+        let (agents, agents_error) = read_installed_agents();
         Self {
             settings,
             run: None,
             group: None,
             door_port: door::read_endpoint().map(|(port, _token)| port),
+            agents,
+            agents_error,
+            agents_notice: None,
+            agents_busy: None,
             filter: String::new(),
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -278,6 +313,9 @@ impl SettingsScreen {
     pub fn show(&mut self, run: ScreenRun, cx: &mut Context<Self>) {
         self.run = Some(run);
         self.door_port = door::read_endpoint().map(|(port, _token)| port);
+        if self.group == Some(SettingsGroup::Agents) {
+            self.refresh_agents();
+        }
         cx.notify();
     }
 
@@ -289,7 +327,164 @@ impl SettingsScreen {
             return;
         }
         self.group = Some(group);
+        if group == SettingsGroup::Agents {
+            self.agents_notice = None;
+            self.agents_error = None;
+            self.refresh_agents();
+        }
         cx.notify();
+    }
+
+    /// Re-read the machine's flow-agent records for the Agents group.
+    fn refresh_agents(&mut self) {
+        let (agents, error) = read_installed_agents();
+        self.agents = agents;
+        self.agents_error = error;
+    }
+
+    /// **Remove** an orphaned install: uninstall the agent's machine files and
+    /// its record, off the UI thread. Never automatic.
+    fn remove_orphan(&mut self, agent: String, cx: &mut Context<Self>) {
+        if self.agents_busy.is_some() {
+            return;
+        }
+        self.agents_notice = None;
+        self.agents_error = None;
+        self.agents_busy = Some(agent.clone());
+        cx.spawn(async move |this, cx| {
+            let work_agent = agent.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { isolation_install::uninstall_agent(&work_agent) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.agents_busy = None;
+                this.refresh_agents();
+                match result {
+                    Ok(()) => {
+                        this.agents_notice =
+                            Some(format!("Removed agent `{agent}` and its machine files."));
+                        this.agents_error = None;
+                    }
+                    Err(error) => {
+                        this.agents_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The Agents group's rows: the summary, then orphaned installs with an
+    /// explicit Remove, then the live installs as quiet facts.
+    fn agents_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        let orphan_count = self
+            .agents
+            .iter()
+            .filter(|item| item.orphan.is_some())
+            .count();
+        let summary = if self.agents.is_empty() {
+            "None installed".to_owned()
+        } else {
+            format!("{} installed · {orphan_count} orphaned", self.agents.len())
+        };
+        rows.push(kit::row_with_desc(
+            "settings-row-agents",
+            AGENTS_ROW.0,
+            AGENTS_ROW.1,
+            mono_value(&summary),
+            true,
+        ));
+        if let Some(agent) = &self.agents_busy {
+            rows.push(status_line(
+                "settings-agents-busy",
+                &format!("Removing agent `{agent}`…"),
+                theme::text_dim(),
+            ));
+        }
+        if let Some(notice) = &self.agents_notice {
+            rows.push(status_line("settings-agents-notice", notice, theme::ADD));
+        }
+        if let Some(error) = &self.agents_error {
+            rows.push(status_line("settings-agents-error", error, theme::DANGER));
+        }
+        if self.agents.is_empty() {
+            rows.push(status_line(
+                "settings-agents-empty",
+                "No flow agents are installed on this machine.",
+                theme::text_dim(),
+            ));
+            return rows;
+        }
+        if orphan_count == 0 {
+            rows.push(status_line(
+                "settings-orphans-none",
+                "No orphaned installs.",
+                theme::text_dim(),
+            ));
+        }
+        let busy = self.agents_busy.is_some();
+        for (orphan_index, item) in self
+            .agents
+            .iter()
+            .filter(|item| item.orphan.is_some())
+            .enumerate()
+        {
+            let agent = item.state.agent.clone();
+            let label = format!("Orphaned agent {}", item.state.agent);
+            let description = format!(
+                "flow `{}` in {} — {}",
+                item.state.flow,
+                item.state.repo.as_deref().unwrap_or("no repository"),
+                item.orphan.as_deref().unwrap_or("its policy is gone")
+            );
+            let selector = format!("settings-orphan-{orphan_index}-remove");
+            let button = controls::button(
+                format!("{selector}-button"),
+                "Remove",
+                controls::BtnKind::Outline,
+                theme::accent(),
+                theme::font_control(),
+                !busy,
+                cx.listener(move |this, _, _, cx| this.remove_orphan(agent.clone(), cx)),
+            );
+            let control = div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .test_support()
+                .child(button);
+            rows.push(kit::row_with_desc(
+                format!("settings-orphan-row-{orphan_index}"),
+                label,
+                description,
+                control,
+                false,
+            ));
+        }
+        for (live_index, item) in self
+            .agents
+            .iter()
+            .filter(|item| item.orphan.is_none())
+            .enumerate()
+        {
+            let label = format!("Agent {}", item.state.agent);
+            let description = format!(
+                "flow `{}` in {} — installed on this machine",
+                item.state.flow,
+                item.state.repo.as_deref().unwrap_or("no repository")
+            );
+            rows.push(kit::row_with_desc(
+                format!("settings-agent-row-{live_index}"),
+                label,
+                description,
+                mono_value("Installed"),
+                false,
+            ));
+        }
+        rows
     }
 
     /// The switch: take effect at once, then persist.
@@ -528,6 +723,9 @@ impl Render for SettingsScreen {
         if shown(SettingsGroup::Engine) && answers(SettingsGroup::Engine, 0) {
             rows.push(self.door_row());
         }
+        if shown(SettingsGroup::Agents) && answers(SettingsGroup::Agents, 0) {
+            rows.extend(self.agents_rows(cx));
+        }
         if shown(SettingsGroup::Files) {
             if answers(SettingsGroup::Files, 0) {
                 rows.push(self.folder_row());
@@ -620,5 +818,42 @@ fn mono_value(text: &str) -> AnyElement {
         .text_size(px(theme::font_mono_meta()))
         .text_color(theme::text_dim())
         .child(SharedString::from(text.to_owned()))
+        .into_any_element()
+}
+
+/// The machine's flow-agent installs, each with its orphan reason.
+fn read_installed_agents() -> (Vec<InstalledAgent>, Option<String>) {
+    match isolation_install::installed_agents() {
+        Ok(states) => (
+            states
+                .into_iter()
+                .map(|state| {
+                    let orphan = isolation_install::orphan_reason(&state);
+                    InstalledAgent { state, orphan }
+                })
+                .collect(),
+            None,
+        ),
+        Err(error) => (Vec::new(), Some(error)),
+    }
+}
+
+/// A quiet status or fact line in the Settings list, under its own selector.
+fn status_line(selector: &'static str, text: &str, color: gpui::Rgba) -> AnyElement {
+    div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .role(gpui::Role::Status)
+        .aria_label(text.to_owned())
+        .test_support()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .min_h(px(shell::scaled(36.)))
+        .py(px(8.))
+        .text_size(px(theme::font_sub()))
+        .text_color(color)
+        .whitespace_normal()
+        .child(text.to_owned())
         .into_any_element()
 }

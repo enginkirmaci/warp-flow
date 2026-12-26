@@ -850,6 +850,33 @@ fn read_catalog_over(client: &DoorClient) -> Result<Vec<CatalogHarness>> {
     Ok(catalog)
 }
 
+/// How many attempts an available harness with an empty agent list gets, and
+/// how long to pause between them.
+///
+/// An OpenCode location can answer `/api/agent` with no agents on its first
+/// call while the location's own discovery pass is still running; a short
+/// pause and a second ask is enough for the list to arrive. A failed request
+/// is not retried, so a harness that does not implement `agents` stays empty
+/// after one call.
+const AGENT_CATALOG_ATTEMPTS: usize = 3;
+const AGENT_CATALOG_PAUSE: Duration = Duration::from_millis(100);
+
+/// Read one harness's agents, retrying only an empty success.
+fn agents_with_retry(
+    attempt: &mut dyn FnMut() -> Result<Vec<CatalogAgent>>,
+    pause: &mut dyn FnMut(),
+) -> Vec<CatalogAgent> {
+    for index in 0..AGENT_CATALOG_ATTEMPTS {
+        match attempt() {
+            Ok(agents) if !agents.is_empty() => return agents,
+            Ok(_) if index + 1 < AGENT_CATALOG_ATTEMPTS => pause(),
+            Ok(_) => return Vec::new(),
+            Err(_) => return Vec::new(),
+        }
+    }
+    Vec::new()
+}
+
 /// Read each harness's agents, best effort.
 ///
 /// A harness whose agent list cannot be read keeps an empty list; a step
@@ -858,12 +885,23 @@ fn read_catalog_over(client: &DoorClient) -> Result<Vec<CatalogHarness>> {
 /// `models` request the catalog already makes.
 fn attach_agents(client: &DoorClient, catalog: &mut [CatalogHarness]) {
     for harness in catalog {
-        if let Ok(answer) = client.request(
-            "harness",
-            json!({"method": "agents", "params": {"harness": harness.id}}),
-        ) {
-            harness.agents = parse_agents(&answer);
-        }
+        let id = harness.id.clone();
+        let mut attempt = || {
+            client
+                .request(
+                    "harness",
+                    json!({"method": "agents", "params": {"harness": id}}),
+                )
+                .map(|answer| parse_agents(&answer))
+        };
+        let agents = if harness.available {
+            agents_with_retry(&mut attempt, &mut || {
+                std::thread::sleep(AGENT_CATALOG_PAUSE)
+            })
+        } else {
+            attempt().unwrap_or_default()
+        };
+        harness.agents = agents;
     }
 }
 
@@ -2964,6 +3002,64 @@ mod tests {
             ]
         );
         assert!(parse_agents(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn the_agents_read_retries_an_empty_success_but_not_a_failed_request() {
+        let list = vec![agent("build", "primary", false)];
+        let mut calls = 0;
+        let mut pauses = 0;
+        let agents = agents_with_retry(
+            &mut || {
+                calls += 1;
+                if calls == 1 {
+                    Ok(Vec::new())
+                } else {
+                    Ok(list.clone())
+                }
+            },
+            &mut || pauses += 1,
+        );
+        assert_eq!(agents, list);
+        assert_eq!((calls, pauses), (2, 1), "one pause after the empty answer");
+
+        let mut calls = 0;
+        let agents = agents_with_retry(
+            &mut || {
+                calls += 1;
+                Ok(list.clone())
+            },
+            &mut || {},
+        );
+        assert_eq!(agents, list);
+        assert_eq!(calls, 1, "a named list is not asked for twice");
+
+        let mut calls = 0;
+        let mut pauses = 0;
+        let agents = agents_with_retry(
+            &mut || {
+                calls += 1;
+                Ok(Vec::new())
+            },
+            &mut || pauses += 1,
+        );
+        assert!(agents.is_empty());
+        assert_eq!(
+            (calls, pauses),
+            (AGENT_CATALOG_ATTEMPTS, AGENT_CATALOG_ATTEMPTS - 1)
+        );
+
+        let mut calls = 0;
+        let mut pauses = 0;
+        let agents = agents_with_retry(
+            &mut || {
+                calls += 1;
+                Err(Error::Flow("harness does not publish agents".to_owned()))
+            },
+            &mut || pauses += 1,
+        );
+        assert!(agents.is_empty());
+        assert_eq!((calls, pauses), (1, 0), "an error is not retried");
     }
 
     #[test]

@@ -245,6 +245,15 @@ The run screen shows a durable warning band when any latest attempt evidence
 carries `agent_fallback`, naming the steps and the requested agent; it reads
 the evidence, not transient UI state.
 
+`Settings` → **Agents** lists every machine install (`installed_agents`). An
+install whose repository, flow or agent policy no longer backs it is an orphan
+(`orphan_reason`) and gets one explicit **Remove** (`uninstall_agent`); a live
+install is a quiet fact. Nothing removes an orphan silently. `attach_agents`
+asks an available harness for its agents again up to three times, 100 ms apart,
+when the answer is an empty list (an OpenCode location can report none on its
+first call); a failed request is not retried and a harness that does not
+publish agents stays empty after one call.
+
 Real-harness smoke (2026-12-26, opencode v2.6.7 and DSH 0.3.0-rc.5): the
 generated OpenCode agent ran a real session that saw no external skills while
 the default agent saw the catalog; `warp-agent-cli harness call agents` listed

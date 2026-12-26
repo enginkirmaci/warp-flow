@@ -2,8 +2,8 @@
 
 _Status: accepted. 2026-12-26. Implemented in warp-flow and smoke-checked on
 opencode v2.6.7 and DSH 0.3.0-rc.5; the `warp-notes` implement flow carries its
-own agent. A settings list of orphaned installs for a policy deleted outside
-Flow is still a follow-up._
+own agent. Settings → Agents lists orphaned installs with an explicit Remove,
+and the live agents read retries a cold empty answer from an available harness._
 
 A flow's harness steps run as whatever agent the shared harness defaults to,
 with the whole personal skill catalog, the web tool, subagents and plugin

@@ -1212,6 +1212,95 @@ pub fn uninstall(env: &MachineEnv, agent: &str, runner: &mut dyn CommandRunner) 
     Ok(())
 }
 
+/// Every flow-agent install recorded on this machine, sorted by agent id.
+///
+/// A missing `agents` folder is an empty list; a record that does not parse is
+/// skipped so one broken file cannot hide the others from Settings.
+///
+/// # Errors
+///
+/// [`Error::Io`] when the agents folder itself cannot be read.
+pub fn installed_agents(env: &MachineEnv) -> Result<Vec<AgentState>> {
+    let folder = env.warp_flow_home.join("agents");
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(Error::io(&folder, error)),
+    };
+    let mut states = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let Some(agent) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Ok(Some(state)) = load_state(env, &agent) {
+            states.push(state);
+        }
+    }
+    states.sort_by(|left, right| left.agent.cmp(&right.agent));
+    Ok(states)
+}
+
+/// Why an installed agent no longer has a live policy in its repository, or
+/// `None` while that flow still carries a valid policy for this agent.
+///
+/// An orphan is only removed by an explicit Remove in Settings, never
+/// automatically. The repository is read with the engine's flow discovery so
+/// a broken policy, a renamed flow or a deleted repository all read as the
+/// same orphaned install.
+pub fn orphan_reason(state: &AgentState) -> Option<String> {
+    let Some(repo) = state.repo.as_deref() else {
+        return Some("the install names no repository".to_owned());
+    };
+    let root = Path::new(repo);
+    if !root.is_dir() {
+        return Some(format!(
+            "the repository {} no longer exists",
+            root.display()
+        ));
+    }
+    let set = match crate::flows::FlowSet::discover(root) {
+        Ok(set) => set,
+        Err(error) => {
+            return Some(format!(
+                "the repository {} could not be read: {error}",
+                root.display()
+            ));
+        }
+    };
+    let Some(entry) = set
+        .entries()
+        .iter()
+        .find(|entry| entry.id.as_deref() == Some(state.flow.as_str()))
+    else {
+        return Some(format!(
+            "the flow `{}` is no longer in {}",
+            state.flow,
+            root.display()
+        ));
+    };
+    if let Some(policy) = &entry.policy {
+        if policy.agent == state.agent {
+            return None;
+        }
+        return Some(format!(
+            "the flow `{}` is now owned by agent `{}`",
+            state.flow, policy.agent
+        ));
+    }
+    Some(entry.policy_problem.as_deref().map_or_else(
+        || {
+            format!(
+                "the flow `{}` has no agent policy for `{}`",
+                state.flow, state.agent
+            )
+        },
+        |problem| format!("the flow's agent policy no longer applies: {problem}"),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1770,6 +1859,77 @@ mod tests {
         assert!(
             text.contains("not a warp-flow agent file") && text.contains(AGENT),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn installed_agents_lists_records_and_orphan_reason_follows_the_policy() {
+        let dir = TempDir::new();
+        let (env, repo) = machine(&dir);
+        assert!(installed_agents(&env).expect("list").is_empty());
+
+        let workflow = crate::graph::Workflow::parse(
+            "schema = 3\nname = \"example\"\nrevision = 1\n\n[[step]]\nid = \"code\"\nkind = \
+             \"harness\"\nskill = \"code\"\nagent = \"warp-flow-demo-flow-7f3a01\"\n",
+        )
+        .expect("the workflow parses");
+        let policy = policy("example");
+        crate::isolation::create_flow_with_policy(&repo, &workflow, &policy)
+            .expect("the flow and policy");
+        approve(&env, &policy, &repo).expect("approve");
+        let listed = installed_agents(&env).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].agent, AGENT);
+        assert_eq!(
+            listed[0].repo.as_deref(),
+            Some(repo.to_string_lossy().as_ref())
+        );
+        assert_eq!(orphan_reason(&listed[0]), None, "the policy is live");
+
+        // A policy removed outside Flow leaves an orphan Settings names.
+        fs::remove_file(crate::layout::agent_policy_file(&repo, AGENT)).expect("remove policy");
+        let reason = orphan_reason(&listed[0]).expect("orphan after policy removal");
+        assert!(reason.contains("no agent policy"), "{reason}");
+
+        // The flow disappearing is an orphan too.
+        fs::remove_file(crate::layout::workflow_file(&repo)).expect("remove flow");
+        let reason = orphan_reason(&listed[0]).expect("orphan after flow removal");
+        assert!(reason.contains("no longer in"), "{reason}");
+
+        // A missing repository names itself.
+        let missing = TempDir::new();
+        let mut state = listed[0].clone();
+        state.repo = Some(missing.path().join("gone").display().to_string());
+        let reason = orphan_reason(&state).expect("orphan when the repo is gone");
+        assert!(reason.contains("no longer exists"), "{reason}");
+
+        // An install with no repository recorded is an orphan, not a panic.
+        state.repo = None;
+        assert_eq!(
+            orphan_reason(&state).as_deref(),
+            Some("the install names no repository")
+        );
+    }
+
+    #[test]
+    fn installed_agents_skips_a_broken_state_and_sorts_by_agent() {
+        let dir = TempDir::new();
+        let (env, repo) = machine(&dir);
+        let second = "warp-flow-demo-flow-7f3a02";
+        let mut other = policy("other");
+        other.agent = second.to_owned();
+        approve(&env, &policy("example"), &repo).expect("approve the first");
+        approve(&env, &other, &repo).expect("approve the second");
+        let broken = agent_dir(&env, "warp-flow-broken-flow-ffffff");
+        fs::create_dir_all(&broken).expect("broken folder");
+        fs::write(broken.join("state.json"), "{not json").expect("broken state");
+        let listed = installed_agents(&env).expect("list");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|state| state.agent.as_str())
+                .collect::<Vec<_>>(),
+            vec![AGENT, second]
         );
     }
 }

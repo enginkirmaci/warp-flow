@@ -158,9 +158,10 @@ isolation", ADR-0030). Real smoke passed on opencode v2.6.7 (a generated agent
 saw no external skills while the default agent saw the catalog) and DSH
 0.3.0-rc.5 (the web profile composed the preset and the live harness listed the
 agent); `warp-notes`' `implement` flow carries
-`warp-flow-warp-notes-implement-8c5d7a` at revision 9. Still open: an orphan
-list in settings for a policy deleted outside Flow (explicit **Remove
-isolation** already uninstalls).
+`warp-flow-warp-notes-implement-8c5d7a` at revision 9. Settings → **Agents**
+lists every install and an orphan (policy removed or replaced outside Flow,
+flow or repository gone) has one explicit **Remove**; a live agents read retries
+a cold empty answer from an available harness.
 
 ## Not Doing
 
@@ -186,7 +187,8 @@ isolation** already uninstalls).
 - **Policy removed from git.** Explicit **Remove isolation** clears the flow's
   agent, deletes the policy and uninstalls the machine's files; nothing is
   uninstalled silently. A policy deleted outside Flow leaves its local install
-  in place for now; listing such orphans in settings is still a follow-up.
+  in place and Settings → Agents lists it as an orphan with an explicit
+  **Remove**.
 - **Isolation chat.** Catalog default harness and model, the same default the
   authoring draft uses.
 - **`docs/flow-example`.** `agent` appears only in comments and examples; the

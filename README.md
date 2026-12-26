@@ -362,11 +362,13 @@ agent before Add. A failed agent install never loses the flow or policy — it
 leaves a notice. At run time a step whose flow agent is not installed on the
 machine runs as the harness default and the run screen shows a durable warning
 band naming the step and the requested agent. `Settings` is a list of groups —
-Appearance, Notifications, Engine,
-Files and About: they hold the reduce-motion switch, which run events the
-window announces (a question, a block, a finished run) and whether the desktop
-hears them too, where the app keeps its files, and the door's state and the
-version, while the About group is the family's About page, which takes the
+Appearance, Notifications, Engine, Agents, Files and About: they hold the
+reduce-motion switch, which run events the window announces (a question, a
+block, a finished run) and whether the desktop hears them too, the door's state,
+the flow agents installed on this machine (with an explicit **Remove** for an
+orphan whose flow no longer carries its policy, so a policy deleted outside Flow
+never silently uninstalls its definitions), where the app keeps its files, and
+the version, while the About group is the family's About page, which takes the
 section's whole width in place of the group list — a second press on the rail's
 Settings item returns to the groups.
 

@@ -7,14 +7,20 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
     Entity, IntoElement, Modifiers, Point, Render, TestAppContext, VisualTestContext, px, size,
 };
+use warp_flow::isolation_install;
 use warp_flow::store::Settings;
 use warp_flow::theme;
-use warp_flow::ui::screens::SettingsScreen;
+use warp_flow::ui::screens::{SettingsGroup, SettingsScreen};
+use warp_flow_core::graph::Workflow;
+use warp_flow_core::isolation::materialize::{self, MachineEnv};
+use warp_flow_core::isolation::{Policy, create_flow_with_policy};
+use warp_flow_core::layout;
 
 /// The window's root: a screen is a child entity, not a window.
 struct ScreenHost(Entity<SettingsScreen>);
@@ -184,4 +190,104 @@ fn the_settings_rows_and_the_motion_switch(cx: &mut TestAppContext) {
     // the door is not published in a scratch home
     warpui_kit_core::motion::set_reduced(false);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Put the isolation bridge on a scratch machine for one test and restore
+/// the real paths when the test ends (even if it panics).
+struct MachineEnvGuard;
+
+impl MachineEnvGuard {
+    fn install(env: MachineEnv) -> Self {
+        isolation_install::set_machine_env_for_probe(Some(env));
+        Self
+    }
+}
+
+impl Drop for MachineEnvGuard {
+    fn drop(&mut self) {
+        isolation_install::set_machine_env_for_probe(None);
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn orphaned_agent_installs_are_listed_and_removed_only_on_request(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("agents");
+    let machine_home = home.join("machine/home");
+    let env = MachineEnv {
+        home: machine_home.clone(),
+        dsh_home: machine_home.join(".dsh"),
+        opencode_config: machine_home.join(".config/opencode"),
+        warp_flow_home: machine_home.join(".warp/flow"),
+    };
+    let _machine = MachineEnvGuard::install(env.clone());
+
+    const ORPHAN: &str = "warp-flow-orphan-flow-111111";
+    const LIVE: &str = "warp-flow-live-flow-222222";
+    let seed = |name: &str, flow: &str, agent: &str, remove_policy: bool| {
+        let repo = home.join(name);
+        fs::create_dir_all(&repo).expect("repo folder");
+        let workflow = Workflow::parse(&format!(
+            "schema = 3\nname = \"{flow}\"\nrevision = 1\n\n[[step]]\nid = \"code\"\nkind = \
+             \"harness\"\nskill = \"code\"\nagent = \"{agent}\"\n"
+        ))
+        .expect("the workflow parses");
+        let policy = Policy::base(flow, agent, vec!["code".to_owned()]);
+        create_flow_with_policy(&repo, &workflow, &policy).expect("the flow and policy");
+        materialize::approve(&env, &policy, &repo).expect("approve the install");
+        if remove_policy {
+            fs::remove_file(layout::agent_policy_file(&repo, agent)).expect("remove the policy");
+        }
+    };
+    seed("orphan-repo", "orphanflow", ORPHAN, true);
+    seed("live-repo", "liveflow", LIVE, false);
+
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let handle = cx.open_window(size(px(1200.), px(900.)), |_, cx| {
+        let screen = cx.new(|cx| SettingsScreen::new(Settings::load(), cx));
+        screen.update(cx, |screen, cx| {
+            screen.show_group(SettingsGroup::Agents, cx)
+        });
+        ScreenHost(screen)
+    });
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert!(cx.debug_bounds("settings-row-agents").is_some());
+    assert!(cx.debug_bounds("settings-orphan-row-0").is_some());
+    assert!(cx.debug_bounds("settings-orphan-0-remove").is_some());
+    assert!(
+        cx.debug_bounds("settings-agent-row-0").is_some(),
+        "the live install is listed as a fact"
+    );
+    assert!(cx.debug_bounds("settings-orphans-none").is_none());
+    assert!(cx.debug_bounds("settings-agents-notice").is_none());
+
+    click(cx, "settings-orphan-0-remove");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while materialize::state_path(&env, ORPHAN).exists() {
+        settle(cx);
+        assert!(Instant::now() < deadline, "the orphan removal timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut shown = false;
+    for _ in 0..50 {
+        settle(cx);
+        if cx.debug_bounds("settings-orphans-none").is_some()
+            && cx.debug_bounds("settings-orphan-row-0").is_none()
+        {
+            shown = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(shown, "the list refreshed after the removal");
+    assert!(cx.debug_bounds("settings-agents-notice").is_some());
+    assert!(
+        materialize::state_path(&env, LIVE).exists(),
+        "the live install was not touched by removing the orphan"
+    );
+
+    let _ = fs::remove_dir_all(&home);
 }

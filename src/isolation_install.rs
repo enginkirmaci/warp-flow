@@ -150,3 +150,21 @@ pub fn uninstall(policy: &Policy) -> Result<(), String> {
     materialize::uninstall(&env, &policy.agent, &mut SystemRunner)
         .map_err(|error| error.to_string())
 }
+
+/// Every flow-agent install recorded on this machine, sorted by agent id.
+pub fn installed_agents() -> Result<Vec<AgentState>, String> {
+    materialize::installed_agents(&machine_env()).map_err(|error| error.to_string())
+}
+
+/// Why an install is orphaned (its flow no longer has its agent policy), or
+/// `None` while the policy is live.
+pub fn orphan_reason(state: &AgentState) -> Option<String> {
+    materialize::orphan_reason(state)
+}
+
+/// Remove one agent's machine definitions and record: the explicit Remove
+/// action from Settings, never automatic.
+pub fn uninstall_agent(agent: &str) -> Result<(), String> {
+    let env = machine_env();
+    materialize::uninstall(&env, agent, &mut SystemRunner).map_err(|error| error.to_string())
+}
