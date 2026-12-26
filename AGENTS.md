@@ -241,9 +241,12 @@ Nothing is applied without that press, and unsaved graph edits are never swept
 into a session or an apply. `isolation_install` now owns the machine bridge
 while `isolation_chat_host` owns the explicit isolation session turn.
 
-Not yet wired: the run screen's warning band for `agent_fallback` and
-real-harness smoke installation. Do not describe those as shipped until they
-land.
+The run screen shows a durable warning band when any latest attempt evidence
+carries `agent_fallback`, naming the steps and the requested agent; it reads
+the evidence, not transient UI state.
+
+Not yet wired: real-harness smoke installation. Do not describe that as shipped
+until it lands.
 
 Any probe that exercises the real materializer must point `HOME`,
 `XDG_CONFIG_HOME` and `DSH_HOME` at a scratch folder: the materializer honors

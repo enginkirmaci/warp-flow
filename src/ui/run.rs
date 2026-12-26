@@ -527,6 +527,9 @@ impl FlowApp {
         } else if let Some(focus) = self.render_state_focus(run, host.as_ref(), cx) {
             column = column.child(focus);
         }
+        if let Some(band) = agent_fallback_band(run) {
+            column = column.child(band);
+        }
 
         // A Needs triage band already carries the entry step and its brief;
         // the separate record only returns when another step is selected.
@@ -2536,6 +2539,62 @@ fn action_error_line(error: &str) -> AnyElement {
 
 /// The workflow's one warning line: a missing or unreadable workflow file
 /// means the bands came from the log.
+/// A durable warning when a harness attempt ran as the harness default instead
+/// of the flow's requested agent. Read from the latest attempt evidence: the
+/// fallback is a fact of the attempt, not a transient toast.
+fn agent_fallback_text(run: &Run) -> Option<String> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut requested: Option<&str> = None;
+    for evidence in &run.evidence {
+        if evidence.agent_fallback.is_none() {
+            continue;
+        }
+        let label = match evidence.task {
+            Some(task) => format!("{} (task {task})", evidence.step),
+            None => evidence.step.clone(),
+        };
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+        if requested.is_none() {
+            requested = evidence.agent_requested.as_deref();
+        }
+    }
+    if labels.is_empty() {
+        return None;
+    }
+    let requested = requested.map_or_else(String::new, |agent| format!(" (requested `{agent}`)"));
+    Some(format!(
+        "{} ran as the harness default{}. The flow's agent was not installed on this machine; \
+         install it from the flow's editor to run these steps as the flow's own agent.",
+        labels.join(", "),
+        requested
+    ))
+}
+
+fn agent_fallback_band(run: &Run) -> Option<AnyElement> {
+    let text = agent_fallback_text(run)?;
+    Some(
+        div()
+            .id("flow-run-agent-fallback")
+            .debug_selector(|| "flow-run-agent-fallback".into())
+            .mx(px(20.))
+            .my(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::WARN)
+            .bg(theme::well())
+            .text_size(px(theme::font_sub()))
+            .line_height(relative(1.45))
+            .text_color(theme::WARN)
+            .whitespace_normal()
+            .child(text)
+            .into_any_element(),
+    )
+}
+
 fn workflow_note_row(note: &str) -> AnyElement {
     div()
         .id("flow-run-workflow-note-line")
@@ -2764,5 +2823,29 @@ mod tests {
             1,
             "blank action errors are not lines"
         );
+    }
+
+    #[test]
+    fn a_fallback_agent_attempt_is_named_in_the_warning_text() {
+        let mut record = run();
+        record
+            .evidence
+            .push(warp_flow_core::evidence::StepEvidence {
+                step: "code".to_owned(),
+                task: Some(1),
+                agent_requested: Some("warp-flow-repo-demo-abcdef".to_owned()),
+                agent_fallback: Some("not-installed".to_owned()),
+                ..Default::default()
+            });
+        let text = agent_fallback_text(&record).expect("a fallback warning");
+        assert!(
+            text.contains("code (task 1) ran as the harness default"),
+            "{text}"
+        );
+        assert!(
+            text.contains("requested `warp-flow-repo-demo-abcdef`"),
+            "{text}"
+        );
+        assert!(agent_fallback_text(&run()).is_none());
     }
 }

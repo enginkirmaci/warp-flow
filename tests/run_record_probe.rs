@@ -2039,3 +2039,44 @@ fn a_merged_run_shows_gate_output_evidence_and_opens_the_diff_in_changes(cx: &mu
 
     cleanup(home);
 }
+
+#[gpui_kit::gpui::test]
+fn a_fallback_agent_attempt_keeps_a_warning_on_the_run(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("agent-fallback");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_two_task_repo(&home);
+    let issue = issue_dir(&repo, "run-record");
+    let requested = "warp-flow-repo-a-run-record-abcdef";
+    StepEvidence {
+        step: "code".to_owned(),
+        task: Some(1),
+        kind: "harness".to_owned(),
+        attempt: 1,
+        outcome: "done".to_owned(),
+        started: "2026-11-21T12:02:00Z".to_owned(),
+        finished: "2026-11-21T12:04:00Z".to_owned(),
+        duration_ms: 120_000,
+        waited_ms: None,
+        command: None,
+        exit_code: None,
+        session: Some("ses_code".to_owned()),
+        agent: None,
+        agent_requested: Some(requested.to_owned()),
+        agent_fallback: Some("not-installed".to_owned()),
+        commit: None,
+        output: None,
+    }
+    .write(&issue)
+    .expect("fallback evidence");
+    commit_all(&repo, "record the agent fallback");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-record");
+    wait_for_bounds(cx, "flow-run-agent-fallback");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
