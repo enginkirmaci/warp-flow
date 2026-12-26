@@ -118,11 +118,19 @@ mod tests {
             text.contains("10-minute timeout"),
             "a test command must time out before the engine's silence window"
         );
+        assert!(
+            text.contains("plan change, not a code change"),
+            "the code skill must not grow the task to satisfy an out-of-scope finding"
+        );
         let review = document("review").expect("the review skill");
         let review = review.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             review.contains("process-global guard"),
             "a reviewer must check a probe that opens two app instances"
+        );
+        assert!(
+            review.contains("scope-widening changes"),
+            "a reviewer must not send scope-widening changes as findings"
         );
     }
 }

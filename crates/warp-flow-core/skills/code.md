@@ -56,6 +56,11 @@ directory; `main` is not yours to touch.
   a hanging probe by running one test at a time.
 - Touch only this task's files. Another task has its own worktree and its own
   branch.
+- A review finding that cannot be satisfied within this task's `Files:` list,
+  or that requires a new subsystem the task did not ask for (for example a
+  parser, decoder or layout engine), is a plan change, not a code change.
+  Report the conflict and write a question (the path the prompt names) instead
+  of growing the task; do not implement the new subsystem to satisfy it.
 - Never weaken, skip or delete an existing test to make a change pass. If a
   test genuinely must change, say why in the commit body and in your report.
 - A finding is answered by a change or by a written reason in your report, never

@@ -57,6 +57,17 @@ commit. Report what you find; you may not widen the task.
   must assert. New behavior, or a change to behavior the task did not ask
   for, is a finding labelled `behavior`. The label tells the `code` step how
   large the change is; it never means you make the change.
+- **Keep the task's scope.** Review against the task's `Done when` and the
+  spec's acceptance criteria, not a larger imagined feature. If the task as
+  written cannot meet an acceptance criterion without a new subsystem or files
+  outside its `Files:` list, do not send a stream of scope-widening changes:
+  write the question the prompt describes (`ask-review[-task-NN].md`), name
+  the conflict and stop without writing the review artifact, so a person can
+  send the task back to the plan. A finding that only widens scope is not a
+  `changes` verdict.
+- **Be consistent across rounds.** Earlier review rounds for this task are in
+  `attempts/review-NN-a*.md`; read them before returning `changes`, and do not
+  reverse an earlier finding without saying why.
 - Do not review other tasks, do not merge, do not push, do not touch `main`.
 
 ## Output
