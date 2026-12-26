@@ -36,6 +36,7 @@ use crate::control::Control;
 use crate::flows::{FlowRef, FlowSet};
 use crate::graph::Workflow;
 use crate::harness::Harness;
+use crate::isolation::Policy;
 use crate::layout;
 use crate::run::{LogSink, ResumeReason, Runner, RunnerConfig};
 use crate::worktree::Repo;
@@ -88,6 +89,10 @@ pub struct Prepared {
     /// embedded `Workflow.name`, or a pinned copy's embedded name. For a named
     /// flow this equals `workflow.name`.
     pub flow_id: String,
+    /// The flow's agent policy, when one is committed for it or already
+    /// pinned into the issue folder. A run pins it beside its `workflow.toml`
+    /// and records it in `run.md`.
+    pub policy: Option<Policy>,
     /// Where the workflow came from: the issue's pinned copy or a repository
     /// flow slot.
     pub flow_source: FlowSource,
@@ -144,6 +149,7 @@ pub fn prepare_with_flow(issue: &Path, flow: Option<&str>) -> Result<Prepared> {
     let ResolvedSource {
         workflow,
         flow_id,
+        policy,
         flow_source,
         workflow_path,
     } = resolve_source(issue, &repo.root, flow)?;
@@ -164,6 +170,7 @@ pub fn prepare_with_flow(issue: &Path, flow: Option<&str>) -> Result<Prepared> {
         repo,
         workflow,
         flow_id,
+        policy,
         flow_source,
         workflow_path,
         state,
@@ -174,6 +181,7 @@ pub fn prepare_with_flow(issue: &Path, flow: Option<&str>) -> Result<Prepared> {
 struct ResolvedSource {
     workflow: Workflow,
     flow_id: String,
+    policy: Option<Policy>,
     flow_source: FlowSource,
     workflow_path: PathBuf,
 }
@@ -204,6 +212,7 @@ fn resolve_source(
         }
         return Ok(ResolvedSource {
             flow_id: workflow.name.clone(),
+            policy: read_pinned_policy(issue, &workflow)?,
             workflow,
             flow_source: FlowSource::Pinned,
             workflow_path: pin,
@@ -226,10 +235,71 @@ fn resolve_source(
     })?;
     Ok(ResolvedSource {
         flow_id: resolved.id,
+        policy: resolved.policy,
         workflow: resolved.workflow,
         flow_source: FlowSource::Repository(resolved.source),
         workflow_path: resolved.path,
     })
+}
+
+/// Read the agent policy pinned into an issue folder, when one is there.
+///
+/// The pinned copy lives at `<issue>/agents/<agent-id>.toml` beside the pinned
+/// workflow. A pinned policy that cannot be read, is not named after its
+/// agent, or does not match the pinned flow's steps is an error, not a hidden
+/// fallback: the issue folder is a record, and a broken record is refused
+/// before any session starts.
+fn read_pinned_policy(issue: &Path, workflow: &Workflow) -> Result<Option<Policy>> {
+    let folder = layout::pinned_agents_dir(issue);
+    let read = match fs::read_dir(&folder) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            return Err(Error::Flow(format!(
+                "the pinned agent policy folder {} is not a directory",
+                folder.display()
+            )));
+        }
+        Err(error) => return Err(Error::io(&folder, error)),
+    };
+    let mut policies = Vec::new();
+    for item in read {
+        let item = item.map_err(|error| Error::io(&folder, error))?;
+        let path = item.path();
+        if path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".toml") {
+            continue;
+        }
+        let policy = Policy::read(&path)?;
+        if path.file_stem().and_then(|stem| stem.to_str()) != Some(policy.agent.as_str()) {
+            return Err(Error::Flow(format!(
+                "the pinned agent policy at {} has the wrong file name; it must be \
+                 `<agent-id>.toml` for agent `{}`",
+                path.display(),
+                policy.agent
+            )));
+        }
+        policy
+            .validate(workflow, &workflow.name)
+            .map_err(|error| match error {
+                Error::Flow(reason) => Error::Flow(format!("{}: {reason}", path.display())),
+                other => other,
+            })?;
+        policies.push(policy);
+    }
+    match policies.len() {
+        0 => Ok(None),
+        1 => Ok(policies.pop()),
+        _ => Err(Error::Flow(format!(
+            "the issue pins more than one agent policy under {}; one flow has one agent",
+            folder.display()
+        ))),
+    }
 }
 
 impl Prepared {
@@ -240,18 +310,32 @@ impl Prepared {
         self.flow_source.is_pinned()
     }
 
-    /// Pin the graph this run starts on into its issue folder.
+    /// Pin the graph this run starts on and its agent policy, when it has
+    /// one, into the issue folder.
     ///
     /// A flow belongs to the repository and gathers revisions while runs drive;
     /// a run reads the copy it started on, so a save in `Repos › Workflow` never
     /// changes the graph under a step that is already running. A folder that
     /// already carries a copy keeps it: that is the revision this run was
-    /// started on.
+    /// started on. The policy copy (`<issue>/agents/<agent>.toml`) follows the
+    /// same rule: an existing pin is kept, and the policy is written before
+    /// the workflow so a failed policy write leaves the issue unpinned rather
+    /// than half-pinned.
     ///
     /// # Errors
     ///
     /// The graph's validation error, or the filesystem's.
     pub fn pin_workflow(&self) -> Result<()> {
+        // Write the policy first: a failure there leaves the workflow unpinned,
+        // so the next attempt resolves the repository flow again and retries
+        // the same pair; the reverse order would pin a flow with no policy.
+        if let Some(policy) = &self.policy {
+            let policy_copy = layout::pinned_policy(&self.issue, &policy.agent);
+            if !policy_copy.is_file() {
+                let text = policy.to_toml()?;
+                crate::artifact::write_atomic(&policy_copy, &text)?;
+            }
+        }
         let copy = layout::pinned_workflow(&self.issue);
         if copy.is_file() {
             return Ok(());
@@ -291,6 +375,7 @@ impl Prepared {
         config.control = control;
         config.log = log;
         config.resume = resume;
+        config.policy = self.policy.clone();
         config
     }
 
@@ -316,6 +401,7 @@ impl Prepared {
         config.control = control;
         config.log = log;
         config.resume = resume;
+        config.policy = self.policy.clone();
         config
     }
 
@@ -564,6 +650,38 @@ skill = "code"
         let path = flow_path(root, &source);
         fs::create_dir_all(path.parent().expect("the flow folder")).expect("create .flow");
         fs::write(path, flow_toml(name, revision)).expect("write the flow");
+    }
+
+    const AGENT: &str = "warp-flow-demo-flow-7f3a01";
+
+    /// A one-harness flow whose step names the agent.
+    fn agent_flow_toml(name: &str, revision: u32, agent: &str) -> String {
+        format!(
+            r#"schema = 3
+name = "{name}"
+revision = {revision}
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "{agent}"
+"#
+        )
+    }
+
+    /// The flow's agent policy, at the flow's revision.
+    fn agent_policy(flow: &str, agent: &str) -> crate::isolation::Policy {
+        let mut policy = crate::isolation::Policy::base(flow, agent, vec!["code".to_owned()]);
+        policy.revision = 3;
+        policy
+    }
+
+    /// Write a policy into the repository's `.flow/agents/`.
+    fn seed_agent_policy(root: &Path, policy: &crate::isolation::Policy) {
+        let path = crate::isolation::policy_path(root, &policy.agent);
+        fs::create_dir_all(path.parent().expect("the agents folder")).expect("agents folder");
+        fs::write(&path, policy.to_toml().expect("policy toml")).expect("write the policy");
     }
 
     /// Run one git command and fail the test when it does.
@@ -838,6 +956,108 @@ skill = "code"
         prepared.pin_workflow().expect("pins nothing");
         let kept = Workflow::read(layout::pinned_workflow(&issue)).expect("the copy reads");
         assert_eq!(kept.revision, 7, "the pinned copy is the run's own");
+    }
+
+    #[test]
+    fn an_unpinned_flow_with_a_policy_pins_both_beside_the_issue() {
+        let dir = TempDir::new();
+        let (root, issue) = unpinned_fixture(&dir);
+        fs::write(
+            layout::workflow_file(&root),
+            agent_flow_toml("implement", 3, AGENT),
+        )
+        .expect("write the flow");
+        seed_agent_policy(&root, &agent_policy("implement", AGENT));
+
+        let prepared = prepare(&issue).expect("prepares");
+        assert_eq!(
+            prepared.flow_source,
+            FlowSource::Repository(FlowRef::Legacy)
+        );
+        assert_eq!(
+            prepared.policy.as_ref().map(|policy| policy.agent.as_str()),
+            Some(AGENT)
+        );
+        let config = prepared.config(
+            crate::harness::FakeHarness::new(),
+            Box::new(crate::run::NullLog),
+            Box::new(crate::control::KeepGoing),
+            ResumeReason::Continue,
+        );
+        assert_eq!(
+            config.policy.as_ref().map(|policy| policy.agent.as_str()),
+            Some(AGENT),
+            "the runner config carries the run's policy"
+        );
+
+        prepared.pin_workflow().expect("pins both files");
+        let pin = layout::pinned_workflow(&issue);
+        let policy_pin = layout::pinned_policy(&issue, AGENT);
+        assert!(pin.is_file());
+        assert!(policy_pin.is_file());
+        assert_eq!(
+            crate::isolation::Policy::read(&policy_pin).expect("the pinned policy"),
+            agent_policy("implement", AGENT)
+        );
+
+        // The issue now reads its own pinned pair; the repository moving on
+        // does not change what the run starts on.
+        let mut newer = agent_policy("implement", AGENT);
+        newer.revision = 4;
+        newer.capabilities.web = true;
+        seed_agent_policy(&root, &newer);
+        fs::write(
+            layout::workflow_file(&root),
+            agent_flow_toml("implement", 4, AGENT),
+        )
+        .expect("write the newer flow");
+        let resumed = prepare(&issue).expect("prepares the pin");
+        assert_eq!(resumed.flow_source, FlowSource::Pinned);
+        assert_eq!(resumed.workflow.revision, 3);
+        assert_eq!(resumed.policy, Some(agent_policy("implement", AGENT)));
+        assert_eq!(
+            fs::read_to_string(&policy_pin).expect("the policy pin"),
+            agent_policy("implement", AGENT)
+                .to_toml()
+                .expect("policy toml")
+        );
+
+        // Pinning again never rewrites either file.
+        let before_flow = fs::read(&pin).expect("the flow pin");
+        resumed.pin_workflow().expect("pins nothing");
+        assert_eq!(fs::read(&pin).expect("the flow pin"), before_flow);
+        assert_eq!(
+            crate::isolation::Policy::read(&policy_pin).expect("the policy pin"),
+            agent_policy("implement", AGENT)
+        );
+    }
+
+    #[test]
+    fn a_pinned_policy_that_does_not_match_its_pinned_flow_refuses_the_run() {
+        let dir = TempDir::new();
+        let (root, issue) = unpinned_fixture(&dir);
+        fs::write(
+            layout::workflow_file(&root),
+            agent_flow_toml("implement", 3, AGENT),
+        )
+        .expect("write the flow");
+        seed_agent_policy(&root, &agent_policy("implement", AGENT));
+        let prepared = prepare(&issue).expect("prepares");
+        prepared.pin_workflow().expect("pins");
+
+        let policy_pin = layout::pinned_policy(&issue, AGENT);
+        let mut drifted = agent_policy("implement", AGENT);
+        drifted.steps = vec!["other".to_owned()];
+        fs::write(&policy_pin, drifted.to_toml().expect("policy toml"))
+            .expect("corrupt the policy pin");
+
+        let error = prepare(&issue).expect_err("a broken pinned policy stops the run");
+        assert!(matches!(error, Error::Flow(_)), "{error}");
+        let text = error.to_string();
+        assert!(
+            text.contains("agent policy") && text.contains("`other`"),
+            "{text}"
+        );
     }
 
     #[test]

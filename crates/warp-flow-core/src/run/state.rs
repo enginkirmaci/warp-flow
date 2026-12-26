@@ -171,6 +171,11 @@ pub struct RunnerConfig<H> {
     pub issue: PathBuf,
     /// The workflow graph for this run.
     pub workflow: Workflow,
+    /// The flow's agent policy pinned for this run, when the flow has one.
+    ///
+    /// It is validated against the workflow when the runner is built, and
+    /// `run.md` records its agent and revision as `policy: <agent>@<rev>`.
+    pub policy: Option<Policy>,
     /// Builds one harness per dispatched step.
     ///
     /// [`RunnerConfig::new`] wraps a single harness in a shared factory;
@@ -226,6 +231,7 @@ impl<H: Harness> RunnerConfig<H> {
             workdir: issue.clone(),
             issue,
             workflow,
+            policy: None,
             factory: Some(Arc::new(SharedHarness(harness))),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             repo: None,
@@ -247,6 +253,7 @@ impl<H: Harness> RunnerConfig<H> {
             workdir: issue.clone(),
             issue,
             workflow,
+            policy: None,
             factory: Some(Arc::new(factory)),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             repo: None,
@@ -268,6 +275,11 @@ impl<H: Harness> RunnerConfig<H> {
 pub struct Runner<H> {
     pub(crate) issue: PathBuf,
     pub(crate) workflow: Workflow,
+    /// The flow's agent policy pinned for this run, when the flow has one.
+    ///
+    /// The runtime agent resolution reads it to tell the flow's own agent from
+    /// a manually named one; `run.md` records its agent and revision.
+    pub(crate) policy: Option<Policy>,
     /// Builds one harness per dispatched step: a run with several steps in
     /// flight needs one door connection each.
     pub(crate) harness_factory: Arc<dyn HarnessFactory<Harness = H> + Send + Sync>,
@@ -519,6 +531,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let RunnerConfig {
             issue,
             workflow,
+            policy,
             factory,
             max_attempts,
             workdir,
@@ -540,6 +553,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
             return Err(Error::Run("max_attempts must be at least 1".to_owned()));
         }
         workflow.validate()?;
+        if let Some(policy) = &policy {
+            policy.validate(&workflow, &workflow.name)?;
+        }
         for step in &workflow.steps {
             if step.kind == StepKind::Merge && repo.is_none() {
                 return Err(Error::Run(format!(
@@ -593,6 +609,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         Ok(Self {
             issue,
             workflow,
+            policy,
             harness_factory: factory,
             max_attempts,
             workdir,

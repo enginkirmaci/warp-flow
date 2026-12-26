@@ -52,6 +52,7 @@ use crate::graph::{Edge, OnExhausted, Step, StepKind, Trigger, Workflow};
 use crate::harness::{
     Harness, HarnessFactory, SessionRecord, SharedHarness, StepOutcome, StepRequest,
 };
+use crate::isolation::Policy;
 use crate::merge::{MergeOutcome, MergeRequest};
 use crate::worktree::{Repo, TaskWorktree};
 use crate::{Error, Result, skill};

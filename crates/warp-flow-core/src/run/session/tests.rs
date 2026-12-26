@@ -78,6 +78,63 @@ kind = "question"
 }
 
 #[test]
+fn the_run_record_names_the_pinned_agent_policy() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let flow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 2
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "warp-flow-demo-flow-7f3a01"
+"#,
+    );
+    let mut policy = crate::isolation::Policy::base(
+        "implement",
+        "warp-flow-demo-flow-7f3a01",
+        vec!["code".to_owned()],
+    );
+    policy.revision = 2;
+    let mut config = RunnerConfig::new(&issue, flow, FakeHarness::new());
+    config.policy = Some(policy);
+    let runner = Runner::new(config).expect("runner");
+    runner.write_run().expect("write run.md");
+    let document = run_md(&issue);
+    assert_eq!(
+        document.front.get("policy"),
+        Some("warp-flow-demo-flow-7f3a01@2")
+    );
+    drop(runner);
+
+    let flow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 2
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+"#,
+    );
+    let config = RunnerConfig::new(&issue, flow, FakeHarness::new());
+    let runner = Runner::new(config).expect("runner");
+    runner.write_run().expect("write run.md");
+    let document = run_md(&issue);
+    assert!(
+        document.front.get("policy").is_none(),
+        "a run with no agent policy records none: {:?}",
+        document.front.get("policy")
+    );
+}
+
+#[test]
 fn a_per_task_question_names_its_task() {
     let dir = TempDir::new();
     let issue = issue(&dir);

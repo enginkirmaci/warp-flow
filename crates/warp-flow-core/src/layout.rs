@@ -83,6 +83,20 @@ pub fn pinned_workflow(issue: impl AsRef<Path>) -> PathBuf {
     issue.as_ref().join(WORKFLOW_FILE)
 }
 
+/// `<issue>/agents`: the folder a run's pinned agent policies live in.
+///
+/// It is a subfolder of the issue folder, so the issue's `workflow.toml` and
+/// its pinned policy travel together in the one committed record.
+pub fn pinned_agents_dir(issue: impl AsRef<Path>) -> PathBuf {
+    issue.as_ref().join(AGENTS_DIR)
+}
+
+/// `<issue>/agents/<agent-id>.toml`: the agent policy a run pinned beside its
+/// workflow.
+pub fn pinned_policy(issue: impl AsRef<Path>, agent_id: &str) -> PathBuf {
+    pinned_agents_dir(issue).join(format!("{agent_id}.toml"))
+}
+
 /// The file name to show a person for a path, so a message names
 /// `workflow.toml` rather than the whole path it happens to live at.
 pub fn file_name(path: &Path) -> String {
@@ -137,6 +151,14 @@ mod tests {
             pinned_workflow(issue).parent(),
             Some(issue),
             "the copy is the issue folder's file, not the repository's"
+        );
+        assert_eq!(
+            pinned_agents_dir(issue),
+            Path::new("/repo/.scratch/demo/agents")
+        );
+        assert_eq!(
+            pinned_policy(issue, "warp-flow-demo-flow-7f3a01"),
+            Path::new("/repo/.scratch/demo/agents/warp-flow-demo-flow-7f3a01.toml")
         );
     }
 

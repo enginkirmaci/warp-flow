@@ -848,6 +848,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
         front.set("issue", self.issue_name());
         front.set("workflow", self.workflow.name.clone());
         front.set("revision", self.workflow.revision.to_string());
+        // The flow's agent policy this run pinned: the agent id and the
+        // revision written with the flow. Absent for a flow without isolation.
+        if let Some(policy) = &self.policy {
+            front.set("policy", format!("{}@{}", policy.agent, policy.revision));
+        }
         // The run's effective attempt budget is part of the record (D5): every
         // write preserves it, and a repair's `of:` is this same number.
         front.set("max_attempts", self.max_attempts.to_string());
