@@ -41,3 +41,4 @@ enforced.
 | [0027](0027-review-actions-and-held-results.md) | Review actions are engine operations | accepted |
 | [0028](0028-multiple-flows-per-repository.md) | A repository may hold more than one flow | accepted |
 | [0029](0029-warp-agent-flow-authoring.md) | Warp Agent authors a flow in an isolated draft workspace | accepted |
+| [0030](0030-flow-agent-isolation.md) | A flow may own its harness agent through a policy in the repository | accepted |

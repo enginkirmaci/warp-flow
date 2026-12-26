@@ -13,6 +13,11 @@ max_parallel = 2
 # prepended to the inherited PATH, so the standard tools (`sh`/`cmd`, git)
 # stay reachable. A gate step may also carry `command_windows` to replace its
 # `command` on Windows; prefer one portable command when you can.
+#
+# Optional: a harness step may name `agent = "<selectable agent id>"` to run as
+# that agent. A flow that wants one agent for its harness steps keeps a policy
+# at `.flow/agents/<agent-id>.toml`; the Repos editor's Agent isolation section
+# creates and installs it, so this sample never hard-codes an agent id.
 
 # ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════
 # analyze writes spec.md and the task files, and the plan is approved once.

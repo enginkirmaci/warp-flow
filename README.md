@@ -348,7 +348,20 @@ The catalog read is passive and never starts the runtime; its empty state names
 `warp-agent-cli start` and the companion repair path. A harness the runtime
 publishes but reports stopped is asked to start through the door before the
 step is refused; one that still does not become available blocks with the same
-repair. `Settings` is a list of groups —
+repair. A harness step also carries **Agent**, picked from the pipeline's live
+catalog: only agents the harness publishes as selectable are offered, and an
+empty choice is the harness default. A flow can instead own one agent: the
+flow editor's inspector has an **Agent isolation** section with the committed
+policy, this machine's approval and install state, and **Install**,
+**Decline**, **Add isolation**, **Remove isolation** and an **Edit with
+Agent** chat; the chat runs its own session and shows a one-line change
+summary before **Apply to flow** writes the policy. A flow with harness steps
+gets its policy automatically on the New flow composer's **Add flow** and on
+the first Save of a fresh repository flow; the draft card shows the proposed
+agent before Add. A failed agent install never loses the flow or policy — it
+leaves a notice. At run time a step whose flow agent is not installed on the
+machine runs as the harness default and the run screen shows a durable warning
+band naming the step and the requested agent. `Settings` is a list of groups —
 Appearance, Notifications, Engine,
 Files and About: they hold the reduce-motion switch, which run events the
 window announces (a question, a block, a finished run) and whether the desktop
@@ -457,6 +470,7 @@ warp-flow keeps its own files in the repository's `.flow/` folder:
 ```text
 <repo>/.flow/workflow.toml   the legacy/default flow, and the first flow
 <repo>/.flow/<id>.toml       additional named flows
+<repo>/.flow/agents/<id>.toml  a flow's agent policy (one per flow)
 ```
 
 The legacy file's identity is its embedded `name`; a named flow's `name` is its
@@ -476,9 +490,33 @@ engine and the app cannot disagree about where a flow lives. A repository with
 no flows gets `.flow/` when its first flow is added — by the editor's save or by
 the New flow composer's Add flow.
 
+A flow may also own one harness agent through a policy at
+`.flow/agents/<agent-id>.toml` (ADR-0030). The policy names the flow, its agent
+id (`warp-flow-<repo>-<flow>-<hash6>`), the revision it shares with the flow,
+the harness steps assigned to it, an external-skill allowlist (empty by
+default) and six deny-by-default capabilities (`web`, `subagents`, `workflow`,
+`plan_mode`, `plugins`, `present`). Flow and policy are written together and
+move to the same next revision; the `agent` fields on those harness steps must
+equal the policy's `steps`, and a manual agent that is not the flow's stays
+fail-closed. `.flow/agents/` is not a flow slot: discovery skips it and reads
+the policy beside the flow.
+
+On each machine the policy becomes harness definitions: an OpenCode agent at
+`~/.config/opencode/agents/<agent-id>.md` and a DSH bundle under
+`~/.warp/flow/agents/<agent-id>/dsh/` added to the shared `web` profile as
+`warp-flow-agent-<agent-id>`, with its own preset and a per-agent skill root
+when the allowlist is non-empty. Installing needs one approval per flow on
+that machine; a decline is remembered, an explicit **Install** still works, an
+absent harness config is a caveat, and a newer DSH base marks the install
+outdated until **Install** is pressed again. The generated OpenCode file is
+marked so removal never touches a person's own agent.
+
 An issue folder keeps its own pinned copy beside its other artifacts
 (`.scratch/<feature-slug>/workflow.toml`): that is the revision the run started
-on, and it is the issue folder's file, not the repository's.
+on, and it is the issue folder's file, not the repository's. A flow with an
+agent policy pins it too, at `.scratch/<feature-slug>/agents/<agent-id>.toml`,
+and `run.md` records `policy: <agent>@<rev>`; a broken pinned policy refuses
+the run.
 
 ## The door
 
@@ -526,12 +564,16 @@ link is independent of both doors.
 | `~/.warp/flow/ipc.port`, `ipc.token` | the door endpoint |
 | `~/.warp/logs/` | the suite's shared rolling logs |
 | `<repo>/.flow/` | the repository's flows |
+| `<repo>/.flow/agents/<id>.toml` | the flow's agent policy |
 | `<repo>/.scratch/<slug>/` | one run's record |
+| `~/.warp/flow/agents/<id>/` | a flow agent's installed state, DSH bundle and backups |
+| `~/.config/opencode/agents/<id>.md` | a flow agent's generated OpenCode file |
+| `~/.dsh/profiles/web/package.json` | the shared DSH profile manifest (one `warp-flow-agent-*` bundle per installed agent) |
 
 ## Design
 
 The design decisions are the engine's [`docs/adr/`](docs/adr/) — one record per
-decision, from ADR-0008 to ADR-0027 and indexed in
+decision, from ADR-0008 to ADR-0030 and indexed in
 [`docs/adr/README.md`](docs/adr/README.md); the family's contract decisions stay
 in [warp-suite](https://github.com/enginkirmaci/warp-suite/tree/main/docs/adr).
 

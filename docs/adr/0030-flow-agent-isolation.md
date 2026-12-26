@@ -1,9 +1,9 @@
 # A flow may own its harness agent through a policy in the repository
 
-_Status: accepted. 2026-12-26. The engine, materializer, editor agent field and
-run-time fallback are on `main`; the creation-stage isolation sheet and chat,
-the flow page's isolation actions, the run warning band and real-harness smoke
-installation are still pending (see `AGENTS.md`, "Per-flow agent isolation")._
+_Status: accepted. 2026-12-26. The engine, materializer, editor agent field,
+creation auto-provision, flow-editor isolation actions, isolation chat and run
+warning band are on `main`; real-harness smoke installation and the `warp-notes`
+flow are still pending (see `AGENTS.md`, "Per-flow agent isolation")._
 
 A flow's harness steps run as whatever agent the shared harness defaults to,
 with the whole personal skill catalog, the web tool, subagents and plugin

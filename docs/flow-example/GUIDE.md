@@ -68,6 +68,12 @@ renamed.
   catalog; leave one out to let the engine choose. The skeleton leaves all three
   unset so it is model-neutral; set them from the catalog of the machine that
   will run the flow.
+- A harness step's `agent` is optional and must be a name the harness publishes
+  in its live catalog; the flow editor offers only selectable agents. A flow
+  that wants its own agent keeps a policy at `.flow/agents/<agent-id>.toml`
+  instead: the editor's **Agent isolation** section creates it and assigns the
+  harness steps. Do not hand-add `agent` fields that disagree with the policy —
+  the policy's `steps` and the flow's agent-named steps must match exactly.
 - `push = false` everywhere, with the merge in local mode.
 - No gate command may be left as `REPLACE: ...`, and no gate may name a binary
   or script the repository does not have.
@@ -177,6 +183,7 @@ A command that is verified nowhere in the repository must not be a gate.
 | `bump` gate | Keep it only if the repo has its own bump script/tool. Otherwise drop the step; `merge` (no `depends_on`) still waits for everything above. |
 | `timeout_secs` | Set each gate to what the repo's own CI allows. |
 | `harness`, `model`, `effort` | Pick from the catalog of the machine that will run the flow, or leave unset. `commandcode/deepseek/deepseek-v4.1-flash` may not exist there. |
+| `agent` | Leave unset for the harness default, or pick a selectable agent from the catalog. A flow's own agent comes from the editor's **Agent isolation** section, not from a sample file. |
 | `cwd` | `.` is the repository root. Change it only for commands that must run in a subfolder. |
 | `produces` | Free file names inside the issue folder; keep `spec.md`, `review.md` and `summary.md` unless the skills say otherwise. A `summary` step writes its `produces` path (default `summary.md`). |
 
@@ -193,7 +200,13 @@ drop `version` and `bump`, wire the remaining gates from `code`, and leave
   `.flow/<id>.toml` with `name = <id>` (ADR-0028).
 - `warp-flow-cli run <issue-dir> --dry-run` prints the prepared plan without
   running anything.
-- A run pins the file when it starts; a save only reaches the next run.
+- A run pins the file when it starts; a save only reaches the next run, and a
+  flow with an agent policy pins that policy beside the flow.
+- A flow with harness steps gets its own agent policy on the first save of a
+  fresh repository flow, or on **Add flow** in the New flow composer. The
+  policy and flow share one revision and are written together; installing the
+  agent on a machine needs one approval per flow, and a failed install leaves
+  the flow saved with a notice.
 
 ## Creating one for another repo with an agent
 
