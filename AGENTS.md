@@ -38,6 +38,9 @@ deadline.
   temporary draft checkout. The target working tree and its `.flow/` are not
   written until **Add flow**; catalog reads, the flow-scoped editor and example
   previews never start a host. The core authoring module never calls `ensure_started`.
+  The isolation chat is the other explicit action: only **Edit with Agent**'s
+  **Send** calls `ensure_started`, through `src/isolation_chat_host.rs`, for
+  its own external session; opening the panel or rendering it starts nothing.
 - Before a session exists, missing companion, spawn failure, an old v3/unknown
   owner, timeout or persistent auth failure stay `Error::DoorUnavailable` and
   the engine keeps `waiting_for: warp-agent` (no attempt, repair or session).

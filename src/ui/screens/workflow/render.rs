@@ -595,7 +595,7 @@ impl WorkflowScreen {
         // Its target is a step this one waits for, and the budget says how many
         // times the run may walk back before the step fails.
         body = body.child(self.edges_row(&step, cx));
-        body = body.child(self.isolation_section(cx));
+        body = body.child(self.isolation_section(window, cx));
         if let Some(error) = &self.error {
             body = body.child(
                 div()

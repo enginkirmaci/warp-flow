@@ -2364,11 +2364,17 @@ fn run_dispatch_uses_the_shared_ensure_and_passive_paths_stay_passive() {
     }
 
     // Across the whole app source tree, `ensure_started` is allowed only on
-    // the explicit action paths: the run host driver, the CLI's real run and
-    // the authoring host's explicit Generate worker. Everything else —
-    // watch, catalog, render and passive reads — stays passive.
+    // the explicit action paths: the run host driver, the CLI's real run, the
+    // authoring host's explicit Generate worker and the isolation chat's
+    // explicit Send turn. Everything else — watch, catalog, render and passive
+    // reads — stays passive.
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src");
-    let allowed = ["author_host.rs", "bin/warp-flow-cli.rs", "host.rs"];
+    let allowed = [
+        "author_host.rs",
+        "bin/warp-flow-cli.rs",
+        "host.rs",
+        "isolation_chat_host.rs",
+    ];
     let mut pending = vec![src_dir.clone()];
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(&dir).expect("the app source directory") {
@@ -2386,8 +2392,9 @@ fn run_dispatch_uses_the_shared_ensure_and_passive_paths_stay_passive() {
                 if code.contains("ensure_started") {
                     assert!(
                         allowed.contains(&relative.as_str()),
-                        "{relative} may not call ensure_started; only the explicit run/CLI and \
-                         authoring-host action paths may start the headless runtime"
+                        "{relative} may not call ensure_started; only the explicit run/CLI, \
+                         authoring-host and isolation-chat action paths may start the headless \
+                         runtime"
                     );
                 }
             }
