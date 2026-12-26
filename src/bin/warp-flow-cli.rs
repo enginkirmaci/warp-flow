@@ -6,8 +6,11 @@
 //! ```text
 //! warp-flow-cli run <issue-dir> [--flow <id>] [--max-attempts N] [--dry-run]
 //! warp-flow-cli status <issue-dir>
-//! warp-flow-cli answer <issue-dir> <NN> <text>
+//! warp-flow-cli answer <issue-dir> <question> <text>
 //! ```
+//!
+//! `<question>` is a question number (`01`) or a harness question's file stem
+//! (`ask-analyze`, `ask-code-task-01`).
 //!
 //! `run` exits 0 when the run is done, 1 when it waits on a question, 2 when
 //! it cannot continue (blocked, paused, abandoned or a closed record), and 3
@@ -44,7 +47,7 @@ const EXIT_ERROR: u8 = 3;
 const USAGE: &str = "usage:\n  \
     warp-flow-cli run <issue-dir> [--flow <id>] [--max-attempts N] [--dry-run]\n  \
     warp-flow-cli status <issue-dir>\n  \
-    warp-flow-cli answer <issue-dir> <NN> <text>";
+    warp-flow-cli answer <issue-dir> <question> <text>   (`question` is NN or ask-<step>[-task-NN])";
 
 fn main() -> ExitCode {
     // Paths on Unix need not be UTF-8; lossy conversion keeps an odd path from
@@ -247,10 +250,10 @@ fn command_status(args: &[String]) -> Result<u8, String> {
     Ok(EXIT_DONE)
 }
 
-/// `warp-flow-cli answer <issue-dir> <NN> <text>`.
+/// `warp-flow-cli answer <issue-dir> <question> <text>`.
 fn command_answer(args: &[String]) -> Result<u8, String> {
-    let (issue, number, text) = parse_answer_args(args)?;
-    let path = issue.join("questions").join(format!("{number:02}.md"));
+    let (issue, question, text) = parse_answer_args(args)?;
+    let path = issue.join("questions").join(format!("{question}.md"));
     let mut document = Document::read(&path).map_err(|error| error.to_string())?;
     document.front.set("answer", text);
     document.front.set("state", "answered");
@@ -322,13 +325,18 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
 }
 
 /// The two positional arguments and the free-form answer `answer` accepts.
-fn parse_answer_args(args: &[String]) -> Result<(PathBuf, u32, String), String> {
+///
+/// The question is either a question step's number (`01`) or a harness
+/// session's question stem (`ask-analyze`, `ask-code-task-01`). A stem is
+/// accepted only when it is a plain `ask-…` name so it cannot escape
+/// `questions/`.
+fn parse_answer_args(args: &[String]) -> Result<(PathBuf, String, String), String> {
     let mut issue: Option<PathBuf> = None;
-    let mut number: Option<u32> = None;
+    let mut question: Option<String> = None;
     let mut words: Vec<&str> = Vec::new();
 
     for argument in args {
-        if number.is_some() {
+        if question.is_some() {
             words.push(argument);
             continue;
         }
@@ -339,21 +347,31 @@ fn parse_answer_args(args: &[String]) -> Result<(PathBuf, u32, String), String> 
             issue = Some(PathBuf::from(argument));
             continue;
         }
-        let parsed: u32 = argument
-            .parse()
-            .map_err(|_| format!("`{argument}` is not a question number\n{USAGE}"))?;
-        if parsed == 0 {
-            return Err(format!("question numbers start at 01\n{USAGE}"));
+        if let Ok(parsed) = argument.parse::<u32>() {
+            if parsed == 0 {
+                return Err(format!("question numbers start at 01\n{USAGE}"));
+            }
+            question = Some(format!("{parsed:02}"));
+        } else if argument.starts_with("ask-")
+            && !argument.starts_with('.')
+            && argument
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        {
+            question = Some(argument.clone());
+        } else {
+            return Err(format!(
+                "`{argument}` is not a question number or ask-<step> name\n{USAGE}"
+            ));
         }
-        number = Some(parsed);
     }
 
     let issue = issue.ok_or_else(|| format!("answer needs an issue directory\n{USAGE}"))?;
-    let number = number.ok_or_else(|| format!("answer needs a question number\n{USAGE}"))?;
+    let question = question.ok_or_else(|| format!("answer needs a question number\n{USAGE}"))?;
     if words.is_empty() {
         return Err(format!("answer needs the answer text\n{USAGE}"));
     }
-    Ok((issue, number, words.join(" ")))
+    Ok((issue, question, words.join(" ")))
 }
 
 /// The single positional issue directory `status` accepts.
@@ -555,12 +573,37 @@ mod tests {
 
     #[test]
     fn answer_joins_every_word_after_the_number() {
-        let (issue, number, text) =
+        let (issue, question, text) =
             parse_answer_args(&args(&["demo", "02", "yes,", "go", "ahead"]))
                 .expect("arguments parse");
         assert_eq!(issue, PathBuf::from("demo"));
-        assert_eq!(number, 2);
+        assert_eq!(question, "02");
         assert_eq!(text, "yes, go ahead");
+    }
+
+    #[test]
+    fn answer_accepts_a_harness_question_stem() {
+        let (issue, question, text) =
+            parse_answer_args(&args(&["demo", "ask-analyze", "Option", "2"]))
+                .expect("a harness question parses");
+        assert_eq!(issue, PathBuf::from("demo"));
+        assert_eq!(question, "ask-analyze");
+        assert_eq!(text, "Option 2");
+    }
+
+    #[test]
+    fn answer_refuses_a_question_path_that_escapes() {
+        for bad in [
+            "../ask-analyze",
+            "ask-analyze/../../x",
+            "ask-analyze/x",
+            "other",
+        ] {
+            assert!(
+                parse_answer_args(&args(&["demo", bad, "yes"])).is_err(),
+                "`{bad}` must be refused"
+            );
+        }
     }
 
     #[test]

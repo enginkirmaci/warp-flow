@@ -433,9 +433,10 @@ when needed; `--dry-run`, `status` and `answer` never start a host. The run's
 attempt budget defaults to 3, is written to `run.md` as `max_attempts`, and is
 read back on resume; `run --max-attempts N` sets a fresh record's budget, and a
 flag that disagrees with an existing record is refused. `answer` addresses the
-engine's numbered question-step files (`questions/<NN>.md`); a harness session's
-ask (`ask-<step>.md`, or `ask-<step>-task-NN.md`) is answered in the app or by
-writing `answer:` and `state: answered` into the file.
+engine's numbered question-step files (`questions/<NN>.md`) and a harness
+session's ask by its stem (`questions/ask-<step>.md`, or
+`questions/ask-<step>-task-NN.md`), for example
+`warp-flow-cli answer <issue> ask-analyze "Option 2: ..."`.
 
 Not implemented today: `flow gc` (collecting old issue folders or a blocked
 run's debris), the `pr` merge mode (a merge's `mode` is `local`), and question
