@@ -181,11 +181,17 @@ a path dependency, not a workspace member, so **always run both**: a green
 
 A flow `code` session (and a `fix-gates` session) is narrower than a developer
 at the terminal: it runs only the narrow test target that proves its task's
-`Done when`, the format check, and `check`/`clippy` for the crate it touched.
-The run's gates run fmt, clippy and the full suite after the commit, so the
-`code` session does not repeat them. On a task branch it commits with
-`WARP_VERSION_SKIP=1 git commit …`, so the pre-commit hook does not bump the
-version; the run's `bump` gate owns the version on `main`.
+`Done when` and the repository's format and lint/build checks for the project
+it touched. The run's gate steps run the repository's own full checks after
+the commit (the prompt names their commands), so the `code` session does not
+repeat the whole suite. On a task branch it commits with
+`WARP_VERSION_SKIP=1 git commit …`, so this repository's pre-commit hook does
+not bump the version; the run's `bump` gate owns the version on `main`. The
+skills are language-neutral and derive a repository's toolchain from its own
+docs, manifests, CI and the flow's gate commands; the shipped
+[`docs/flow-example`](docs/flow-example/) skeleton and the default menu use
+`REPLACE:` gate placeholders, with recipes for Rust, .NET, Node/TypeScript,
+Python and Go in `GUIDE.md`.
 
 Flow harness steps run on the shared `opencode-v2` harness and its configured
 agents; there is no flow-specific opencode profile or read-only reviewer
@@ -213,3 +219,11 @@ headless tool shell whose `PATH` comes from mise — makes every `cargo` gate
 exit 127 although the binary exists: `sh -c` never sources `~/.bashrc` or
 `~/.cargo/env`. Run the flow with `~/.cargo/bin` on `PATH` (the desktop session
 includes it) or have the workflow's gate commands prepend it.
+
+A workflow's top-level `[env]` table applies to every gate command: every key
+overrides the inherited environment except `PATH`, which is prepended to the
+inherited `PATH` (so `sh`/`cmd` and git stay reachable). A gate step may carry
+`command_windows` beside `command`; on Windows the override runs, on Unix the
+default command does. The harness prompt names the enabled task-branch gate
+commands and the `[env]` values, so a session learns the repository's own
+toolchain from the flow instead of searching the filesystem for it.

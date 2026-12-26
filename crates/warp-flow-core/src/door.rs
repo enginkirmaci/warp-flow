@@ -2230,6 +2230,7 @@ mod tests {
             effort: None,
             agent: None,
             command: None,
+            command_windows: None,
             cwd: None,
             timeout_secs: None,
             depends_on: Some(Vec::new()),

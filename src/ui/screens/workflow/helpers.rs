@@ -313,6 +313,7 @@ fn new_step(id: &str, kind: StepKind, depends_on: Option<&[&str]>) -> Step {
         effort: None,
         agent: None,
         command: None,
+        command_windows: None,
         cwd: None,
         timeout_secs: None,
         depends_on: depends_on.map(|named| named.iter().map(|id| (*id).to_owned()).collect()),
@@ -337,10 +338,12 @@ fn new_step(id: &str, kind: StepKind, depends_on: Option<&[&str]>) -> Step {
 /// gate, the merge with its conflict and gate-failure repair steps (ADR-0020,
 /// ADR-0024), the closing summary, the result approval and cleanup (ADR-0021).
 ///
-/// The gate commands are repository-agnostic, because a brand-new repository
-/// may have no core crate. The merge names no repair step while every step is
-/// off: validation refuses a named step that is disabled, so a person turns the
-/// pair on and names the step in the merge's form.
+/// The gate commands are language-neutral `REPLACE:` placeholders: a repository
+/// of any ecosystem enables the steps it has and writes its own commands, and
+/// the shipped example guide carries recipes for the common toolchains. The
+/// merge names no repair step while every step is off: validation refuses a
+/// named step that is disabled, so a person turns the pair on and names the
+/// step in the merge's form.
 pub(super) fn new_graph() -> Workflow {
     let harness =
         |id: &str, skill: &str, produces: Option<&str>, per_task: bool, on: Option<&[&str]>| {
@@ -387,26 +390,32 @@ pub(super) fn new_graph() -> Workflow {
         // off the header above it.
         gate(
             "version",
-            "python3 scripts/version.py check",
+            "REPLACE: the repository's version consistency check",
             300,
             true,
             Some(&["code"]),
         ),
         gate(
-            "fmt",
-            "cargo fmt --all --check",
+            "format",
+            "REPLACE: the repository's format check",
             300,
             true,
             Some(&["version"]),
         ),
         gate(
-            "clippy",
-            "cargo clippy --locked --all-targets -- -D warnings",
+            "lint",
+            "REPLACE: the repository's lint or build check",
             1800,
             true,
-            Some(&["fmt"]),
+            Some(&["format"]),
         ),
-        gate("test", "cargo test --locked", 1800, true, Some(&["clippy"])),
+        gate(
+            "test",
+            "REPLACE: the repository's test command",
+            1800,
+            true,
+            Some(&["lint"]),
+        ),
         {
             let mut review = harness("review", "review", Some("review.md"), true, Some(&["test"]));
             // A `changes` verdict sends the task back to its code session
@@ -426,7 +435,13 @@ pub(super) fn new_graph() -> Workflow {
     // per task, because two task branches that each bumped the same file would
     // conflict on the second merge. Merge is the barrier after it and summary
     // is the run's closing report.
-    steps.push(gate("bump", "python3 scripts/bump.py", 300, false, None));
+    steps.push(gate(
+        "bump",
+        "REPLACE: the repository's version bump",
+        300,
+        false,
+        None,
+    ));
     // A conflicted merge hands the branch to the step it names (ADR-0020): the
     // step is declared after the merge and depends on it alone, so the run
     // draws the return. The menu offers the step but no merge names it: a
@@ -449,7 +464,13 @@ pub(super) fn new_graph() -> Workflow {
     // A failed per-task gate can be handed to a step the same way (ADR-0024):
     // the menu offers it off and unnamed, and the person turns the pair on and
     // names it in the merge's form. The shipped template does both already.
-    steps.push(harness("fix-gates", "code", None, true, Some(&["merge"])));
+    steps.push(harness(
+        "fix-gates",
+        "fix-gates",
+        None,
+        true,
+        Some(&["merge"]),
+    ));
     // The closing report is written after the merge, and a person approves it
     // before cleanup removes the branches it describes (ADR-0021): the chain
     // is summary → approve-result → cleanup. `approve-result` deliberately has
@@ -476,6 +497,7 @@ pub(super) fn new_graph() -> Workflow {
         steps,
         repo_map_cmd: None,
         repo_map: Default::default(),
+        env: Default::default(),
         reviewer_read_only: true,
     }
 }

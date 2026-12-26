@@ -581,7 +581,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             .gate_ancestors(step)
             .into_iter()
             .filter(|ancestor| ancestor.per_task)
-            .map(Step::gate)
+            .map(|ancestor| self.gate_for(ancestor))
             .collect()
     }
 

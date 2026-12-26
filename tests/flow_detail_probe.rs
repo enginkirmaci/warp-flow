@@ -1522,6 +1522,7 @@ fn a_valid_but_empty_graph_shows_an_empty_state(cx: &mut TestAppContext) {
         steps: Vec::new(),
         repo_map_cmd: None,
         repo_map: Default::default(),
+        env: Default::default(),
         reviewer_read_only: true,
     };
     let flow = flow_view(

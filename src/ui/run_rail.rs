@@ -569,8 +569,12 @@ fn done_outcome(
         Some(StepKind::Gate) => match step.id.as_str() {
             "fmt" if tasks > 0 => format!("{tasks_word} formatted cleanly"),
             "fmt" => "formatted cleanly".to_owned(),
+            "format" if tasks > 0 => format!("{tasks_word} formatted cleanly"),
+            "format" => "formatted cleanly".to_owned(),
             "clippy" if tasks > 0 => format!("{tasks_word} clippy-clean"),
             "clippy" => "clippy-clean".to_owned(),
+            "lint" if tasks > 0 => format!("{tasks_word} lint-clean"),
+            "lint" => "lint-clean".to_owned(),
             "test" if tasks > 0 => format!("{tasks_word} passed"),
             "test" => "tests passed".to_owned(),
             "bump" => "version bumped on main".to_owned(),

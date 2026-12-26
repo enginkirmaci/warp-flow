@@ -12,6 +12,8 @@ commit. Report what you find; you may not widen the task.
   below), plus the files it touches in context.
 - The repository's `AGENTS.md` and its standards docs, so you review against
   this codebase's rules rather than your preferences.
+- The flow's gate commands, named in the prompt, so you know which checks the
+  branch passed and which toolchain it uses.
 - The branch and the commit you review: `git rev-parse --abbrev-ref HEAD`
   and `git rev-parse HEAD`. Record both, with the full hash, at the top of
   the review body; a short hash can stop naming the reviewed commit after a
@@ -24,12 +26,13 @@ commit. Report what you find; you may not widen the task.
 2. **Correctness.** Error paths, empty and large inputs, platform differences,
    threading, lifetimes and resource cleanup the codebase already cares about.
 3. **Standards.** The repository's own rules: module layout, error handling,
-   naming, a colour or size literal where a token exists, keyboard and
-   accessibility behaviour for UI.
+   naming, a colour or size literal where a token exists in a UI surface,
+   keyboard and accessibility behaviour for UI.
 4. **Tests.** Do they assert the acceptance criteria, or something adjacent?
    Would they fail if the feature regressed?
-   A probe that opens two app instances must release the first instance's
-   process-global guard before the second; otherwise the test deadlocks.
+   A test that opens two instances of a process-global resource (a shared
+   lock, a fixed port, an app harness) must release the first before opening
+   the second; otherwise the test deadlocks.
 5. **Facts.** Check the facts the spec and the task file state: API
    signatures, syntax, paths, names, commands. A fact that is wrong is a
    finding: name where it is written, what it says, and what the code or the
@@ -39,6 +42,9 @@ commit. Report what you find; you may not widen the task.
    of departure it is. A departure that corrects a wrong fact while keeping
    the task's intent is recorded in the review body as a correction. A
    departure that widens the scope is a finding.
+7. **Toolchain.** The change and its tests use the repository's own build,
+   format and test conventions, not an assumed toolchain. A command or test
+   filter that exists only in another ecosystem is a finding.
 
 ## Do
 

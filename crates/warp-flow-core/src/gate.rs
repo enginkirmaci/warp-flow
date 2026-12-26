@@ -52,6 +52,11 @@ pub struct Gate {
     pub cwd: PathBuf,
     /// How long the command may run before it is killed.
     pub timeout: Duration,
+    /// Extra environment variables the flow's `[env]` table sets for every
+    /// gate, in sorted key order. These override the inherited environment;
+    /// the flow's own toolchain path lives here when a gate command relies on
+    /// it.
+    pub env: Vec<(String, String)>,
 }
 
 /// What happened when a gate ran.
@@ -221,6 +226,12 @@ fn execute(gate: &Gate, cwd: &Path) -> Result<Executed> {
 
     let started = Instant::now();
     let mut command = shell(&gate.command);
+    let environment = gate_environment(&gate.env);
+    command.envs(
+        environment
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    );
     let mut child = match command
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -344,6 +355,31 @@ fn execute(_gate: &Gate, _cwd: &Path) -> Result<Executed> {
     ))
 }
 
+/// The environment a gate's shell command runs with: the workflow's `env`
+/// entries, except that a `PATH` entry is **prepended** to the inherited
+/// `PATH` instead of replacing it. A repository adds its toolchain directory
+/// once and keeps the standard commands (`sh`, `git`, the system tools) the
+/// shell and a gate's script call. Every other key overrides the inherited
+/// value.
+#[cfg(any(unix, windows))]
+fn gate_environment(env: &[(String, String)]) -> Vec<(String, String)> {
+    use std::ffi::OsString;
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    env.iter()
+        .map(|(key, value)| {
+            if key == "PATH" {
+                let mut paths = vec![std::path::PathBuf::from(value)];
+                paths.extend(std::env::split_paths(&inherited));
+                let joined =
+                    std::env::join_paths(paths).unwrap_or_else(|_| OsString::from(value.clone()));
+                (key.clone(), joined.to_string_lossy().into_owned())
+            } else {
+                (key.clone(), value.clone())
+            }
+        })
+        .collect()
+}
+
 /// The shell command for `line`, ready for `spawn`.
 #[cfg(unix)]
 fn shell(line: &str) -> std::process::Command {
@@ -427,6 +463,7 @@ mod tests {
             command: command.to_owned(),
             cwd: cwd.to_path_buf(),
             timeout: Duration::from_millis(timeout_ms),
+            env: Vec::new(),
         }
     }
 
@@ -436,6 +473,32 @@ mod tests {
         let outcome = gate("true", dir.path(), 5_000).run().expect("run");
         match outcome {
             GateOutcome::Passed { took, .. } => assert!(took < Duration::from_secs(5)),
+            other => panic!("expected a pass, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_gate_runs_with_the_flows_environment_and_prepends_path() {
+        let dir = TempDir::new();
+        let mut gate = gate("printf '%s|%s' \"$FLOW_GATE\" \"$PATH\"", dir.path(), 5_000);
+        gate.env = vec![
+            ("FLOW_GATE".to_owned(), "from-the-flow".to_owned()),
+            ("PATH".to_owned(), "/flow-only/bin".to_owned()),
+        ];
+        let outcome = gate.run().expect("run");
+        match outcome {
+            GateOutcome::Passed { tail, .. } => {
+                let (value, path) = tail.split_once('|').expect("the printed pair");
+                assert_eq!(value, "from-the-flow");
+                assert!(
+                    path.starts_with("/flow-only/bin:"),
+                    "the flow's PATH is prepended: {path}"
+                );
+                assert!(
+                    path.ends_with(&std::env::var("PATH").unwrap_or_default()),
+                    "the inherited PATH stays behind it: {path}"
+                );
+            }
             other => panic!("expected a pass, got {other:?}"),
         }
     }
@@ -463,6 +526,7 @@ mod tests {
             command: "true".to_owned(),
             cwd: dir.path().to_path_buf(),
             timeout: Duration::from_secs(u64::MAX),
+            env: Vec::new(),
         };
         let outcome = gate.run().expect("an unreachable deadline still runs");
         assert!(matches!(outcome, GateOutcome::Passed { .. }), "{outcome:?}");

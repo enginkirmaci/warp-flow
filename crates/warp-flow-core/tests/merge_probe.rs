@@ -145,6 +145,7 @@ fn gate(name: &str, command: &str) -> Gate {
         command: command.to_owned(),
         cwd: PathBuf::from("."),
         timeout: Duration::from_secs(30),
+        env: Vec::new(),
     }
 }
 

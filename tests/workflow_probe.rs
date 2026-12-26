@@ -494,8 +494,8 @@ fn assert_default_pipeline(graph: &Workflow) {
             "approve-plan",
             "code",
             "version",
-            "fmt",
-            "clippy",
+            "format",
+            "lint",
             "test",
             "review",
             "bump",
@@ -542,9 +542,9 @@ fn assert_default_pipeline(graph: &Workflow) {
         ("approve-plan", &["analyze"]),
         ("code", &["analyze", "approve-plan"]),
         ("version", &["code"]),
-        ("fmt", &["version"]),
-        ("clippy", &["fmt"]),
-        ("test", &["clippy"]),
+        ("format", &["version"]),
+        ("lint", &["format"]),
+        ("test", &["lint"]),
         ("review", &["test"]),
         (
             "bump",
@@ -553,8 +553,8 @@ fn assert_default_pipeline(graph: &Workflow) {
                 "approve-plan",
                 "code",
                 "version",
-                "fmt",
-                "clippy",
+                "format",
+                "lint",
                 "test",
                 "review",
             ],
@@ -566,8 +566,8 @@ fn assert_default_pipeline(graph: &Workflow) {
                 "approve-plan",
                 "code",
                 "version",
-                "fmt",
-                "clippy",
+                "format",
+                "lint",
                 "test",
                 "review",
                 "bump",
@@ -603,17 +603,16 @@ fn assert_default_pipeline(graph: &Workflow) {
     assert_eq!(code.skill.as_deref(), Some("code"));
     assert!(code.per_task);
 
-    // The checks are the CI checks in their repository-agnostic form: the
-    // template's core-crate commands would fail in a fresh repository that has
-    // no core crate.
+    // The checks are language-neutral `REPLACE:` placeholders: a repository of
+    // any toolchain enables the steps it has and writes its own commands.
     for (id, command) in [
-        ("version", "python3 scripts/version.py check"),
-        ("fmt", "cargo fmt --all --check"),
         (
-            "clippy",
-            "cargo clippy --locked --all-targets -- -D warnings",
+            "version",
+            "REPLACE: the repository's version consistency check",
         ),
-        ("test", "cargo test --locked"),
+        ("format", "REPLACE: the repository's format check"),
+        ("lint", "REPLACE: the repository's lint or build check"),
+        ("test", "REPLACE: the repository's test command"),
     ] {
         let step = graph.step(id).unwrap_or_else(|| panic!("`{id}` is a step"));
         assert_eq!(step.kind, StepKind::Gate);
@@ -624,7 +623,10 @@ fn assert_default_pipeline(graph: &Workflow) {
     // The bump gate stays in the menu as the template's mechanical bump.
     let bump = graph.step("bump").expect("bump");
     assert_eq!(bump.kind, StepKind::Gate);
-    assert_eq!(bump.command.as_deref(), Some("python3 scripts/bump.py"));
+    assert_eq!(
+        bump.command.as_deref(),
+        Some("REPLACE: the repository's version bump")
+    );
     assert!(!bump.per_task, "the bump runs once for the run");
 
     // The two human gates: the plan approval keeps its rejection edge, while
@@ -693,7 +695,7 @@ fn assert_default_pipeline(graph: &Workflow) {
     assert_eq!(merge.on_gate_failed, None);
     for (id, skill) in [
         ("resolve-conflict", "merge-conflict"),
-        ("fix-gates", "code"),
+        ("fix-gates", "fix-gates"),
     ] {
         let step = graph.step(id).unwrap_or_else(|| panic!("`{id}` is a step"));
         assert_eq!(step.kind, StepKind::Harness);

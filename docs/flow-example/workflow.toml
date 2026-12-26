@@ -1,26 +1,33 @@
+# Language-neutral 15-step skeleton for a repository's `.flow/workflow.toml`.
+#
+# Every `command = "REPLACE: ..."` line is a placeholder: replace it with the
+# repository's own check command before running (see GUIDE.md for recipes and
+# how to choose gates). Step ids and the pipeline shape are the skeleton; the
+# commands are always the repository's own.
 schema = 3
 name = "implement"
-revision = 6
+revision = 1
 max_parallel = 2
 
+# Optional: `[env]` sets variables for every gate command; its PATH entry is
+# prepended to the inherited PATH, so the standard tools (`sh`/`cmd`, git)
+# stay reachable. A gate step may also carry `command_windows` to replace its
+# `command` on Windows; prefer one portable command when you can.
+
 # ═══ 1. SPEC + PLAN ═══════════════════════════════════════════════════════
-# En yüksek kaldıraçlı aşama: hatalı spec en pahalı hatadır.
-# analyze skill'i spec.md içine şunları yazmalı: risk seviyesi (low/med/high),
-# task listesi + boyutları, task başına test edilebilir kabul kriteri, kapsam dışı.
+# analyze writes spec.md and the task files, and the plan is approved once.
 
 [[step]]
 id = "analyze"
 kind = "harness"
 enabled = true
 skill = "analyze"
-harness = "dsh"
-model = "commandcode/deepseek/deepseek-v4.1-flash"
-effort = "high"
 produces = "spec.md"
 per_task = false
 push = false
 
-# HITL #1: spec/plan onayı
+# Human gate #1: approve or reject the plan. A rejection loops to analyze.
+
 [[step]]
 id = "approve-plan"
 kind = "question"
@@ -33,29 +40,27 @@ to = "analyze"
 when = "answer_no"
 max = 2
 
-# ═══ 2. İMPLEMENTASYON ════════════════════════════════════════════════════
+# ═══ 2. IMPLEMENTATION ════════════════════════════════════════════════════
+
 [[step]]
 id = "code"
 kind = "harness"
 enabled = true
 skill = "code"
-harness = "dsh"
-model = "commandcode/deepseek/deepseek-v4.1-flash"
-effort = "low"
 per_task = true
 push = false
 
-# ═══ 3. DETERMİNİSTİK KAPILAR (ucuz, LLM'den ÖNCE) ═════════════════════════
-# Sıra: en hızlı fail eden en başta (version → fmt → clippy → test).
-# İpucu: fmt'yi LLM'e hiç göndermemek için komutu `--check`siz çalıştırıp
-# otomatik düzelttirebilirsin; engine worktree değişikliklerini commit'liyorsa.
-# İlk kapı CI'daki version consistency kontrolüdür: version.toml, Cargo.toml
-# dosyaları ve Cargo.lock (core crate dahil) aynı sürümü söylemelidir.
+# ═══ 3. DETERMINISTIC GATES ═══════════════════════════════════════════════
+# Cheapest failing check first. Each gate runs the repository's own command;
+# replace every placeholder, keep only checks the repository actually has, and
+# rewire depends_on when a gate is dropped. A rejected gate sends the task
+# back to code.
+
 [[step]]
 id = "version"
 kind = "gate"
 enabled = true
-command = "python3 scripts/version.py check"
+command = "REPLACE: the repository's version consistency check"
 cwd = "."
 timeout_secs = 300
 depends_on = ["code"]
@@ -68,10 +73,10 @@ when = "gate_failed"
 max = 1
 
 [[step]]
-id = "fmt"
+id = "format"
 kind = "gate"
 enabled = true
-command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo fmt --all --check && cargo fmt --all --manifest-path crates/warp-flow-core/Cargo.toml --check"
+command = "REPLACE: the repository's format check"
 cwd = "."
 timeout_secs = 300
 depends_on = ["version"]
@@ -84,13 +89,13 @@ when = "gate_failed"
 max = 1
 
 [[step]]
-id = "clippy"
+id = "lint"
 kind = "gate"
 enabled = true
-command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings"
+command = "REPLACE: the repository's lint or build check"
 cwd = "."
 timeout_secs = 1800
-depends_on = ["fmt"]
+depends_on = ["format"]
 per_task = true
 push = false
 
@@ -103,10 +108,10 @@ max = 2
 id = "test"
 kind = "gate"
 enabled = true
-command = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cargo test --locked && cargo test --locked -p warp-flow-core"
+command = "REPLACE: the repository's test command"
 cwd = "."
 timeout_secs = 1800
-depends_on = ["clippy"]
+depends_on = ["lint"]
 per_task = true
 push = false
 
@@ -115,18 +120,13 @@ to = "code"
 when = "gate_failed"
 max = 2
 
-# ═══ 4. AI REVIEW (sadece tüm kapılar yeşilse çalışır) ══════════════════════
-# Review ajanı temiz bağlamda çalışır. Code'dan farklı bir model koymak
-# bağımsız bakış sağlar:
-# model = "<farkli-veya-daha-guclu-model>"
+# ═══ 4. AI REVIEW (runs only after the gates are green) ═══════════════════
+
 [[step]]
 id = "review"
 kind = "harness"
 enabled = true
 skill = "review"
-harness = "dsh"
-model = "commandcode/deepseek/deepseek-v4.1-flash"
-effort = "high"
 produces = "review.md"
 depends_on = ["test"]
 per_task = true
@@ -137,12 +137,16 @@ to = "code"
 when = "verdict_changes"
 max = 3
 
-# ═══ 5. VERSİYON + MERGE ══════════════════════════════════════════════════
+# ═══ 5. VERSION + MERGE ═══════════════════════════════════════════════════
+# The bump is a gate that may act (it commits the version move on main), not a
+# session. Drop it when the repository has no bump script; merge still waits
+# for every step above it.
+
 [[step]]
 id = "bump"
 kind = "gate"
 enabled = true
-command = "python3 scripts/bump.py"
+command = "REPLACE: the repository's version bump"
 cwd = "."
 timeout_secs = 300
 per_task = false
@@ -163,30 +167,23 @@ id = "resolve-conflict"
 kind = "harness"
 enabled = true
 skill = "merge-conflict"
-harness = "dsh"
-model = "commandcode/deepseek/deepseek-v4.1-flash"
-effort = "high"
 depends_on = ["merge"]
 per_task = true
 push = false
 
-# Hata çıktısı hedefi zaten gösterdiği için max → high.
 [[step]]
 id = "fix-gates"
 kind = "harness"
 enabled = true
 skill = "fix-gates"
-harness = "dsh"
-model = "commandcode/deepseek/deepseek-v4.1-flash"
-effort = "high"
 depends_on = ["merge"]
 per_task = true
 push = false
 
-# ═══ 6. ÖZET + SON İNSAN ONAYI ════════════════════════════════════════════
-# summary.md motorun deterministik kapanış raporu: spec başlığı/risk, görevler
-# ve merge commit'leri, değişen dosyalar, gate kanıtı, review verdict'leri,
-# onarımlar, sorular ve deneme sayıları. Ham transcript değil; model çağrısı yok.
+# ═══ 6. SUMMARY + FINAL HUMAN APPROVAL ════════════════════════════════════
+# summary is the engine's deterministic closing report. A person reads it while
+# the branches still exist; cleanup runs only after approve-result.
+
 [[step]]
 id = "summary"
 kind = "summary"
@@ -196,8 +193,6 @@ produces = "summary.md"
 per_task = false
 push = false
 
-# HITL #2: merge local ve push=false olduğundan, bu adım "PR review" yerine geçer.
-# Cleanup onaya kadar bekler, böylece worktree'ler incelenebilir kalır.
 [[step]]
 id = "approve-result"
 kind = "question"

@@ -113,6 +113,10 @@ pub struct Step {
     /// The shell command a gate step runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The shell command a gate step runs on Windows, replacing `command`
+    /// there. Unset means the same command runs on both platforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_windows: Option<String>,
     /// The folder a gate step's command runs in, relative to the tree the step
     /// measures. Unset means that tree's root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -374,9 +378,16 @@ impl Step {
                 self.id
             )));
         }
-        let command = self
-            .command
+        let windows = self
+            .command_windows
             .as_deref()
+            .filter(|command| !command.trim().is_empty());
+        let selected = if cfg!(windows) {
+            windows.or(self.command.as_deref())
+        } else {
+            self.command.as_deref()
+        };
+        let command = selected
             .filter(|command| !command.trim().is_empty())
             .ok_or_else(|| Error::Workflow(format!("gate step `{}` has no command", self.id)))?;
         Ok(crate::gate::Gate {
@@ -384,6 +395,7 @@ impl Step {
             command: command.to_owned(),
             cwd: PathBuf::from(self.cwd.as_deref().unwrap_or(DEFAULT_CWD)),
             timeout: Duration::from_secs(self.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)),
+            env: Vec::new(),
         })
     }
 }
@@ -415,6 +427,11 @@ pub struct Workflow {
         skip_serializing_if = "crate::repo_map::RepoMapConfig::is_default"
     )]
     pub repo_map: crate::repo_map::RepoMapConfig,
+    /// Environment variables every gate command runs with, overriding the
+    /// inherited environment. A repository puts its toolchain on the gates'
+    /// `PATH` here once instead of repeating the prefix in every command.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Retired read-only reviewer switch. The `opencode-v2-flow` profile and
     /// its `flow-review` agent are gone; review steps now run with the harness
     /// and agent they declare. The field stays accepted, with no effect, so a
@@ -561,9 +578,10 @@ impl Workflow {
     ///   uses this engine's schema, the graph has at least one step, ids are
     ///   non-empty, unique and not a `run.md` table marker, every `depends_on`
     ///   names a real step, a merge step is per task and carries no skill or
-    ///   command, a step that is not a gate step carries no command, folder or
-    ///   timeout and a gate's folder stays a relative path inside the tree it
-    ///   measures, a step that is not a harness step names no harness, model or
+    ///   command, a step that is not a gate step carries no command, Windows
+    ///   command, folder or timeout and a gate's folder stays a relative path
+    ///   inside the tree it measures, a step that is not a harness step names
+    ///   no harness, model or
     ///   effort and carries no skill (an empty harness, model or effort counts
     ///   as unset), a merge policy lives on a merge step, a cleanup step is not
     ///   per task and carries nothing to run, a step declares each trigger at
@@ -573,8 +591,9 @@ impl Workflow {
     ///   The graph's shape does not depend on which steps are switched on: a
     ///   step that is off today is one a person may switch on tomorrow, and a
     ///   graph that only validates while half of it is disabled is a trap.
-    /// - **Content**, applied to enabled steps only: a gate step has a command,
-    ///   a harness step has a skill, and an `effort` names a `model`. A step
+    /// - **Content**, applied to enabled steps only: a gate step has a command
+    ///   (and a non-blank `command_windows` when it carries one), a harness
+    ///   step has a skill, and an `effort` names a `model`. A step
     ///   that will not run should not refuse the run, so a half-written gate
     ///   step can be parked while it is off; switching it on is what asks for
     ///   its command.
@@ -592,6 +611,18 @@ impl Workflow {
             return Err(Error::Workflow(
                 "max_parallel is 0; a run needs to be able to start at least one step".to_owned(),
             ));
+        }
+        for (key, value) in &self.env {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(Error::Workflow(format!(
+                    "workflow env key `{key}` is empty or contains `=` or a NUL byte"
+                )));
+            }
+            if value.contains('\0') {
+                return Err(Error::Workflow(format!(
+                    "workflow env value for `{key}` contains a NUL byte"
+                )));
+            }
         }
 
         // STRUCTURAL: the graph's shape, for every step whether or not it runs.
@@ -666,6 +697,7 @@ impl Workflow {
                 }
                 let carried = [
                     ("command", step.command.is_some()),
+                    ("command_windows", step.command_windows.is_some()),
                     ("skill", step.skill.is_some()),
                     ("harness", step.declared_harness().is_some()),
                     ("model", step.declared_model().is_some()),
@@ -698,6 +730,7 @@ impl Workflow {
                 }
                 let carried = [
                     ("command", step.command.is_some()),
+                    ("command_windows", step.command_windows.is_some()),
                     ("skill", step.skill.is_some()),
                     ("harness", step.declared_harness().is_some()),
                     ("model", step.declared_model().is_some()),
@@ -727,6 +760,12 @@ impl Workflow {
             if step.kind != StepKind::Gate && step.command.is_some() {
                 return Err(Error::Workflow(format!(
                     "step `{}` carries a command but is not a gate step",
+                    step.id
+                )));
+            }
+            if step.kind != StepKind::Gate && step.command_windows.is_some() {
+                return Err(Error::Workflow(format!(
+                    "step `{}` carries a command_windows but is not a gate step",
                     step.id
                 )));
             }
@@ -964,6 +1003,18 @@ impl Workflow {
             {
                 return Err(Error::Workflow(format!(
                     "gate step `{}` has no command",
+                    step.id
+                )));
+            }
+            if step.kind == StepKind::Gate
+                && step
+                    .command_windows
+                    .as_deref()
+                    .is_some_and(|command| command.trim().is_empty())
+            {
+                return Err(Error::Workflow(format!(
+                    "gate step `{}` has a blank command_windows; remove it or write the \
+                     Windows command",
                     step.id
                 )));
             }
@@ -1604,6 +1655,7 @@ mod tests {
             effort: None,
             agent: None,
             command: (kind == StepKind::Gate).then(|| "cargo test".to_owned()),
+            command_windows: None,
             cwd: None,
             timeout_secs: None,
             depends_on: Some(depends_on.iter().map(|dep| (*dep).to_owned()).collect()),
@@ -1634,6 +1686,7 @@ mod tests {
             steps,
             repo_map_cmd: None,
             repo_map: Default::default(),
+            env: BTreeMap::new(),
             reviewer_read_only: true,
         }
     }
@@ -1944,6 +1997,104 @@ depends_on = ["code"]
         harness.command = Some("cargo test".to_owned());
         let error = workflow(vec![harness]).validate().expect_err("command");
         assert!(error.to_string().contains("is not a gate step"), "{error}");
+    }
+
+    #[test]
+    fn a_non_gate_step_carries_no_windows_command() {
+        let mut harness = step("code", StepKind::Harness, &[]);
+        harness.command_windows = Some("dotnet test".to_owned());
+        let error = workflow(vec![harness])
+            .validate()
+            .expect_err("command_windows");
+        assert!(
+            error.to_string().contains("command_windows")
+                && error.to_string().contains("is not a gate step"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_gate_step_may_carry_a_windows_command_that_round_trips() {
+        let graph = parse(
+            "schema = 3\nname = \"x\"\nrevision = 1\n\n\
+             [[step]]\nid = \"test\"\nkind = \"gate\"\ncommand = \"dotnet test\"\n\
+             command_windows = \"dotnet test --no-build\"\n",
+        );
+        graph.validate().expect("valid");
+        assert_eq!(
+            graph
+                .step("test")
+                .and_then(|step| step.command_windows.as_deref()),
+            Some("dotnet test --no-build")
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            graph
+                .step("test")
+                .expect("test")
+                .gate()
+                .expect("gate")
+                .command,
+            "dotnet test",
+            "on Unix the default command runs"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            graph
+                .step("test")
+                .expect("test")
+                .gate()
+                .expect("gate")
+                .command,
+            "dotnet test --no-build",
+            "on Windows the override runs"
+        );
+        let text = graph.to_toml().expect("serializes");
+        assert!(
+            text.contains("command_windows = \"dotnet test --no-build\""),
+            "{text}"
+        );
+        let again = parse(&text);
+        assert_eq!(again, graph, "the override round-trips through the file");
+
+        let mut blank = step("test", StepKind::Gate, &[]);
+        blank.command = Some("dotnet test".to_owned());
+        blank.command_windows = Some("   ".to_owned());
+        let error = workflow(vec![blank])
+            .validate()
+            .expect_err("blank override");
+        assert!(
+            error.to_string().contains("blank command_windows"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_workflow_env_table_is_validated_and_round_trips() {
+        let graph = parse(
+            "schema = 3\nname = \"x\"\nrevision = 1\n\n\
+             [env]\nPATH = \"/flow/bin\"\nDOTNET_CLI_TELEMETRY_OPTOUT = \"1\"\n\n\
+             [[step]]\nid = \"test\"\nkind = \"gate\"\ncommand = \"dotnet test\"\n",
+        );
+        graph.validate().expect("valid");
+        assert_eq!(graph.env.get("PATH").map(String::as_str), Some("/flow/bin"));
+        let text = graph.to_toml().expect("serializes");
+        assert!(text.contains("[env]"), "{text}");
+        assert!(text.contains("PATH = \"/flow/bin\""), "{text}");
+        assert_eq!(parse(&text), graph, "env round-trips through the file");
+
+        let bad_key = parse(
+            "schema = 3\nname = \"x\"\nrevision = 1\n\n\
+             [env]\n\"BAD=KEY\" = \"x\"\n\n\
+             [[step]]\nid = \"test\"\nkind = \"gate\"\ncommand = \"dotnet test\"\n",
+        );
+        let error = bad_key.validate().expect_err("a key with = is refused");
+        assert!(error.to_string().contains("env key"), "{error}");
+
+        let mut bad_value = graph.clone();
+        bad_value.env.insert("BAD".to_owned(), "a\0b".to_owned());
+        let error = bad_value.validate().expect_err("a NUL value is refused");
+        assert!(error.to_string().contains("NUL"), "{error}");
     }
 
     #[test]

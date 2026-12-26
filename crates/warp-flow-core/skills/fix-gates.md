@@ -18,17 +18,18 @@ you do not push.
 ## Do
 
 1. Reproduce only the failure the gate reported: run the failed gate's command,
-   or the narrow target it names (the one failing test, the one clippy lint,
-   the formatting of the touched files). Do not run the whole gate suite or the
-   full test suite to look around.
-2. Fix only what that failure shows: a compile error, a clippy lint, a
-   formatting diff, a failing test, a version inconsistency. Prefer the
-   smallest change that makes the gate pass.
+   or the narrow target it names (the one failing test, the one lint or
+   analyzer warning, the formatting of the touched files). Do not run the
+   whole gate suite or the full test suite to look around.
+2. Fix only what that failure shows: a compile or build error, a lint or
+   analyzer warning, a formatting diff, a failing test, a version
+   inconsistency. Prefer the smallest change that makes the gate pass.
 3. Re-run the same narrow command to confirm the fix. The merge runs the gates
    again on its retry, so you do not need to run them all yourself.
-4. Commit the fix on the task branch. If the repository bumps its version on
-   commit and the flow has a bump gate, commit with
-   `WARP_VERSION_SKIP=1 git commit …`.
+4. Commit the fix on the task branch. If the repository's commit hook moves the
+   version and the flow has a `bump` gate that owns the version, use the bypass
+   the repository documents for task-branch commits (for example the
+   environment variable its hook reads). Never skip any other hook.
 
 ## Rules
 
@@ -37,6 +38,10 @@ you do not push.
   earlier run's solution (`git show <other-branch>:…`, `git log --all`,
   `git checkout <other-ref> -- …`); they are not inputs to this run. The only
   history you need is your branch and `main`.
+- **Toolchain.** The repair's command is the repository's own check; use the
+  invocation it shows. The harness shell may not have the toolchain on `PATH`,
+  so reuse the command's setup (or the repository wrapper) instead of scanning
+  the filesystem for a binary.
 - Touch nothing the failure does not point at. No refactor, no cleanup, no new
   feature, no change to another task.
 - Never weaken, skip, ignore or delete a test or a lint to make a gate pass.

@@ -326,6 +326,117 @@ fn manifest_detection_recognises_rust_typescript_python_and_go() {
 }
 
 #[test]
+fn manifest_detection_recognises_net_and_outlines_public_csharp() {
+    let dir = TempDir::new();
+    let root = dir.path();
+    write(
+        root,
+        "Demo.sln",
+        "Microsoft Visual Studio Solution File, Format Version 12.00\n",
+    );
+    write(
+        root,
+        "src/App/App.csproj",
+        "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net10.0</TargetFramework>\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n</Project>\n",
+    );
+    write(
+        root,
+        "src/App/Service.cs",
+        "namespace App;\n\n\
+         public class Service\n\
+         {\n\
+             private int _count;\n\
+             public string Name { get; set; }\n\
+             public int Count => _count;\n\
+             public async Task<int> RunAsync(string id)\n\
+             {\n\
+                 if (id is null) { return 0; }\n\
+                 return 1;\n\
+             }\n\
+             private void Hidden() { }\n\
+             internal class HiddenType { }\n\
+         }\n",
+    );
+    write(
+        root,
+        "src/App/Models.cs",
+        "namespace App.Models;\n\n\
+         public record Item(int Id, string Name);\n\
+         public record struct Point(int X, int Y);\n\
+         public interface IStore { }\n\
+         public enum State { Ready, Done }\n\
+         public delegate void Changed(string value);\n",
+    );
+    assert_eq!(detect_ecosystems(root), vec![Ecosystem::DotNet]);
+    let map = build_with(root, &settings(RepoMapMode::Manifest, None), None).expect("map");
+    assert_eq!(map.strategy, Strategy::Manifest(vec![Ecosystem::DotNet]));
+    for needle in [
+        "solution Demo.sln",
+        "project src/App/App.csproj (net10.0)",
+        "namespace App;",
+        "public class Service",
+        "public string Name",
+        "public int Count",
+        "public async Task<int> RunAsync",
+        "public record Item",
+        "public record struct Point",
+        "public interface IStore",
+        "public enum State",
+        "public delegate void Changed",
+    ] {
+        assert!(
+            map.text.contains(needle),
+            "missing `{needle}`:\n{}",
+            map.text
+        );
+    }
+    for omitted in [
+        "private void Hidden",
+        "internal class HiddenType",
+        "private int _count",
+    ] {
+        assert!(
+            !map.text.contains(omitted),
+            "`{omitted}` must not be in the public outline:\n{}",
+            map.text
+        );
+    }
+
+    // The same detection also finds a project below `src/` with no root
+    // solution or global.json.
+    let nested = TempDir::new();
+    write(
+        nested.path(),
+        "src/Only/Only.csproj",
+        "<Project><PropertyGroup><TargetFrameworks>net10.0;net8.0</TargetFrameworks></PropertyGroup></Project>\n",
+    );
+    write(
+        nested.path(),
+        "src/Only/Program.cs",
+        "public static class Program { }\n",
+    );
+    assert_eq!(detect_ecosystems(nested.path()), vec![Ecosystem::DotNet]);
+    let map = build_with(nested.path(), &settings(RepoMapMode::Manifest, None), None).expect("map");
+    assert!(
+        map.text
+            .contains("project src/Only/Only.csproj (net10.0, net8.0)"),
+        "{}",
+        map.text
+    );
+}
+
+#[test]
+fn a_cached_dotnet_manifest_strategy_reads_back() {
+    assert_eq!(
+        parse_cached("Symbol map of the repository (strategy: manifest: dotnet, rust).\n"),
+        Some((
+            Strategy::Manifest(vec![Ecosystem::DotNet, Ecosystem::Rust]),
+            Vec::new()
+        ))
+    );
+}
+
+#[test]
 fn a_polyglot_repo_lists_every_detected_ecosystem_and_a_bare_repo_gets_a_file_tree() {
     let dir = TempDir::new();
     rust_project(dir.path());

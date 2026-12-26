@@ -187,6 +187,7 @@ struct Fields {
     id: Entity<InputState>,
     skill: Entity<InputState>,
     command: Entity<InputState>,
+    command_windows: Entity<InputState>,
     cwd: Entity<InputState>,
     timeout: Entity<InputState>,
     produces: Entity<InputState>,
@@ -790,6 +791,12 @@ impl WorkflowScreen {
             step.command.clone().unwrap_or_default(),
             "the shell command a gate step runs",
         );
+        let command_windows = make(
+            window,
+            cx,
+            step.command_windows.clone().unwrap_or_default(),
+            "the Windows-only replacement command; empty runs the same command",
+        );
         let cwd = make(
             window,
             cx,
@@ -826,6 +833,7 @@ impl WorkflowScreen {
             (id.clone(), Field::Id),
             (skill.clone(), Field::Skill),
             (command.clone(), Field::Command),
+            (command_windows.clone(), Field::CommandWindows),
             (cwd.clone(), Field::Cwd),
             (timeout.clone(), Field::Timeout),
             (produces.clone(), Field::Produces),
@@ -844,6 +852,9 @@ impl WorkflowScreen {
                     Field::Id => step.id = text,
                     Field::Skill => step.skill = (!text.is_empty()).then_some(text),
                     Field::Command => step.command = (!text.is_empty()).then_some(text),
+                    Field::CommandWindows => {
+                        step.command_windows = (!text.is_empty()).then_some(text)
+                    }
                     Field::Cwd => step.cwd = (!text.is_empty()).then_some(text),
                     Field::Timeout => {
                         step.timeout_secs = text.parse::<u64>().ok().filter(|secs| *secs > 0)
@@ -859,6 +870,7 @@ impl WorkflowScreen {
             id,
             skill,
             command,
+            command_windows,
             cwd,
             timeout,
             produces,
@@ -883,6 +895,10 @@ impl WorkflowScreen {
             (
                 fields.command.clone(),
                 step.command.clone().unwrap_or_default(),
+            ),
+            (
+                fields.command_windows.clone(),
+                step.command_windows.clone().unwrap_or_default(),
             ),
             (fields.cwd.clone(), step.cwd.clone().unwrap_or_default()),
             (
@@ -938,6 +954,7 @@ impl WorkflowScreen {
             if kind != StepKind::Gate {
                 // A command, folder and timeout are a gate's shape.
                 step.command = None;
+                step.command_windows = None;
                 step.cwd = None;
                 step.timeout_secs = None;
             }
@@ -962,6 +979,7 @@ impl WorkflowScreen {
                 step.per_task = true;
                 step.skill = None;
                 step.command = None;
+                step.command_windows = None;
                 step.produces = None;
                 // A merge either lands or fails: `validate` refuses a reworking
                 // merge, and the rework row is off for one, so the edge goes
@@ -974,6 +992,7 @@ impl WorkflowScreen {
                 // to run, so the form's other fields go with the kind.
                 step.per_task = false;
                 step.command = None;
+                step.command_windows = None;
                 step.cwd = None;
                 step.timeout_secs = None;
                 step.skill = None;
@@ -992,6 +1011,7 @@ impl WorkflowScreen {
                 // it runs once, writes an artifact and carries nothing to run.
                 step.per_task = false;
                 step.command = None;
+                step.command_windows = None;
                 step.cwd = None;
                 step.timeout_secs = None;
                 step.skill = None;
@@ -1052,6 +1072,7 @@ impl WorkflowScreen {
             effort: None,
             agent: None,
             command: None,
+            command_windows: None,
             cwd: None,
             timeout_secs: None,
             depends_on,
@@ -1240,6 +1261,7 @@ enum Field {
     Id,
     Skill,
     Command,
+    CommandWindows,
     Cwd,
     Timeout,
     Produces,

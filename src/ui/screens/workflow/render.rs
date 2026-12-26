@@ -549,6 +549,11 @@ impl WorkflowScreen {
                 fields.as_ref().map(|fields| fields.command.clone()),
             ));
             rows.push((
+                "Windows command",
+                "command-windows",
+                fields.as_ref().map(|fields| fields.command_windows.clone()),
+            ));
+            rows.push((
                 "Folder",
                 "cwd",
                 fields.as_ref().map(|fields| fields.cwd.clone()),

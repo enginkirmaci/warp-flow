@@ -17,7 +17,9 @@ size them, and a plan written with its spec cannot contradict it (ADR-0022).
    do not reset it silently.
 2. The repository's `AGENTS.md` and the guides it points at. They outrank your
    habits; follow them, including their build and test commands.
-3. The code the request touches, by reading it — the files and the tests beside
+3. The flow's gate commands, named in the prompt. They are the real checks the
+   repository runs; use them to choose what a test or a gate can prove.
+4. The code the request touches, by reading it — the files and the tests beside
    them. Never describe a file you have not opened, and never quote a line you
    have not seen. Read enough to name where each task lives and what proves it.
    `Where it lives` gives file, function and test names. If you would state a
@@ -32,9 +34,9 @@ size them, and a plan written with its spec cannot contradict it (ADR-0022).
 
 - **Problem.** What the person asked for, in their words, and what the code does
   today.
-- **Change.** Which modules, crates and user-visible surfaces move. Name files
-  and functions. When two designs are plausible, name both, choose one, and say
-  why.
+- **Change.** Which modules, projects or packages and user-visible surfaces
+  move. Name files and functions. When two designs are plausible, name both,
+  choose one, and say why.
 - **Risk.** `low`, `medium` or `high`: what a wrong plan costs, and what would
   catch it. `low` is additive, and reverting it is one commit; `medium` changes
   a behaviour something else already relies on; `high` is a mistake nothing in
@@ -149,6 +151,11 @@ questions.
 
 ## Rules
 
+- **Toolchain.** The plan is toolchain-neutral. Take the build, format, lint
+  and test commands from the repository — its `AGENTS.md`, README, CI files,
+  manifests and the flow's gates — not from a habit or another repository's
+  setup. Name a test by what it proves; the `code` session runs it with the
+  repository's own test runner.
 - **Write into the named issue folder.** The prompt names the issue folder by
   its absolute path. `spec.md` and `issues/NN-*.md` must be written under that
   exact folder; do not derive the folder name from the title or create a

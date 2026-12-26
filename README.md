@@ -317,16 +317,22 @@ a pipeline needs no `depends_on` list, and the shipped template names only its
 explicit chains (the gates from `code`, the merge's repair steps and the close
 from `merge`) (ADR-0018). A repository with no template opens on the default
 menu: the shipped template's 15 steps in template order — `analyze`,
-`approve-plan`, `code`, `version`, `fmt`, `clippy`, `test`, `review`, `bump`,
+`approve-plan`, `code`, `version`, `format`, `lint`, `test`, `review`, `bump`,
 `merge`, `resolve-conflict`, `fix-gates`, `summary`, `approve-result`,
 `cleanup` — with every step off. The menu keeps both human gates and the
 `summary → approve-result → cleanup` close; `summary` is the engine's
 deterministic report (kind `summary`: it reads the issue folder and writes
-`summary.md`, never starts a session); its four check gates carry the
-repository-agnostic checks (`python3 scripts/version.py check`,
-`cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`
-and `cargo test --locked`), the bump gate keeps `python3 scripts/bump.py`, and
-`merge` names no conflict or gate-failure step while those steps are off,
+`summary.md`, never starts a session); its four check gates and the bump gate
+carry language-neutral `REPLACE:` placeholders (`REPLACE: the repository's
+format check`, `… lint or build check`, `… test command`, `… version
+consistency check`, `… version bump`) that the person or the **New flow**
+draft fills with the repository's own commands — the shipped example guide
+carries recipes for Rust, .NET, Node/TypeScript, Python and Go. A gate step
+may carry `command_windows` for a Windows-only command, and a top-level `[env]`
+table sets variables for every gate (its `PATH` is prepended to the inherited
+one); the prompt names the task-branch gate commands and those variables to
+the session. `merge`
+names no conflict or gate-failure step while those steps are off,
 because validation refuses a named step that is disabled. A step is added at
 the front, after the selection or at the end, which is what decides what it
 waits for; a step can be disabled, and its dependents then inherit its own

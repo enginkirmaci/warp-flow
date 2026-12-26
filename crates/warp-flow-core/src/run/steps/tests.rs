@@ -859,6 +859,89 @@ edges = [{ to = "analyze", when = "blocked", max = 1 }]
 }
 
 #[test]
+fn a_harness_prompt_names_the_task_branch_gates_and_the_flow_env() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "code",
+        Scripted::Done {
+            files: Vec::new(),
+            text: "coded".to_owned(),
+        },
+    );
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[env]
+PATH = "/flow/bin"
+DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "format"
+kind = "gate"
+command = "true"
+per_task = true
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+per_task = true
+
+[[step]]
+id = "bump"
+kind = "gate"
+command = "true"
+per_task = false
+"#,
+    );
+    let format_step = workflow.step("format").cloned().expect("format");
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    let gate = runner.gate_for(&format_step).expect("the gate");
+    assert_eq!(
+        gate.env,
+        vec![
+            ("DOTNET_CLI_TELEMETRY_OPTOUT".to_owned(), "1".to_owned()),
+            ("PATH".to_owned(), "/flow/bin".to_owned()),
+        ],
+        "the workflow's env table reaches the gate, sorted by key"
+    );
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let prompt = &runner.harness().calls()[0].prompt;
+    assert!(
+        prompt.contains("- `format`: `true`") && prompt.contains("- `test`: `true`"),
+        "the prompt names every enabled task-branch gate command: {prompt}"
+    );
+    assert!(
+        !prompt.contains("- `bump`: `true`"),
+        "a run-wide gate is not a task-branch check: {prompt}"
+    );
+    assert!(
+        prompt.contains("PATH=/flow/bin") && prompt.contains("DOTNET_CLI_TELEMETRY_OPTOUT=1"),
+        "the prompt names the environment the gates run with: {prompt}"
+    );
+}
+
+#[test]
 fn a_gate_that_cannot_start_takes_no_gate_failed_edge() {
     let dir = TempDir::new();
     let issue = issue(&dir);

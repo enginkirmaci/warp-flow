@@ -493,7 +493,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         // A gate step carries its own command (ADR-0015); its
                         // `cwd` is relative to the tree the step measures, so it
                         // is resolved here, where that tree is known.
-                        let mut gate = step.gate()?;
+                        let mut gate = self.gate_for(&step)?;
                         if gate.cwd.is_relative() {
                             gate.cwd = workdir.join(&gate.cwd);
                         }
@@ -2057,6 +2057,44 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 "Write the result to `{produces}` in the issue folder.\n"
             ));
         }
+        // The flow's task-branch gate commands are the repository's own
+        // checks. Naming them here lets a session learn the real toolchain
+        // (and its PATH setup) from the flow instead of searching for it, and
+        // keeps the common skills language-neutral.
+        if step.kind == StepKind::Harness {
+            let task_gates: Vec<crate::gate::Gate> = self
+                .workflow
+                .steps
+                .iter()
+                .filter(|candidate| {
+                    candidate.enabled && candidate.kind == StepKind::Gate && candidate.per_task
+                })
+                .filter_map(|candidate| candidate.gate().ok())
+                .collect();
+            if !task_gates.is_empty() {
+                prompt.push_str(
+                    "\nThe flow's task-branch gates run after your commit with the \
+                     repository's own commands (the flow runs them; you need only the narrow \
+                     checks described in the skill):\n",
+                );
+                for gate in &task_gates {
+                    prompt.push_str(&format!("- `{}`: `{}`\n", gate.name, gate.command));
+                }
+                if !self.workflow.env.is_empty() {
+                    let env: Vec<String> = self
+                        .workflow
+                        .env
+                        .iter()
+                        .map(|(key, value)| format!("`{key}={value}`"))
+                        .collect();
+                    prompt.push_str(&format!(
+                        "Every gate runs with this environment, overriding the inherited one: \
+                         {}.\n",
+                        env.join(", ")
+                    ));
+                }
+            }
+        }
         if let Some(task) = task {
             prompt.push_str(&format!(
                 "\nWork on task {:02}: {}.\nIts file is {}.\n",
@@ -2319,6 +2357,21 @@ impl<H: Harness + Send + 'static> Runner<H> {
 
         prompt.push_str("\nWrite your files and report what you did.\n");
         Ok(prompt)
+    }
+
+    /// The gate a gate step runs in this workflow: its own command (the
+    /// Windows override on Windows, else the default) plus the workflow's
+    /// `[env]` table. The environment is attached here, on the scheduler side,
+    /// because the step alone does not know the graph it is pinned in.
+    pub(crate) fn gate_for(&self, step: &Step) -> Result<crate::gate::Gate> {
+        let mut gate = step.gate()?;
+        gate.env = self
+            .workflow
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Ok(gate)
     }
 
     /// The directory a step runs in: the task's worktree for a per-task step

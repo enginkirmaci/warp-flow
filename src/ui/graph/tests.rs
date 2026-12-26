@@ -807,6 +807,7 @@ fn an_empty_graph_is_an_empty_picture() {
         steps: Vec::new(),
         repo_map_cmd: None,
         repo_map: Default::default(),
+        env: Default::default(),
         reviewer_read_only: true,
     };
     let layout = layout(&workflow);

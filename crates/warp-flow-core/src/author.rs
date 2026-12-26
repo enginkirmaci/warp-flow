@@ -535,11 +535,16 @@ pub fn compose_prompt(request: &DraftRequest) -> Result<String, DraftError> {
          digits or hyphens, starting with a lowercase letter, not `workflow`, and not equal to \
          any existing flow's name below. Warp Flow validates the name and adds the flow when \
          the person presses Add flow.\n\
-         - Harness steps must name one of the five shipped skills: `analyze`, `code`, \
-         `review`, `summary`, `merge-conflict`. Do not invent a skill name.\n\
+         - Harness steps must name one of the six shipped skills: `analyze`, `code`, \
+         `review`, `summary`, `merge-conflict`, `fix-gates`. Do not invent a skill name.\n\
          - Use only the harness, model and effort names in the catalog below, or leave them \
          unset so the engine chooses. A model belongs to its harness and an effort must be one \
          of that model's variants. Never substitute a different name.\n\
+         - The reference example is a language-neutral skeleton whose gate commands are \
+         `REPLACE: ...` placeholders. Fill every gate command from the target repository's \
+         own toolchain — use the recipes in the guide and verify against the repository's \
+         manifests, CI and docs — and never leave a `REPLACE:` placeholder in the draft. Do \
+         not assume Rust or any other single toolchain.\n\
          - Do not ask questions, do not wait for approval, do not show a plan for approval, \
          and do not stop before writing the file: this session is non-interactive and no one \
          can answer. Make the best conservative choice from the repository and the catalog, \
@@ -650,8 +655,9 @@ pub fn compose_prompt(request: &DraftRequest) -> Result<String, DraftError> {
     prompt.push_str(SKILL);
     prompt.push_str("\n\n## Reference: shipped example guide (reference only)\n\n");
     prompt.push_str(
-        "The following is the shipped guide for the 15-step example pipeline. It is reference \
-         material to adapt to the target repository, not a script to copy blindly.\n\n",
+        "The following is the shipped guide for the 15-step example skeleton. It is reference \
+         material to adapt to the target repository, not a script to copy blindly; its \
+         toolchain recipes show what to put in the gate placeholders.\n\n",
     );
     prompt.push_str(GUIDE);
     prompt.push_str("\n\n");
@@ -676,22 +682,25 @@ pub fn compose_prompt(request: &DraftRequest) -> Result<String, DraftError> {
             prompt.push_str(
                 "## No example workflow was selected\n\n\
                  No existing flow was chosen as the example. Use the built-in shipped example \
-                 workflow below as the hidden fallback and sample it for the target \
-                 repository.\n\n",
+                 skeleton below as the hidden fallback and fill its gate placeholders from the \
+                 target repository's own toolchain.\n\n",
             );
         }
     }
 
     prompt.push_str("## Built-in shipped example workflow — reference only\n\n");
     let built_in_note = if request.example.is_some() {
-        "This is the `workflow.toml` of the shipped `warp-flow-example-flow` skill, included so \
-         the prompt is self-contained. The selected example above is the one to model the \
-         draft on; use this built-in copy only as a secondary reference. It is never the draft \
-         itself and must not be written unchanged."
+        "This is the language-neutral `workflow.toml` skeleton of the shipped \
+         `warp-flow-example-flow` skill, included so the prompt is self-contained. Its gate \
+         commands are `REPLACE: ...` placeholders. The selected example above is the one to \
+         model the draft on; use this built-in copy only as a secondary reference. It is never \
+         the draft itself and must not be written unchanged."
     } else {
-        "This is the `workflow.toml` of the shipped `warp-flow-example-flow` skill, included so \
-         the prompt is self-contained. Sample and adapt it for the target repository; it is \
-         never the draft itself and must not be written unchanged."
+        "This is the language-neutral `workflow.toml` skeleton of the shipped \
+         `warp-flow-example-flow` skill, included so the prompt is self-contained. Its gate \
+         commands are `REPLACE: ...` placeholders. Sample its shape and fill every placeholder \
+         from the target repository's own toolchain; it is never the draft itself and must not \
+         be written unchanged."
     };
     prompt.push_str(built_in_note);
     prompt.push_str(&format!(
@@ -1631,6 +1640,7 @@ mod tests {
     use super::*;
     use crate::door::CatalogModel;
     use crate::flows::{FlowRef, FlowSet};
+    use crate::graph::StepKind;
     use crate::test_support::TempDir;
     use std::fs;
 
@@ -1733,6 +1743,97 @@ model = "{MODEL}"
             prompt.contains("reference only"),
             "the selected example is labelled reference only"
         );
+    }
+
+    #[test]
+    fn the_prompt_names_every_shipped_skill_and_the_example_skeleton() {
+        let prompt = compose_prompt(&sample_request()).expect("the prompt composes");
+        for skill in [
+            "analyze",
+            "code",
+            "review",
+            "summary",
+            "merge-conflict",
+            "fix-gates",
+        ] {
+            assert!(
+                prompt.contains(&format!("`{skill}`")),
+                "the authoring contract names the shipped skill `{skill}`"
+            );
+        }
+        assert!(prompt.contains("six shipped skills"));
+        assert!(prompt.contains("language-neutral skeleton"));
+        assert!(
+            prompt.contains("`REPLACE: ...`"),
+            "the placeholder contract is stated"
+        );
+        assert!(
+            prompt.contains("dotnet format --verify-no-changes"),
+            "the guide's .NET recipe reaches the drafting session"
+        );
+    }
+
+    #[test]
+    fn the_shipped_example_is_a_language_neutral_skeleton_with_placeholders() {
+        let workflow = Workflow::parse(EXAMPLE_WORKFLOW).expect("the example parses");
+        workflow.validate().expect("the example validates");
+        let ids: Vec<&str> = workflow.steps.iter().map(|step| step.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "analyze",
+                "approve-plan",
+                "code",
+                "version",
+                "format",
+                "lint",
+                "test",
+                "review",
+                "bump",
+                "merge",
+                "resolve-conflict",
+                "fix-gates",
+                "summary",
+                "approve-result",
+                "cleanup"
+            ]
+        );
+        for step in workflow
+            .steps
+            .iter()
+            .filter(|step| step.kind == StepKind::Gate)
+        {
+            let command = step.command.as_deref().unwrap_or("");
+            assert!(
+                command.starts_with("REPLACE:"),
+                "gate `{}` carries a placeholder, not a toolchain command: {command}",
+                step.id
+            );
+        }
+        for step in workflow
+            .steps
+            .iter()
+            .filter(|step| step.kind == StepKind::Harness)
+        {
+            assert!(
+                step.harness.is_none() && step.model.is_none() && step.effort.is_none(),
+                "the skeleton is model-neutral: `{}` names a harness, model or effort",
+                step.id
+            );
+        }
+        let example = EXAMPLE_WORKFLOW.to_ascii_lowercase();
+        for word in [
+            "cargo",
+            "clippy",
+            "dotnet",
+            "scripts/version",
+            "scripts/bump",
+        ] {
+            assert!(
+                !example.contains(word),
+                "the shipped skeleton must not assume `{word}`"
+            );
+        }
     }
 
     #[test]

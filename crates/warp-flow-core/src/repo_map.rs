@@ -22,7 +22,10 @@
 //! 3. **manifest** — the root manifests say what kind of project this is:
 //!    `Cargo.toml` adds `cargo metadata`'s workspace members, `package.json` /
 //!    `tsconfig.json` mark TypeScript/JavaScript, `pyproject.toml` /
-//!    `requirements.txt` / `setup.py` mark Python, `go.mod` adds `go list`.
+//!    `requirements.txt` / `setup.py` mark Python, `go.mod` adds `go list`, and
+//!    `.sln` / `*.csproj` / `*.fsproj` / `*.vbproj` / `Directory.Build.props`
+//!    / `global.json` mark .NET, whose project files add their target
+//!    frameworks and whose C# sources get a public outline.
 //!    Each detected language contributes its public outline; a repository with
 //!    no known manifest gets the file tree plus the generic outline.
 //!
@@ -260,6 +263,9 @@ pub enum Ecosystem {
     Python,
     /// `go.mod`.
     Go,
+    /// `.sln` / `.slnx`, `*.csproj`, `*.fsproj`, `*.vbproj`,
+    /// `Directory.Build.props` or `global.json`.
+    DotNet,
 }
 
 impl Ecosystem {
@@ -269,6 +275,7 @@ impl Ecosystem {
             Self::TypeScript => "typescript",
             Self::Python => "python",
             Self::Go => "go",
+            Self::DotNet => "dotnet",
         }
     }
 }
@@ -575,6 +582,7 @@ fn parse_cached(text: &str) -> Option<(Strategy, Vec<String>)> {
                     "typescript" => Ecosystem::TypeScript,
                     "python" => Ecosystem::Python,
                     "go" => Ecosystem::Go,
+                    "dotnet" => Ecosystem::DotNet,
                     _ => return None,
                 });
             }
@@ -835,6 +843,7 @@ enum Lang {
     TypeScript,
     Python,
     Go,
+    CSharp,
     Other,
 }
 
@@ -845,8 +854,9 @@ fn lang_of(path: &Path) -> Option<Lang> {
         "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Lang::TypeScript,
         "py" | "pyi" => Lang::Python,
         "go" => Lang::Go,
-        "java" | "kt" | "kts" | "cs" | "c" | "h" | "cc" | "cpp" | "hpp" | "rb" | "php"
-        | "swift" | "scala" | "ex" | "exs" | "dart" | "lua" | "zig" => Lang::Other,
+        "cs" => Lang::CSharp,
+        "java" | "kt" | "kts" | "c" | "h" | "cc" | "cpp" | "hpp" | "rb" | "php" | "swift"
+        | "scala" | "ex" | "exs" | "dart" | "lua" | "zig" => Lang::Other,
         _ => return None,
     })
 }
@@ -1019,6 +1029,7 @@ fn definition(lang: Lang, line: &str, public_only: bool) -> Option<String> {
             .any(|kind| ident_after(rest, kind).is_some());
             (declares || (exported && rest.starts_with('{'))).then(|| squash(trimmed))
         }
+        Lang::CSharp => csharp_definition(trimmed, public_only),
         Lang::Other => {
             let declares = [
                 "class",
@@ -1051,6 +1062,171 @@ fn definition(lang: Lang, line: &str, public_only: bool) -> Option<String> {
             Some(squash(trimmed))
         }
     }
+}
+
+/// One C# declaration line, or `None` when the line declares nothing.
+///
+/// The outline is a hint, not a parser: it recognises namespaces, the type
+/// declarations (`class`, `record`, `interface`, `struct`, `enum`, `delegate`),
+/// and lines that declare a method, property or event with an optional
+/// accessibility and modifier prefix. With `public_only` only `public` items
+/// are kept, so private helpers and internal types do not crowd the map.
+fn csharp_definition(trimmed: &str, public_only: bool) -> Option<String> {
+    if trimmed.starts_with('[')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('*')
+    {
+        return None;
+    }
+    let mut rest = trimmed;
+    let mut is_public = false;
+    const MODIFIERS: &[&str] = &[
+        "public",
+        "private",
+        "protected",
+        "internal",
+        "file",
+        "sealed",
+        "static",
+        "abstract",
+        "partial",
+        "readonly",
+        "ref",
+        "unsafe",
+        "extern",
+        "virtual",
+        "override",
+        "async",
+        "new",
+        "required",
+        "const",
+        "event",
+        "volatile",
+        "scoped",
+    ];
+    loop {
+        let mut stripped = false;
+        for modifier in MODIFIERS {
+            if let Some(after) = rest.strip_prefix(modifier)
+                && after.starts_with(char::is_whitespace)
+            {
+                if matches!(*modifier, "public") {
+                    is_public = true;
+                }
+                rest = after.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if rest
+        .strip_prefix("namespace")
+        .is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
+    {
+        return Some(squash(trimmed));
+    }
+    let type_decl = csharp_type_decl(rest);
+    if type_decl {
+        return (!public_only || is_public).then(|| squash(trimmed));
+    }
+    if public_only && !is_public {
+        return None;
+    }
+    // A method or constructor: `ReturnType Name(`, or `Name(` for a
+    // constructor. Control-flow keywords are not declarations.
+    if let Some((before, _)) = rest.split_once('(') {
+        let before = before.trim_end();
+        let first = before.split_whitespace().next().unwrap_or("");
+        let declaration = !matches!(
+            first,
+            "if" | "for"
+                | "foreach"
+                | "while"
+                | "switch"
+                | "using"
+                | "lock"
+                | "catch"
+                | "return"
+                | "new"
+                | "await"
+                | "throw"
+                | "yield"
+                | "fixed"
+                | "checked"
+                | "unchecked"
+                | "else"
+                | "do"
+                | "when"
+                | "nameof"
+                | "typeof"
+                | "default"
+                | "base"
+                | "this"
+        ) && !before.contains('=')
+            && !before.contains(';')
+            && before.split_whitespace().last().is_some_and(|name| {
+                name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '<' || c == '>')
+            });
+        if declaration {
+            return Some(squash(trimmed));
+        }
+    }
+    // A property: `public Type Name { get; set; }` or `public Type Name => ...`.
+    if let Some(before) = rest.split_once("=>").map(|(before, _)| before).or_else(|| {
+        rest.split_once('{').map(|(before, after)| {
+            if after.starts_with([' ', '\t', 'g', 's', 'p', 'i', 'n', '}']) {
+                before
+            } else {
+                ""
+            }
+        })
+    }) {
+        let words: Vec<&str> = before.split_whitespace().collect();
+        if words.len() >= 2
+            && words
+                .last()
+                .is_some_and(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+            && !words[0].starts_with('>')
+            && !before.contains('(')
+        {
+            return Some(squash(trimmed));
+        }
+    }
+    None
+}
+
+/// Whether `rest` (already stripped of modifiers) declares a C# type.
+fn csharp_type_decl(rest: &str) -> bool {
+    for keyword in ["class", "interface", "struct", "enum", "delegate"] {
+        if let Some(after) = rest.strip_prefix(keyword)
+            && after.starts_with(char::is_whitespace)
+            && after
+                .trim_start()
+                .starts_with(|c: char| c.is_alphabetic() || c == '_')
+        {
+            return true;
+        }
+    }
+    if let Some(after) = rest.strip_prefix("record")
+        && after.starts_with(char::is_whitespace)
+    {
+        let after = after.trim_start();
+        let after = after
+            .strip_prefix("struct ")
+            .or_else(|| after.strip_prefix("class "))
+            .unwrap_or(after);
+        if after.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            return true;
+        }
+    }
+    false
 }
 
 /// Outline `files` grouped per file.
@@ -1224,8 +1400,42 @@ pub fn detect_ecosystems(root: &Path) -> Vec<Ecosystem> {
         if has("go.mod") {
             found.insert(Ecosystem::Go);
         }
+        if has("global.json")
+            || has("Directory.Build.props")
+            || has("Directory.Packages.props")
+            || has("Directory.Build.targets")
+        {
+            found.insert(Ecosystem::DotNet);
+        }
+    }
+    // .NET project and solution files usually sit below `src/` rather than at
+    // the root, so the manifest adapter looks for them anywhere the file walk
+    // reaches. One such file is enough to make the repository a .NET one.
+    if list_files(root).iter().any(|path| is_dotnet_file(path)) {
+        found.insert(Ecosystem::DotNet);
     }
     found.into_iter().collect()
+}
+
+/// Whether a repository file marks a .NET project, solution or build
+/// customization.
+fn is_dotnet_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    matches!(extension, "sln" | "slnx" | "csproj" | "fsproj" | "vbproj")
+        || matches!(
+            name,
+            "global.json"
+                | "Directory.Build.props"
+                | "Directory.Build.targets"
+                | "Directory.Packages.props"
+        )
 }
 
 fn manifest_map(root: &Path, found: &[Ecosystem], settings: &RepoMapSettings) -> String {
@@ -1268,6 +1478,10 @@ fn manifest_map(root: &Path, found: &[Ecosystem], settings: &RepoMapSettings) ->
             Ecosystem::Go => {
                 langs.insert(Lang::Go);
                 out.push_str(&go_packages(root, settings.timeout));
+            }
+            Ecosystem::DotNet => {
+                langs.insert(Lang::CSharp);
+                out.push_str(&dotnet_projects(root, &files));
             }
         }
     }
@@ -1375,6 +1589,70 @@ fn node_packages(root: &Path) -> String {
         }
     }
     for name in ["tsconfig.json", "jsconfig.json", "deno.json"] {
+        if root.join(name).is_file() {
+            out.push_str(&format!("- {name}\n"));
+        }
+    }
+    out
+}
+
+fn dotnet_projects(root: &Path, files: &[PathBuf]) -> String {
+    let mut out = String::from("## dotnet projects\n");
+    let solutions: Vec<&PathBuf> = files
+        .iter()
+        .filter(|file| {
+            matches!(
+                file.extension().and_then(|extension| extension.to_str()),
+                Some("sln" | "slnx")
+            )
+        })
+        .collect();
+    for solution in solutions {
+        out.push_str(&format!("- solution {}\n", solution.display()));
+    }
+    for file in files {
+        let extension = file.extension().and_then(|extension| extension.to_str());
+        if !matches!(extension, Some("csproj" | "fsproj" | "vbproj")) {
+            continue;
+        }
+        let full = root.join(file);
+        let mut frameworks: Vec<String> = Vec::new();
+        if let Ok(text) = fs::read_to_string(&full) {
+            for tag in ["TargetFramework", "TargetFrameworks"] {
+                let open = format!("<{tag}>");
+                let close = format!("</{tag}>");
+                let mut rest = text.as_str();
+                while let Some((_, after)) = rest.split_once(&open) {
+                    let Some((value, tail)) = after.split_once(&close) else {
+                        break;
+                    };
+                    for framework in value.split(';') {
+                        let framework = framework.trim();
+                        if !framework.is_empty()
+                            && !frameworks.iter().any(|known| known == framework)
+                        {
+                            frameworks.push(framework.to_owned());
+                        }
+                    }
+                    rest = tail;
+                }
+            }
+        }
+        out.push_str(&format!(
+            "- project {} ({})\n",
+            file.display(),
+            if frameworks.is_empty() {
+                "framework unspecified".to_owned()
+            } else {
+                frameworks.join(", ")
+            }
+        ));
+    }
+    for name in [
+        "Directory.Build.props",
+        "Directory.Packages.props",
+        "global.json",
+    ] {
         if root.join(name).is_file() {
             out.push_str(&format!("- {name}\n"));
         }

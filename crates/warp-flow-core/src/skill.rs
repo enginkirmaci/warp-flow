@@ -107,12 +107,12 @@ mod tests {
     }
 
     #[test]
-    fn the_code_skill_warns_about_double_held_probe_locks_and_long_test_timeouts() {
+    fn the_code_skill_warns_about_double_held_global_resources_and_long_test_timeouts() {
         let code = document("code").expect("the code skill");
         let text = code.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            text.contains("process-global lock"),
-            "a probe must release its shared guard before opening another"
+            text.contains("process-global resource"),
+            "a test must release its shared resource before opening another"
         );
         assert!(
             text.contains("10-minute timeout"),
@@ -125,12 +125,51 @@ mod tests {
         let review = document("review").expect("the review skill");
         let review = review.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            review.contains("process-global guard"),
-            "a reviewer must check a probe that opens two app instances"
+            review.contains("process-global resource"),
+            "a reviewer must check a test that opens two instances of a shared resource"
         );
         assert!(
             review.contains("scope-widening changes"),
             "a reviewer must not send scope-widening changes as findings"
         );
+    }
+
+    #[test]
+    fn the_shipped_skills_stay_language_neutral() {
+        // The skills are shared by every repository warp-flow drives; naming a
+        // toolchain or a repository-specific hook bypass here would make
+        // another language's session look for a command it does not have. The
+        // per-toolchain commands belong in the flow's gates and the example
+        // recipes, never in the common skills.
+        let forbidden = [
+            "cargo",
+            "clippy",
+            "crate",
+            "rust",
+            "dotnet",
+            "npm",
+            "node ",
+            "python",
+            "golang",
+            "go test",
+            "warp_version_skip",
+            "cargo.lock",
+            "cargo.toml",
+            "xunit",
+            "nunit",
+            "msbuild",
+            "csproj",
+        ];
+        for name in NAMES {
+            let document = document(name).expect("a shipped document");
+            let lower = document.to_ascii_lowercase();
+            for word in forbidden {
+                assert!(
+                    !lower.contains(word),
+                    "`{name}` names the toolchain `{word}`; keep the common skills \
+                     language-neutral"
+                );
+            }
+        }
     }
 }

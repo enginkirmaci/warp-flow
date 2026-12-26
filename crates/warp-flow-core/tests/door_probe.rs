@@ -811,6 +811,7 @@ fn step_request(prompt: &str) -> StepRequest {
             effort: None,
             agent: None,
             command: None,
+            command_windows: None,
             cwd: None,
             timeout_secs: None,
             depends_on: Some(Vec::new()),
