@@ -172,6 +172,55 @@ deadline.
   guard and `on_app_quit` is the second net, because gpui releases the view
   before it asks anyone to quit.
 
+## Per-flow agent isolation
+
+A flow may own one harness agent through a policy committed at
+`.flow/agents/<agent-id>.toml` (`.flow/agents/` is not a flow slot). The policy
+names the flow, the agent id (`warp-flow-<repo>-<flow>-<hash6>`, generated once
+and stored, never recomputed), the revision it shares with the flow, the
+harness steps assigned to the agent, an external-skill allowlist (empty by
+default) and six deny-by-default capabilities (`web`, `subagents`, `workflow`,
+`plan_mode`, `plugins`, `present`). `isolation.rs` owns the schema, validation
+and the two-file create/save; a save bumps the flow and the policy revision
+together and rolls the policy back if the flow write fails, and it refuses a
+second policy for one flow. The policy's `steps` and the workflow's
+`step.agent` fields must agree exactly; a manually named agent that is not the
+flow agent stays fail-closed at dispatch.
+
+`prepare` pins a flow's policy beside its workflow pin at
+`<issue>/agents/<agent-id>.toml`; a broken pinned policy refuses the run, and
+an existing pin wins. `run.md` records `policy: <agent>@<rev>`. Agent names
+must be `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, only on harness steps, trimmed, and
+empty reads as unset.
+
+`isolation::materialize` turns a policy into machine-local definitions:
+`~/.config/opencode/agents/<agent-id>.md` (marker comment first; external
+skills denied except the allowlist) and a DSH bundle under
+`~/.warp/flow/agents/<agent-id>/dsh/` added to the `web` profile manifest as
+`warp-flow-agent-<agent-id>`, its preset generated from the embedded DSH
+`standard` preset snapshot (`dsh-standard.patch.yml`, DSH 0.3.0-rc.5) and
+filtered by capability. The profile manifest is backed up and restored if
+`dsh plugin --profile web install` fails. Per-machine approval and install
+state live in `~/.warp/flow/agents/<agent-id>/state.json`; `apply` refuses an
+unapproved agent, and a decline is remembered. Skill allowlist entries must
+resolve in the standard local skill folders; the DSH preset mounts only a
+per-agent skill root. A harness whose config folder or profile is absent is
+skipped with a caveat, not an error. Agents are live catalog data, never
+settings cache: `CatalogEntry::agents` is not serialized.
+
+At run time `DoorHarnessFactory::with_flow_agent` (attached by the app and the
+CLI from `Prepared::policy`) installs a missing flow agent once when it is
+approved, re-reads the harness's live agent list, and otherwise runs the step
+as the harness default with a durable warning: `agent_fallback: step=agent` in
+`run.md`, `agent_requested`/`agent_fallback: not-installed` in step evidence
+(and its attempt copy), and the session record names the agent it actually ran
+as. A manual agent the harness does not publish still blocks the step.
+
+Not yet wired: the creation-stage isolation sheet and **Agent ile düzenle**
+chat, the flow page's Add/Edit/Remove isolation and install actions, the run
+screen's warning band, and real-harness smoke installation. Do not describe
+those as shipped until they land.
+
 ## Tests
 
 `cargo test --locked -p warp-flow` runs the app's probes and
