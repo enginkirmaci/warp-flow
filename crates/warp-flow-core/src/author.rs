@@ -13,7 +13,8 @@
 //!   session needs no installed skill and no interactive question;
 //! - [`accept_draft`] and [`read_artifact`] parse, validate and normalize a
 //!   drafted graph: schema 3, validation, an enabled step, shipped skills, the
-//!   supplied catalog's harness/model/effort names, and a `flow-store` flow id,
+//!   supplied catalog's harness/model/effort/agent names, and a `flow-store`
+//!   flow id,
 //!   always at revision 1;
 //! - [`draft`] drives one protocol-4 external session over an already-connected
 //!   [`DoorClient`] in the established subscribe-before-create order. It never
@@ -170,8 +171,9 @@ pub struct DraftRequest {
     pub example: Option<ExampleFlow>,
     /// The target repository's flows, for names and paths in the prompt.
     pub existing: FlowContext,
-    /// The door's catalog: the harness, model and effort choices a draft may
-    /// name, and the source of the drafting session's default harness/model.
+    /// The door's catalog: the harness, model, effort and agent choices a
+    /// draft may name, and the source of the drafting session's default
+    /// harness/model.
     pub catalog: Vec<CatalogHarness>,
     /// The isolated draft checkout the session works in. It must be outside
     /// the target repository; the expected artifact is
@@ -416,6 +418,23 @@ pub enum DraftError {
         published: String,
     },
 
+    /// An enabled step names an agent the chosen harness does not publish as
+    /// selectable.
+    #[error(
+        "step `{step}` names the agent `{agent}`, which {scope} does not publish as a selectable \
+         agent; it publishes: {published}"
+    )]
+    UnknownAgent {
+        /// The enabled step.
+        step: String,
+        /// The agent name it declared.
+        agent: String,
+        /// The harness, or the whole catalog, whose agents were checked.
+        scope: String,
+        /// The selectable agent names available in that scope.
+        published: String,
+    },
+
     /// An enabled step names an effort its model does not offer.
     #[error(
         "step `{step}` names the effort `{effort}`, which model `{model}` does not offer; it \
@@ -537,9 +556,10 @@ pub fn compose_prompt(request: &DraftRequest) -> Result<String, DraftError> {
          the person presses Add flow.\n\
          - Harness steps must name one of the six shipped skills: `analyze`, `code`, \
          `review`, `summary`, `merge-conflict`, `fix-gates`. Do not invent a skill name.\n\
-         - Use only the harness, model and effort names in the catalog below, or leave them \
-         unset so the engine chooses. A model belongs to its harness and an effort must be one \
-         of that model's variants. Never substitute a different name.\n\
+        - Use only the harness, model, effort and agent names in the catalog below, or leave \
+         them unset so the engine chooses. A model belongs to its harness, an effort must be \
+         one of that model's variants and an agent must be one of its harness's selectable \
+         agents. Never substitute a different name.\n\
          - The reference example is a language-neutral skeleton whose gate commands are \
          `REPLACE: ...` placeholders. Fill every gate command from the target repository's \
          own toolchain — use the recipes in the guide and verify against the repository's \
@@ -549,7 +569,7 @@ pub fn compose_prompt(request: &DraftRequest) -> Result<String, DraftError> {
          and do not stop before writing the file: this session is non-interactive and no one \
          can answer. Make the best conservative choice from the repository and the catalog, \
          then write the file before you finish. If a detail is genuinely undecidable, leave \
-         the optional harness/model/effort unset.\n\
+         the optional harness/model/effort/agent unset.\n\
          - Do not look for or install a skill on disk. The reference skill and guide are \
          embedded in this prompt, and nothing in `$HOME` is needed.\n\
          - Where the reference material below tells you to write into the target repository, \
@@ -601,13 +621,15 @@ pub fn compose_prompt(request: &DraftRequest) -> Result<String, DraftError> {
     prompt.push_str("## Catalog choices\n\n");
     if request.catalog.is_empty() {
         prompt.push_str(
-            "The catalog is empty. Leave `harness`, `model` and `effort` unset everywhere.\n\n",
+            "The catalog is empty. Leave `harness`, `model`, `effort` and `agent` unset \
+             everywhere.\n\n",
         );
     } else {
         prompt.push_str(
-            "Only these harness, model and effort names exist in the door's catalog. Leave \
-             `harness`, `model` or `effort` unset to let the engine choose; a model belongs to \
-             its harness and an effort must be one of that model's variants.\n\n",
+            "Only these harness, model, effort and agent names exist in the door's catalog. \
+             Leave `harness`, `model`, `effort` or `agent` unset to let the engine choose; a \
+             model belongs to its harness, an effort must be one of that model's variants and \
+             an agent must be one of its harness's selectable agents.\n\n",
         );
         for harness in &request.catalog {
             let connection = if harness.managed {
@@ -624,6 +646,22 @@ pub fn compose_prompt(request: &DraftRequest) -> Result<String, DraftError> {
                 "- harness `{}` ({}) — {connection}, {availability}\n",
                 harness.id, harness.label
             ));
+            let agents: Vec<&str> = harness
+                .agents
+                .iter()
+                .filter(|agent| agent.selectable())
+                .map(|agent| agent.name.as_str())
+                .collect();
+            if agents.is_empty() {
+                prompt.push_str("  - publishes no selectable agent\n");
+            } else {
+                let listed = agents
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                prompt.push_str(&format!("  - agents: {listed}\n"));
+            }
             if harness.models.is_empty() {
                 prompt.push_str("  - publishes no model\n");
                 continue;
@@ -1008,15 +1046,20 @@ fn check_skills(workflow: &Workflow) -> Result<(), DraftError> {
     Ok(())
 }
 
-/// Check the enabled steps' harness, model and effort names against the
-/// supplied catalog. A name is honoured exactly or refused; nothing is
+/// Check the enabled steps' harness, model, effort and agent names against
+/// the supplied catalog. A name is honoured exactly or refused; nothing is
 /// substituted.
 fn check_catalog(workflow: &Workflow, catalog: &[CatalogHarness]) -> Result<(), DraftError> {
     for step in workflow.enabled_steps() {
         let harness_name = step.declared_harness();
         let model_name = step.declared_model();
         let effort_name = step.declared_effort();
-        if harness_name.is_none() && model_name.is_none() && effort_name.is_none() {
+        let agent_name = step.declared_agent();
+        if harness_name.is_none()
+            && model_name.is_none()
+            && effort_name.is_none()
+            && agent_name.is_none()
+        {
             continue;
         }
 
@@ -1127,8 +1170,74 @@ fn check_catalog(workflow: &Workflow, catalog: &[CatalogHarness]) -> Result<(), 
                 });
             }
         }
+
+        // An agent belongs to a harness. The harness is the one the step
+        // names, the one a named model belongs to, or the one the engine's
+        // preference order would choose when neither is named.
+        if let Some(agent) = agent_name {
+            let scope = match (chosen, model_name) {
+                (Some(harness), _) => Some(harness),
+                (None, Some(key)) => catalog
+                    .iter()
+                    .find(|harness| harness.models.iter().any(|model| model.key == key)),
+                (None, None) => preferred_harness(catalog),
+            };
+            let (scope_label, mut published): (String, Vec<&str>) = match scope {
+                Some(harness) => (
+                    format!("harness `{}`", harness.id),
+                    harness
+                        .agents
+                        .iter()
+                        .filter(|candidate| candidate.selectable())
+                        .map(|candidate| candidate.name.as_str())
+                        .collect(),
+                ),
+                None => (
+                    "any harness in the catalog".to_owned(),
+                    catalog
+                        .iter()
+                        .flat_map(|harness| {
+                            harness
+                                .agents
+                                .iter()
+                                .filter(|candidate| candidate.selectable())
+                                .map(|candidate| candidate.name.as_str())
+                        })
+                        .collect(),
+                ),
+            };
+            published.sort_unstable();
+            published.dedup();
+            let offered = scope.is_some_and(|harness| {
+                harness
+                    .agents
+                    .iter()
+                    .any(|candidate| candidate.selectable() && candidate.name == agent)
+            });
+            if !offered {
+                return Err(DraftError::UnknownAgent {
+                    step: step.id.clone(),
+                    agent: agent.to_owned(),
+                    scope: scope_label,
+                    published: names(&published),
+                });
+            }
+        }
     }
     Ok(())
+}
+
+/// The harness the engine's preference order would pick from `catalog`:
+/// available first, then managed, then `dsh`, then the id.
+fn preferred_harness(catalog: &[CatalogHarness]) -> Option<&CatalogHarness> {
+    catalog.iter().min_by_key(|harness| {
+        (
+            !harness.available,
+            !harness.managed,
+            harness.id != "dsh",
+            harness.id.clone(),
+        )
+    })
 }
 
 /// The proposed flow name must satisfy the `flow-store` id grammar; the
@@ -1657,6 +1766,12 @@ mod tests {
                     key: MODEL.to_owned(),
                     variants: vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],
                 }],
+                agents: vec![
+                    catalog_agent("standard", "primary", false),
+                    catalog_agent("chat", "all", false),
+                    catalog_agent("secret", "primary", true),
+                    catalog_agent("sub", "subagent", false),
+                ],
             },
             CatalogHarness {
                 id: "opencode-v2".to_owned(),
@@ -1667,8 +1782,20 @@ mod tests {
                     key: "opencode-v2/free-model".to_owned(),
                     variants: Vec::new(),
                 }],
+                agents: vec![
+                    catalog_agent("build", "primary", false),
+                    catalog_agent("plan", "primary", false),
+                ],
             },
         ]
+    }
+
+    fn catalog_agent(name: &str, mode: &str, hidden: bool) -> crate::door::CatalogAgent {
+        crate::door::CatalogAgent {
+            name: name.to_owned(),
+            mode: mode.to_owned(),
+            hidden,
+        }
     }
 
     fn harness_step(name: &str, revision: u32) -> String {
@@ -1737,6 +1864,14 @@ model = "{MODEL}"
         assert!(prompt.contains("harness `dsh`"));
         assert!(prompt.contains(MODEL));
         assert!(prompt.contains("`low`, `high`, `max`"));
+        assert!(
+            prompt.contains("agents: `standard`, `chat`"),
+            "the catalog lists the selectable agents of each harness"
+        );
+        assert!(
+            prompt.contains("harness, model, effort and agent names"),
+            "the authoring contract names agents too"
+        );
         assert!(prompt.contains("warp-flow / implement"));
         assert!(prompt.contains("selected-example-marker"));
         assert!(
@@ -2005,6 +2140,7 @@ model = "{MODEL}"
             available: true,
             managed: true,
             models: Vec::new(),
+            agents: Vec::new(),
         });
         let empty_harness = harness_step("lint", 1)
             .replace("harness = \"dsh\"", "harness = \"empty\"")
@@ -2020,6 +2156,60 @@ model = "{MODEL}"
             .replace("harness = \"dsh\"\n", "")
             .replace(&format!("model = \"{MODEL}\"\n"), "");
         accept_draft(&unset, &[]).expect("no name to validate");
+    }
+
+    #[test]
+    fn agent_names_are_checked_against_their_harness() {
+        let valid = format!("{}\nagent = \"standard\"\n", harness_step("lint", 1));
+        accept_draft(&valid, &catalog()).expect("dsh publishes standard");
+
+        let wrong_harness = format!("{}\nagent = \"plan\"\n", harness_step("lint", 1));
+        let error =
+            accept_draft(&wrong_harness, &catalog()).expect_err("dsh does not publish plan");
+        let text = error.to_string();
+        assert!(matches!(error, DraftError::UnknownAgent { .. }), "{text}");
+        assert!(
+            text.contains("plan") && text.contains("harness `dsh`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("standard"),
+            "it lists what dsh publishes: {text}"
+        );
+
+        let hidden = format!("{}\nagent = \"secret\"\n", harness_step("lint", 1));
+        assert!(
+            accept_draft(&hidden, &catalog()).is_err(),
+            "a hidden agent is not selectable"
+        );
+        let sub = format!("{}\nagent = \"sub\"\n", harness_step("lint", 1));
+        assert!(
+            accept_draft(&sub, &catalog()).is_err(),
+            "a subagent-only agent is not selectable"
+        );
+
+        let opencode = harness_step("lint", 1)
+            .replace("harness = \"dsh\"", "harness = \"opencode-v2\"")
+            .replace(MODEL, "opencode-v2/free-model");
+        accept_draft(&format!("{opencode}\nagent = \"plan\"\n"), &catalog())
+            .expect("plan is selectable on opencode-v2");
+
+        // An agent without a harness follows the engine's preferred harness.
+        let unset = harness_step("lint", 1)
+            .replace("harness = \"dsh\"\n", "")
+            .replace(&format!("model = \"{MODEL}\"\n"), "");
+        accept_draft(&format!("{unset}\nagent = \"standard\"\n"), &catalog())
+            .expect("the preferred harness publishes standard");
+        let error = accept_draft(&format!("{unset}\nagent = \"plan\"\n"), &catalog())
+            .expect_err("the preferred harness does not publish plan");
+        assert!(matches!(error, DraftError::UnknownAgent { .. }), "{error}");
+        let error = accept_draft(&format!("{unset}\nagent = \"standard\"\n"), &[])
+            .expect_err("an empty catalog publishes no agent");
+        let text = error.to_string();
+        assert!(
+            text.contains("any harness in the catalog") && text.contains("standard"),
+            "{text}"
+        );
     }
 
     #[test]

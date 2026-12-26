@@ -659,6 +659,11 @@ pub struct CatalogHarness {
     pub managed: bool,
     /// The models this harness publishes, each with its effort variants.
     pub models: Vec<CatalogModel>,
+    /// The agents this harness publishes, as its own agent list reports them.
+    ///
+    /// A harness whose agent list could not be read keeps an empty list, and a
+    /// step naming an agent there is refused rather than guessed at.
+    pub agents: Vec<CatalogAgent>,
 }
 
 /// One model in the door's catalog.
@@ -668,6 +673,25 @@ pub struct CatalogModel {
     pub key: String,
     /// The reasoning efforts this model offers, in the door's order.
     pub variants: Vec<String>,
+}
+
+/// One agent a harness publishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogAgent {
+    /// The agent's name, which is what a step's `agent` names.
+    pub name: String,
+    /// The harness's mode word: `primary`, `subagent` or `all`.
+    pub mode: String,
+    /// Whether the harness hides the agent from its own pickers.
+    pub hidden: bool,
+}
+
+impl CatalogAgent {
+    /// Whether this agent can run a flow step: it is visible and not
+    /// subagent-only.
+    pub fn selectable(&self) -> bool {
+        !self.hidden && self.mode != "subagent"
+    }
 }
 
 /// Parse the door's `harness metadata` and `models` answers into its catalog.
@@ -708,6 +732,7 @@ fn parse_catalog(metadata: &Value, models: &Value) -> Result<Vec<CatalogHarness>
                 available: entry.get("available") == Some(&Value::Bool(true)),
                 managed: entry.get("connection").and_then(Value::as_str) == Some("managed"),
                 models: Vec::new(),
+                agents: Vec::new(),
             })
         })
         .collect();
@@ -740,6 +765,39 @@ fn parse_catalog(metadata: &Value, models: &Value) -> Result<Vec<CatalogHarness>
         });
     }
     Ok(harnesses)
+}
+
+/// Parse the door's `harness call agents` answer for one harness.
+///
+/// Every entry with a `name` is kept, in the door's order; a missing `mode`
+/// reads as `all` and a missing `hidden` as false, the defaults the door's own
+/// adapters use. A malformed answer is an empty list: the agents a harness
+/// publishes are an answer, not a reason to fail a catalog read.
+fn parse_agents(answer: &Value) -> Vec<CatalogAgent> {
+    answer
+        .get("agents")
+        .and_then(Value::as_array)
+        .map(|agents| {
+            agents
+                .iter()
+                .filter_map(|entry| {
+                    let name = entry.get("name").and_then(Value::as_str)?;
+                    Some(CatalogAgent {
+                        name: name.to_owned(),
+                        mode: entry
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .unwrap_or("all")
+                            .to_owned(),
+                        hidden: entry
+                            .get("hidden")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The ids `harness metadata` reports enabled.
@@ -782,10 +840,29 @@ fn read_catalog_over(client: &DoorClient) -> Result<Vec<CatalogHarness>> {
     let metadata = client.request("harness", json!({"method": "metadata", "params": {}}))?;
     let models = client.request("models", json!({"refresh": false}))?;
     let enabled = enabled_ids(&metadata);
-    Ok(parse_catalog(&metadata, &models)?
+    let mut catalog: Vec<CatalogHarness> = parse_catalog(&metadata, &models)?
         .into_iter()
         .filter(|harness| enabled.contains(harness.id.as_str()))
-        .collect())
+        .collect();
+    attach_agents(client, &mut catalog);
+    Ok(catalog)
+}
+
+/// Read each harness's agents, best effort.
+///
+/// A harness whose agent list cannot be read keeps an empty list; a step
+/// naming an agent there is refused rather than guessed at. The door's
+/// `harness` method starts a managed harness on demand, the same as the
+/// `models` request the catalog already makes.
+fn attach_agents(client: &DoorClient, catalog: &mut [CatalogHarness]) {
+    for harness in catalog {
+        if let Ok(answer) = client.request(
+            "harness",
+            json!({"method": "agents", "params": {"harness": harness.id}}),
+        ) {
+            harness.agents = parse_agents(&answer);
+        }
+    }
 }
 
 /// What one workflow step will run, resolved against the door's catalog.
@@ -950,11 +1027,41 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
         None => None,
     };
 
+    // An agent is a name one harness publishes: honour it exactly or refuse
+    // it, never substitute a different agent. A harness whose agent list
+    // could not be read publishes none, so the step is refused rather than
+    // run as someone else.
+    let agent = match step.declared_agent() {
+        Some(name) => {
+            let selectable = chosen
+                .agents
+                .iter()
+                .any(|agent| agent.selectable() && agent.name == name);
+            if !selectable {
+                let published: Vec<&str> = chosen
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.selectable())
+                    .map(|agent| agent.name.as_str())
+                    .collect();
+                return Err(Error::Harness(format!(
+                    "step `{}` names the agent `{name}`, which harness `{}` does not publish as \
+                     a selectable agent; it publishes: {}",
+                    step.id,
+                    chosen.id,
+                    listed(&published)
+                )));
+            }
+            Some(name.to_owned())
+        }
+        None => None,
+    };
+
     Ok(Choice {
         harness: chosen.id.clone(),
         model: model.key.clone(),
         effort,
-        agent: step.declared_agent().map(str::to_owned),
+        agent,
     })
 }
 
@@ -1396,7 +1503,9 @@ impl DoorHarness {
             .client
             .request("harness", json!({"method": "metadata", "params": {}}))?;
         let models = self.client.request("models", json!({"refresh": false}))?;
-        parse_catalog(&metadata, &models)
+        let mut catalog = parse_catalog(&metadata, &models)?;
+        attach_agents(&self.client, &mut catalog);
+        Ok(catalog)
     }
 
     /// Wait for the push that names the session `harness create` just made.
@@ -2187,6 +2296,11 @@ mod tests {
                     key: "opencode-v2/free-model".to_owned(),
                     variants: Vec::new(),
                 }],
+                agents: vec![
+                    agent("build", "primary", false),
+                    agent("plan", "primary", false),
+                    agent("general", "all", false),
+                ],
             },
             CatalogHarness {
                 id: "dsh".to_owned(),
@@ -2197,6 +2311,12 @@ mod tests {
                     key: "opencode-go/deepseek-v4.1-flash".to_owned(),
                     variants: vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],
                 }],
+                agents: vec![
+                    agent("standard", "primary", false),
+                    agent("chat", "all", false),
+                    agent("secret", "primary", true),
+                    agent("sub", "subagent", false),
+                ],
             },
             CatalogHarness {
                 id: "cold".to_owned(),
@@ -2207,6 +2327,7 @@ mod tests {
                     key: "cold/model".to_owned(),
                     variants: Vec::new(),
                 }],
+                agents: Vec::new(),
             },
             CatalogHarness {
                 id: "quiet".to_owned(),
@@ -2214,8 +2335,17 @@ mod tests {
                 available: true,
                 managed: false,
                 models: Vec::new(),
+                agents: Vec::new(),
             },
         ]
+    }
+
+    fn agent(name: &str, mode: &str, hidden: bool) -> CatalogAgent {
+        CatalogAgent {
+            name: name.to_owned(),
+            mode: mode.to_owned(),
+            hidden,
+        }
     }
 
     /// A harness step, with nothing picked.
@@ -2649,11 +2779,11 @@ mod tests {
     fn a_named_agent_reaches_create_and_prompt() {
         let mut review = step("review");
         review.skill = Some("review".to_owned());
-        review.agent = Some("reviewer".to_owned());
+        review.agent = Some("standard".to_owned());
         let choice = choose(&catalog(), &review).expect("chosen");
-        assert_eq!(choice.agent.as_deref(), Some("reviewer"));
+        assert_eq!(choice.agent.as_deref(), Some("standard"));
         let prompt = prompt_params(&choice, "ses_1", "/tmp/repo", "review it");
-        assert_eq!(prompt["agent"], json!("reviewer"));
+        assert_eq!(prompt["agent"], json!("standard"));
 
         let plain = choose(&catalog(), &step("code")).expect("chosen");
         assert_eq!(plain.agent, None);
@@ -2665,10 +2795,91 @@ mod tests {
     fn a_declared_agent_is_trimmed_before_create_and_prompt() {
         let mut review = step("review");
         review.skill = Some("review".to_owned());
-        review.agent = Some("  reviewer  ".to_owned());
+        review.agent = Some("  standard  ".to_owned());
         let choice = choose(&catalog(), &review).expect("chosen");
-        assert_eq!(choice.agent.as_deref(), Some("reviewer"));
+        assert_eq!(choice.agent.as_deref(), Some("standard"));
         let prompt = prompt_params(&choice, "ses_1", "/tmp/repo", "review it");
-        assert_eq!(prompt["agent"], json!("reviewer"));
+        assert_eq!(prompt["agent"], json!("standard"));
+    }
+
+    #[test]
+    fn parse_agents_reads_names_modes_and_hidden() {
+        let agents = parse_agents(&json!({
+            "agents": [
+                {"name": "build", "mode": "primary", "hidden": false},
+                {"name": "general", "mode": "all"},
+                {"name": "secret", "hidden": true},
+                {"no_name": true},
+            ]
+        }));
+        assert_eq!(
+            agents,
+            vec![
+                agent("build", "primary", false),
+                agent("general", "all", false),
+                agent("secret", "all", true),
+            ]
+        );
+        assert!(parse_agents(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_named_agent_must_be_selectable_on_the_chosen_harness() {
+        let mut wrong_harness = step("code");
+        wrong_harness.harness = Some("dsh".to_owned());
+        wrong_harness.agent = Some("plan".to_owned());
+        let error = choose(&catalog(), &wrong_harness).expect_err("dsh does not publish plan");
+        let text = error.to_string();
+        assert!(
+            text.contains("`plan`") && text.contains("`dsh`"),
+            "the refusal names the step's agent and harness: {text}"
+        );
+        assert!(
+            text.contains("standard"),
+            "the refusal lists what the harness publishes: {text}"
+        );
+
+        for (harness, name, why) in [
+            ("dsh", "secret", "a hidden agent"),
+            ("dsh", "sub", "a subagent-only agent"),
+        ] {
+            let mut candidate = step("code");
+            candidate.harness = Some(harness.to_owned());
+            candidate.agent = Some(name.to_owned());
+            let error = choose(&catalog(), &candidate)
+                .expect_err("an agent the harness does not publish as selectable is refused");
+            assert!(
+                error.to_string().contains(name) && error.to_string().contains(harness),
+                "{why}: {error}"
+            );
+        }
+
+        let mut bare = catalog();
+        bare.push(CatalogHarness {
+            id: "bare".to_owned(),
+            label: "bare".to_owned(),
+            available: true,
+            managed: false,
+            models: vec![CatalogModel {
+                key: "bare/model".to_owned(),
+                variants: Vec::new(),
+            }],
+            agents: Vec::new(),
+        });
+        let mut agentless = step("code");
+        agentless.harness = Some("bare".to_owned());
+        agentless.agent = Some("build".to_owned());
+        let error = choose(&bare, &agentless).expect_err("bare publishes no agents");
+        let text = error.to_string();
+        assert!(
+            text.contains("`build`") && text.contains("`bare`"),
+            "the refusal names the agent and the harness: {text}"
+        );
+
+        let mut valid = step("code");
+        valid.harness = Some("opencode-v2".to_owned());
+        valid.agent = Some("plan".to_owned());
+        let choice = choose(&catalog(), &valid).expect("plan is selectable on opencode-v2");
+        assert_eq!(choice.agent.as_deref(), Some("plan"));
     }
 }

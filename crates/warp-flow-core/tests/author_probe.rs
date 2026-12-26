@@ -581,6 +581,7 @@ fn catalog() -> Vec<CatalogHarness> {
                 key: MODEL.to_owned(),
                 variants: vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],
             }],
+            agents: Vec::new(),
         },
         CatalogHarness {
             id: "opencode-v2".to_owned(),
@@ -591,6 +592,7 @@ fn catalog() -> Vec<CatalogHarness> {
                 key: "opencode-v2/free-model".to_owned(),
                 variants: Vec::new(),
             }],
+            agents: Vec::new(),
         },
     ]
 }
