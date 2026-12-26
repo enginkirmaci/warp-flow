@@ -216,10 +216,24 @@ as the harness default with a durable warning: `agent_fallback: step=agent` in
 (and its attempt copy), and the session record names the agent it actually ran
 as. A manual agent the harness does not publish still blocks the step.
 
-Not yet wired: the creation-stage isolation sheet and **Agent ile düzenle**
-chat, the flow page's Add/Edit/Remove isolation and install actions, the run
-screen's warning band, and real-harness smoke installation. Do not describe
-those as shipped until they land.
+The app's `isolation_install` module is the one bridge to the machine: it
+approves and materializes off the UI thread and turns a failed install into a
+notice, never a lost flow. Creating a flow — **Add flow** in the composer or
+the first Save of a fresh repository flow — auto-proposes the policy (every
+harness step assigned to the agent, base skills/capabilities), writes flow and
+policy together and installs the agent; the composer shows the proposal on the
+draft card before Add. The flow-scoped editor's inspector shows the policy,
+this machine's status and explicit **Install** / **Decline** / **Remove
+isolation** / **Add isolation** actions.
+
+Not yet wired: the **Agent ile düzenle** isolation chat and policy editing
+through it, the run screen's warning band for `agent_fallback`, and real-harness
+smoke installation. Do not describe those as shipped until they land.
+
+Any probe that exercises the real materializer must point `HOME`,
+`XDG_CONFIG_HOME` and `DSH_HOME` at a scratch folder: the materializer honors
+the two explicit env vars over `HOME`, so isolating only `HOME` can still write
+the real OpenCode agents and DSH web profile.
 
 ## Tests
 

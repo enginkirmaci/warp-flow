@@ -28,9 +28,13 @@ use gpui::{AppContext, Context, Entity, FocusHandle, ScrollHandle, SharedString,
 use gpui_kit::component::input::{InputEvent, InputState};
 use warp_flow_core::flows::{FlowRef, FlowSet, flow_path, validate_id};
 use warp_flow_core::graph::{Step, StepKind, Workflow};
+use warp_flow_core::isolation::{
+    Policy, assign_flow_agent, propose_policy, remove_policy_and_flow, save_policy_and_flow,
+};
 use warp_flow_core::layout;
 use warp_flow_core::worktree::Repo;
 
+use crate::isolation_install;
 use crate::store::{self, StepState};
 use crate::ui::select::Anchors;
 
@@ -186,6 +190,25 @@ struct StepFacts {
     enabled: bool,
 }
 
+/// A flow's committed agent isolation, as the editor's section shows it.
+#[derive(Clone)]
+struct IsolationInfo {
+    /// The valid policy committed for this flow.
+    policy: Policy,
+    /// Whether this machine approved installing the agent.
+    approved: bool,
+    /// Whether this machine declined the install; a decline is remembered.
+    declined: bool,
+    /// Whether the machine's installed definitions match the policy's content.
+    current: bool,
+    /// Whether the recorded DSH preset came from an older embedded base.
+    outdated_dsh: bool,
+    /// The last install error recorded on this machine.
+    last_error: Option<String>,
+    /// Capabilities the installed definitions could not enforce.
+    caveats: Vec<String>,
+}
+
 /// One step's editable fields, in the editor. The entities are reused for
 /// whichever step is selected, so a graph of thirty steps still owns a handful
 /// of fields.
@@ -259,6 +282,15 @@ pub struct WorkflowScreen {
     /// One focus handle per trigger: the field box tracks it, so the border
     /// lights on the field that is focused and Escape reaches it.
     select_focus: [FocusHandle; 4],
+    /// The flow's committed agent policy and this machine's install state.
+    isolation: Option<IsolationInfo>,
+    /// Why the flow's committed policy cannot be used, from flow discovery.
+    isolation_problem: Option<String>,
+    /// The last isolation action's notice (a success or a partial-install
+    /// warning).
+    isolation_notice: Option<String>,
+    /// The last isolation action's error.
+    isolation_error: Option<String>,
 }
 
 /// The repository's default flow slot, resolved through the engine's flow set.
@@ -318,6 +350,10 @@ impl WorkflowScreen {
                 cx.focus_handle(),
                 cx.focus_handle(),
             ],
+            isolation: None,
+            isolation_problem: None,
+            isolation_notice: None,
+            isolation_error: None,
         }
     }
 
@@ -393,6 +429,10 @@ impl WorkflowScreen {
         self.repo = None;
         self.repo_root = None;
         self.flow = None;
+        self.isolation = None;
+        self.isolation_problem = None;
+        self.isolation_notice = None;
+        self.isolation_error = None;
         self.load_graph(cx);
     }
 
@@ -520,6 +560,9 @@ impl WorkflowScreen {
         self.flow = Some(flow);
         self.load_graph(cx);
         self.refresh_catalog(cx);
+        self.isolation_notice = None;
+        self.isolation_error = None;
+        self.reload_isolation();
     }
 
     /// Show an honest error state when no single flow can be opened (an
@@ -546,6 +589,10 @@ impl WorkflowScreen {
         self.status = None;
         self.error = Some(message);
         self.revisions.clear();
+        self.isolation = None;
+        self.isolation_problem = None;
+        self.isolation_notice = None;
+        self.isolation_error = None;
         cx.notify();
     }
 
@@ -668,6 +715,81 @@ impl WorkflowScreen {
             .unwrap_or_default();
         self.graph = working;
         cx.notify();
+    }
+
+    /// Re-read the flow's committed agent policy and this machine's install
+    /// state.
+    ///
+    /// Flow discovery decides whether the policy is valid for the flow's
+    /// committed steps; the machine record decides what the isolation section
+    /// can offer. A fresh flow with no file yet has no policy.
+    fn reload_isolation(&mut self) {
+        self.isolation = None;
+        self.isolation_problem = None;
+        if self.read_only || self.repo.is_none() {
+            return;
+        }
+        let Some(path) = self.path() else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        let Some(flow) = self.flow.clone() else {
+            return;
+        };
+        let root = self
+            .repo_root
+            .clone()
+            .or_else(|| self.repo.clone())
+            .unwrap_or_default();
+        let Ok(set) = FlowSet::discover(&root) else {
+            return;
+        };
+        let id = match &flow {
+            FlowRef::Legacy => self
+                .loaded
+                .as_ref()
+                .map(|graph| graph.name.clone())
+                .or_else(|| self.graph.as_ref().map(|graph| graph.name.clone())),
+            FlowRef::Named(id) => Some(id.clone()),
+        };
+        let Some(id) = id else {
+            return;
+        };
+        let Some(entry) = set
+            .entries()
+            .iter()
+            .find(|entry| entry.id.as_deref() == Some(id.as_str()))
+        else {
+            return;
+        };
+        self.isolation_problem = entry.policy_problem.clone();
+        let Some(policy) = entry.policy.clone() else {
+            return;
+        };
+        let state = isolation_install::state(&policy);
+        let approved = state
+            .as_ref()
+            .is_some_and(|state| state.approved_at.is_some());
+        let declined = state
+            .as_ref()
+            .is_some_and(|state| state.declined_at.is_some() && state.approved_at.is_none());
+        let last_error = state.as_ref().and_then(|state| state.last_error.clone());
+        let caveats = state
+            .as_ref()
+            .and_then(|state| state.materialized.as_ref())
+            .map(|materialized| materialized.caveats.clone())
+            .unwrap_or_default();
+        self.isolation = Some(IsolationInfo {
+            policy: policy.clone(),
+            approved,
+            declined,
+            current: isolation_install::is_current(&policy),
+            outdated_dsh: isolation_install::dsh_outdated(&policy),
+            last_error,
+            caveats,
+        });
     }
 
     /// The file this tab writes: the repository's template, or — on a run's
@@ -1188,7 +1310,7 @@ impl WorkflowScreen {
 
     /// Validate and write the graph as the next revision.
     fn save(&mut self, cx: &mut Context<Self>) {
-        let (Some(graph), Some(path)) = (self.graph.clone(), self.path()) else {
+        let (Some(mut graph), Some(path)) = (self.graph.clone(), self.path()) else {
             return;
         };
         // One save per path at a time: a second press while the first write
@@ -1196,7 +1318,42 @@ impl WorkflowScreen {
         if self.saving.contains(&path) {
             return;
         }
+        let root = self.repo_root.clone().or_else(|| self.repo.clone());
+        // The first save of a fresh flow auto-provisions its agent: the flow
+        // and its policy are written together and the agent is installed on
+        // this machine. A run's pinned copy never gets a policy here.
+        let first_save = self.loaded.is_none() && self.repo.is_some();
+        let policy = if first_save {
+            root.as_deref()
+                .and_then(|root| propose_policy(root, &graph))
+        } else {
+            None
+        };
+        if let Some(policy) = &policy {
+            assign_flow_agent(&mut graph, policy);
+            // Keep the working copy in step with the agent fields the save
+            // writes, so the user's next edit is based on what landed.
+            if let Some(current) = self.graph.as_mut()
+                && current.steps.len() == graph.steps.len()
+            {
+                for (want, got) in current.steps.iter_mut().zip(graph.steps.iter()) {
+                    if want.id == got.id {
+                        want.agent = got.agent.clone();
+                    }
+                }
+            }
+        }
         self.error = graph.validate().err().map(|error| error.to_string());
+        if let Some(policy) = &policy
+            && let Err(error) = policy.validate(&graph, &graph.name)
+        {
+            self.error = Some(format!("the flow and its agent policy disagree: {error}"));
+        }
+        if let Some(info) = &self.isolation
+            && let Err(error) = info.policy.validate(&graph, &graph.name)
+        {
+            self.error = Some(format!("the flow and its agent policy disagree: {error}"));
+        }
         if self.error.is_some() {
             cx.notify();
             return;
@@ -1204,76 +1361,307 @@ impl WorkflowScreen {
         self.saving.insert(path.clone());
         cx.notify();
         self.status = None;
+        self.isolation_notice = None;
+        self.isolation_error = None;
+        let saved_from = graph.clone();
+        let saved_path = path.clone();
+        let flow = self.flow.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match (policy, flow, root) {
+                        (Some(policy), Some(flow), Some(root)) => {
+                            let saved = save_policy_and_flow(&root, &flow, &graph, &policy)?;
+                            let outcome = isolation_install::install(&saved.policy, &root);
+                            Ok((saved.workflow, outcome.warning))
+                        }
+                        _ => graph.save(&path).map(|saved| (saved, None)),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_save(&saved_path, &saved_from, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Take a save's result, whether from the ordinary Save or from **Add
+    /// isolation**. A late result for a file the screen left is ignored; a
+    /// failure keeps the working graph and shows the error.
+    fn finish_save(
+        &mut self,
+        saved_path: &std::path::Path,
+        saved_from: &Workflow,
+        result: warp_flow_core::Result<(Workflow, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving.remove(saved_path);
+        match result {
+            Ok((saved, warning)) => {
+                if self.path().as_ref() != Some(&saved_path.to_path_buf()) {
+                    // The person moved to another repository/run while the
+                    // write was in flight; this result belongs to the file
+                    // they left, not to the screen now showing.
+                    return;
+                }
+                let appended = self
+                    .revisions
+                    .last()
+                    .is_none_or(|last| last.number != saved.revision);
+                if appended {
+                    self.revisions.push(Revision {
+                        number: saved.revision,
+                        steps: saved.steps.len(),
+                        who: "you",
+                        at: time_of_day(),
+                    });
+                }
+                // A run reads the graph it pinned when it started, so a save
+                // reaches the runs started after it and never the one already
+                // driving. The second sentence is the other fact a person
+                // saving at a desk needs: the queue refuses a dirty checkout
+                // at the merge.
+                self.status = Some(if appended {
+                    format!(
+                        "Saved — revision {}. A run that is already driving keeps the copy it                          pinned; this revision reaches the next run. Commit the file before a run                          reaches its merge: the queue refuses a dirty checkout.",
+                        saved.revision
+                    )
+                } else {
+                    format!(
+                        "Saved — revision {} (nothing changed). A run that is already driving                          keeps the copy it pinned; this revision reaches the next run. Commit the                          file before a run reaches its merge: the queue refuses a dirty checkout.",
+                        saved.revision
+                    )
+                });
+                self.isolation_notice = warning;
+                self.isolation_error = None;
+                self.loaded = Some(saved.clone());
+                if self.graph.as_ref() == Some(saved_from) {
+                    self.graph = Some(saved);
+                    self.dirty = false;
+                }
+                self.error = None;
+                self.reload_isolation();
+                cx.notify();
+            }
+            Err(error) => {
+                if self.path().as_ref() != Some(&saved_path.to_path_buf()) {
+                    return;
+                }
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// **Add isolation**: give an existing flow the auto-proposed agent, save
+    /// the flow and its policy together, and install the agent on this
+    /// machine. Unsaved edits are not swept into the isolation write.
+    fn add_isolation(&mut self, cx: &mut Context<Self>) {
+        self.isolation_error = None;
+        self.isolation_notice = None;
+        let Some(mut graph) = self.graph.clone() else {
+            return;
+        };
+        let Some(path) = self.path() else {
+            return;
+        };
+        if self.saving.contains(&path) {
+            return;
+        }
+        if self.dirty {
+            self.isolation_error = Some("Save your changes before adding isolation.".to_owned());
+            cx.notify();
+            return;
+        }
+        let (Some(root), Some(flow)) = (
+            self.repo_root.clone().or_else(|| self.repo.clone()),
+            self.flow.clone(),
+        ) else {
+            return;
+        };
+        let Some(policy) = propose_policy(&root, &graph) else {
+            self.isolation_error =
+                Some("This flow has no harness step to give an agent.".to_owned());
+            cx.notify();
+            return;
+        };
+        assign_flow_agent(&mut graph, &policy);
+        self.error = graph.validate().err().map(|error| error.to_string());
+        if let Err(error) = policy.validate(&graph, &graph.name) {
+            self.error = Some(format!("the flow and its agent policy disagree: {error}"));
+        }
+        if self.error.is_some() {
+            cx.notify();
+            return;
+        }
+        // The working graph carries the agent fields the save writes, so a
+        // later edit and the isolation actions are based on what landed.
+        self.graph = Some(graph.clone());
+        self.dirty = false;
+        self.saving.insert(path.clone());
+        self.status = None;
+        self.error = None;
         let saved_from = graph.clone();
         let saved_path = path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { graph.save(&path) })
+                .spawn(async move {
+                    let saved = save_policy_and_flow(&root, &flow, &graph, &policy)?;
+                    let outcome = isolation_install::install(&saved.policy, &root);
+                    Ok((saved.workflow, outcome.warning))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_save(&saved_path, &saved_from, result, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// **Install**: approve and install the flow's agent on this machine, off
+    /// the UI thread. A failure is a notice, never a reason to lose the flow.
+    fn install_isolation(&mut self, cx: &mut Context<Self>) {
+        self.isolation_error = None;
+        let Some(info) = self.isolation.clone() else {
+            return;
+        };
+        let Some(root) = self.repo_root.clone().or_else(|| self.repo.clone()) else {
+            return;
+        };
+        self.isolation_notice = Some("Installing the flow's agent…".to_owned());
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { isolation_install::install(&info.policy, &root) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.isolation_notice = match (outcome.installed, outcome.warning) {
+                    (true, Some(warning)) => Some(warning),
+                    (true, None) => {
+                        Some("The flow's agent is installed on this machine.".to_owned())
+                    }
+                    (false, Some(warning)) => Some(warning),
+                    (false, None) => Some("The flow's agent could not be installed.".to_owned()),
+                };
+                this.reload_isolation();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// **Decline**: remember that this machine will not install the flow's
+    /// agent; it is not asked again, and an explicit Install still works.
+    fn decline_isolation(&mut self, cx: &mut Context<Self>) {
+        self.isolation_error = None;
+        let Some(info) = self.isolation.clone() else {
+            return;
+        };
+        let Some(root) = self.repo_root.clone().or_else(|| self.repo.clone()) else {
+            return;
+        };
+        match isolation_install::decline(&info.policy, &root) {
+            Ok(()) => {
+                self.isolation_notice = Some(
+                    "This machine will not install the flow's agent unless you install it                      explicitly."
+                        .to_owned(),
+                );
+                self.reload_isolation();
+            }
+            Err(error) => self.isolation_error = Some(error),
+        }
+        cx.notify();
+    }
+
+    /// **Remove isolation**: clear the agent from the flow, delete its policy
+    /// and remove the machine's definitions. Unsaved edits are not swept in.
+    fn remove_isolation(&mut self, cx: &mut Context<Self>) {
+        self.isolation_error = None;
+        self.isolation_notice = None;
+        if self.dirty {
+            self.isolation_error = Some("Save your changes before removing isolation.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(info) = self.isolation.clone() else {
+            return;
+        };
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        let Some(path) = self.path() else {
+            return;
+        };
+        if self.saving.contains(&path) {
+            return;
+        }
+        let (Some(root), Some(flow)) = (
+            self.repo_root.clone().or_else(|| self.repo.clone()),
+            self.flow.clone(),
+        ) else {
+            return;
+        };
+        self.saving.insert(path.clone());
+        let saved_path = path.clone();
+        let agent = info.policy.agent.clone();
+        cx.spawn(async move |this, cx| {
+            let result: warp_flow_core::Result<(Workflow, Option<String>)> = cx
+                .background_executor()
+                .spawn(async move {
+                    let removed = remove_policy_and_flow(&root, &flow, &graph, &agent)?;
+                    let warning = isolation_install::uninstall(&info.policy).err();
+                    Ok((removed, warning))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.saving.remove(&saved_path);
                 match result {
-                    Ok(saved) => {
-                        if this.path().as_ref() != Some(&saved_path) {
-                            // The person moved to another repository/run while
-                            // the write was in flight; this result belongs to
-                            // the file they left, not to the screen now showing.
+                    Ok((removed, warning)) => {
+                        if this.path().as_ref() != Some(&saved_path.to_path_buf()) {
                             return;
                         }
                         let appended = this
                             .revisions
                             .last()
-                            .is_none_or(|last| last.number != saved.revision);
+                            .is_none_or(|last| last.number != removed.revision);
                         if appended {
                             this.revisions.push(Revision {
-                                number: saved.revision,
-                                steps: saved.steps.len(),
+                                number: removed.revision,
+                                steps: removed.steps.len(),
                                 who: "you",
                                 at: time_of_day(),
                             });
                         }
-                        // A run reads the graph it pinned when it started, so a
-                        // save reaches the runs started after it and never the
-                        // one already driving. The second sentence is the other
-                        // fact a person saving at a desk needs: the queue refuses
-                        // a dirty checkout at the merge.
-                        this.status = Some(if appended {
-                            format!(
-                                "Saved — revision {}. A run that is already driving keeps the \
-                                 copy it pinned; this revision reaches the next run. Commit the \
-                                 file before a run reaches its merge: the queue refuses a dirty \
-                                 checkout.",
-                                saved.revision
-                            )
-                        } else {
-                            format!(
-                                "Saved — revision {} (nothing changed). A run that is already \
-                                 driving keeps the copy it pinned; this revision reaches the \
-                                 next run. Commit the file before a run reaches its merge: the \
-                                 queue refuses a dirty checkout.",
-                                saved.revision
-                            )
-                        });
-                        this.loaded = Some(saved.clone());
-                        if this.graph.as_ref() == Some(&saved_from) {
-                            this.graph = Some(saved);
-                            this.dirty = false;
-                        }
+                        this.status = Some(format!(
+                            "Agent isolation removed — revision {}. The flow now runs as the                              harness's default agent.",
+                            removed.revision
+                        ));
+                        this.loaded = Some(removed.clone());
+                        this.graph = Some(removed);
+                        this.dirty = false;
                         this.error = None;
+                        this.isolation_notice = warning;
+                        this.isolation_error = None;
+                        this.reload_isolation();
                         cx.notify();
                     }
                     Err(error) => {
-                        if this.path().as_ref() != Some(&saved_path) {
+                        if this.path().as_ref() != Some(&saved_path.to_path_buf()) {
                             return;
                         }
-                        this.error = Some(error.to_string());
+                        this.isolation_error = Some(error.to_string());
                         cx.notify();
                     }
                 }
             });
         })
         .detach();
+        cx.notify();
     }
 }
 
@@ -1403,6 +1791,21 @@ impl WorkflowScreen {
     #[doc(hidden)]
     pub fn flow_for_probe(&self) -> Option<FlowRef> {
         self.flow.clone()
+    }
+
+    /// The flow's isolation state, for a probe: the agent id, whether this
+    /// machine approved it, whether it was declined and whether the installed
+    /// definitions match the policy.
+    #[doc(hidden)]
+    pub fn isolation_for_probe(&self) -> Option<(String, bool, bool, bool)> {
+        self.isolation.as_ref().map(|info| {
+            (
+                info.policy.agent.clone(),
+                info.approved,
+                info.declined,
+                info.current,
+            )
+        })
     }
 
     /// The exact file the editor reads and saves, resolved through the

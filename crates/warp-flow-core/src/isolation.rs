@@ -386,6 +386,47 @@ pub fn new_agent_id(repo_root: impl AsRef<Path>, flow_id: &str) -> String {
     format!("{AGENT_ID_PREFIX}{repo_part}-{flow_part}-{hash6}")
 }
 
+/// The auto-proposed policy for a flow: one agent for every harness step, no
+/// external skills and every capability denied.
+///
+/// Returns `None` when the flow has no harness step to assign: a flow of gates
+/// and questions has nothing to run in a session.
+pub fn propose_policy(repo_root: impl AsRef<Path>, workflow: &Workflow) -> Option<Policy> {
+    let steps: Vec<String> = workflow
+        .steps
+        .iter()
+        .filter(|step| step.kind == StepKind::Harness)
+        .map(|step| step.id.clone())
+        .collect();
+    if steps.is_empty() {
+        return None;
+    }
+    Some(Policy::base(
+        &workflow.name,
+        &new_agent_id(repo_root, &workflow.name),
+        steps,
+    ))
+}
+
+/// Write the policy's agent onto the harness steps the policy assigns.
+pub fn assign_flow_agent(workflow: &mut Workflow, policy: &Policy) {
+    for step in &mut workflow.steps {
+        if step.kind == StepKind::Harness && policy.steps.iter().any(|id| id == &step.id) {
+            step.agent = Some(policy.agent.clone());
+        }
+    }
+}
+
+/// Clear the given agent from the flow's steps, leaving other manual agents
+/// alone.
+pub fn clear_flow_agent(workflow: &mut Workflow, agent: &str) {
+    for step in &mut workflow.steps {
+        if step.declared_agent() == Some(agent) {
+            step.agent = None;
+        }
+    }
+}
+
 /// A lowercase `[a-z0-9]` slug with single hyphens, or `fallback` when the
 /// text has no usable character.
 fn slug(text: &str, fallback: &str) -> String {
@@ -538,6 +579,76 @@ fn write_new_policy(path: &Path, policy: &Policy) -> Result<()> {
     }
 }
 
+/// Remove a flow's agent policy and clear its agent from the flow's steps,
+/// bumping the flow revision.
+///
+/// The caller's graph must be based on the file's current revision. The policy
+/// file is removed first and restored if the flow write fails, so a failed
+/// removal never leaves a policy without its flow assignment.
+///
+/// # Errors
+///
+/// [`Error::Flow`] when the flow has no policy for `agent` or the policy
+/// belongs to another agent or flow, [`Error::Workflow`] when the file changed
+/// on disk, and [`Error::Io`] for a filesystem failure.
+pub fn remove_policy_and_flow(
+    repo_root: impl AsRef<Path>,
+    flow: &FlowRef,
+    workflow: &Workflow,
+    agent: &str,
+) -> Result<Workflow> {
+    let repo_root = repo_root.as_ref();
+    let flow_id = match flow {
+        FlowRef::Legacy => workflow.name.clone(),
+        FlowRef::Named(id) if id == &workflow.name => id.clone(),
+        FlowRef::Named(id) => {
+            return Err(Error::Flow(format!(
+                "flow file `{id}` cannot hold workflow `{}`; a named flow's name must equal its \
+                 id",
+                workflow.name
+            )));
+        }
+    };
+    let flow_file = flows::flow_path(repo_root, flow);
+    let current = Workflow::read(&flow_file)?;
+    if current.revision != workflow.revision {
+        return Err(Error::Workflow(format!(
+            "{}: the file changed on disk; reload before saving",
+            flow_file.display()
+        )));
+    }
+    let policy_file = policy_path(repo_root, agent);
+    let previous = match fs::read(&policy_file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Flow(format!(
+                "flow `{flow_id}` has no agent policy at {}",
+                policy_file.display()
+            )));
+        }
+        Err(error) => return Err(Error::io(&policy_file, error)),
+    };
+    let policy = Policy::parse(&String::from_utf8_lossy(&previous))?;
+    if policy.flow != flow_id || policy.agent != agent {
+        return Err(Error::Flow(format!(
+            "agent policy at {} belongs to agent `{}` of flow `{}`, not `{agent}` of `{flow_id}`",
+            policy_file.display(),
+            policy.agent,
+            policy.flow
+        )));
+    }
+    let mut next = workflow.clone();
+    clear_flow_agent(&mut next, agent);
+    next.revision = current.revision.saturating_add(1);
+    next.validate()?;
+    fs::remove_file(&policy_file).map_err(|error| Error::io(&policy_file, error))?;
+    if let Err(error) = next.write(&flow_file) {
+        let _ = fs::write(&policy_file, &previous);
+        return Err(error);
+    }
+    Ok(next)
+}
+
 /// Save a flow and its agent policy together, bumping both revisions.
 ///
 /// `flow` is the slot the flow occupies and `workflow` is the graph with the
@@ -577,8 +688,11 @@ pub fn save_policy_and_flow(
     policy.validate(workflow, &flow_id)?;
 
     let flow_file = flows::flow_path(repo_root, flow);
-    let current = Workflow::read(&flow_file)?;
-    let flow_changed = !same_graph_content(&current, workflow);
+    let current = match Workflow::read(&flow_file) {
+        Ok(current) => Some(current),
+        Err(_) if !flow_file.exists() => None,
+        Err(error) => return Err(error),
+    };
 
     let policy_file = policy_path(repo_root, &policy.agent);
     let current_policy = match fs::read_to_string(&policy_file) {
@@ -598,6 +712,36 @@ pub fn save_policy_and_flow(
             current_policy.flow
         )));
     }
+    let Some(current) = current else {
+        // The editor's first save of a fresh flow creates its file at the
+        // graph's next revision, the same rule `Workflow::save` uses when the
+        // file does not exist yet. A policy already at this agent's path is
+        // never overwritten by a new flow.
+        if current_policy.is_some() {
+            return Err(Error::Flow(format!(
+                "an agent policy for `{}` already exists at {}",
+                policy.agent,
+                policy_file.display()
+            )));
+        }
+        ensure_no_other_policy(repo_root, &flow_id, &policy_file)?;
+        let revision = workflow.revision.saturating_add(1);
+        let mut next_workflow = workflow.clone();
+        next_workflow.revision = revision;
+        let mut next_policy = policy.clone();
+        next_policy.revision = revision;
+        let text = next_policy.to_toml()?;
+        crate::artifact::write_atomic(&policy_file, &text)?;
+        if let Err(error) = next_workflow.write(&flow_file) {
+            let _ = fs::remove_file(&policy_file);
+            return Err(error);
+        }
+        return Ok(SavedPolicyFlow {
+            workflow: next_workflow,
+            policy: next_policy,
+        });
+    };
+    let flow_changed = !same_graph_content(&current, workflow);
     let policy_changed = !current_policy
         .as_ref()
         .is_some_and(|current| current.content_hash() == policy.content_hash());
@@ -1335,5 +1479,140 @@ depends_on = ["review"]
         let on_disk_policy = Policy::read(policy_path(dir.path(), AGENT)).expect("policy");
         assert_eq!(on_disk_policy.revision, 1);
         assert!(!on_disk_policy.capabilities.web);
+    }
+
+    #[test]
+    fn a_proposed_policy_assigns_every_harness_step() {
+        let dir = TempDir::new();
+        let mut workflow = Workflow::parse(
+            r#"schema = 3
+name = "example"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+"#,
+        )
+        .expect("the workflow parses");
+        let policy = propose_policy(dir.path(), &workflow).expect("a harness flow gets a policy");
+        assert_eq!(policy.flow, "example");
+        assert_eq!(policy.steps, vec!["code".to_owned(), "review".to_owned()]);
+        assert!(is_valid_agent_id(&policy.agent), "{}", policy.agent);
+        assert_eq!(policy.revision, 1);
+        assert!(policy.skills.is_empty() && !policy.capabilities.web);
+        assign_flow_agent(&mut workflow, &policy);
+        assert_eq!(
+            workflow.steps[0].agent.as_deref(),
+            Some(policy.agent.as_str())
+        );
+        assert_eq!(
+            workflow.steps[1].agent.as_deref(),
+            Some(policy.agent.as_str())
+        );
+        assert_eq!(workflow.steps[2].agent, None);
+        policy
+            .validate(&workflow, "example")
+            .expect("the assigned graph matches");
+
+        let only_gate = Workflow::parse(
+            r#"schema = 3
+name = "gates"
+revision = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+"#,
+        )
+        .expect("the gate-only workflow parses");
+        assert!(propose_policy(dir.path(), &only_gate).is_none());
+        clear_flow_agent(&mut workflow, &policy.agent);
+        assert!(workflow.steps.iter().all(|step| step.agent.is_none()));
+    }
+
+    #[test]
+    fn saving_a_policy_for_a_missing_flow_creates_it_at_the_next_revision() {
+        let dir = TempDir::new();
+        let workflow = flow_with_agent("example", AGENT);
+        let policy = policy_for("example", AGENT, &["code", "review"]);
+        let saved = save_policy_and_flow(dir.path(), &FlowRef::Legacy, &workflow, &policy)
+            .expect("creates");
+        assert_eq!(
+            saved.workflow.revision, 2,
+            "a missing file is written at the graph's next revision"
+        );
+        assert_eq!(saved.policy.revision, 2);
+        let on_disk = Workflow::read(layout::workflow_file(dir.path())).expect("the flow");
+        assert_eq!(on_disk.revision, 2);
+        let on_disk_policy = Policy::read(policy_path(dir.path(), AGENT)).expect("the policy");
+        assert_eq!(on_disk_policy.revision, 2);
+        let set = FlowSet::discover(dir.path()).expect("discover");
+        assert_eq!(
+            set.resolve(None)
+                .expect("resolve")
+                .policy
+                .expect("the policy attaches")
+                .revision,
+            2
+        );
+
+        let same =
+            save_policy_and_flow(dir.path(), &FlowRef::Legacy, &saved.workflow, &saved.policy)
+                .expect("a no-op save");
+        assert_eq!(same.workflow.revision, 2);
+
+        // A new flow never overwrites a policy already at the agent's path.
+        let other = TempDir::new();
+        write_policy(
+            other.path(),
+            AGENT,
+            &policy_for("example", AGENT, &["code", "review"]),
+        );
+        let error = save_policy_and_flow(other.path(), &FlowRef::Legacy, &workflow, &policy)
+            .expect_err("an existing policy is not overwritten");
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert!(!layout::workflow_file(other.path()).exists());
+    }
+
+    #[test]
+    fn removing_a_policy_clears_the_agent_and_bumps_the_flow() {
+        let dir = TempDir::new();
+        let created = create_flow_with_policy(
+            dir.path(),
+            &flow_with_agent("example", AGENT),
+            &policy_for("example", AGENT, &["code", "review"]),
+        )
+        .expect("create");
+        let mut workflow = created.flow.workflow.clone();
+        workflow.revision = 1;
+        let removed = remove_policy_and_flow(dir.path(), &FlowRef::Legacy, &workflow, AGENT)
+            .expect("removes");
+        assert_eq!(removed.revision, 2);
+        assert!(removed.steps.iter().all(|step| step.agent.is_none()));
+        assert!(!policy_path(dir.path(), AGENT).exists());
+        let set = FlowSet::discover(dir.path()).expect("discover");
+        let resolved = set.resolve(None).expect("resolve");
+        assert!(resolved.policy.is_none());
+        assert_eq!(resolved.workflow.revision, 2);
+
+        let error = remove_policy_and_flow(dir.path(), &FlowRef::Legacy, &workflow, AGENT)
+            .expect_err("a stale base is refused");
+        assert!(error.to_string().contains("changed on disk"), "{error}");
+        let error = remove_policy_and_flow(dir.path(), &FlowRef::Legacy, &removed, AGENT)
+            .expect_err("a second removal finds no policy");
+        assert!(error.to_string().contains("no agent policy"), "{error}");
     }
 }

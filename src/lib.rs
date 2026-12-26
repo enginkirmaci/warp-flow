@@ -8,6 +8,7 @@ pub mod door;
 pub mod explain;
 pub mod host;
 pub mod instance;
+pub mod isolation_install;
 pub mod logging;
 pub mod notify;
 pub mod paths;

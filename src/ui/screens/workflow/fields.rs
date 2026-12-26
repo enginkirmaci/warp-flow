@@ -9,9 +9,10 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, SharedString, Window, div, px};
+use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, px};
 use gpui_kit::component::input::InputState;
 use warp_flow_core::graph::{Edge, OnExhausted, Step, StepKind, Trigger};
+use warp_flow_core::isolation::propose_policy;
 use warpui_kit_core::field;
 use warpui_kit_core::settings as kit;
 
@@ -20,7 +21,7 @@ use crate::theme;
 use crate::ui::select::{self, Choice, Select};
 
 use super::helpers::{
-    label_row, mode_chip, quiet_word, settle_catalog_fields, step_chip, with_current,
+    action_link, label_row, mode_chip, quiet_word, settle_catalog_fields, step_chip, with_current,
 };
 use super::{
     CATALOG_FIELDS, CatalogField, FIELD_ROW_HEIGHT, LABEL_WIDTH, NO_CATALOG, WorkflowScreen,
@@ -406,6 +407,218 @@ impl WorkflowScreen {
         self.open_select = None;
         self.refill_fields(window, cx);
         cx.notify();
+    }
+
+    /// The flow's agent isolation: the committed policy and this machine's
+    /// install state, or the auto-proposal for a flow that has none yet.
+    pub(super) fn isolation_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.repo.is_none() || self.read_only {
+            return div().into_any_element();
+        }
+        let harness_steps = self
+            .graph
+            .as_ref()
+            .map(|graph| {
+                graph
+                    .steps
+                    .iter()
+                    .filter(|step| step.kind == StepKind::Harness)
+                    .count()
+            })
+            .unwrap_or(0);
+        let mut section = div()
+            .id("flow-isolation-section")
+            .debug_selector(|| "flow-isolation-section".into())
+            .flex()
+            .flex_col()
+            .gap(px(theme::scaled(6.)))
+            .pt(px(theme::scaled(10.)))
+            .border_t_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_muted())
+                    .child("Agent isolation"),
+            );
+
+        if let Some(problem) = &self.isolation_problem {
+            section = section.child(
+                div()
+                    .debug_selector(|| "flow-isolation-problem".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::WARN)
+                    .whitespace_normal()
+                    .child(format!("The flow's agent policy cannot be used: {problem}")),
+            );
+        } else if let Some(info) = &self.isolation {
+            let steps = info.policy.steps.join(", ");
+            section = section.child(
+                div()
+                    .debug_selector(|| "flow-isolation-agent".into())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text())
+                    .whitespace_normal()
+                    .child(format!(
+                        "{} · revision {} · steps: {steps}",
+                        info.policy.agent, info.policy.revision
+                    )),
+            );
+            let status = if let Some(error) = &info.last_error {
+                format!("Install failed on this machine: {error}")
+            } else if info.current && info.approved && info.outdated_dsh {
+                "Installed, but its DSH preset is outdated; install it again.".to_owned()
+            } else if info.current && info.approved {
+                "Installed on this machine.".to_owned()
+            } else if info.declined {
+                "Not installed on this machine (declined).".to_owned()
+            } else if info.approved {
+                "Approved on this machine, not installed yet.".to_owned()
+            } else {
+                "Not installed on this machine. Installing needs your approval.".to_owned()
+            };
+            section = section.child(
+                div()
+                    .debug_selector(|| "flow-isolation-status".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(if info.last_error.is_some() {
+                        theme::WARN
+                    } else {
+                        theme::text_dim()
+                    })
+                    .whitespace_normal()
+                    .child(status),
+            );
+            if !info.caveats.is_empty() {
+                section = section.child(
+                    div()
+                        .debug_selector(|| "flow-isolation-caveats".into())
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_dim())
+                        .whitespace_normal()
+                        .child(format!("Not fully enforced: {}", info.caveats.join("; "))),
+                );
+            }
+            let install_label = if info.current { "Reinstall" } else { "Install" };
+            let mut actions =
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(6.))
+                    .child(action_link(
+                        "flow-isolation-install",
+                        install_label,
+                        Some("Install this flow's agent on this machine."),
+                        cx.listener(|this, _, _, cx| this.install_isolation(cx)),
+                    ));
+            if !info.approved && !info.declined {
+                actions = actions.child(action_link(
+                    "flow-isolation-decline",
+                    "Decline",
+                    Some(
+                        "Do not install this flow's agent on this machine; it is not asked \
+                         again.",
+                    ),
+                    cx.listener(|this, _, _, cx| this.decline_isolation(cx)),
+                ));
+            }
+            actions = actions.child(action_link(
+                "flow-isolation-remove",
+                "Remove isolation",
+                Some(
+                    "Clear this flow's agent, delete its policy and remove the machine's \
+                     definitions.",
+                ),
+                cx.listener(|this, _, _, cx| this.remove_isolation(cx)),
+            ));
+            section = section.child(actions);
+        } else {
+            // No committed policy: show the auto-proposal so the person sees
+            // what Save will add, or offer Add isolation to an existing flow.
+            let root = self
+                .repo_root
+                .clone()
+                .or_else(|| self.repo.clone())
+                .unwrap_or_default();
+            let proposal = self
+                .graph
+                .as_ref()
+                .and_then(|graph| propose_policy(&root, graph));
+            match proposal {
+                Some(policy) if harness_steps > 0 => {
+                    let steps = policy.steps.len();
+                    let text = if self.loaded.is_none() {
+                        format!(
+                            "No agent yet. Saving this new flow adds `{}` for {steps} harness \
+                             step{} and installs it on this machine.",
+                            policy.agent,
+                            if steps == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!(
+                            "No agent yet. Adding isolation gives this flow `{}` for {steps} \
+                             harness step{} and installs it on this machine.",
+                            policy.agent,
+                            if steps == 1 { "" } else { "s" }
+                        )
+                    };
+                    section = section.child(
+                        div()
+                            .debug_selector(|| "flow-isolation-proposal".into())
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_dim())
+                            .whitespace_normal()
+                            .child(text),
+                    );
+                    if self.loaded.is_some() {
+                        section =
+                            section
+                                .child(div().flex().items_center().gap_x(px(6.)).child(action_link(
+                                "flow-isolation-add",
+                                "Add isolation",
+                                Some(
+                                    "Give this flow its own agent and install it on this machine.",
+                                ),
+                                cx.listener(|this, _, _, cx| this.add_isolation(cx)),
+                            )));
+                    }
+                }
+                _ => {
+                    section = section.child(
+                        div()
+                            .debug_selector(|| "flow-isolation-empty".into())
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_dim())
+                            .whitespace_normal()
+                            .child("This flow has no harness step to give an agent."),
+                    );
+                }
+            }
+        }
+        if let Some(notice) = &self.isolation_notice {
+            section = section.child(
+                div()
+                    .debug_selector(|| "flow-isolation-notice".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .whitespace_normal()
+                    .child(notice.clone()),
+            );
+        }
+        if let Some(error) = &self.isolation_error {
+            section = section.child(
+                div()
+                    .debug_selector(|| "flow-isolation-error".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::DANGER)
+                    .whitespace_normal()
+                    .child(error.clone()),
+            );
+        }
+        section.into_any_element()
     }
 
     /// The selected step's dependencies as chips: one per other step in the

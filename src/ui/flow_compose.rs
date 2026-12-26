@@ -129,9 +129,11 @@
 //!   `flow-compose-cancel`
 //! - `flow-compose-suggestion`, `flow-compose-suggestion-dismiss`
 //! - `flow-compose-error`, `flow-compose-progress`
+//! - `flow-compose-notice` (an Add whose agent install was partial or failed)
 //! - `flow-compose-draft`, `flow-compose-draft-name`,
 //!   `flow-compose-draft-meta`, `flow-compose-draft-chain`,
-//!   `flow-compose-draft-based-on`, `flow-compose-adding`,
+//!   `flow-compose-draft-based-on`, `flow-compose-isolation`,
+//!   `flow-compose-adding`,
 //!   `flow-compose-add`, `flow-compose-discard`
 //! - `flow-compose-example`, `flow-compose-example-label`,
 //!   `flow-compose-example-trigger`
@@ -169,6 +171,7 @@ use warpui_kit_core::A11y as _;
 use warpui_kit_core::{controls, field, icon, shell};
 
 use crate::author_host::{AuthorPhase, AuthorRequest, AuthorSnapshot, AuthorStartError, Authoring};
+use crate::isolation_install;
 use crate::store::{FlowView, Snapshot};
 use crate::theme;
 use crate::ui::flow_chain::render_chain;
@@ -177,6 +180,7 @@ use crate::ui::plural;
 use warp_flow_core::author::Draft;
 use warp_flow_core::flows::{CreatedFlow, FlowRef, create_flow};
 use warp_flow_core::graph::{StepKind, Workflow};
+use warp_flow_core::isolation::{assign_flow_agent, create_flow_with_policy, propose_policy};
 
 /// How often the composer polls the authoring host while a draft is being
 /// generated. The poll is an in-memory snapshot read; it never touches the
@@ -602,6 +606,10 @@ pub struct FlowCompose {
     /// The inline error (start refusal, snapshot failure, invalid artifact or
     /// Add failure). Retained beside the prompt/example/draft for recovery.
     error: Option<String>,
+    /// A notice after a successful Add whose agent install was partial or
+    /// failed, or whose flow has no harness step to isolate. The flow is added
+    /// either way.
+    notice: Option<String>,
     /// Invalidates late authoring polls and late Add completions. It moves
     /// whenever a new job starts or the current one is cancelled, discarded,
     /// reset or left.
@@ -655,6 +663,7 @@ impl FlowCompose {
             author_phase: None,
             draft: None,
             error: None,
+            notice: None,
             operation: 0,
             prompt_clear_epoch: 0,
             prompt_cleared_epoch: 0,
@@ -1002,6 +1011,7 @@ impl FlowCompose {
                 self.author_phase = Some(AuthorPhase::Preparing);
                 self.draft = None;
                 self.error = None;
+                self.notice = None;
                 self.spawn_author_poll(operation, cx);
             }
             Err(error) => {
@@ -1035,6 +1045,7 @@ impl FlowCompose {
         self.operation = self.operation.wrapping_add(1);
         self.draft = None;
         self.error = None;
+        self.notice = None;
         self.author_phase = None;
         self.state = ComposeState::Composing;
         cx.notify();
@@ -1057,11 +1068,36 @@ impl FlowCompose {
         self.state = ComposeState::Adding;
         self.author_phase = None;
         self.error = None;
+        self.notice = None;
+        // A flow with harness steps gets its own agent: the auto-proposed
+        // policy assigns every harness step, and the flow and its policy are
+        // written together. **Add flow** is the final approval; a failed
+        // install still adds the flow and leaves a notice.
+        let (write_workflow, policy) = match propose_policy(&self.repo_path, &workflow) {
+            Some(policy) => {
+                let mut assigned = workflow;
+                assign_flow_agent(&mut assigned, &policy);
+                (assigned, Some(policy))
+            }
+            None => (workflow, None),
+        };
         let repo = self.repo_path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { create_flow(&repo, &workflow) })
+                .spawn(async move {
+                    match policy {
+                        Some(policy) => {
+                            let created = create_flow_with_policy(&repo, &write_workflow, &policy)?;
+                            let outcome = isolation_install::install(&created.policy, &repo);
+                            Ok((created.flow, outcome.warning))
+                        }
+                        None => {
+                            let created = create_flow(&repo, &write_workflow)?;
+                            Ok((created, None))
+                        }
+                    }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| this.finish_add(operation, result, cx));
         })
@@ -1076,20 +1112,21 @@ impl FlowCompose {
     fn finish_add(
         &mut self,
         operation: u64,
-        result: warp_flow_core::Result<CreatedFlow>,
+        result: warp_flow_core::Result<(CreatedFlow, Option<String>)>,
         cx: &mut Context<Self>,
     ) {
         if self.operation != operation || self.state != ComposeState::Adding {
             return;
         }
         match result {
-            Ok(created) => {
+            Ok((created, warning)) => {
                 let repo = self.repo_path.clone();
                 self.operation = self.operation.wrapping_add(1);
                 self.state = ComposeState::Composing;
                 self.author_phase = None;
                 self.draft = None;
                 self.error = None;
+                self.notice = warning;
                 self.request_prompt_clear();
                 let had_selection = self.selected.take().is_some();
                 self.picker_open = false;
@@ -1135,6 +1172,7 @@ impl FlowCompose {
         self.author_phase = None;
         self.draft = None;
         self.error = None;
+        self.notice = None;
         self.suggestion = None;
         self.request_prompt_clear();
         let had_selection = self.selected.take().is_some();
@@ -2192,6 +2230,25 @@ impl FlowCompose {
             .into_any_element()
     }
 
+    /// The warning band after a successful Add whose agent install was partial
+    /// or failed: the flow is already in the repository.
+    fn render_notice(&self) -> AnyElement {
+        let notice = self.notice.clone().unwrap_or_default();
+        div()
+            .id("flow-compose-notice")
+            .debug_selector(|| "flow-compose-notice".into())
+            .role(Role::Status)
+            .aria_label(notice.clone())
+            .test_support()
+            .w_full()
+            .text_size(px(theme::font_sub()))
+            .line_height(relative(1.45))
+            .text_color(theme::WARN)
+            .whitespace_normal()
+            .child(notice)
+            .into_any_element()
+    }
+
     /// The progress line while the host prepares or drafts the flow.
     fn render_progress(&self) -> AnyElement {
         let text = self.progress_text();
@@ -2367,6 +2424,27 @@ impl FlowCompose {
             .bg(theme::well())
             .child(head)
             .child(render_chain("flow-compose-draft-chain", workflow));
+        if let Some(policy) = propose_policy(&self.repo_path, workflow) {
+            let count = policy.steps.len();
+            let text = format!(
+                "Agent isolation: `{}` will run {} harness step{} — added with the flow and \
+                 installed on this machine.",
+                policy.agent,
+                count,
+                if count == 1 { "" } else { "s" }
+            );
+            card = card.child(
+                div()
+                    .id("flow-compose-isolation")
+                    .debug_selector(|| "flow-compose-isolation".into())
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(text),
+            );
+        }
         if adding {
             let text = "Adding the flow to the repository…";
             card = card.child(
@@ -2596,6 +2674,9 @@ impl Render for FlowCompose {
             .child(self.render_actions(cx));
         if self.error.is_some() {
             root = root.child(self.render_error());
+        }
+        if self.notice.is_some() {
+            root = root.child(self.render_notice());
         }
         if self.state == ComposeState::Generating {
             root = root.child(self.render_progress());

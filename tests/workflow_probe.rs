@@ -32,8 +32,15 @@ fn scratch_home(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
-    // SAFETY: the probe holds HOME_LOCK for its whole scenario.
-    unsafe { std::env::set_var("HOME", &home) };
+    // SAFETY: the probe holds HOME_LOCK for its whole scenario. The agent
+    // materializer honors DSH_HOME and XDG_CONFIG_HOME as well as HOME, so
+    // they must point into the scratch home too: a probe must never write the
+    // real OpenCode agents or DSH profile.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        std::env::set_var("DSH_HOME", home.join(".dsh"));
+    }
     home
 }
 
@@ -220,6 +227,26 @@ fn settle(cx: &mut VisualTestContext) {
     for _ in 0..4 {
         cx.run_until_parked();
         cx.update(|window, cx| drop(window.draw(cx)));
+    }
+}
+
+/// Poll until an asynchronous editor action has landed. The editor's Save,
+/// Add isolation and Install work run on a background task and come back
+/// through the window's update; `settle` alone may run before they finish.
+fn pump_until(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done(cx) {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -3157,6 +3184,230 @@ fn a_broken_or_missing_named_flow_is_reported_and_never_overwritten(cx: &mut Tes
     assert!(
         !repo.parent().expect("home").join("escape.toml").exists(),
         "an invalid id never escapes the .flow folder"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+const ISOLATION_AGENT: &str = "warp-flow-demo-probe-7f3a01";
+
+const ISOLATED_FLOW: &str = r#"
+schema = 3
+name = "isolated"
+revision = 3
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "warp-flow-demo-probe-7f3a01"
+"#;
+
+#[gpui_kit::gpui::test]
+fn a_new_repository_flow_save_adds_its_agent_and_policy(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("first-save-isolation");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    let handle = open_repository(cx, &repo);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    assert!(cx.debug_bounds("flow-isolation-section").is_some());
+    assert!(
+        cx.debug_bounds("flow-isolation-proposal").is_some(),
+        "a fresh flow shows the proposal before Save"
+    );
+    assert!(
+        cx.debug_bounds("flow-isolation-add").is_none(),
+        "a fresh flow is provisioned by Save, not by a separate Add"
+    );
+
+    click(cx, "flow-workflow-save");
+    pump_until(cx, "the first save to land its policy", |_cx| {
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo)).is_ok_and(|flow| {
+            flow.revision == 2 && flow.steps.iter().any(|step| step.agent.is_some())
+        })
+    });
+    let written =
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo)).expect("the saved flow");
+    assert_eq!(written.revision, 2);
+    let agent = written
+        .steps
+        .iter()
+        .find_map(|step| step.agent.clone())
+        .expect("the harness steps name the flow agent");
+    let mut harness: Vec<&str> = written
+        .steps
+        .iter()
+        .filter(|step| step.kind == warp_flow_core::graph::StepKind::Harness)
+        .map(|step| step.id.as_str())
+        .collect();
+    for step in &written.steps {
+        if step.kind == warp_flow_core::graph::StepKind::Harness {
+            assert_eq!(
+                step.agent.as_deref(),
+                Some(agent.as_str()),
+                "harness step `{}` runs as the flow agent",
+                step.id
+            );
+        } else {
+            assert_eq!(step.agent, None, "step `{}` is not a harness step", step.id);
+        }
+    }
+    assert!(!harness.is_empty());
+    let policy_path = warp_flow_core::layout::agent_policy_file(&repo, &agent);
+    let policy = warp_flow_core::isolation::Policy::read(&policy_path).expect("the policy file");
+    assert_eq!(policy.flow, written.name);
+    assert_eq!(policy.revision, 2);
+    let mut claimed: Vec<&str> = policy.steps.iter().map(String::as_str).collect();
+    claimed.sort_unstable();
+    harness.sort_unstable();
+    assert_eq!(claimed, harness);
+
+    pump_until(cx, "the isolation section to show the policy", |cx| {
+        handle
+            .read_with(cx, |host, cx| host.0.read(cx).isolation_for_probe())
+            .ok()
+            .flatten()
+            .is_some()
+    });
+    let (shown, approved, declined, current) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).isolation_for_probe())
+        .expect("the window is open")
+        .expect("the policy is shown");
+    assert_eq!(shown, agent);
+    assert!(approved, "the first save approved the install");
+    assert!(!declined);
+    assert!(current, "the install finished against the saved policy");
+    assert!(cx.debug_bounds("flow-isolation-install").is_some());
+    assert!(cx.debug_bounds("flow-isolation-remove").is_some());
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn an_existing_flow_adds_and_removes_isolation_from_the_editor(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("add-isolation");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    select(&handle, cx, 0);
+    assert!(
+        cx.debug_bounds("flow-isolation-add").is_some(),
+        "an existing flow without a policy offers Add isolation"
+    );
+    assert!(cx.debug_bounds("flow-isolation-remove").is_none());
+
+    click(cx, "flow-isolation-add");
+    pump_until(cx, "the flow and its policy to be saved", |_cx| {
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo)).is_ok_and(|flow| {
+            flow.revision == 5 && flow.steps.iter().any(|step| step.agent.is_some())
+        })
+    });
+    let with_agent =
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo)).expect("the saved flow");
+    assert_eq!(with_agent.revision, 5);
+    let agent = with_agent
+        .steps
+        .iter()
+        .find_map(|step| step.agent.clone())
+        .expect("the harness steps name the flow agent");
+    assert_eq!(with_agent.steps[0].agent.as_deref(), Some(agent.as_str()));
+    assert_eq!(with_agent.steps[1].agent.as_deref(), Some(agent.as_str()));
+    assert_eq!(with_agent.steps[2].agent, None, "the gate carries no agent");
+    let policy_path = warp_flow_core::layout::agent_policy_file(&repo, &agent);
+    let policy = warp_flow_core::isolation::Policy::read(&policy_path).expect("the policy file");
+    assert_eq!(policy.flow, "implement");
+    assert_eq!(policy.revision, 5);
+    assert_eq!(policy.steps, vec!["analyze".to_owned(), "code".to_owned()]);
+
+    pump_until(cx, "the isolation section to show the policy", |cx| {
+        cx.debug_bounds("flow-isolation-remove").is_some()
+    });
+    assert!(cx.debug_bounds("flow-isolation-add").is_none());
+
+    click(cx, "flow-isolation-remove");
+    pump_until(cx, "the policy to be removed", |_cx| {
+        !warp_flow_core::layout::agent_policy_file(&repo, &agent).exists()
+            && Workflow::read(warp_flow_core::layout::workflow_file(&repo)).is_ok_and(|flow| {
+                flow.revision == 6 && flow.steps.iter().all(|step| step.agent.is_none())
+            })
+    });
+    let removed =
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo)).expect("the saved flow");
+    assert_eq!(removed.revision, 6);
+    assert!(removed.steps.iter().all(|step| step.agent.is_none()));
+    pump_until(cx, "the isolation section to show no policy", |cx| {
+        cx.debug_bounds("flow-isolation-add").is_some()
+            && cx.debug_bounds("flow-isolation-remove").is_none()
+    });
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_policy_without_local_approval_can_be_declined_or_installed(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("isolation-approval");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    let mut policy = warp_flow_core::isolation::Policy::base(
+        "isolated",
+        ISOLATION_AGENT,
+        vec!["code".to_owned()],
+    );
+    policy.revision = 3;
+    let policy_path = warp_flow_core::layout::agent_policy_file(&repo, ISOLATION_AGENT);
+    std::fs::create_dir_all(policy_path.parent().expect("agents folder")).expect("agents folder");
+    std::fs::write(&policy_path, policy.to_toml().expect("policy toml")).expect("policy file");
+    let handle = open_template(cx, &repo, ISOLATED_FLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    select(&handle, cx, 0);
+
+    assert!(cx.debug_bounds("flow-isolation-install").is_some());
+    assert!(
+        cx.debug_bounds("flow-isolation-decline").is_some(),
+        "an unapproved policy from another machine offers one approval"
+    );
+    let (agent, approved, declined, current) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).isolation_for_probe())
+        .expect("the window is open")
+        .expect("the policy is shown");
+    assert_eq!(agent, ISOLATION_AGENT);
+    assert!(!approved && !declined && !current);
+
+    click(cx, "flow-isolation-decline");
+    pump_until(cx, "the decline to be recorded", |cx| {
+        handle
+            .read_with(cx, |host, cx| host.0.read(cx).isolation_for_probe())
+            .ok()
+            .flatten()
+            .is_some_and(|(_, approved, declined, _)| declined && !approved)
+    });
+    assert!(
+        cx.debug_bounds("flow-isolation-decline").is_none(),
+        "a remembered decline is not asked again"
+    );
+    assert!(cx.debug_bounds("flow-isolation-install").is_some());
+
+    click(cx, "flow-isolation-install");
+    pump_until(cx, "the install to be recorded", |cx| {
+        handle
+            .read_with(cx, |host, cx| host.0.read(cx).isolation_for_probe())
+            .ok()
+            .flatten()
+            .is_some_and(|(_, approved, declined, current)| approved && !declined && current)
+    });
+    assert!(
+        cx.debug_bounds("flow-isolation-install").is_some(),
+        "an explicit Install works after a decline"
     );
 
     let _ = std::fs::remove_dir_all(&home);

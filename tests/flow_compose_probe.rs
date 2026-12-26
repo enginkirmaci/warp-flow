@@ -883,6 +883,7 @@ fn open_host_with(
     repo: &Path,
     fake: Arc<FakeAuthor>,
 ) -> (WindowHandle<Host>, VisualTestContext) {
+    ensure_probe_installer();
     cx.update(gpui_kit::init);
     cx.update(theme::apply_kit_theme);
     let snapshot = snapshot.clone();
@@ -895,6 +896,28 @@ fn open_host_with(
     visual.update(|window, _| window.activate_window());
     settle(&mut visual);
     (handle, visual)
+}
+
+/// The composer installs a new flow's agent after it is added. A probe must
+/// never write the real OpenCode or DSH config, so one no-op installer serves
+/// the whole binary; the flow named `warninstall` gets a failed-install notice.
+fn ensure_probe_installer() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        warp_flow::isolation_install::set_installer_for_probe(Some(Arc::new(|policy, _root| {
+            if policy.flow == "warninstall" {
+                warp_flow::isolation_install::InstallOutcome {
+                    installed: false,
+                    warning: Some("the agent could not be installed in the probe".to_owned()),
+                }
+            } else {
+                warp_flow::isolation_install::InstallOutcome {
+                    installed: true,
+                    warning: None,
+                }
+            }
+        })));
+    });
 }
 
 fn settle(cx: &mut VisualTestContext) {
@@ -2119,6 +2142,105 @@ fn add_flow_writes_the_legacy_slot_for_an_empty_repo_at_revision_one(cx: &mut Te
     assert_eq!(repo.flows.len(), 1);
     assert_eq!(repo.flows[0].id.as_deref(), Some("firstflow"));
     assert!(repo.flows[0].is_valid());
+}
+
+#[gpui_kit::gpui::test]
+fn add_flow_with_harness_steps_writes_its_agent_policy(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("compose-policy");
+    let empty = scratch.repo("empty", &[]);
+    let snapshot = store::scan(std::slice::from_ref(&empty));
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_host_with(cx, &snapshot, &empty, fake.clone());
+    set_prompt(handle, &mut cx, "Draft a flow with an agent");
+    click(&mut cx, "flow-compose-generate");
+    fake.finish_done(&empty, draft_for("agentflow"));
+    pump_until(&mut cx, "the draft card", |cx| {
+        cx.debug_bounds(selector("flow-compose-draft")).is_some()
+    });
+    assert!(
+        cx.debug_bounds(selector("flow-compose-isolation"))
+            .is_some(),
+        "the draft shows the proposed agent before Add"
+    );
+
+    click(&mut cx, "flow-compose-add");
+    pump_until(&mut cx, "the Added event", |cx| {
+        events(handle, cx)
+            .iter()
+            .any(|event| matches!(event, FlowComposeEvent::Added { .. }))
+    });
+    let legacy = flow_path(&empty, &FlowRef::Legacy);
+    let written = Workflow::read(&legacy).expect("the written flow");
+    let agent = written
+        .steps
+        .iter()
+        .find_map(|step| step.agent.clone())
+        .expect("the harness steps name an agent");
+    assert!(agent.starts_with("warp-flow-"), "{agent}");
+    for step in &written.steps {
+        if step.kind == warp_flow_core::graph::StepKind::Harness {
+            assert_eq!(
+                step.agent.as_deref(),
+                Some(agent.as_str()),
+                "harness step `{}` runs as the flow's agent",
+                step.id
+            );
+        } else {
+            assert_eq!(step.agent, None, "gate `{}` carries no agent", step.id);
+        }
+    }
+    let policy_path = warp_flow_core::layout::agent_policy_file(&empty, &agent);
+    let policy = warp_flow_core::isolation::Policy::read(&policy_path).expect("the policy file");
+    assert_eq!(policy.flow, "agentflow");
+    assert_eq!(policy.revision, 1);
+    assert_eq!(policy.steps, vec!["plan".to_owned(), "report".to_owned()]);
+    assert!(policy.skills.is_empty() && !policy.capabilities.web);
+    assert_no_selector(&mut cx, "flow-compose-notice");
+    assert_eq!(compose_state(handle, &mut cx), ComposeState::Composing);
+
+    let _ = std::fs::remove_dir_all(&empty);
+}
+
+#[gpui_kit::gpui::test]
+fn add_flow_shows_a_notice_when_the_agent_install_fails(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("compose-policy-warning");
+    let empty = scratch.repo("empty", &[]);
+    let snapshot = store::scan(std::slice::from_ref(&empty));
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_host_with(cx, &snapshot, &empty, fake.clone());
+    set_prompt(handle, &mut cx, "Draft a flow whose install fails");
+    click(&mut cx, "flow-compose-generate");
+    fake.finish_done(&empty, draft_for("warninstall"));
+    pump_until(&mut cx, "the draft card", |cx| {
+        cx.debug_bounds(selector("flow-compose-draft")).is_some()
+    });
+    click(&mut cx, "flow-compose-add");
+    pump_until(&mut cx, "the Added event", |cx| {
+        events(handle, cx)
+            .iter()
+            .any(|event| matches!(event, FlowComposeEvent::Added { .. }))
+    });
+
+    let legacy = flow_path(&empty, &FlowRef::Legacy);
+    assert!(
+        legacy.is_file(),
+        "the flow is added even when its agent is not"
+    );
+    let written = Workflow::read(&legacy).expect("the written flow");
+    let agent = written
+        .steps
+        .iter()
+        .find_map(|step| step.agent.clone())
+        .expect("the flow names its agent");
+    assert!(
+        warp_flow_core::layout::agent_policy_file(&empty, &agent).is_file(),
+        "the policy is saved with the flow"
+    );
+    assert_selector(&mut cx, "flow-compose-notice");
+    assert_no_selector(&mut cx, "flow-compose-error");
+    assert_eq!(compose_state(handle, &mut cx), ComposeState::Composing);
+
+    let _ = std::fs::remove_dir_all(&empty);
 }
 
 #[gpui_kit::gpui::test]
