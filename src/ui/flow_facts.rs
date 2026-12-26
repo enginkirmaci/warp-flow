@@ -238,6 +238,7 @@ fn harness_facts(step: &Step) -> Vec<Fact> {
     vec![
         declared_fact("skill", "Skill", step.skill.as_deref(), "not set"),
         declared_fact("harness", "Harness", step.harness.as_deref(), "not set"),
+        declared_fact("agent", "Agent", step.agent.as_deref(), "not set"),
         declared_fact("model", "Model", step.model.as_deref(), "not set"),
         declared_fact("effort", "Effort", step.effort.as_deref(), "not set"),
     ]

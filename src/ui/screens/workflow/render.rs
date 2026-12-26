@@ -924,8 +924,9 @@ impl WorkflowScreen {
             // and a step that named a harness is worth seeing as it was written.
             if let Some(real) = graph.step(&step.id) {
                 rows.insert(2, ("Harness", mono_or_dash(real.harness.as_deref())));
-                rows.insert(3, ("Model", mono_or_dash(real.model.as_deref())));
-                rows.insert(4, ("Effort", mono_or_dash(real.effort.as_deref())));
+                rows.insert(3, ("Agent", mono_or_dash(real.agent.as_deref())));
+                rows.insert(4, ("Model", mono_or_dash(real.model.as_deref())));
+                rows.insert(5, ("Effort", mono_or_dash(real.effort.as_deref())));
             }
         }
         if step.kind == StepKind::Gate {

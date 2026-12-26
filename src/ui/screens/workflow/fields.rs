@@ -157,6 +157,7 @@ impl WorkflowScreen {
     /// what the door publishes for it, and the line the list leads with.
     ///
     /// The three cascade. `harness` lists every harness the door publishes;
+    /// `agent` lists the selectable agents of the harness the step names;
     /// `model` lists the models of the harness the step names, or every model
     /// when it names none (picking one then names its harness too); `effort`
     /// lists the variants of the model the step names, and a field that waits
@@ -172,6 +173,41 @@ impl WorkflowScreen {
                     .collect(),
                 (self.catalog.is_empty()).then(|| NO_CATALOG.to_owned()),
             ),
+            CatalogField::Agent => {
+                let mut choices = Vec::new();
+                let note = if self.catalog.is_empty() {
+                    Some(NO_CATALOG.to_owned())
+                } else {
+                    match step.harness.as_deref() {
+                        None => {
+                            Some("An agent belongs to a harness: pick a harness first.".to_owned())
+                        }
+                        Some(id) => match self.catalog.iter().find(|harness| harness.id == id) {
+                            None => Some(format!(
+                                "The door publishes no harness `{id}`, so its agents are \
+                                 unknown. Pick a harness first."
+                            )),
+                            Some(harness) => {
+                                choices = harness
+                                    .agents
+                                    .iter()
+                                    .filter(|agent| agent.selectable())
+                                    .map(|agent| {
+                                        Choice::new(&agent.name).with_hint(Some(agent.mode.clone()))
+                                    })
+                                    .collect();
+                                choices.is_empty().then(|| {
+                                    format!(
+                                        "`{id}` publishes no selectable agents; leave the agent \
+                                         empty to let the harness choose."
+                                    )
+                                })
+                            }
+                        },
+                    }
+                };
+                (step.agent.clone(), choices, note)
+            }
             CatalogField::Model => {
                 let mut choices = Vec::new();
                 let mut published = false;
@@ -351,6 +387,7 @@ impl WorkflowScreen {
         self.edit_step(cx, |step| {
             match field {
                 CatalogField::Harness => step.harness = value,
+                CatalogField::Agent => step.agent = value,
                 CatalogField::Model => {
                     if step.harness.is_none()
                         && let Some(model) = value.as_deref()

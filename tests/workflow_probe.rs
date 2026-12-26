@@ -274,6 +274,38 @@ fn reveal(cx: &mut VisualTestContext, name: &str) {
     panic!("{name} never scrolled into view");
 }
 
+/// Wheel the inspector's form back up until `name` is inside the scroll body.
+///
+/// `reveal` only scrolls downwards. A form tall enough to need scrolling to
+/// its bottom can leave an earlier control under the fixed head, so a probe
+/// that returns to the top of the form calls this first.
+fn reveal_up(cx: &mut VisualTestContext, name: &str) {
+    let body = cx
+        .debug_bounds("flow-workflow-body")
+        .expect("the inspector body is drawn");
+    for _ in 0..10 {
+        let bounds = cx
+            .debug_bounds(selector(name))
+            .unwrap_or_else(|| panic!("{name} is missing from the frame"));
+        if bounds.origin.y >= body.origin.y {
+            return;
+        }
+        let at = Point {
+            x: body.origin.x + body.size.width / 2.,
+            y: body.origin.y + body.size.height / 2.,
+        };
+        cx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.), px(160.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        settle(cx);
+    }
+    panic!("{name} never scrolled back up into view");
+}
+
 /// Click into a field and type `value` into it.
 fn set_field(cx: &mut VisualTestContext, name: &str, value: &str) {
     let bounds = cx
@@ -1468,6 +1500,7 @@ fn an_edge_is_edited_on_the_step(cx: &mut TestAppContext) {
     assert!(!meta.contains("returns to"), "{meta}");
 
     // A merge either lands or fails, so it offers nothing to press.
+    reveal_up(cx, "flow-step-kind-merge");
     click(cx, "flow-step-kind-merge");
     assert!(cx.debug_bounds("flow-step-edges").is_some());
     assert!(
@@ -1903,6 +1936,7 @@ fn seed_catalog() {
                     variants: Vec::new(),
                 },
             ],
+            agents: Vec::new(),
         },
         store::CatalogEntry {
             id: "oc".to_owned(),
@@ -1911,6 +1945,7 @@ fn seed_catalog() {
                 key: "anthropic/x".to_owned(),
                 variants: Vec::new(),
             }],
+            agents: Vec::new(),
         },
     ];
     settings.save();
@@ -2018,6 +2053,113 @@ fn a_step_picks_its_harness_model_and_effort_from_the_catalog(cx: &mut TestAppCo
         .expect("the template was written");
     assert_eq!(saved.steps[0].harness.as_deref(), Some("oc"));
     assert_eq!(saved.steps[0].model.as_deref(), Some("anthropic/x"));
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_harness_step_picks_its_agent_from_the_harness_catalog(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("agent");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    let agent = |name: &str, mode: &str, hidden: bool| store::CatalogAgentEntry {
+        name: name.to_owned(),
+        mode: mode.to_owned(),
+        hidden,
+    };
+    let catalog = vec![
+        store::CatalogEntry {
+            id: "dsh".to_owned(),
+            label: "DeepSeek Harness".to_owned(),
+            models: vec![store::CatalogModelEntry {
+                key: "deepseek/v4".to_owned(),
+                variants: Vec::new(),
+            }],
+            agents: vec![
+                agent("standard", "primary", false),
+                agent("chat", "all", false),
+                agent("secret", "primary", true),
+                agent("sub", "subagent", false),
+            ],
+        },
+        store::CatalogEntry {
+            id: "oc".to_owned(),
+            label: "OpenCode".to_owned(),
+            models: vec![store::CatalogModelEntry {
+                key: "anthropic/x".to_owned(),
+                variants: Vec::new(),
+            }],
+            agents: vec![
+                agent("build", "primary", false),
+                agent("plan", "primary", false),
+            ],
+        },
+    ];
+    handle
+        .update(cx, |host, _window, cx| {
+            host.0
+                .update(cx, |screen, cx| screen.set_catalog_for_probe(catalog, cx));
+        })
+        .expect("the window is open");
+    select(&handle, cx, 0);
+
+    assert!(cx.debug_bounds("flow-step-agent").is_some());
+    // No harness named yet: the agent list explains it and offers nothing.
+    click(cx, "flow-step-agent");
+    assert!(cx.debug_bounds("flow-step-agent-note").is_some());
+    assert!(cx.debug_bounds("flow-step-agent-standard").is_none());
+    click(cx, "flow-step-agent");
+
+    // The agent list is the chosen harness's selectable agents.
+    click(cx, "flow-step-harness");
+    click(cx, "flow-step-harness-dsh");
+    click(cx, "flow-step-agent");
+    assert!(cx.debug_bounds("flow-step-agent-standard").is_some());
+    assert!(cx.debug_bounds("flow-step-agent-chat").is_some());
+    assert!(
+        cx.debug_bounds("flow-step-agent-secret").is_none(),
+        "hidden agents are not offered"
+    );
+    assert!(
+        cx.debug_bounds("flow-step-agent-sub").is_none(),
+        "subagent-only agents are not offered"
+    );
+    click(cx, "flow-step-agent-standard");
+    assert_eq!(
+        graph_of(&handle, cx).steps[0].agent.as_deref(),
+        Some("standard")
+    );
+
+    // What the form shows is what the file keeps.
+    click(cx, "flow-workflow-save");
+    let saved = Workflow::read(warp_flow_core::layout::workflow_file(&repo)).expect("saved");
+    assert_eq!(saved.steps[0].agent.as_deref(), Some("standard"));
+
+    // A harness change drops an agent the new harness does not publish.
+    click(cx, "flow-step-harness");
+    click(cx, "flow-step-harness-oc");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps[0].harness.as_deref(), Some("oc"));
+    assert_eq!(
+        graph.steps[0].agent, None,
+        "the new harness does not publish `standard`"
+    );
+
+    // Pick its agent, then clear it back to the harness default.
+    click(cx, "flow-step-agent");
+    click(cx, "flow-step-agent-plan");
+    assert_eq!(
+        graph_of(&handle, cx).steps[0].agent.as_deref(),
+        Some("plan")
+    );
+    click(cx, "flow-step-agent");
+    click(cx, "flow-step-agent-clear");
+    assert_eq!(graph_of(&handle, cx).steps[0].agent, None);
 
     let _ = std::fs::remove_dir_all(&home);
 }

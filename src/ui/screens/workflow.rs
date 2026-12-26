@@ -53,13 +53,15 @@ enum Place {
     End,
 }
 
-/// The three step fields that are picked from the door's catalog rather than
+/// The four step fields that are picked from the door's catalog rather than
 /// typed. A harness step names the harness it runs on, one of that harness's
-/// models and one of that model's efforts; empty means the engine chooses
+/// agents, one of its models and one of that model's efforts; empty means the
+/// engine or the harness chooses
 /// (`docs/adr/0017-a-step-names-the-harness-it-runs-on.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CatalogField {
     Harness,
+    Agent,
     Model,
     Effort,
 }
@@ -70,6 +72,7 @@ impl CatalogField {
     fn id(self) -> &'static str {
         match self {
             CatalogField::Harness => "flow-step-harness",
+            CatalogField::Agent => "flow-step-agent",
             CatalogField::Model => "flow-step-model",
             CatalogField::Effort => "flow-step-effort",
         }
@@ -79,6 +82,7 @@ impl CatalogField {
     fn label(self) -> &'static str {
         match self {
             CatalogField::Harness => "Harness",
+            CatalogField::Agent => "Agent",
             CatalogField::Model => "Model",
             CatalogField::Effort => "Effort",
         }
@@ -89,15 +93,18 @@ impl CatalogField {
     fn unset(self) -> &'static str {
         match self {
             CatalogField::Harness => "The engine's choice",
+            CatalogField::Agent => "The harness's default",
             CatalogField::Model => "The harness's first",
             CatalogField::Effort => "The model's default",
         }
     }
 }
 
-/// The three catalog fields, in the form's order.
-const CATALOG_FIELDS: [CatalogField; 3] = [
+/// The four catalog fields, in the form's order. The agent sits under the
+/// harness it belongs to; the model and effort follow.
+const CATALOG_FIELDS: [CatalogField; 4] = [
     CatalogField::Harness,
+    CatalogField::Agent,
     CatalogField::Model,
     CatalogField::Effort,
 ];
@@ -251,7 +258,7 @@ pub struct WorkflowScreen {
     select_anchors: Anchors,
     /// One focus handle per trigger: the field box tracks it, so the border
     /// lights on the field that is focused and Escape reaches it.
-    select_focus: [FocusHandle; 3],
+    select_focus: [FocusHandle; 4],
 }
 
 /// The repository's default flow slot, resolved through the engine's flow set.
@@ -305,7 +312,12 @@ impl WorkflowScreen {
             catalog: store::Settings::load().catalog,
             open_select: None,
             select_anchors: Anchors::new(),
-            select_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            select_focus: [
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+            ],
         }
     }
 
@@ -336,6 +348,15 @@ impl WorkflowScreen {
                         .map(|model| store::CatalogModelEntry {
                             key: model.key,
                             variants: model.variants,
+                        })
+                        .collect(),
+                    agents: harness
+                        .agents
+                        .into_iter()
+                        .map(|agent| store::CatalogAgentEntry {
+                            name: agent.name,
+                            mode: agent.mode,
+                            hidden: agent.hidden,
                         })
                         .collect(),
                 })
@@ -959,9 +980,10 @@ impl WorkflowScreen {
                 step.timeout_secs = None;
             }
             if kind != StepKind::Harness {
-                // A skill and a harness/model/effort are a harness's shape.
+                // A skill and a harness/agent/model/effort are a harness's shape.
                 step.skill = None;
                 step.harness = None;
+                step.agent = None;
                 step.model = None;
                 step.effort = None;
             }
@@ -1288,6 +1310,18 @@ impl WorkflowScreen {
                 .map(|graph| graph.steps.len().saturating_sub(1))
                 .unwrap_or(0),
         );
+        cx.notify();
+    }
+
+    /// Replace the in-memory catalog, as a live door read would. Probes use
+    /// this because the catalog's agents are never written to settings.
+    #[doc(hidden)]
+    pub fn set_catalog_for_probe(
+        &mut self,
+        catalog: Vec<store::CatalogEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog = catalog;
         cx.notify();
     }
 

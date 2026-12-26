@@ -142,6 +142,14 @@ pub struct CatalogEntry {
     pub label: String,
     /// The models this harness publishes.
     pub models: Vec<CatalogModelEntry>,
+    /// The agents the harness publishes, from the live catalog read.
+    ///
+    /// Not persisted: an agent installed on this machine changes the list, and
+    /// a cached list would hide the new agent until the settings file was
+    /// cleared. The editor reads it fresh on open and keeps the previous read
+    /// only in memory.
+    #[serde(skip)]
+    pub agents: Vec<CatalogAgentEntry>,
 }
 
 /// One model in the cached catalog.
@@ -152,6 +160,24 @@ pub struct CatalogModelEntry {
     pub key: String,
     /// The reasoning efforts this model offers.
     pub variants: Vec<String>,
+}
+
+/// One agent in the live catalog, for the editor's agent list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CatalogAgentEntry {
+    /// The agent's name, which is what a step's `agent` names.
+    pub name: String,
+    /// The harness's mode word: `primary`, `subagent` or `all`.
+    pub mode: String,
+    /// Whether the harness hides the agent from its own pickers.
+    pub hidden: bool,
+}
+
+impl CatalogAgentEntry {
+    /// Whether this agent can run a flow step: visible and not subagent-only.
+    pub fn selectable(&self) -> bool {
+        !self.hidden && self.mode != "subagent"
+    }
 }
 
 impl Settings {
@@ -2540,5 +2566,26 @@ depends_on = []
         let unknown: Settings = serde_json::from_str(r#"{"repo_sort":"sideways"}"#)
             .expect("an unknown sort still reads");
         assert_eq!(unknown.repo_sort, RepoSort::AttentionFirst);
+    }
+
+    #[test]
+    fn the_cached_catalog_does_not_persist_agents() {
+        let entry = CatalogEntry {
+            id: "dsh".to_owned(),
+            label: "DeepSeek Harness".to_owned(),
+            models: Vec::new(),
+            agents: vec![CatalogAgentEntry {
+                name: "standard".to_owned(),
+                mode: "primary".to_owned(),
+                hidden: false,
+            }],
+        };
+        let text = serde_json::to_string(&entry).expect("serializes");
+        assert!(!text.contains("standard"), "{text}");
+        let back: CatalogEntry = serde_json::from_str(&text).expect("deserializes");
+        assert!(
+            back.agents.is_empty(),
+            "agents come from the live read, not the settings cache"
+        );
     }
 }

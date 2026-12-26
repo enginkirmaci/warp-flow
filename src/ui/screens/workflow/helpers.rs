@@ -63,6 +63,22 @@ pub(super) fn settle_catalog_fields(step: &mut Step, catalog: &[store::CatalogEn
             step.model = None;
         }
     }
+    // An agent belongs to the harness the step names: a harness change drops
+    // an agent the new harness does not publish as selectable. A harness whose
+    // agent list the door did not answer (or an unset harness) leaves the
+    // value alone, so a hand-written file never loses a name the form cannot
+    // check.
+    if let Some(id) = step.harness.as_deref()
+        && let Some(harness) = catalog.iter().find(|harness| harness.id == id)
+        && !harness.agents.is_empty()
+        && let Some(agent) = step.agent.clone()
+        && !harness
+            .agents
+            .iter()
+            .any(|candidate| candidate.selectable() && candidate.name == agent)
+    {
+        step.agent = None;
+    }
     // an effort without a model is a graph `validate` refuses
     if step.model.is_none() {
         step.effort = None;
