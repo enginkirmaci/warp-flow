@@ -411,9 +411,21 @@ impl WorkflowScreen {
 
     /// The flow's agent isolation: the committed policy and this machine's
     /// install state, or the auto-proposal for a flow that has none yet.
-    pub(super) fn isolation_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn isolation_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.repo.is_none() || self.read_only {
             return div().into_any_element();
+        }
+        if let Some(panel) = self.isolation_chat_panel.as_mut()
+            && panel.clear_input
+        {
+            panel.clear_input = false;
+            panel
+                .input
+                .update(cx, |state, cx| state.set_value("", window, cx));
         }
         let harness_steps = self
             .graph
@@ -514,6 +526,17 @@ impl WorkflowScreen {
                         Some("Install this flow's agent on this machine."),
                         cx.listener(|this, _, _, cx| this.install_isolation(cx)),
                     ));
+            if self.isolation_chat_panel.is_none() {
+                actions = actions.child(action_link(
+                    "flow-isolation-chat-open",
+                    "Edit with Agent",
+                    Some(
+                        "Ask an agent to change this flow's policy: capabilities, skills or \
+                         assigned steps.",
+                    ),
+                    cx.listener(|this, _, window, cx| this.open_isolation_chat(window, cx)),
+                ));
+            }
             if !info.approved && !info.declined {
                 actions = actions.child(action_link(
                     "flow-isolation-decline",
@@ -574,16 +597,30 @@ impl WorkflowScreen {
                             .child(text),
                     );
                     if self.loaded.is_some() {
-                        section =
-                            section
-                                .child(div().flex().items_center().gap_x(px(6.)).child(action_link(
+                        let mut actions = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px(6.))
+                            .child(action_link(
                                 "flow-isolation-add",
                                 "Add isolation",
                                 Some(
                                     "Give this flow its own agent and install it on this machine.",
                                 ),
                                 cx.listener(|this, _, _, cx| this.add_isolation(cx)),
-                            )));
+                            ));
+                        if self.isolation_chat_panel.is_none() {
+                            actions = actions.child(action_link(
+                                "flow-isolation-chat-open",
+                                "Edit with Agent",
+                                Some("Ask an agent to define this flow's policy before adding it."),
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_isolation_chat(window, cx)
+                                }),
+                            ));
+                        }
+                        section = section.child(actions);
                     }
                 }
                 _ => {
@@ -597,6 +634,126 @@ impl WorkflowScreen {
                     );
                 }
             }
+        }
+        if let Some(panel) = &self.isolation_chat_panel {
+            let applied = panel.pending.as_ref().is_some_and(|pending| {
+                self.isolation.as_ref().is_some_and(|info| {
+                    info.policy.content_hash() == pending.content_hash()
+                        && info.current
+                        && info.approved
+                })
+            });
+            let mut chat = div()
+                .id("flow-isolation-chat")
+                .debug_selector(|| "flow-isolation-chat".into())
+                .flex()
+                .flex_col()
+                .gap(px(theme::scaled(6.)))
+                .p(px(theme::scaled(8.)))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme::hairline())
+                .bg(theme::well())
+                .child(
+                    div()
+                        .text_size(px(theme::font_micro()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_muted())
+                        .child("Edit with Agent"),
+                );
+            if !panel.messages.is_empty() {
+                let mut log = div()
+                    .debug_selector(|| "flow-isolation-chat-log".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.));
+                for message in &panel.messages {
+                    log = log.child(
+                        div()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_dim())
+                            .whitespace_normal()
+                            .child(message.clone()),
+                    );
+                }
+                chat = chat.child(log);
+            }
+            if let Some(summary) = &panel.summary {
+                chat = chat.child(
+                    div()
+                        .debug_selector(|| "flow-isolation-summary".into())
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text())
+                        .whitespace_normal()
+                        .child(format!("Proposed: {summary}")),
+                );
+            }
+            if panel.pending.is_some() {
+                if applied {
+                    chat = chat.child(
+                        div()
+                            .debug_selector(|| "flow-isolation-chat-applied".into())
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::ADD)
+                            .child("Applied to the flow."),
+                    );
+                } else {
+                    chat =
+                        chat.child(div().flex().items_center().gap_x(px(6.)).child(action_link(
+                            "flow-isolation-chat-apply",
+                            "Apply to flow",
+                            Some(
+                                "Save the proposed policy with the flow and install it on this \
+                                 machine.",
+                            ),
+                            cx.listener(|this, _, _, cx| this.apply_isolation_proposal(cx)),
+                        )));
+                }
+            }
+            if let Some(error) = &panel.error {
+                chat = chat.child(
+                    div()
+                        .debug_selector(|| "flow-isolation-chat-error".into())
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::DANGER)
+                        .whitespace_normal()
+                        .child(error.clone()),
+                );
+            }
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_x(px(6.))
+                .w_full()
+                .min_w_0()
+                .child(div().flex_1().min_w_0().child(field::mono(
+                    "flow-isolation-chat-input",
+                    &panel.input,
+                    window,
+                    cx,
+                )));
+            if panel.busy {
+                row = row.child(action_link(
+                    "flow-isolation-chat-cancel",
+                    "Cancel",
+                    Some("Stop the running isolation session."),
+                    cx.listener(|this, _, _, cx| this.cancel_isolation_chat(cx)),
+                ));
+            } else {
+                row = row.child(action_link(
+                    "flow-isolation-chat-send",
+                    "Send",
+                    Some("Ask the agent to change the policy."),
+                    cx.listener(|this, _, _, cx| this.send_isolation_chat(cx)),
+                ));
+            }
+            chat = chat.child(row).child(action_link(
+                "flow-isolation-chat-close",
+                "Close",
+                None,
+                cx.listener(|this, _, _, cx| this.close_isolation_chat_panel(cx)),
+            ));
+            section = section.child(chat);
         }
         if let Some(notice) = &self.isolation_notice {
             section = section.child(

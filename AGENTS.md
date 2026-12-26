@@ -226,9 +226,21 @@ draft card before Add. The flow-scoped editor's inspector shows the policy,
 this machine's status and explicit **Install** / **Decline** / **Remove
 isolation** / **Add isolation** actions.
 
-Not yet wired: the **Agent ile düzenle** isolation chat and policy editing
-through it, the run screen's warning band for `agent_fallback`, and real-harness
-smoke installation. Do not describe those as shipped until they land.
+The flow-scoped editor's **Edit with Agent** panel runs a separate isolation
+session (never the drafting session) through `isolation_chat_host` and
+`isolation::chat`: the prompt carries the flow, current policy, available
+skills, earlier requests and the request; the session rewrites `policy.toml`
+in a private temporary workspace; `accept_proposal` fixes the agent id and
+flow, validates steps against the flow and skills against the available list,
+and returns a proposal. The panel shows a one-line change summary, and
+**Apply to flow** saves it through `save_policy_and_flow` and installs it.
+Nothing is applied without that press, and unsaved graph edits are never swept
+into a session or an apply. `isolation_install` now owns the machine bridge
+while `isolation_chat_host` owns the explicit isolation session turn.
+
+Not yet wired: the run screen's warning band for `agent_fallback` and
+real-harness smoke installation. Do not describe those as shipped until they
+land.
 
 Any probe that exercises the real materializer must point `HOME`,
 `XDG_CONFIG_HOME` and `DSH_HOME` at a scratch folder: the materializer honors

@@ -3412,3 +3412,103 @@ fn a_policy_without_local_approval_can_be_declined_or_installed(cx: &mut TestApp
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[gpui_kit::gpui::test]
+fn the_isolation_chat_proposes_and_applies_a_policy_change(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("isolation-chat");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    let mut policy = warp_flow_core::isolation::Policy::base(
+        "isolated",
+        ISOLATION_AGENT,
+        vec!["code".to_owned()],
+    );
+    policy.revision = 3;
+    let policy_path = warp_flow_core::layout::agent_policy_file(&repo, ISOLATION_AGENT);
+    std::fs::create_dir_all(policy_path.parent().expect("agents folder")).expect("agents folder");
+    std::fs::write(&policy_path, policy.to_toml().expect("policy toml")).expect("policy file");
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fake_seen = Arc::clone(&seen);
+    let fake: warp_flow::isolation_chat_host::IsolationChat = Arc::new(move |request, _cancel| {
+        fake_seen
+            .lock()
+            .expect("the probe's seen list")
+            .push(request.message.clone());
+        let mut proposed = request.policy.clone();
+        proposed.capabilities.web = true;
+        Ok(warp_flow_core::isolation::chat::ChatReply {
+            policy: proposed,
+            session: "fake-isolation-session".to_owned(),
+            cleanup_warnings: Vec::new(),
+        })
+    });
+
+    let handle = open_template(cx, &repo, ISOLATED_FLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    select(&handle, cx, 0);
+    handle
+        .update(cx, |host, _window, cx| {
+            host.0
+                .update(cx, |screen, _| screen.set_isolation_chat_for_probe(fake));
+        })
+        .expect("the window is open");
+    click(cx, "flow-isolation-chat-open");
+    pump_until(cx, "the isolation chat panel", |cx| {
+        cx.debug_bounds("flow-isolation-chat").is_some()
+    });
+    handle
+        .update(cx, |host, window, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_isolation_chat_input_for_probe("Allow web access", window, cx)
+            });
+        })
+        .expect("the window is open");
+    click(cx, "flow-isolation-chat-send");
+    pump_until(cx, "the isolation chat proposal", |cx| {
+        handle
+            .read_with(cx, |host, cx| host.0.read(cx).isolation_chat_for_probe())
+            .ok()
+            .flatten()
+            .is_some_and(|state| !state.busy && state.pending.is_some())
+    });
+    assert_eq!(
+        seen.lock().expect("the probe's seen list").as_slice(),
+        ["Allow web access"]
+    );
+    let state = handle
+        .read_with(cx, |host, cx| host.0.read(cx).isolation_chat_for_probe())
+        .expect("the window is open")
+        .expect("the panel is open");
+    assert!(!state.busy);
+    assert!(state.error.is_none(), "{:?}", state.error);
+    let pending = state.pending.expect("a proposed policy");
+    assert!(pending.capabilities.web);
+    let summary = state.summary.expect("a proposal summary");
+    assert!(summary.contains("web → on"), "{summary}");
+    assert!(cx.debug_bounds("flow-isolation-summary").is_some());
+    assert!(cx.debug_bounds("flow-isolation-chat-apply").is_some());
+
+    click(cx, "flow-isolation-chat-apply");
+    pump_until(cx, "the proposal to be applied", |_cx| {
+        warp_flow_core::isolation::Policy::read(&policy_path)
+            .is_ok_and(|policy| policy.capabilities.web && policy.revision == 4)
+    });
+    let saved =
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo)).expect("the saved flow");
+    assert_eq!(saved.revision, 4);
+    assert_eq!(saved.steps[0].agent.as_deref(), Some(ISOLATION_AGENT));
+    pump_until(cx, "the applied proposal to show", |cx| {
+        cx.debug_bounds("flow-isolation-chat-applied").is_some()
+    });
+    let (_, approved, declined, current) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).isolation_for_probe())
+        .expect("the window is open")
+        .expect("the policy is shown");
+    assert!(approved && !declined && current);
+
+    let _ = std::fs::remove_dir_all(&home);
+}

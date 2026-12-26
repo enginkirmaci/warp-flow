@@ -18,6 +18,7 @@
 //! caveat for the person to read. A capability a harness cannot enforce is a
 //! caveat too, never silently reported as enforced.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -621,6 +622,46 @@ fn dsh_package_json(package: &str) -> String {
     }))
     .map(|text| format!("{text}\n"))
     .unwrap_or_default()
+}
+
+/// The external skills the standard skill folders provide for `repo_root` on
+/// this machine, sorted by name.
+///
+/// The isolation chat lists these so a person (or the agent) can allow a skill
+/// that actually exists; an allowlist entry no folder provides is still an
+/// error at install time.
+pub fn available_skills(repo_root: &Path, env: &MachineEnv) -> Vec<String> {
+    let roots = [
+        repo_root.join(".dsh/skills"),
+        repo_root.join(".agents/skills"),
+        repo_root.join(".opencode/skills"),
+        env.dsh_home.join("skills"),
+        env.home.join(".agents/skills"),
+        env.opencode_config.join("skills"),
+    ];
+    let mut names = BTreeSet::new();
+    for folder in &roots {
+        let Ok(entries) = fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if path.is_dir() {
+                if path.join("SKILL.md").is_file() && super::is_valid_skill_name(file_name) {
+                    names.insert(file_name.to_owned());
+                }
+            } else if let Some(stem) = file_name.strip_suffix(".md")
+                && super::is_valid_skill_name(stem)
+            {
+                names.insert(stem.to_owned());
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
 /// Resolve the policy's external-skill allowlist against the standard local

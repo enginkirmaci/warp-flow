@@ -23,17 +23,23 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use gpui::{AppContext, Context, Entity, FocusHandle, ScrollHandle, SharedString, Window};
+use gpui::{
+    AppContext, Context, Entity, FocusHandle, Focusable as _, ScrollHandle, SharedString, Window,
+};
 use gpui_kit::component::input::{InputEvent, InputState};
+use warp_flow_core::author::DraftCancel;
 use warp_flow_core::flows::{FlowRef, FlowSet, flow_path, validate_id};
 use warp_flow_core::graph::{Step, StepKind, Workflow};
+use warp_flow_core::isolation::chat::{self, ChatReply, ChatRequest};
 use warp_flow_core::isolation::{
     Policy, assign_flow_agent, propose_policy, remove_policy_and_flow, save_policy_and_flow,
 };
 use warp_flow_core::layout;
 use warp_flow_core::worktree::Repo;
 
+use crate::isolation_chat_host::IsolationChat;
 use crate::isolation_install;
 use crate::store::{self, StepState};
 use crate::ui::select::Anchors;
@@ -209,6 +215,34 @@ struct IsolationInfo {
     caveats: Vec<String>,
 }
 
+/// The open **Edit with Agent** isolation chat panel. One turn runs off the UI
+/// thread; its validated proposal waits here until the person applies it.
+struct IsolationChatState {
+    input: Entity<InputState>,
+    messages: Vec<String>,
+    history: Vec<String>,
+    pending: Option<Policy>,
+    summary: Option<String>,
+    busy: bool,
+    error: Option<String>,
+    cancel: Arc<DraftCancel>,
+    operation: u64,
+    clear_input: bool,
+}
+
+/// The isolation chat panel's state, as a probe reads it.
+#[doc(hidden)]
+pub struct IsolationChatProbe {
+    /// Whether a session turn is in flight.
+    pub busy: bool,
+    /// The last error, if any.
+    pub error: Option<String>,
+    /// The latest validated proposal, if any.
+    pub pending: Option<Policy>,
+    /// The latest proposal's one-line change summary.
+    pub summary: Option<String>,
+}
+
 /// One step's editable fields, in the editor. The entities are reused for
 /// whichever step is selected, so a graph of thirty steps still owns a handful
 /// of fields.
@@ -291,6 +325,10 @@ pub struct WorkflowScreen {
     isolation_notice: Option<String>,
     /// The last isolation action's error.
     isolation_error: Option<String>,
+    /// The injected isolation chat turn: production or a probe fake.
+    isolation_chat: IsolationChat,
+    /// The open **Edit with Agent** panel, if any.
+    isolation_chat_panel: Option<IsolationChatState>,
 }
 
 /// The repository's default flow slot, resolved through the engine's flow set.
@@ -354,6 +392,8 @@ impl WorkflowScreen {
             isolation_problem: None,
             isolation_notice: None,
             isolation_error: None,
+            isolation_chat: crate::isolation_chat_host::real_chat(),
+            isolation_chat_panel: None,
         }
     }
 
@@ -422,6 +462,7 @@ impl WorkflowScreen {
         if same {
             return;
         }
+        self.close_isolation_chat();
         // A run reads its own pinned copy (`<issue>/workflow.toml`); it is
         // not the repository flow this screen edited a moment ago. Clearing
         // the repository identity makes `path` resolve the pin, never a
@@ -553,6 +594,7 @@ impl WorkflowScreen {
                 return;
             }
         }
+        self.close_isolation_chat();
         self.run = None;
         self.read_only = false;
         self.repo_root = repo_root;
@@ -576,6 +618,7 @@ impl WorkflowScreen {
         message: String,
         cx: &mut Context<Self>,
     ) {
+        self.close_isolation_chat();
         self.run = None;
         self.read_only = false;
         self.repo_root = repo_root;
@@ -715,6 +758,13 @@ impl WorkflowScreen {
             .unwrap_or_default();
         self.graph = working;
         cx.notify();
+    }
+
+    /// Close the isolation chat panel and cancel any session it started.
+    fn close_isolation_chat(&mut self) {
+        if let Some(panel) = self.isolation_chat_panel.take() {
+            panel.cancel.cancel();
+        }
     }
 
     /// Re-read the flow's committed agent policy and this machine's install
@@ -1638,7 +1688,7 @@ impl WorkflowScreen {
                             });
                         }
                         this.status = Some(format!(
-                            "Agent isolation removed — revision {}. The flow now runs as the                              harness's default agent.",
+                            "Agent isolation removed — revision {}. The flow now runs as the harness's default agent.",
                             removed.revision
                         ));
                         this.loaded = Some(removed.clone());
@@ -1662,6 +1712,372 @@ impl WorkflowScreen {
         })
         .detach();
         cx.notify();
+    }
+    /// Open the **Edit with Agent** isolation chat panel for this flow.
+    fn open_isolation_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.isolation_chat_panel.is_some()
+            || self.repo.is_none()
+            || self.read_only
+            || self.loaded.is_none()
+        {
+            return;
+        }
+        let root = self
+            .repo_root
+            .clone()
+            .or_else(|| self.repo.clone())
+            .unwrap_or_default();
+        let can_edit = self.isolation.is_some()
+            || self
+                .graph
+                .as_ref()
+                .is_some_and(|graph| propose_policy(&root, graph).is_some());
+        if !can_edit {
+            return;
+        }
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Tell the agent what to change"));
+        cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false
+                }
+            ) {
+                this.send_isolation_chat(cx);
+            }
+        })
+        .detach();
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.isolation_chat_panel = Some(IsolationChatState {
+            input,
+            messages: Vec::new(),
+            history: Vec::new(),
+            pending: None,
+            summary: None,
+            busy: false,
+            error: None,
+            cancel: Arc::new(DraftCancel::new()),
+            operation: 0,
+            clear_input: false,
+        });
+        cx.notify();
+    }
+
+    /// Close the chat panel and cancel a session it started.
+    fn close_isolation_chat_panel(&mut self, cx: &mut Context<Self>) {
+        self.close_isolation_chat();
+        cx.notify();
+    }
+
+    /// Send one request to the isolation chat. Unsaved graph edits are not
+    /// swept into an isolation session or its apply.
+    fn send_isolation_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.isolation_chat_panel.as_ref() else {
+            return;
+        };
+        if panel.busy {
+            return;
+        }
+        let message = panel.input.read(cx).value().trim().to_owned();
+        if message.is_empty() {
+            if let Some(panel) = self.isolation_chat_panel.as_mut() {
+                panel.error = Some("Describe the change you want the agent to make.".to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        if self.dirty {
+            if let Some(panel) = self.isolation_chat_panel.as_mut() {
+                panel.error =
+                    Some("Save your changes before editing isolation with the agent.".to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        let Some(flow) = self.flow.clone() else {
+            return;
+        };
+        let Some(root) = self.repo_root.clone().or_else(|| self.repo.clone()) else {
+            return;
+        };
+        if self.isolation_problem.is_some() {
+            if let Some(panel) = self.isolation_chat_panel.as_mut() {
+                panel.error = Some(
+                    "Fix or remove the flow's broken agent policy before editing it with the \
+                     agent."
+                        .to_owned(),
+                );
+            }
+            cx.notify();
+            return;
+        }
+        let policy = self
+            .isolation_chat_panel
+            .as_ref()
+            .and_then(|panel| panel.pending.clone())
+            .or_else(|| self.isolation.as_ref().map(|info| info.policy.clone()))
+            .or_else(|| propose_policy(&root, &graph));
+        let Some(policy) = policy else {
+            if let Some(panel) = self.isolation_chat_panel.as_mut() {
+                panel.error = Some("This flow has no harness step to give an agent.".to_owned());
+            }
+            cx.notify();
+            return;
+        };
+        let flow_id = match flow {
+            FlowRef::Legacy => graph.name.clone(),
+            FlowRef::Named(id) => id,
+        };
+        let history = self
+            .isolation_chat_panel
+            .as_ref()
+            .map(|panel| panel.history.clone())
+            .unwrap_or_default();
+        let request = ChatRequest {
+            repo_root: root,
+            flow: flow_id,
+            workflow: graph,
+            policy,
+            message: message.clone(),
+            history,
+        };
+        let cancel = Arc::new(DraftCancel::new());
+        let chat = self.isolation_chat.clone();
+        let operation = {
+            let Some(panel) = self.isolation_chat_panel.as_mut() else {
+                return;
+            };
+            panel.busy = true;
+            panel.error = None;
+            panel.operation = panel.operation.wrapping_add(1);
+            panel.cancel = cancel.clone();
+            panel.clear_input = true;
+            panel.messages.push(format!("You: {message}"));
+            panel.operation
+        };
+        cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { chat(&request, &cancel) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_isolation_chat(operation, message, reply, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Take one isolation chat reply. A late reply from a cancelled or
+    /// superseded operation is ignored.
+    fn finish_isolation_chat(
+        &mut self,
+        operation: u64,
+        message: String,
+        reply: Result<ChatReply, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let base = self
+            .isolation_chat_panel
+            .as_ref()
+            .and_then(|panel| panel.pending.clone())
+            .or_else(|| self.isolation.as_ref().map(|info| info.policy.clone()));
+        let Some(panel) = self.isolation_chat_panel.as_mut() else {
+            return;
+        };
+        if panel.operation != operation || !panel.busy {
+            return;
+        }
+        panel.busy = false;
+        match reply {
+            Ok(reply) => {
+                let summary = base.as_ref().map_or_else(
+                    || "Proposed a new policy.".to_owned(),
+                    |base| policy_change_summary(base, &reply.policy),
+                );
+                panel.history.push(message);
+                panel.pending = Some(reply.policy.clone());
+                panel.summary = Some(summary.clone());
+                panel.messages.push(format!("Agent: {summary}"));
+                panel.error = None;
+            }
+            Err(error) => {
+                panel.error = Some(error.clone());
+                panel.messages.push(format!("Agent: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// **Cancel** the running isolation session; the panel stays open for
+    /// another request.
+    fn cancel_isolation_chat(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.isolation_chat_panel.as_mut()
+            && panel.busy
+        {
+            panel.cancel.cancel();
+            panel.error = None;
+            panel
+                .messages
+                .push("Cancelling the agent session…".to_owned());
+        }
+        cx.notify();
+    }
+
+    /// **Apply to flow**: save the pending proposal with the flow (one revision
+    /// for both) and install the agent on this machine.
+    fn apply_isolation_proposal(&mut self, cx: &mut Context<Self>) {
+        if self
+            .isolation_chat_panel
+            .as_ref()
+            .is_none_or(|panel| panel.busy)
+        {
+            return;
+        }
+        let Some(policy) = self
+            .isolation_chat_panel
+            .as_ref()
+            .and_then(|panel| panel.pending.clone())
+        else {
+            return;
+        };
+        if self.dirty {
+            if let Some(panel) = self.isolation_chat_panel.as_mut() {
+                panel.error =
+                    Some("Save your changes before applying an isolation proposal.".to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        let Some(flow) = self.flow.clone() else {
+            return;
+        };
+        let Some(path) = self.path() else {
+            return;
+        };
+        let Some(root) = self.repo_root.clone().or_else(|| self.repo.clone()) else {
+            return;
+        };
+        if self.saving.contains(&path) {
+            return;
+        }
+        let flow_id = match &flow {
+            FlowRef::Legacy => graph.name.clone(),
+            FlowRef::Named(id) => id.clone(),
+        };
+        let current_agent = self
+            .isolation
+            .as_ref()
+            .map(|info| info.policy.agent.clone());
+        let adjusted = chat::workflow_for_policy(&graph, current_agent.as_deref(), &policy);
+        let mut problem = adjusted.validate().err().map(|error| error.to_string());
+        if let Err(error) = policy.validate(&adjusted, &flow_id) {
+            problem = Some(format!("the flow and its agent policy disagree: {error}"));
+        }
+        if let Some(problem) = problem {
+            if let Some(panel) = self.isolation_chat_panel.as_mut() {
+                panel.error = Some(problem);
+            }
+            cx.notify();
+            return;
+        }
+        self.graph = Some(adjusted.clone());
+        self.dirty = false;
+        self.saving.insert(path.clone());
+        self.status = None;
+        self.error = None;
+        self.isolation_notice = None;
+        self.isolation_error = None;
+        let saved_from = adjusted.clone();
+        let saved_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let saved = save_policy_and_flow(&root, &flow, &adjusted, &policy)?;
+                    let outcome = isolation_install::install(&saved.policy, &root);
+                    Ok((saved.workflow, outcome.warning))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_save(&saved_path, &saved_from, result, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+impl Drop for WorkflowScreen {
+    fn drop(&mut self) {
+        if let Some(panel) = &self.isolation_chat_panel {
+            panel.cancel.cancel();
+        }
+    }
+}
+
+/// A one-line account of what a proposed policy changes against its base.
+fn policy_change_summary(base: &Policy, proposed: &Policy) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let capabilities = [
+        ("web", base.capabilities.web, proposed.capabilities.web),
+        (
+            "subagents",
+            base.capabilities.subagents,
+            proposed.capabilities.subagents,
+        ),
+        (
+            "workflow",
+            base.capabilities.workflow,
+            proposed.capabilities.workflow,
+        ),
+        (
+            "plan_mode",
+            base.capabilities.plan_mode,
+            proposed.capabilities.plan_mode,
+        ),
+        (
+            "plugins",
+            base.capabilities.plugins,
+            proposed.capabilities.plugins,
+        ),
+        (
+            "present",
+            base.capabilities.present,
+            proposed.capabilities.present,
+        ),
+    ];
+    for (name, before, after) in capabilities {
+        if before != after {
+            parts.push(format!("{name} → {}", if after { "on" } else { "off" }));
+        }
+    }
+    if base.steps != proposed.steps {
+        parts.push(format!("steps: {}", proposed.steps.join(", ")));
+    }
+    if base.skills != proposed.skills {
+        parts.push(format!(
+            "skills: {}",
+            if proposed.skills.is_empty() {
+                "none".to_owned()
+            } else {
+                proposed.skills.join(", ")
+            }
+        ));
+    }
+    if parts.is_empty() {
+        "No policy change.".to_owned()
+    } else {
+        parts.join("; ")
     }
 }
 
@@ -1806,6 +2222,41 @@ impl WorkflowScreen {
                 info.current,
             )
         })
+    }
+
+    /// Replace the isolation chat turn with a probe fake.
+    #[doc(hidden)]
+    pub fn set_isolation_chat_for_probe(&mut self, chat: IsolationChat) {
+        self.isolation_chat = chat;
+    }
+
+    /// Set the isolation chat input's text, as typing would.
+    #[doc(hidden)]
+    pub fn set_isolation_chat_input_for_probe(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = self.isolation_chat_panel.as_mut() {
+            panel
+                .input
+                .update(cx, |state, cx| state.set_value(text.to_owned(), window, cx));
+        }
+    }
+
+    /// The isolation chat panel state, for a probe: busy, error, pending
+    /// policy and its summary; `None` when the panel is closed.
+    #[doc(hidden)]
+    pub fn isolation_chat_for_probe(&self) -> Option<IsolationChatProbe> {
+        self.isolation_chat_panel
+            .as_ref()
+            .map(|panel| IsolationChatProbe {
+                busy: panel.busy,
+                error: panel.error.clone(),
+                pending: panel.pending.clone(),
+                summary: panel.summary.clone(),
+            })
     }
 
     /// The exact file the editor reads and saves, resolved through the

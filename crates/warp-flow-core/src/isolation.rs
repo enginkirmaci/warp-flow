@@ -32,6 +32,7 @@ use crate::graph::{StepKind, Workflow};
 use crate::layout;
 use crate::{Error, Result};
 
+pub mod chat;
 pub mod materialize;
 
 /// The policy schema this build reads and writes.

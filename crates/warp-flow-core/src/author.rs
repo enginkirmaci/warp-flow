@@ -886,6 +886,58 @@ pub fn draft(
     })
 }
 
+/// A finished non-interactive session: its harness session id and any cleanup
+/// notes from teardown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSession {
+    /// The harness's own session id.
+    pub session: String,
+    /// Teardown notes that did not stop the session from finishing.
+    pub cleanup_warnings: Vec<String>,
+}
+
+/// Run one external non-interactive session in `workspace` with `prompt`.
+///
+/// This is the shared protocol driver below [`draft`]: the caller owns the
+/// workspace and decides what the prompt asks the session to read or write
+/// there. `client` must already be connected; it is moved in and dropped
+/// before returning on every path. The session follows the same order as
+/// drafting: `harness start`, subscribe, `harness create`, prompt, wait for
+/// `idle` (or the silence/turn cap, error or cancellation), then teardown.
+///
+/// # Errors
+///
+/// The typed [`DraftError`]: workspace, door/session, timeout or cancellation.
+pub fn run_external_session(
+    workspace: &Path,
+    catalog: &[CatalogHarness],
+    timeouts: DoorTimeouts,
+    prompt: &str,
+    client: DoorClient,
+    cancel: &DraftCancel,
+) -> Result<ExternalSession, DraftError> {
+    if !workspace.is_dir() {
+        return Err(DraftError::InvalidWorkspace {
+            target: workspace.to_path_buf(),
+            workspace: workspace.to_path_buf(),
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err(DraftError::Cancelled {
+            detail: " before the session started".to_owned(),
+            cleanup: String::new(),
+        });
+    }
+    let mut request = DraftRequest::new(workspace, "", workspace);
+    request.catalog = catalog.to_vec();
+    request.timeouts = timeouts;
+    let done = run_session(&request, &client, prompt, cancel)?;
+    Ok(ExternalSession {
+        session: done.session,
+        cleanup_warnings: done.cleanup_warnings,
+    })
+}
+
 /// What a completed session (before the artifact read) reports.
 struct SessionDone {
     session: String,
