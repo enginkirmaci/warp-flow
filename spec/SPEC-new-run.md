@@ -10,14 +10,16 @@ Turn New run from a modal into the design's page in the detail pane and make
 its Sources real: local files and actual repository Markdown documents can be
 picked, previewed at full size, removed, and copied durably into the new issue
 folder. A source alone is enough to create a run. Jira is not part of this
-version.
+version. The same page carries **Run Setting**, a per-run effort control that
+shifts the pinned flow's harness efforts and previews every step before Create.
 
 Target user: the developer starting a run from a prompt, a file, or a repository
 document they want the harness sessions to read.
 
 Success: the Runs list stays beside the page; every source is a real file the
 person selected with an honest preview; Create writes the same `.scratch/<slug>/`
-protocol as today (plus sources) and never starts a step.
+protocol as today (plus sources) and never starts a step; Run Setting previews
+and pins per-run efforts while the repository's `.flow/` files stay untouched.
 
 ## Current behavior
 
@@ -75,6 +77,52 @@ preview, repository-document source or source-only creation. The existing
   documents) with a unique attachment name so two files with the same basename
   do not collide.
 
+### Run Setting
+
+- A **Run Setting** section sits in the left column after Flow and before
+  Request. It shows **Max effort** as tier chips drawn from the merged effort
+  ladder of the enabled harness steps with explicit efforts, read from the
+  cached harness catalog; the flow's own highest explicit effort is marked
+  `flow max` and is the starting value. The catalog read is passive and never
+  starts a harness.
+- The control offers every tier of that ladder, so it can go below or above the
+  flow max. Moving it N tiers sets a shift `delta = ±N`: every enabled harness
+  step with an explicit effort moves N positions in its own model's ladder,
+  clamped to its first and last variant. An unset effort stays the model default
+  and is never shifted or guessed. A row whose model lacks the shifted tier
+  lands on its nearest available tier and is marked; a row clamped at an end is
+  marked `at lowest` or `at highest`.
+- The flow ladder is the merge of the models' ordered variant lists. The merge
+  is accepted only when it yields one shared order; if the models' ladders never
+  order each other (for example disjoint tier names), the section is disabled
+  and names the models. A missing model, a model with no variants, or a declared
+  effort the model does not publish disables the section with the step and
+  model named; the resolver never substitutes a value. No explicit effort
+  anywhere says "This flow leaves every effort to the model default"; no
+  resolved flow (an unpinned run) says "Choose a flow to set its effort."
+- A collapsible **Breakdown** (closed by default) lists every enabled harness
+  step in pipeline order: step id with a per-task badge, model, Flow effort, Run
+  effort and any clamp or gap note. Unset efforts read "Model default". A
+  footnote names the non-listed gates, questions, merge, summary, cleanup and
+  disabled harness steps with counts. The panel is read-only; per-step effort
+  stays in the flow editor.
+- A one-line summary under the control states the move and how many harness
+  steps shift ("At the flow max · no step effort changes", "1 tier below the
+  flow max · 2 of 3 harness steps shift"); helper copy states that the shift
+  moves every harness step in its own model's ladder. Picking the flow max again
+  returns to following the flow. Changing the repository or selected flow resets
+  the choice to the new flow's max and closes the Breakdown.
+- The Breakdown is a disclosure button with its expanded state, the tier chips
+  report their toggled state and accessible names, and clamp/gap notes are text,
+  not colour alone.
+- Create resolves the selected flow exactly as before and applies the same pure
+  resolver with the same cached catalog and chosen tier before pinning the graph
+  to `.scratch/<slug>/workflow.toml`. The repository's `.flow/` files are never
+  written. With the control at the flow max the pin is the graph as declared; a
+  tier that can no longer be applied pins the fresh flow as declared rather than
+  failing the run. The choice is not persisted and cannot be changed after
+  Create.
+
 ### Create
 
 - **Create is enabled when the request is non-empty OR at least one source is
@@ -107,7 +155,8 @@ preview, repository-document source or source-only creation. The existing
 Rust, GPUI/`gpui-kit`, `warpui-kit-core` fields/controls, optional
 `warpui-kit-picker`, `warpui-kit-markdown` for document previews and the
 existing image decode helper. The pure create/source code moves to
-`src/run_create.rs` so it is unit-testable without GPUI.
+`src/run_create.rs` and the pure effort resolver lives in `src/run_effort.rs` so
+both are unit-testable without GPUI.
 
 ## Commands
 
@@ -125,6 +174,8 @@ existing image decode helper. The pure create/source code moves to
 ```
 src/run_create.rs         new pure module: Source model, repository-document
                           discovery, title/slug/spec/attachments, atomic create
+src/run_effort.rs         pure Run Setting resolver: merged ladders, tier
+                          shift, Breakdown rows, shifted graph
 src/ui/new_run.rs         page state/render, pickers, source tabs and previews
 src/ui/window.rs          page route/history/open-created-run wiring
 tests/new_run_probe.rs    rewritten page/source probes + pure unit coverage
@@ -163,13 +214,16 @@ pub fn title_for_request_or_sources(request: &str, sources: &[Source]) -> String
 - Pure unit tests: repository-doc discovery/order/title; source-only title/slug
   and `spec.md`; source copies and `## Attachments`; duplicate basenames;
   duplicate source identity; empty request + no source refusal; failed write
-  cleanup; folder confinement; request-based existing cases.
+  cleanup; folder confinement; request-based existing cases; Run Setting shift
+  up/down, clamps, gaps, unset efforts, missing models, unmergeable ladders and
+  zero shift.
 - Page probe: New run replaces only the detail pane and keeps the Runs list;
   Back/Cancel/Esc precedence and history restore; repo default/picker; file picker
   and document picker; previews for markdown, PNG, log and unknown; tab
   selection/removal/empty state; Create disabled/enabled rules; Ctrl-Enter;
   source-only create writes real files and next scan opens the Triage run;
-  inline error leaves the form intact.
+  inline error leaves the form intact; Run Setting chips, Breakdown, disabled
+  states, reset on flow/repository change and the shifted pin.
 - Existing drag/drop/paste/new-run tests remain adapted; both suites and
   clippy/fmt pass.
 
@@ -199,6 +253,9 @@ pub fn title_for_request_or_sources(request: &str, sources: &[Source]) -> String
    scan lands the run in Triage and opens it.
 5. Existing slug/title/spec/attachment invariants are preserved in tests; both
    suites, clippy and fmt pass.
+6. Run Setting shows the flow max, shifts every explicit harness effort by the
+   same tier delta, previews the rows in the Breakdown, and pins the shifted
+   graph while `.flow/` stays unchanged.
 
 ## Out of Scope (Deferred)
 
@@ -207,6 +264,8 @@ pub fn title_for_request_or_sources(request: &str, sources: &[Source]) -> String
 - Reordering sources, editing source content in the preview, or a repository
   document index beyond `docs/**/*.md` + `README.md`.
 - Starting a run from the New run page; modal/dialog form.
+- Per-step overrides from Run Setting, remembering the chosen effort, and
+  editing the run's effort after Create.
 
 ## Open Questions
 

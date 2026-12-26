@@ -28,6 +28,7 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, TextareaState};
+use warp_flow_core::graph::Workflow;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, FontTokens, controls, field, fonts, icon, shell};
 use warpui_kit_markdown::LiveEditorState;
@@ -37,10 +38,12 @@ use warpui_kit_picker::{
 };
 
 use crate::run_create::{
-    Attachment, FlowChoices, FlowOption, MAX_ATTACHMENT_BYTES, Source,
-    create_issue_with_sources_and_flow, flow_choices, folder_for, folder_for_request_or_sources,
-    ready, repository_documents, scratch_folder, unique_attachment_name,
+    Attachment, FlowChoices, FlowOption, MAX_ATTACHMENT_BYTES, RunEffort, Source,
+    create_issue_with_sources_and_flow_and_effort, flow_choices, folder_for,
+    folder_for_request_or_sources, ready, repository_documents, scratch_folder,
+    unique_attachment_name,
 };
+use crate::run_effort::{self, EffortPlan, EffortRow, EffortUnavailable, NotListed};
 use crate::store;
 use crate::theme;
 use crate::ui::plural;
@@ -53,6 +56,16 @@ pub(crate) const NEW_RUN_OVERLAY: &str = "new-run";
 /// The honest empty state when the repository has no flow files at all.
 const NO_FLOW_MESSAGE: &str = "No flows in this repository. The run is created unpinned; Start resolves the repository \
      default.";
+
+/// The step-id column of the Breakdown: wide enough for the longest shipped
+/// step id, narrow enough to leave the model room.
+const EFFORT_STEP_WIDTH: f32 = 108.;
+
+/// One effort column ("Flow" or "Run") of the Breakdown.
+const EFFORT_COLUMN_WIDTH: f32 = 92.;
+
+/// The message shown when no flow is resolved to preview its effort for.
+const NO_FLOW_EFFORT_MESSAGE: &str = "Choose a flow to set its effort.";
 
 /// The kit picker's asset paths; the family ships the glyphs the shell paints.
 const PICKER_ICONS: PickerIcons = PickerIcons {
@@ -126,6 +139,40 @@ impl NewRunFlowChoice {
     }
 }
 
+/// What the Run Setting section shows for the current repository, flow and
+/// catalog.
+enum RunSetting {
+    /// No usable flow is resolved: there is no graph to preview.
+    NoFlow,
+    /// A flow is resolved but its effort ladder cannot be used.
+    Unavailable(EffortUnavailable),
+    /// The Max effort control and Breakdown have a plan.
+    Ready(Box<EffortPlan>),
+}
+
+impl RunSetting {
+    /// The one-line message for a disabled section, or `None` when ready.
+    fn note(&self) -> Option<String> {
+        match self {
+            Self::NoFlow => Some(NO_FLOW_EFFORT_MESSAGE.to_owned()),
+            Self::Unavailable(reason) => Some(reason.to_string()),
+            Self::Ready(_) => None,
+        }
+    }
+
+    /// Whether the message warns about a problem instead of merely explaining
+    /// why there is nothing to adjust.
+    fn warns(&self) -> bool {
+        match self {
+            Self::Unavailable(reason) => !matches!(
+                reason,
+                EffortUnavailable::NoHarnessSteps | EffortUnavailable::NoExplicitEffort
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// The page a New run is filled in: the repository it lands in, the request,
 /// the selected sources and their preview, the document picker and the folder
 /// the form currently resolves to.
@@ -145,6 +192,12 @@ pub(crate) struct NewRunForm {
     /// The repository flow to pin at creation: follow the default until a
     /// person picks another flow, and reset when the repository changes.
     pub(crate) flow_choice: NewRunFlowChoice,
+    /// The tier chosen in Run Setting's Max effort control, or `None` to
+    /// follow the flow's own highest explicit effort. Reset when the
+    /// repository or flow changes.
+    pub(crate) effort_choice: Option<String>,
+    /// Whether the Run Setting's Breakdown disclosure is open.
+    pub(crate) breakdown_open: bool,
     /// The selected sources in selection order. Each holds its bytes, so the
     /// source may move or vanish before Create attempts the copy.
     pub(crate) sources: Vec<NewRunSource>,
@@ -254,6 +307,8 @@ impl FlowApp {
             // A flow belongs to its repository: the choice resets to the new
             // repository's default rather than carrying the old flow id.
             form.flow_choice = NewRunFlowChoice::Default;
+            form.effort_choice = None;
+            form.breakdown_open = false;
             form.error = None;
         }
         self.update_new_run_document_rows();
@@ -358,6 +413,8 @@ impl FlowApp {
             scratch,
             request: request.clone(),
             flow_choice: NewRunFlowChoice::Default,
+            effort_choice: None,
+            breakdown_open: false,
             sources: Vec::new(),
             selected: None,
             slug,
@@ -370,6 +427,15 @@ impl FlowApp {
             preview: None,
             next_source_id: 1,
         });
+        // The workflow editor caches the door's catalog; pick up the file's
+        // copy so a refresh that happened after this window loaded is visible,
+        // then ask the door again for the effort ladders. The read is passive:
+        // only run dispatch starts a harness.
+        let cached_catalog = store::Settings::load().catalog;
+        if !cached_catalog.is_empty() {
+            self.settings.catalog = cached_catalog;
+        }
+        self.refresh_new_run_catalog(cx);
         window.focus(&request_focus, cx);
         cx.notify();
     }
@@ -435,6 +501,114 @@ impl FlowApp {
         }
     }
 
+    /// The validated graph of `flow_id` in `repo`, from the scanned store.
+    fn new_run_flow_graph(&self, repo: &Path, flow_id: &str) -> Option<&Workflow> {
+        self.new_run_repo_view(repo)?
+            .flows
+            .iter()
+            .find(|flow| flow.id.as_deref() == Some(flow_id) && flow.is_valid())
+            .and_then(|flow| flow.graph.as_ref())
+    }
+
+    /// Re-read the door's catalog on the background executor for Run Setting.
+    ///
+    /// The effort ladders come from the same catalog the workflow editor uses.
+    /// A headless runtime that is not reachable leaves the cached list in
+    /// place; the read is passive and never starts a harness.
+    fn refresh_new_run_catalog(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let catalog = cx
+                .background_executor()
+                .spawn(async { warp_flow_core::door::read_catalog() })
+                .await;
+            let Ok(catalog) = catalog else {
+                return;
+            };
+            let entries: Vec<store::CatalogEntry> = catalog
+                .into_iter()
+                .map(|harness| store::CatalogEntry {
+                    id: harness.id,
+                    label: harness.label,
+                    models: harness
+                        .models
+                        .into_iter()
+                        .map(|model| store::CatalogModelEntry {
+                            key: model.key,
+                            variants: model.variants,
+                        })
+                        .collect(),
+                    agents: harness
+                        .agents
+                        .into_iter()
+                        .map(|agent| store::CatalogAgentEntry {
+                            name: agent.name,
+                            mode: agent.mode,
+                            hidden: agent.hidden,
+                        })
+                        .collect(),
+                })
+                .collect();
+            this.update(cx, |this, cx| {
+                this.settings.catalog = entries.clone();
+                cx.notify();
+            })
+            .ok();
+            store::Settings::update(|saved| saved.catalog = entries);
+        })
+        .detach();
+    }
+
+    /// The Run Setting state for the page's current repository, selected flow
+    /// and cached catalog.
+    fn new_run_run_setting(&self, form: &NewRunForm) -> RunSetting {
+        let Some(choices) = self.new_run_flow_choices(&form.repo) else {
+            return RunSetting::NoFlow;
+        };
+        let Some(flow_id) = self.effective_new_run_flow(form, &choices) else {
+            return RunSetting::NoFlow;
+        };
+        let Some(graph) = self.new_run_flow_graph(&form.repo, &flow_id) else {
+            return RunSetting::NoFlow;
+        };
+        match run_effort::plan(graph, &self.settings.catalog, form.effort_choice.as_deref()) {
+            Ok(plan) => RunSetting::Ready(Box::new(plan)),
+            Err(reason) => RunSetting::Unavailable(reason),
+        }
+    }
+
+    /// Pick the published tier as this run's Max effort. Picking the flow's
+    /// own maximum returns to following the flow.
+    fn select_new_run_effort(&mut self, tier: &str, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_ref() else {
+            return;
+        };
+        let RunSetting::Ready(plan) = self.new_run_run_setting(form) else {
+            return;
+        };
+        if !plan.ladder.iter().any(|option| option == tier) {
+            return;
+        }
+        let follow_default = tier == plan.default_tier;
+        let Some(form) = self.new_run.as_mut() else {
+            return;
+        };
+        form.effort_choice = if follow_default {
+            None
+        } else {
+            Some(tier.to_owned())
+        };
+        cx.notify();
+    }
+
+    /// Open or close the Breakdown disclosure.
+    fn toggle_new_run_breakdown(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_mut() else {
+            return;
+        };
+        form.breakdown_open = !form.breakdown_open;
+        cx.notify();
+    }
+
     /// Pick the usable flow `id` for the page's repository.
     fn select_new_run_flow(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(repo) = self.new_run.as_ref().map(|form| form.repo.clone()) else {
@@ -455,6 +629,8 @@ impl FlowApp {
             return;
         }
         form.flow_choice = NewRunFlowChoice::Selected(id.to_owned());
+        form.effort_choice = None;
+        form.breakdown_open = false;
         form.error = None;
         cx.notify();
     }
@@ -607,6 +783,227 @@ impl FlowApp {
                     .child(meta),
             )
             .test_support()
+            .into_any_element()
+    }
+
+    /// The Run Setting section: one Max effort control, its effect summary and
+    /// the collapsible Breakdown of every enabled harness step.
+    fn render_new_run_run_setting(&self, form: &NewRunForm, cx: &mut Context<Self>) -> AnyElement {
+        let setting = self.new_run_run_setting(form);
+        let mut section = div()
+            .debug_selector(|| "flow-new-run-run-setting".into())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-run-setting-label".into())
+                    .text_size(px(theme::font_label()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_dim())
+                    .child("Run Setting"),
+            );
+        let plan = match setting {
+            RunSetting::Ready(plan) => plan,
+            other => {
+                let color = if other.warns() {
+                    theme::WARN
+                } else {
+                    theme::text_muted()
+                };
+                return section
+                    .child(flow_message(
+                        "flow-new-run-run-setting-note",
+                        other.note().unwrap_or_default(),
+                        color,
+                    ))
+                    .into_any_element();
+            }
+        };
+        let mut options = div()
+            .debug_selector(|| "flow-new-run-effort-options".into())
+            .flex()
+            .flex_wrap()
+            .gap(px(6.));
+        for tier in &plan.ladder {
+            options = options.child(self.render_new_run_effort_option(&plan, tier, cx));
+        }
+        section = section
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-effort-label".into())
+                    .text_size(px(theme::font_label()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_dim())
+                    .child("Max effort"),
+            )
+            .child(options)
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-effort-summary".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(effort_summary(&plan)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-effort-help".into())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(
+                        "Shifts every enabled harness step by the same number of levels in its \
+                         own model's ladder.",
+                    ),
+            )
+            .child(self.render_new_run_breakdown_toggle(form, &plan, cx));
+        if form.breakdown_open {
+            section = section.child(breakdown_panel(&plan));
+        }
+        section.into_any_element()
+    }
+
+    /// One Max effort tier as a toggle chip, the same pattern as the Flow
+    /// choice.
+    fn render_new_run_effort_option(
+        &self,
+        plan: &EffortPlan,
+        tier: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let picked = plan.tier == tier;
+        let is_default = plan.default_tier == tier;
+        let click_tier = tier.to_owned();
+        let key_tier = tier.to_owned();
+        let selector = format!("flow-new-run-effort-{tier}");
+        let debug = selector.clone();
+        let label = tier.to_owned();
+        let accessible = if is_default {
+            format!("Max effort {tier} (flow max)")
+        } else {
+            format!("Max effort {tier}")
+        };
+        div()
+            .id(SharedString::from(selector))
+            .debug_selector(move || debug.clone())
+            .a11y_toggle(accessible, picked)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if picked {
+                theme::accent()
+            } else {
+                theme::hairline()
+            })
+            .bg(if picked {
+                theme::accent_soft()
+            } else {
+                theme::well()
+            })
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |style| {
+                if picked {
+                    style.bg(theme::raised())
+                } else {
+                    style.border_color(theme::accent()).bg(theme::raised())
+                }
+            })
+            .hover(move |style| {
+                if picked {
+                    style.bg(theme::accent_soft())
+                } else {
+                    style.bg(theme::raised())
+                }
+            })
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.select_new_run_effort(&click_tier, cx)),
+            )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.select_new_run_effort(&key_tier, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_control()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(label),
+            )
+            .when(is_default, |chip| {
+                chip.child(
+                    div()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child("flow max"),
+                )
+            })
+            .test_support()
+            .into_any_element()
+    }
+
+    /// The Breakdown disclosure row: its state, count and chevron.
+    fn render_new_run_breakdown_toggle(
+        &self,
+        form: &NewRunForm,
+        plan: &EffortPlan,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = form.breakdown_open;
+        div()
+            .child(
+                div()
+                    .id("flow-new-run-breakdown")
+                    .debug_selector(|| "flow-new-run-breakdown".into())
+                    .a11y_button("Breakdown")
+                    .aria_expanded(open)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .focus_visible(|style| style.bg(theme::well()))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_new_run_breakdown(cx)))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            this.toggle_new_run_breakdown(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(icon(
+                        if open {
+                            "icons/icon-chevron-up.svg"
+                        } else {
+                            "icons/icon-chevron-down.svg"
+                        },
+                        px(theme::icon_small()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(theme::font_control()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_dim())
+                            .child("Breakdown"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child(plural(plan.rows.len(), "harness step")),
+                    )
+                    .test_support(),
+            )
             .into_any_element()
     }
 
@@ -991,12 +1388,16 @@ impl FlowApp {
             return;
         }
         let flow = self.new_run_flow_for_create(form);
-        match create_issue_with_sources_and_flow(
+        match create_issue_with_sources_and_flow_and_effort(
             &repo,
             &request,
             &attachments,
             &sources,
             flow.as_deref(),
+            RunEffort {
+                tier: form.effort_choice.as_deref(),
+                catalog: &self.settings.catalog,
+            },
         ) {
             Ok(key) => {
                 self.pending_run = Some(key);
@@ -1200,6 +1601,7 @@ impl FlowApp {
                     }),
             )
             .child(self.render_new_run_flow(form, cx))
+            .child(self.render_new_run_run_setting(form, cx))
             .child(label("Request"))
             .child(request_area)
             .child(label("Context"))
@@ -1716,6 +2118,76 @@ impl FlowApp {
     pub fn new_run_error_for_probe(&self) -> Option<String> {
         self.new_run.as_ref().and_then(|form| form.error.clone())
     }
+
+    /// The Run Setting plan for the headless probe, or `None` when the section
+    /// is disabled.
+    #[doc(hidden)]
+    pub fn new_run_effort_plan_for_probe(&self) -> Option<EffortPlan> {
+        let form = self.new_run.as_ref()?;
+        match self.new_run_run_setting(form) {
+            RunSetting::Ready(plan) => Some(*plan),
+            _ => None,
+        }
+    }
+
+    /// The Run Setting's disabled message for the headless probe, or `None`
+    /// when the plan is ready.
+    #[doc(hidden)]
+    pub fn new_run_effort_note_for_probe(&self) -> Option<String> {
+        let form = self.new_run.as_ref()?;
+        self.new_run_run_setting(form).note()
+    }
+
+    /// The flow ladder the Run Setting offers, in ascending effort order.
+    #[doc(hidden)]
+    pub fn new_run_effort_ladder_for_probe(&self) -> Vec<String> {
+        self.new_run_effort_plan_for_probe()
+            .map(|plan| plan.ladder)
+            .unwrap_or_default()
+    }
+
+    /// The tier the Max effort control starts from.
+    #[doc(hidden)]
+    pub fn new_run_effort_default_for_probe(&self) -> Option<String> {
+        self.new_run_effort_plan_for_probe()
+            .map(|plan| plan.default_tier)
+    }
+
+    /// The tier the Max effort control is at.
+    #[doc(hidden)]
+    pub fn new_run_effort_selected_for_probe(&self) -> Option<String> {
+        self.new_run_effort_plan_for_probe().map(|plan| plan.tier)
+    }
+
+    /// The one-line summary under the Max effort control.
+    #[doc(hidden)]
+    pub fn new_run_effort_summary_for_probe(&self) -> Option<String> {
+        self.new_run_effort_plan_for_probe()
+            .map(|plan| effort_summary(&plan))
+    }
+
+    /// Every Breakdown row in pipeline order.
+    #[doc(hidden)]
+    pub fn new_run_effort_rows_for_probe(&self) -> Vec<EffortRow> {
+        self.new_run_effort_plan_for_probe()
+            .map(|plan| plan.rows)
+            .unwrap_or_default()
+    }
+
+    /// Whether the Breakdown disclosure is open.
+    #[doc(hidden)]
+    pub fn new_run_effort_breakdown_open_for_probe(&self) -> bool {
+        self.new_run
+            .as_ref()
+            .is_some_and(|form| form.breakdown_open)
+    }
+
+    /// The footnote naming the steps the Breakdown leaves out.
+    #[doc(hidden)]
+    pub fn new_run_effort_not_listed_for_probe(&self) -> Option<NotListed> {
+        self.new_run_effort_plan_for_probe()
+            .map(|plan| plan.not_listed)
+    }
 }
 
 /// The kit picker the Document control is: a filtered list of the chosen
@@ -1815,6 +2287,209 @@ fn document_picker_data(rows: &[NewRunDocumentRow], filter: &str, _window: &Wind
         show_tooltips: false,
         refreshing: false,
     }
+}
+
+/// The Run Setting's one-line summary of what the chosen tier does to the
+/// flow.
+fn effort_summary(plan: &EffortPlan) -> String {
+    let total = plan.rows.len();
+    let changed = plan.changed_rows();
+    let shifts = match (changed, total) {
+        (0, _) => "no step effort changes".to_owned(),
+        (1, 1) => "1 harness step shifts".to_owned(),
+        (1, _) => format!("1 of {total} harness steps shifts"),
+        (count, _) => format!("{count} of {total} harness steps shift"),
+    };
+    if plan.shift == 0 {
+        return format!("At the flow max · {shifts}");
+    }
+    let tiers = plan.shift.unsigned_abs();
+    let direction = if plan.shift > 0 { "above" } else { "below" };
+    format!(
+        "{tiers} tier{} {direction} the flow max · {shifts}",
+        if tiers == 1 { "" } else { "s" }
+    )
+}
+
+/// The open Breakdown: every enabled harness step, its model, the flow's
+/// effort and this run's effort, clamp/gap notes and the not-listed footnote.
+fn breakdown_panel(plan: &EffortPlan) -> AnyElement {
+    let mut panel = div()
+        .debug_selector(|| "flow-new-run-breakdown-panel".into())
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme::hairline())
+        .bg(theme::well())
+        .p(px(8.))
+        .child(
+            div()
+                .debug_selector(|| "flow-new-run-breakdown-head".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .pb(px(4.))
+                .border_b_1()
+                .border_color(theme::hairline())
+                .child(breakdown_head_cell("Step", EFFORT_STEP_WIDTH))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(theme::font_micro()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_muted())
+                        .child("Model"),
+                )
+                .child(breakdown_head_cell("Flow", EFFORT_COLUMN_WIDTH))
+                .child(breakdown_head_cell("Run", EFFORT_COLUMN_WIDTH)),
+        );
+    for row in &plan.rows {
+        panel = panel.child(effort_row(row));
+    }
+    if let Some(footnote) = plan.not_listed.footnote() {
+        panel = panel.child(
+            div()
+                .debug_selector(|| "flow-new-run-breakdown-footnote".into())
+                .pt(px(4.))
+                .border_t_1()
+                .border_color(theme::hairline())
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child(footnote),
+        );
+    }
+    panel.into_any_element()
+}
+
+/// One Breakdown header cell with a fixed column width.
+fn breakdown_head_cell(text: &'static str, width: f32) -> AnyElement {
+    div()
+        .w(px(width))
+        .text_size(px(theme::font_micro()))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_muted())
+        .child(text)
+        .into_any_element()
+}
+
+/// One Breakdown row: step, model, the flow's effort, this run's effort and
+/// any clamp/gap note.
+fn effort_row(row: &EffortRow) -> AnyElement {
+    let row_selector = format!("flow-new-run-breakdown-row-{}", row.step);
+    let flow_selector = format!("flow-new-run-breakdown-flow-{}", row.step);
+    let run_selector = format!("flow-new-run-breakdown-run-{}", row.step);
+    let note_selector = format!("flow-new-run-breakdown-note-{}", row.step);
+    let changed = row.changed();
+    let step = row.step.clone();
+    let model = row
+        .model
+        .clone()
+        .unwrap_or_else(|| "harness default".to_owned());
+    let flow = row
+        .flow_effort
+        .clone()
+        .unwrap_or_else(|| "Model default".to_owned());
+    let run = row
+        .run_effort
+        .clone()
+        .unwrap_or_else(|| "Model default".to_owned());
+    let notes = row
+        .notes
+        .iter()
+        .map(|note| note.text())
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+    let mut column = div()
+        .debug_selector(move || row_selector.clone())
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(EFFORT_STEP_WIDTH))
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(theme::code_font())
+                                .text_size(px(theme::font_sub()))
+                                .text_color(theme::text())
+                                .child(step),
+                        )
+                        .when(row.per_task, |cell| {
+                            cell.child(
+                                div()
+                                    .text_size(px(theme::font_micro()))
+                                    .text_color(theme::text_muted())
+                                    .child("per task"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(model),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || flow_selector.clone())
+                        .w(px(EFFORT_COLUMN_WIDTH))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(flow),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || run_selector.clone())
+                        .w(px(EFFORT_COLUMN_WIDTH))
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_sub()))
+                        .font_weight(if changed {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if changed {
+                            theme::text()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child(run),
+                ),
+        );
+    if !notes.is_empty() {
+        column = column.child(
+            div()
+                .debug_selector(move || note_selector.clone())
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child(notes),
+        );
+    }
+    column.into_any_element()
 }
 
 /// One readable Flow-section message with its own stable selector.

@@ -24,6 +24,7 @@ use std::sync::Arc;
 use warp_flow_core::flows::FlowSet;
 use warp_flow_core::graph::Workflow;
 
+use crate::run_effort;
 use crate::store::{self, FlowSource, FlowView, RunKey};
 
 /// A request's file, already read: the bytes Create writes into the issue
@@ -850,6 +851,48 @@ pub fn create_issue_with_sources_and_flow(
     sources: &[Source],
     flow: Option<&str>,
 ) -> Result<RunKey, String> {
+    create_issue_with_sources_and_flow_and_effort(
+        repo,
+        request,
+        attachments,
+        sources,
+        flow,
+        RunEffort::default(),
+    )
+}
+
+/// The per-run effort the New run page applies while it pins a flow.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunEffort<'a> {
+    /// The tier chosen in Run Setting; `None` leaves every step as declared.
+    pub tier: Option<&'a str>,
+    /// The cached catalog whose ladders the tier shifts on.
+    pub catalog: &'a [store::CatalogEntry],
+}
+
+/// Write a new issue folder pinned to `flow` with `effort` applied to the
+/// pinned graph.
+///
+/// The flow is resolved and validated exactly as
+/// [`create_issue_with_sources_and_flow`] does. When `effort.tier` names a
+/// tier on the resolved flow's merged ladder, every enabled harness step with
+/// an explicit effort moves the same number of tiers in its own model's ladder
+/// before the graph is pinned; the repository's `.flow/` files are never
+/// written. When no shift can be built (no explicit effort, a missing model,
+/// a tier the fresh ladder no longer has), the resolved flow is pinned as
+/// declared rather than failing the run or substituting a value.
+///
+/// # Errors
+///
+/// The same as [`create_issue_with_sources_and_flow`].
+pub fn create_issue_with_sources_and_flow_and_effort(
+    repo: &Path,
+    request: &str,
+    attachments: &[Attachment],
+    sources: &[Source],
+    flow: Option<&str>,
+    effort: RunEffort<'_>,
+) -> Result<RunKey, String> {
     let request = request.trim();
     if !ready(request, sources) {
         return Err("Describe what the run should do.".to_owned());
@@ -872,7 +915,10 @@ pub fn create_issue_with_sources_and_flow(
     // Resolve and validate the selected flow before the issue folder exists:
     // a broken or unknown selection must leave nothing behind.
     let pinned_flow = match flow {
-        Some(selection) => Some(resolve_pinned_flow(&root, selection)?),
+        Some(selection) => {
+            let resolved = resolve_pinned_flow(&root, selection)?;
+            Some(apply_run_effort(resolved, effort))
+        }
         None => None,
     };
 
@@ -921,6 +967,18 @@ pub fn create_issue_with_sources_and_flow(
         repo: repo.to_path_buf(),
         id: slug,
     })
+}
+
+/// Apply `effort` to a resolved graph, or leave it as declared when the shift
+/// cannot be built.
+fn apply_run_effort(workflow: Workflow, effort: RunEffort<'_>) -> Workflow {
+    let Some(tier) = effort.tier else {
+        return workflow;
+    };
+    match run_effort::plan(&workflow, effort.catalog, Some(tier)) {
+        Ok(plan) => plan.workflow,
+        Err(_) => workflow,
+    }
 }
 
 /// Resolve and validate `flow` in `root` through the engine.
@@ -2018,6 +2076,33 @@ mod tests {
         fs::write(path, flow_toml(name, revision)).expect("flow file");
     }
 
+    /// The catalog the effort tests shift on: one harness, one model, three
+    /// tiers.
+    fn effort_catalog() -> Vec<store::CatalogEntry> {
+        vec![store::CatalogEntry {
+            id: "opencode-v2".to_owned(),
+            label: "opencode v2".to_owned(),
+            models: vec![store::CatalogModelEntry {
+                key: "m/a".to_owned(),
+                variants: vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],
+            }],
+            agents: Vec::new(),
+        }]
+    }
+
+    /// A valid flow with three explicit harness efforts on one ladder.
+    fn harness_flow_toml(name: &str, revision: u32) -> String {
+        format!(
+            "schema = 3\nname = \"{name}\"\nrevision = {revision}\n\n\
+             [[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\
+             harness = \"opencode-v2\"\nmodel = \"m/a\"\neffort = \"max\"\n\n\
+             [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\n\
+             harness = \"opencode-v2\"\nmodel = \"m/a\"\neffort = \"low\"\n\n\
+             [[step]]\nid = \"review\"\nkind = \"harness\"\nskill = \"review\"\n\
+             harness = \"opencode-v2\"\nmodel = \"m/a\"\neffort = \"high\"\n"
+        )
+    }
+
     /// A throwaway repository with one legacy flow, plus its containing
     /// scratch folder so the test can clean both up.
     fn repo_with_legacy_flow(name: &str, flow_name: &str, revision: u32) -> (PathBuf, PathBuf) {
@@ -2409,6 +2494,110 @@ mod tests {
             Workflow::read(warp_flow_core::layout::pinned_workflow(&issue)).expect("pin reads");
         assert_eq!(pinned.name, "implement");
         assert_eq!(pinned.revision, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_effort_shift_is_pinned_and_the_repository_flow_stays_untouched() {
+        let (dir, repo) = repo_with_legacy_flow("effort-shift", "implement", 3);
+        let source_path = warp_flow_core::layout::workflow_file(&repo);
+        fs::write(&source_path, harness_flow_toml("implement", 3)).expect("harness flow");
+        let before = fs::read(&source_path).expect("source bytes");
+        let catalog = effort_catalog();
+
+        let key = create_issue_with_sources_and_flow_and_effort(
+            &repo,
+            "Shift the run effort",
+            &[],
+            &[],
+            Some("implement"),
+            RunEffort {
+                tier: Some("high"),
+                catalog: &catalog,
+            },
+        )
+        .expect("issue created");
+
+        let issue = repo.join(".scratch").join(&key.id);
+        let pinned =
+            Workflow::read(warp_flow_core::layout::pinned_workflow(&issue)).expect("the pin reads");
+        let efforts: Vec<Option<&str>> = pinned
+            .steps
+            .iter()
+            .map(|step| step.effort.as_deref())
+            .collect();
+        assert_eq!(
+            efforts,
+            vec![Some("high"), Some("low"), Some("low")],
+            "the pin carries the shifted efforts"
+        );
+        assert_eq!((pinned.name.as_str(), pinned.revision), ("implement", 3));
+        assert_eq!(
+            fs::read(&source_path).expect("source bytes after create"),
+            before,
+            "the repository's flow file is never written"
+        );
+        assert!(issue.join("spec.md").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_flow_max_tier_pins_the_graph_as_declared() {
+        let (dir, repo) = repo_with_legacy_flow("effort-default", "implement", 3);
+        let source_path = warp_flow_core::layout::workflow_file(&repo);
+        fs::write(&source_path, harness_flow_toml("implement", 3)).expect("harness flow");
+        let source = Workflow::read(&source_path).expect("source reads");
+        let catalog = effort_catalog();
+
+        let key = create_issue_with_sources_and_flow_and_effort(
+            &repo,
+            "Use the flow effort",
+            &[],
+            &[],
+            Some("implement"),
+            RunEffort {
+                tier: Some("max"),
+                catalog: &catalog,
+            },
+        )
+        .expect("issue created");
+        let issue = repo.join(".scratch").join(&key.id);
+        let pinned =
+            Workflow::read(warp_flow_core::layout::pinned_workflow(&issue)).expect("the pin reads");
+        assert_eq!(pinned, source, "the flow's own max is no shift");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_effort_choice_that_cannot_apply_falls_back_to_the_declared_flow() {
+        let (dir, repo) = repo_with_legacy_flow("effort-fallback", "implement", 3);
+        let source_path = warp_flow_core::layout::workflow_file(&repo);
+        fs::write(&source_path, harness_flow_toml("implement", 3)).expect("harness flow");
+        let source = Workflow::read(&source_path).expect("source reads");
+        let catalog = effort_catalog();
+        let empty: Vec<store::CatalogEntry> = Vec::new();
+
+        for (name, tier, used) in [
+            ("off-ladder", Some("off"), catalog.as_slice()),
+            ("no-models", Some("high"), empty.as_slice()),
+        ] {
+            let key = create_issue_with_sources_and_flow_and_effort(
+                &repo,
+                name,
+                &[],
+                &[],
+                Some("implement"),
+                RunEffort {
+                    tier,
+                    catalog: used,
+                },
+            )
+            .expect("issue created");
+            let issue = repo.join(".scratch").join(&key.id);
+            let pinned = Workflow::read(warp_flow_core::layout::pinned_workflow(&issue))
+                .expect("the pin reads");
+            assert_eq!(pinned, source, "{name}: falls back to the flow as declared");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

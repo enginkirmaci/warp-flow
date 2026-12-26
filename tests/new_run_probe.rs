@@ -17,6 +17,8 @@ use gpui::{
     VisualTestContext, WindowHandle, px, size,
 };
 use warp_flow::app::Launch;
+use warp_flow::run_effort::EffortNote;
+use warp_flow::store;
 use warp_flow::theme;
 use warp_flow::ui::window::FlowApp;
 
@@ -71,6 +73,46 @@ fn seed_named_flow(repo: &Path, id: &str, revision: u32) {
     let path = warp_flow_core::layout::named_flow_file(repo, id);
     fs::create_dir_all(path.parent().expect("the .flow folder")).expect("the .flow folder");
     fs::write(path, flow_toml(id, revision)).expect("named flow");
+}
+
+/// The cached catalog the effort probes shift on: opencode-v2 publishes one
+/// model with low/high/max.
+fn seed_effort_catalog() {
+    let mut settings = store::Settings::load();
+    settings.catalog = vec![store::CatalogEntry {
+        id: "opencode-v2".to_owned(),
+        label: "opencode v2".to_owned(),
+        models: vec![store::CatalogModelEntry {
+            key: "m/a".to_owned(),
+            variants: vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],
+        }],
+        agents: Vec::new(),
+    }];
+    settings.save();
+}
+
+/// A valid flow with three explicit harness efforts and one human question,
+/// so the Breakdown lists three rows and footnotes the question.
+fn effort_flow_toml(name: &str, revision: u32, analyze_effort: &str) -> String {
+    format!(
+        "schema = 3\nname = \"{name}\"\nrevision = {revision}\n\n\
+         [[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\
+         harness = \"opencode-v2\"\nmodel = \"m/a\"\neffort = \"{analyze_effort}\"\n\n\
+         [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n\
+         harness = \"opencode-v2\"\nmodel = \"m/a\"\neffort = \"low\"\n\n\
+         [[step]]\nid = \"review\"\nkind = \"harness\"\nskill = \"review\"\nper_task = true\n\
+         harness = \"opencode-v2\"\nmodel = \"m/a\"\neffort = \"high\"\n\n\
+         [[step]]\nid = \"approve-plan\"\nkind = \"question\"\nenabled = true\n"
+    )
+}
+
+/// Write the effort flow into the repository's legacy slot.
+fn seed_effort_flow(repo: &Path, name: &str, revision: u32, analyze_effort: &str) {
+    fs::write(
+        warp_flow_core::layout::workflow_file(repo),
+        effort_flow_toml(name, revision, analyze_effort),
+    )
+    .expect("effort flow");
 }
 
 /// Read `path` as a workflow, failing the probe when it is not a valid graph.
@@ -1638,6 +1680,19 @@ fn a_repository_without_flows_shows_the_empty_state_and_creates_unpinned(cx: &mu
         state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
         None
     );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_note_for_probe()),
+        Some("Choose a flow to set its effort.".to_owned()),
+        "Run Setting explains that an unpinned run has no flow to preview"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-run-setting-note").is_some(),
+        "the Run Setting note is shown"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-effort-high").is_none(),
+        "no Max effort option is offered without a flow"
+    );
     let note = state(handle, cx, |app| app.new_run_flow_note_for_probe())
         .expect("the empty state message");
     assert!(note.contains("No flows"), "{note}");
@@ -1843,5 +1898,394 @@ fn a_flow_that_disappears_before_create_reports_inline_and_leaves_nothing(cx: &m
         read_workflow(&warp_flow_core::layout::pinned_workflow(&issue)).name,
         "review"
     );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn run_setting_shows_the_flow_max_shifts_and_breakdown(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("run-setting");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    seed_effort_catalog();
+    let repo = seed_repo(&home, "repo");
+    seed_effort_flow(&repo, "implement", 3, "max");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    for selector in [
+        "flow-new-run-run-setting",
+        "flow-new-run-run-setting-label",
+        "flow-new-run-effort-options",
+        "flow-new-run-effort-label",
+        "flow-new-run-effort-low",
+        "flow-new-run-effort-high",
+        "flow-new-run-effort-max",
+        "flow-new-run-effort-summary",
+        "flow-new-run-effort-help",
+        "flow-new-run-breakdown",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "the Run Setting shows {selector}"
+        );
+    }
+    for label in [
+        "Max effort low",
+        "Max effort high",
+        "Max effort max (flow max)",
+        "Breakdown",
+    ] {
+        assert!(
+            has_label(cx, label),
+            "the control is named for assistive tech: {label}"
+        );
+    }
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_ladder_for_probe()),
+        vec!["low".to_owned(), "high".to_owned(), "max".to_owned()]
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_default_for_probe()),
+        Some("max".to_owned()),
+        "the control starts at the flow's own highest effort"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
+        Some("max".to_owned())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_summary_for_probe()).as_deref(),
+        Some("At the flow max · no step effort changes")
+    );
+    let rows = state(handle, cx, |app| app.new_run_effort_rows_for_probe());
+    assert_eq!(
+        rows.iter().map(|row| row.step.as_str()).collect::<Vec<_>>(),
+        vec!["analyze", "code", "review"],
+        "the Breakdown lists only enabled harness steps"
+    );
+    assert!(
+        rows.iter()
+            .all(|row| !row.changed() && row.notes.is_empty()),
+        "the flow default changes nothing"
+    );
+    assert!(
+        !state(handle, cx, |app| {
+            app.new_run_effort_breakdown_open_for_probe()
+        }),
+        "the Breakdown starts closed"
+    );
+    assert!(cx.debug_bounds("flow-new-run-breakdown-panel").is_none());
+
+    click(cx, "flow-new-run-effort-high");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
+        Some("high".to_owned())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_summary_for_probe()).as_deref(),
+        Some("1 tier below the flow max · 2 of 3 harness steps shift")
+    );
+    let rows = state(handle, cx, |app| app.new_run_effort_rows_for_probe());
+    assert_eq!(
+        (
+            rows[0].flow_effort.as_deref(),
+            rows[0].run_effort.as_deref()
+        ),
+        (Some("max"), Some("high")),
+        "analyze steps down one tier"
+    );
+    assert!(rows[0].notes.is_empty());
+    assert_eq!(
+        (
+            rows[1].flow_effort.as_deref(),
+            rows[1].run_effort.as_deref()
+        ),
+        (Some("low"), Some("low")),
+        "code is already at the bottom"
+    );
+    assert_eq!(rows[1].notes, vec![EffortNote::AtLowest]);
+    assert_eq!(
+        (
+            rows[2].flow_effort.as_deref(),
+            rows[2].run_effort.as_deref()
+        ),
+        (Some("high"), Some("low")),
+        "review steps down one tier"
+    );
+    assert!(rows[2].notes.is_empty());
+    assert!(rows[1].per_task && rows[2].per_task && !rows[0].per_task);
+
+    click(cx, "flow-new-run-breakdown");
+    assert!(
+        state(handle, cx, |app| {
+            app.new_run_effort_breakdown_open_for_probe()
+        }),
+        "the Breakdown opens on click"
+    );
+    for selector in [
+        "flow-new-run-breakdown-panel",
+        "flow-new-run-breakdown-head",
+        "flow-new-run-breakdown-row-analyze",
+        "flow-new-run-breakdown-flow-analyze",
+        "flow-new-run-breakdown-run-analyze",
+        "flow-new-run-breakdown-row-code",
+        "flow-new-run-breakdown-note-code",
+        "flow-new-run-breakdown-row-review",
+        "flow-new-run-breakdown-footnote",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "the open Breakdown paints {selector}"
+        );
+    }
+    assert_eq!(
+        state(handle, cx, |app| {
+            app.new_run_effort_not_listed_for_probe()
+        })
+        .and_then(|counts| counts.footnote())
+        .as_deref(),
+        Some("Not listed: 1 question."),
+        "the footnote names the non-harness step"
+    );
+    click(cx, "flow-new-run-breakdown");
+    assert!(
+        !state(handle, cx, |app| {
+            app.new_run_effort_breakdown_open_for_probe()
+        }),
+        "a second click closes the Breakdown"
+    );
+    assert!(cx.debug_bounds("flow-new-run-breakdown-panel").is_none());
+
+    click(cx, "flow-new-run-effort-max");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
+        Some("max".to_owned()),
+        "picking the flow's own max returns to following the flow"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_summary_for_probe()).as_deref(),
+        Some("At the flow max · no step effort changes")
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn run_setting_choice_is_pinned_and_the_repository_flow_stays_as_declared(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("run-setting-pin");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    seed_effort_catalog();
+    let repo = seed_repo(&home, "repo");
+    seed_effort_flow(&repo, "implement", 3, "max");
+    let flow_path = warp_flow_core::layout::workflow_file(&repo);
+    let source_bytes = fs::read(&flow_path).expect("source flow bytes");
+    let source = read_workflow(&flow_path);
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    click(cx, "flow-new-run-effort-high");
+    click(cx, "flow-new-run-request");
+    cx.simulate_input("Shift the run effort");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Use one tier below the flow max.");
+    settle(cx);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+
+    let issue = repo.join(".scratch/shift-the-run-effort");
+    let pinned = read_workflow(&warp_flow_core::layout::pinned_workflow(&issue));
+    let efforts: Vec<Option<&str>> = pinned
+        .steps
+        .iter()
+        .map(|step| step.effort.as_deref())
+        .collect();
+    assert_eq!(
+        efforts,
+        vec![Some("high"), Some("low"), Some("low"), None],
+        "the pin carries the shifted efforts and leaves the question step alone"
+    );
+    assert_eq!(
+        fs::read(&flow_path).expect("source flow bytes after create"),
+        source_bytes,
+        "Create never writes the repository's .flow/ file"
+    );
+    assert_eq!((pinned.name.as_str(), pinned.revision), ("implement", 3));
+
+    open_new_run(cx);
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
+        Some("max".to_owned()),
+        "a reopened page follows the flow max again"
+    );
+    click(cx, "flow-new-run-request");
+    cx.simulate_input("Keep the flow effort");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Leave the efforts as declared.");
+    settle(cx);
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    let second = repo.join(".scratch/keep-the-flow-effort");
+    let pinned = read_workflow(&warp_flow_core::layout::pinned_workflow(&second));
+    assert_eq!(
+        pinned, source,
+        "an untouched Run Setting pins the graph as declared"
+    );
+    assert_eq!(
+        fs::read(&flow_path).expect("source flow bytes after second create"),
+        source_bytes
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn changing_the_flow_or_repository_resets_the_run_effort(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("run-setting-reset");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    seed_effort_catalog();
+    let first = seed_repo(&home, "repo-a");
+    seed_effort_flow(&first, "implement", 3, "max");
+    fs::write(
+        warp_flow_core::layout::named_flow_file(&first, "light"),
+        effort_flow_toml("light", 1, "high"),
+    )
+    .expect("the light flow");
+    let second = seed_repo(&home, "repo-b");
+    seed_effort_flow(&second, "implement", 2, "high");
+    let handle = open_app(cx, vec![first.clone(), second.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
+        Some("max".to_owned())
+    );
+    click(cx, "flow-new-run-effort-low");
+    click(cx, "flow-new-run-breakdown");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
+        Some("low".to_owned())
+    );
+    assert!(state(handle, cx, |app| {
+        app.new_run_effort_breakdown_open_for_probe()
+    }));
+
+    click(cx, "flow-new-run-flow-light");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_default_for_probe()),
+        Some("high".to_owned()),
+        "the light flow's own max is high"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
+        Some("high".to_owned()),
+        "another flow starts at its own max, not the previous pick"
+    );
+    assert!(
+        !state(handle, cx, |app| {
+            app.new_run_effort_breakdown_open_for_probe()
+        }),
+        "changing the flow closes the Breakdown"
+    );
+    assert!(cx.debug_bounds("flow-new-run-breakdown-panel").is_none());
+
+    click(cx, "flow-new-run-effort-low");
+    click(cx, "flow-new-run-breakdown");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
+        Some("low".to_owned())
+    );
+    click(cx, "flow-new-run-repo-repo-b");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_repo_for_probe()),
+        Some(second.clone())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_default_for_probe()),
+        Some("high".to_owned())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
+        Some("high".to_owned()),
+        "another repository starts at its flow's max, not the previous pick"
+    );
+    assert!(
+        !state(handle, cx, |app| {
+            app.new_run_effort_breakdown_open_for_probe()
+        }),
+        "changing the repository closes the Breakdown"
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn run_setting_explains_a_flow_with_no_explicit_effort(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("run-setting-no-effort");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    fs::write(
+        warp_flow_core::layout::workflow_file(&repo),
+        "schema = 3\nname = \"implement\"\nrevision = 1\n\n\
+         [[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\
+         harness = \"opencode-v2\"\nmodel = \"m/a\"\n",
+    )
+    .expect("a flow with no explicit effort");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_effort_note_for_probe()),
+        Some("This flow leaves every effort to the model default.".to_owned()),
+        "Run Setting says there is nothing to adjust"
+    );
+    assert!(cx.debug_bounds("flow-new-run-run-setting-note").is_some());
+    assert!(cx.debug_bounds("flow-new-run-effort-low").is_none());
+    assert!(state(handle, cx, |app| { app.new_run_effort_plan_for_probe() }).is_none());
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn run_setting_names_a_model_missing_from_the_catalog(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("run-setting-no-catalog");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    seed_effort_flow(&repo, "implement", 1, "max");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    let note = state(handle, cx, |app| app.new_run_effort_note_for_probe())
+        .expect("the unavailable message");
+    assert!(note.contains("no model `m/a`"), "{note}");
+    assert!(note.contains("opencode-v2"), "{note}");
+    assert!(cx.debug_bounds("flow-new-run-run-setting-note").is_some());
+    assert!(cx.debug_bounds("flow-new-run-effort-low").is_none());
+    assert!(state(handle, cx, |app| { app.new_run_effort_plan_for_probe() }).is_none());
     cleanup(&home);
 }

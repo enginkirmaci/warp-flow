@@ -149,6 +149,23 @@ removes any partial folder and leaves the form with its content and an inline
 error. Nothing executes until Start is pressed; the next scan lands the run in
 Triage, and the window opens it with **Start run** in reach.
 
+The page's **Run Setting** section sets the run's effort without editing the
+flow. **Max effort** starts at the flow's own highest explicit effort and lists
+every tier of the flow's merged effort ladder from the cached catalog. Moving it
+N tiers raises or lowers every enabled harness step with an explicit effort N
+positions in its own model's ladder, clamped at either end and marked when its
+model lacks a tier or is already at an end; a step with no effort keeps the
+model default and is not shifted. A collapsible **Breakdown** shows each enabled
+harness step's model, the flow's effort and this run's effort before Create,
+footnoting the gates, questions, merge, summary, cleanup and disabled harness
+steps it leaves out. Create resolves the selected flow as before, applies the
+same rule and pins the shifted graph into `.scratch/<slug>/workflow.toml`; the
+repository's `.flow/` files are never written, and leaving the control at the
+flow max pins the graph as declared. The catalog read is passive; without a
+resolved flow, without explicit efforts, or when a model is not cached or the
+models' ladders cannot be ordered together, the section says why and offers no
+shift.
+
 The run's head offers one verb at a time, decided from the record's own state:
 **Start run** for a run with no record, **Resume** for a paused, failed or
 answered one, **Retry gate** or **Retry step** for a blocked one — the word
