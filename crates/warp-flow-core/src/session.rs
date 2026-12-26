@@ -78,6 +78,9 @@ pub(crate) fn write_attempt(
     let mut front = FrontMatter::new();
     front.set("session", record.session.clone());
     front.set("harness", record.harness.clone());
+    if let Some(agent) = &record.agent {
+        front.set("agent", agent.clone());
+    }
     front.set("step", step);
     if let Some(task) = task {
         front.set("task", format!("{task:02}"));
@@ -144,6 +147,7 @@ mod tests {
             session: "ses_abc".to_owned(),
             status: status.to_owned(),
             text: text.to_owned(),
+            agent: None,
         }
     }
 

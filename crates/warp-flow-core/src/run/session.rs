@@ -705,6 +705,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
         outcome: &str,
         evidence: &AttemptEvidence,
     ) {
+        if let Some(requested) = &evidence.agent_requested
+            && evidence.agent_fallback.is_some()
+        {
+            let entry = format!("{}={requested}", step.id);
+            if !self.agent_fallback.contains(&entry) {
+                self.agent_fallback.push(entry);
+            }
+        }
         let record = StepEvidence {
             step: step.id.clone(),
             task,
@@ -718,6 +726,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
             command: evidence.command.clone(),
             exit_code: evidence.exit_code,
             session: evidence.session.clone(),
+            agent: evidence.agent.clone(),
+            agent_requested: evidence.agent_requested.clone(),
+            agent_fallback: evidence.agent_fallback.clone(),
             commit: evidence.commit.clone(),
             output: evidence.output.clone(),
         };
@@ -852,6 +863,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // revision written with the flow. Absent for a flow without isolation.
         if let Some(policy) = &self.policy {
             front.set("policy", format!("{}@{}", policy.agent, policy.revision));
+        }
+        if !self.agent_fallback.is_empty() {
+            front.set(AGENT_FALLBACK_KEY, self.agent_fallback.join(", "));
         }
         // The run's effective attempt budget is part of the record (D5): every
         // write preserves it, and a repair's `of:` is this same number.

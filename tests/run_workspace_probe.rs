@@ -1411,6 +1411,9 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
         command: None,
         exit_code: None,
         session: None,
+        agent: None,
+        agent_requested: None,
+        agent_fallback: None,
         commit: None,
         output: None,
     }
@@ -1583,6 +1586,9 @@ fn the_run_head_shows_the_elapsed_total_and_its_phase_bar(cx: &mut TestAppContex
             command: None,
             exit_code: None,
             session: None,
+            agent: None,
+            agent_requested: None,
+            agent_fallback: None,
             commit: None,
             output: None,
         }

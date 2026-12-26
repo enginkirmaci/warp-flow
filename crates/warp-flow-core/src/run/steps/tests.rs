@@ -544,6 +544,7 @@ skill = "code"
                     session: "ses-evidence".to_owned(),
                     status: "done".to_owned(),
                     text: "finished".to_owned(),
+                    agent: None,
                 });
             std::thread::sleep(std::time::Duration::from_millis(10));
             Ok(StepOutcome::Done {
@@ -605,6 +606,7 @@ skill = "code"
                     session: "ses-inline".to_owned(),
                     status: "done".to_owned(),
                     text: "finished inline".to_owned(),
+                    agent: None,
                 });
             std::thread::sleep(std::time::Duration::from_millis(10));
             Ok(StepOutcome::Done {
@@ -1312,6 +1314,159 @@ skill = "code"
         repair.contains("the door connection closed"),
         "the failed attempt's repair names the transport loss: {repair}"
     );
+}
+
+#[test]
+fn a_flow_agent_fallback_is_recorded_in_the_run_and_the_evidence() {
+    const AGENT: &str = "warp-flow-demo-flow-7f3a01";
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(&format!(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "{AGENT}"
+"#
+    ));
+    let mut policy = crate::isolation::Policy::base("implement", AGENT, vec!["code".to_owned()]);
+    policy.revision = 1;
+
+    #[derive(Clone)]
+    struct DefaultAgentHarness;
+    impl Harness for DefaultAgentHarness {
+        fn run(&mut self, request: &StepRequest) -> Result<StepOutcome> {
+            *request
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(crate::harness::SessionRecord {
+                    harness: "fake".to_owned(),
+                    session: "ses-fallback".to_owned(),
+                    status: "done".to_owned(),
+                    text: "finished".to_owned(),
+                    agent: None,
+                });
+            Ok(StepOutcome::Done {
+                wrote: Vec::new(),
+                text: "finished".to_owned(),
+            })
+        }
+    }
+
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), DefaultAgentHarness);
+    config.workdir = dir.path().to_path_buf();
+    config.policy = Some(policy.clone());
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let record = run_md(&issue);
+    assert_eq!(
+        record.front.get("policy").map(str::to_owned),
+        Some(format!("{AGENT}@1"))
+    );
+    assert_eq!(
+        record.front.get("agent_fallback"),
+        Some("code=warp-flow-demo-flow-7f3a01")
+    );
+    let evidence =
+        crate::evidence::StepEvidence::read(&issue.join("steps/code.md")).expect("evidence");
+    assert_eq!(evidence.agent, None);
+    assert_eq!(evidence.agent_requested.as_deref(), Some(AGENT));
+    assert_eq!(
+        evidence.agent_fallback.as_deref(),
+        Some(crate::harness::AGENT_FALLBACK_NOT_INSTALLED)
+    );
+    assert!(issue.join("attempts/code-a1.md").is_file());
+    let session = Document::read(issue.join("sessions/code.md")).expect("session record");
+    assert!(
+        session.front.get("agent").is_none(),
+        "no agent was used, so none is claimed"
+    );
+
+    // A resume keeps the warning in the run record.
+    drop(runner);
+    let mut config = RunnerConfig::new(&issue, workflow, DefaultAgentHarness);
+    config.workdir = dir.path().to_path_buf();
+    config.policy = Some(policy);
+    config.log = Box::new(MemoryLog::new());
+    let runner = Runner::resume(config).expect("resume");
+    runner.write_run().expect("rewrite the record");
+    let record = run_md(&issue);
+    assert_eq!(
+        record.front.get("agent_fallback"),
+        Some("code=warp-flow-demo-flow-7f3a01")
+    );
+}
+
+#[test]
+fn a_named_flow_agent_is_recorded_without_a_fallback() {
+    const AGENT: &str = "warp-flow-demo-flow-7f3a01";
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(&format!(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "{AGENT}"
+"#
+    ));
+    let mut policy = crate::isolation::Policy::base("implement", AGENT, vec!["code".to_owned()]);
+    policy.revision = 1;
+    #[derive(Clone)]
+    struct NamedAgentHarness;
+    impl Harness for NamedAgentHarness {
+        fn run(&mut self, request: &StepRequest) -> Result<StepOutcome> {
+            *request
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(crate::harness::SessionRecord {
+                    harness: "fake".to_owned(),
+                    session: "ses-agent".to_owned(),
+                    status: "done".to_owned(),
+                    text: "finished".to_owned(),
+                    agent: Some(AGENT.to_owned()),
+                });
+            Ok(StepOutcome::Done {
+                wrote: Vec::new(),
+                text: "finished".to_owned(),
+            })
+        }
+    }
+    let mut config = RunnerConfig::new(&issue, workflow, NamedAgentHarness);
+    config.workdir = dir.path().to_path_buf();
+    config.policy = Some(policy);
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let record = run_md(&issue);
+    assert!(
+        record.front.get("agent_fallback").is_none(),
+        "the agent ran as itself, so there is no fallback"
+    );
+    let evidence =
+        crate::evidence::StepEvidence::read(&issue.join("steps/code.md")).expect("evidence");
+    assert_eq!(evidence.agent.as_deref(), Some(AGENT));
+    assert_eq!(evidence.agent_requested, None);
+    assert_eq!(evidence.agent_fallback, None);
+    let session = Document::read(issue.join("sessions/code.md")).expect("session record");
+    assert_eq!(session.front.get("agent"), Some(AGENT));
 }
 
 fn run_rows(issue: &Path) -> Vec<String> {

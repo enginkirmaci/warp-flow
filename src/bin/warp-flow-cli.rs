@@ -137,7 +137,10 @@ fn command_run(args: &[String]) -> Result<u8, String> {
     };
     // one door connection per dispatched step: a run may have several steps in
     // flight, and one client's event stream cannot serve two sessions
-    let factory = DoorHarnessFactory::ensure_started();
+    let mut factory = DoorHarnessFactory::ensure_started();
+    if let Some(policy) = prepared.policy.clone() {
+        factory = factory.with_flow_agent(policy, prepared.repo.root.clone());
+    }
     let mut config =
         prepared.config_with_factory(factory, Box::new(StderrLog), Box::new(KeepGoing), resume);
     config.max_attempts = max_attempts;

@@ -301,6 +301,11 @@ pub(crate) const RESTARTED_KEY: &str = "restarted";
 /// why their fresh attempt windows opened.
 pub(crate) const RESTORED_KEY: &str = "restored";
 
+/// The run record field that names the steps that fell back to the harness
+/// default agent because their flow agent was not available, as
+/// `step=agent` entries.
+pub(crate) const AGENT_FALLBACK_KEY: &str = "agent_fallback";
+
 /// The run record field that says the result is on hold after an
 /// `approve-result` `no` (Plan D1). The store reads it as the durable held
 /// marker; only the engine writes it.
@@ -766,6 +771,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.restarted.clear();
         self.restored.clear();
         self.task_windows.clear();
+        self.agent_fallback.clear();
         self.held_result = false;
         self.edge_floor = 0;
         self.record.clear();
@@ -823,6 +829,16 @@ impl<H: Harness + Send + 'static> Runner<H> {
             Err(error) => return Err(Error::io(&path, error)),
         };
         let document = Document::parse(&text).map_err(|error| error.at_path(&path))?;
+        // The agent-fallback warning is part of the record's history: keep it
+        // even when this record is closed and will not be rewritten.
+        if let Some(list) = document.front.get(AGENT_FALLBACK_KEY) {
+            self.agent_fallback = list
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
         // A closed record is not continued (task 09): mark the runner with the
         // status the record already carries and stop here. `run()` returns that
         // status without running a step or rewriting `run.md`, so a direct

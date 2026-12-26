@@ -52,7 +52,14 @@ pub struct SessionRecord {
     pub status: String,
     /// The transcript's text, or why it could not be read.
     pub text: String,
+    /// The harness agent the session actually ran as, when it ran as a named
+    /// one. `None` means the harness's default agent.
+    pub agent: Option<String>,
 }
+
+/// The fallback reason word written into step evidence and `run.md` when a
+/// flow's own agent was not available and the step ran as the harness default.
+pub const AGENT_FALLBACK_NOT_INSTALLED: &str = "not-installed";
 
 /// What a harness reports for one step.
 #[derive(Debug, Clone, PartialEq, Eq)]

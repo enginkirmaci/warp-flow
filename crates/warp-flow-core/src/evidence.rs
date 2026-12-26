@@ -59,6 +59,14 @@ pub struct StepEvidence {
     pub exit_code: Option<i32>,
     /// The harness session id, when the attempt opened a session.
     pub session: Option<String>,
+    /// The harness agent the attempt actually ran as, when it ran as a named
+    /// agent.
+    pub agent: Option<String>,
+    /// The agent the step asked for when the attempt fell back to the harness
+    /// default.
+    pub agent_requested: Option<String>,
+    /// Why the attempt fell back to the harness default, as a short word.
+    pub agent_fallback: Option<String>,
     /// The commit a merge landed, when this was a merge attempt.
     pub commit: Option<String>,
     /// The gate's last 20 output lines, kept verbatim.
@@ -163,6 +171,9 @@ impl StepEvidence {
             command: optional("command"),
             exit_code,
             session: optional("session"),
+            agent: optional("agent"),
+            agent_requested: optional("agent_requested"),
+            agent_fallback: optional("agent_fallback"),
             commit: optional("commit"),
             output: output_from_body(&document.body),
         })
@@ -220,6 +231,15 @@ impl StepEvidence {
         {
             front.set("session", session);
         }
+        for (key, value) in [
+            ("agent", self.agent.as_deref()),
+            ("agent_requested", self.agent_requested.as_deref()),
+            ("agent_fallback", self.agent_fallback.as_deref()),
+        ] {
+            if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                front.set(key, value);
+            }
+        }
         if let Some(commit) = self
             .commit
             .as_deref()
@@ -253,6 +273,30 @@ impl StepEvidence {
             if !session.is_empty() {
                 body.push_str(&format!("\nSession: {session}\n"));
             }
+        }
+        if let Some(agent) = self
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|agent| !agent.is_empty())
+        {
+            body.push_str(&format!("\nAgent: {agent}\n"));
+        }
+        if let Some(requested) = self
+            .agent_requested
+            .as_deref()
+            .map(str::trim)
+            .filter(|requested| !requested.is_empty())
+        {
+            let fallback = self
+                .agent_fallback
+                .as_deref()
+                .map(str::trim)
+                .filter(|fallback| !fallback.is_empty())
+                .unwrap_or("unavailable");
+            body.push_str(&format!(
+                "\nAgent: harness default (requested `{requested}`, {fallback})\n"
+            ));
         }
         if let Some(commit) = self.commit.as_deref().map(str::trim) {
             if !commit.is_empty() {
@@ -384,6 +428,9 @@ mod tests {
             command: Some("cargo test --locked".to_owned()),
             exit_code: Some(0),
             session: None,
+            agent: None,
+            agent_requested: None,
+            agent_fallback: None,
             commit: None,
             output: Some("line 1\nline 2\n```\nline 4".to_owned()),
         }
@@ -540,6 +587,9 @@ mod tests {
             command: None,
             exit_code: None,
             session: None,
+            agent: None,
+            agent_requested: None,
+            agent_fallback: None,
             commit: None,
             output: None,
         };

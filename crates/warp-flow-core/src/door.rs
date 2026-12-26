@@ -42,6 +42,8 @@ use warpui_kit_platform::door as kit_door;
 
 use crate::graph::Step;
 use crate::harness::{Harness, SessionRecord, StepOutcome, StepRequest};
+use crate::isolation::Policy;
+use crate::isolation::materialize::{self, MachineEnv, SystemRunner};
 use crate::{Error, Result};
 
 /// How long the door gets to answer one request.
@@ -876,6 +878,18 @@ struct Choice {
     effort: Option<String>,
     /// The harness agent the session runs as, when the step names one.
     agent: Option<String>,
+    /// Set when the step named this flow's agent, it was not available, and
+    /// the session runs as the harness default instead.
+    agent_fallback: Option<AgentFallback>,
+}
+
+/// A flow agent that was missing when its step was dispatched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentFallback {
+    /// The agent the step asked for.
+    requested: String,
+    /// The short reason word written into the record.
+    reason: String,
 }
 
 /// The order the engine prefers an available harness in: a managed connection
@@ -911,7 +925,18 @@ fn listed(items: &[&str]) -> String {
 /// publishes, and an effort must be one of the chosen model's variants. Every
 /// refusal names the step and the value that did not match, so the person who
 /// edited the workflow can fix the step instead of guessing what was run.
+#[cfg(test)]
 fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
+    choose_for(catalog, step, None)
+}
+
+/// Decide the harness, model, effort and agent one step runs, allowing a
+/// missing flow agent to fall back to the harness default.
+///
+/// `flow_agent` names the agent this flow's policy owns. Only that name may
+/// fall back: a manually named agent the harness does not publish stays
+/// fail-closed, and a flow agent that is published runs as itself.
+fn choose_for(catalog: &[CatalogHarness], step: &Step, flow_agent: Option<&str>) -> Result<Choice> {
     if catalog.is_empty() {
         return Err(Error::Harness(format!(
             "the door publishes no harness, so step `{}` cannot run; start warp-agent with a \
@@ -1037,7 +1062,20 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
                 .agents
                 .iter()
                 .any(|agent| agent.selectable() && agent.name == name);
-            if !selectable {
+            if selectable {
+                Some(name.to_owned())
+            } else if flow_agent == Some(name) {
+                return Ok(Choice {
+                    harness: chosen.id.clone(),
+                    model: model.key.clone(),
+                    effort,
+                    agent: None,
+                    agent_fallback: Some(AgentFallback {
+                        requested: name.to_owned(),
+                        reason: crate::harness::AGENT_FALLBACK_NOT_INSTALLED.to_owned(),
+                    }),
+                });
+            } else {
                 let published: Vec<&str> = chosen
                     .agents
                     .iter()
@@ -1052,7 +1090,6 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
                     listed(&published)
                 )));
             }
-            Some(name.to_owned())
         }
         None => None,
     };
@@ -1062,6 +1099,7 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
         model: model.key.clone(),
         effort,
         agent,
+        agent_fallback: None,
     })
 }
 
@@ -1070,6 +1108,21 @@ fn choose(catalog: &[CatalogHarness], step: &Step) -> Result<Choice> {
 pub struct DoorHarness {
     client: DoorClient,
     timeouts: DoorTimeouts,
+    /// The flow's agent policy, when a run attached one: a step naming that
+    /// agent may install it on this machine and fall back to the harness
+    /// default when it still is not available.
+    flow_agent: Option<FlowAgentContext>,
+    /// The agent chosen for the attempt currently in flight, so failure paths
+    /// record what the session actually ran as (or that it ran as the default).
+    chosen_agent: Mutex<Option<String>>,
+}
+
+/// The flow agent a door harness may install for a missing step.
+#[derive(Debug, Clone)]
+struct FlowAgentContext {
+    policy: Policy,
+    repo_root: PathBuf,
+    env: MachineEnv,
 }
 
 /// Builds one [`DoorHarness`] per dispatched step, each on its own connection.
@@ -1083,6 +1136,7 @@ pub struct DoorHarness {
 pub struct DoorHarnessFactory {
     endpoint: DoorEndpoint,
     timeouts: DoorTimeouts,
+    flow_agent: Option<FlowAgentContext>,
 }
 
 /// Where a [`DoorHarnessFactory`] connects: the published endpoint, or a fixed
@@ -1112,6 +1166,7 @@ impl DoorHarnessFactory {
         Self {
             endpoint: DoorEndpoint::Local,
             timeouts: DoorTimeouts::default(),
+            flow_agent: None,
         }
     }
 
@@ -1120,6 +1175,7 @@ impl DoorHarnessFactory {
         Self {
             endpoint: DoorEndpoint::LocalIn(agent_dir.to_path_buf()),
             timeouts: DoorTimeouts::default(),
+            flow_agent: None,
         }
     }
 
@@ -1131,6 +1187,7 @@ impl DoorHarnessFactory {
         Self {
             endpoint: DoorEndpoint::Ensure,
             timeouts: DoorTimeouts::default(),
+            flow_agent: None,
         }
     }
 
@@ -1148,6 +1205,7 @@ impl DoorHarnessFactory {
                 timeout,
             },
             timeouts: DoorTimeouts::default(),
+            flow_agent: None,
         }
     }
 
@@ -1159,7 +1217,36 @@ impl DoorHarnessFactory {
                 token: token.to_owned(),
             },
             timeouts: DoorTimeouts::default(),
+            flow_agent: None,
         }
+    }
+
+    /// Attach the flow's agent policy and the machine paths the provisioner
+    /// needs.
+    ///
+    /// A step naming this policy's agent that the harness does not publish is
+    /// installed on this machine first when the agent is approved, then
+    /// re-checked; if it still is not available, the step runs as the harness
+    /// default and records the fallback.
+    pub fn with_flow_agent(self, policy: Policy, repo_root: impl Into<PathBuf>) -> Self {
+        self.with_flow_agent_in(policy, repo_root, MachineEnv::local())
+    }
+
+    /// The injectable form of [`DoorHarnessFactory::with_flow_agent`]: the same
+    /// factory with explicit machine paths, so probes never touch the real
+    /// OpenCode config or DSH profile.
+    pub fn with_flow_agent_in(
+        mut self,
+        policy: Policy,
+        repo_root: impl Into<PathBuf>,
+        env: MachineEnv,
+    ) -> Self {
+        self.flow_agent = Some(FlowAgentContext {
+            policy,
+            repo_root: repo_root.into(),
+            env,
+        });
+        self
     }
 }
 
@@ -1178,7 +1265,12 @@ impl crate::harness::HarnessFactory for DoorHarnessFactory {
             } => DoorClient::ensure_started_within(agent_dir, registry_file, *timeout)?,
             DoorEndpoint::Fixed { port, token } => DoorClient::connect(*port, token)?,
         };
-        Ok(DoorHarness::with_timeouts(client, self.timeouts))
+        Ok(DoorHarness {
+            client,
+            timeouts: self.timeouts,
+            flow_agent: self.flow_agent.clone(),
+            chosen_agent: Mutex::new(None),
+        })
     }
 }
 
@@ -1201,7 +1293,12 @@ impl DoorHarness {
 
     /// Use an already connected client, with the given caps.
     pub fn with_timeouts(client: DoorClient, timeouts: DoorTimeouts) -> Self {
-        Self { client, timeouts }
+        Self {
+            client,
+            timeouts,
+            flow_agent: None,
+            chosen_agent: Mutex::new(None),
+        }
     }
 
     /// The client, for callers that need the raw door (or its liveness).
@@ -1213,6 +1310,7 @@ impl DoorHarness {
     fn run_step(&self, request: &StepRequest) -> Result<StepOutcome> {
         let directory = request.workdir.to_string_lossy().into_owned();
         let choice = self.choose_harness(&request.step, &directory)?;
+        *lock_chosen_agent(self) = choice.agent.clone();
         let harness = choice.harness.as_str();
         let model = choice.model.as_str();
 
@@ -1458,11 +1556,13 @@ impl DoorHarness {
         status: &str,
         text: &str,
     ) {
+        let agent = lock_chosen_agent(self).clone();
         let record = SessionRecord {
             harness: harness.to_owned(),
             session: session.to_owned(),
             status: status.to_owned(),
             text: text.to_owned(),
+            agent,
         };
         if let Ok(mut slot) = request.session.lock() {
             *slot = Some(record);
@@ -1477,6 +1577,10 @@ impl DoorHarness {
     /// without a door. A door that publishes no harness at all is an error
     /// saying so, rather than a session started nowhere.
     fn choose_harness(&self, step: &Step, directory: &str) -> Result<Choice> {
+        let flow_agent = self
+            .flow_agent
+            .as_ref()
+            .map(|context| context.policy.agent.as_str());
         let mut catalog = self.live_catalog()?;
         // A managed harness such as dsh is published enabled but stopped on a
         // fresh warp-agent: the shared server starts on demand. The door's
@@ -1492,7 +1596,22 @@ impl DoorHarness {
             let _ = self.call("start", base_params(id, directory));
             catalog = self.live_catalog()?;
         }
-        choose(&catalog, step)
+        let first = choose_for(&catalog, step, flow_agent)?;
+        if first.agent_fallback.is_none() {
+            return Ok(first);
+        }
+        // The step names this flow's agent and the harness does not publish it:
+        // install it on this machine when the person approved it, then let the
+        // harness's live list decide. When it still is not there, the first
+        // choice's fallback stands and the step runs as the harness default.
+        let Some(context) = self.flow_agent.as_ref() else {
+            return Ok(first);
+        };
+        if ensure_flow_agent(context) {
+            let refreshed = self.live_catalog()?;
+            return choose_for(&refreshed, step, Some(context.policy.agent.as_str()));
+        }
+        Ok(first)
     }
 
     /// The door's live harness catalog, without the editor's enabled filter:
@@ -1731,6 +1850,30 @@ impl DoorHarness {
         self.client
             .request("harness", json!({"method": method, "params": params}))
     }
+}
+
+/// Install the flow's agent on this machine after the person approved it.
+///
+/// Best effort by design: a plan or apply failure leaves the harness's own
+/// agent list as the authority, and the step falls back to its default agent
+/// with the warning recorded. Returns whether an install ran successfully, so
+/// the caller knows to re-read the live catalog.
+fn ensure_flow_agent(context: &FlowAgentContext) -> bool {
+    if !materialize::is_approved(&context.env, &context.policy.agent) {
+        return false;
+    }
+    let Ok(plan) = materialize::plan(&context.policy, &context.repo_root, &context.env) else {
+        return false;
+    };
+    materialize::apply(&plan, &context.env, &mut SystemRunner).is_ok()
+}
+
+/// The agent chosen for the attempt in flight.
+fn lock_chosen_agent(harness: &DoorHarness) -> MutexGuard<'_, Option<String>> {
+    harness
+        .chosen_agent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Harness for DoorHarness {
@@ -2881,5 +3024,38 @@ mod tests {
         valid.agent = Some("plan".to_owned());
         let choice = choose(&catalog(), &valid).expect("plan is selectable on opencode-v2");
         assert_eq!(choice.agent.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn a_missing_flow_agent_falls_back_to_the_harness_default() {
+        const AGENT: &str = "warp-flow-demo-flow-7f3a01";
+        let mut step = step("code");
+        step.harness = Some("dsh".to_owned());
+        step.agent = Some(AGENT.to_owned());
+
+        let choice = choose_for(&catalog(), &step, Some(AGENT)).expect("chosen");
+        assert_eq!(choice.agent, None, "the step runs as the harness default");
+        assert_eq!(choice.harness, "dsh");
+        let fallback = choice.agent_fallback.expect("a fallback is recorded");
+        assert_eq!(fallback.requested, AGENT);
+        assert_eq!(
+            fallback.reason,
+            crate::harness::AGENT_FALLBACK_NOT_INSTALLED
+        );
+
+        // The same missing name is still refused when it is not this flow's agent.
+        let error =
+            choose_for(&catalog(), &step, None).expect_err("a manual agent stays fail-closed");
+        assert!(error.to_string().contains("does not publish"), "{error}");
+        let error = choose_for(&catalog(), &step, Some("warp-flow-other-flow-abcdef"))
+            .expect_err("another flow's agent is not this flow's agent");
+        assert!(error.to_string().contains("does not publish"), "{error}");
+
+        // A published flow agent runs as itself with no fallback.
+        let mut published = step.clone();
+        published.agent = Some("standard".to_owned());
+        let choice = choose_for(&catalog(), &published, Some("standard")).expect("chosen");
+        assert_eq!(choice.agent.as_deref(), Some("standard"));
+        assert!(choice.agent_fallback.is_none());
     }
 }

@@ -372,6 +372,12 @@ pub struct Runner<H> {
     pub(crate) edge_floor: usize,
     /// The cross-process claim on this run, held until the runner drops.
     pub(crate) _run_lock: crate::lock::RunLock,
+    /// Steps that fell back to the harness default agent because their flow
+    /// agent was not available, as `step=agent` entries, in first-seen order.
+    ///
+    /// `run.md` records the list in `agent_fallback`, and a resume reads it
+    /// back so the warning outlives the app that saw it.
+    pub(crate) agent_fallback: Vec<String>,
     /// Whether the run stopped because warp-agent's door was unavailable
     /// before a session existed. This is a wait for the environment, not a
     /// step failure or a question for a person; `run.md` records it as
@@ -638,6 +644,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             resume,
             edge_floor: 0,
             _run_lock: run_lock,
+            agent_fallback: Vec::new(),
             door_wait: false,
             inline_door_wait: None,
         })

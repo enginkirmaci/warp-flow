@@ -107,6 +107,12 @@ pub(crate) struct AttemptEvidence {
     pub(crate) output: Option<String>,
     /// The harness session id.
     pub(crate) session: Option<String>,
+    /// The harness agent the attempt actually ran as, when it was a named one.
+    pub(crate) agent: Option<String>,
+    /// The agent the step asked for when it fell back to the harness default.
+    pub(crate) agent_requested: Option<String>,
+    /// The fallback reason word, when the attempt fell back.
+    pub(crate) agent_fallback: Option<String>,
     /// The merge commit a merge landed.
     pub(crate) commit: Option<String>,
 }
@@ -780,6 +786,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         let id = record.session.trim();
                         if !id.is_empty() {
                             evidence.session = Some(id.to_owned());
+                        }
+                        evidence.agent = record.agent.clone();
+                        if let Some(requested) = job.step.declared_agent()
+                            && record.agent.as_deref() != Some(requested)
+                        {
+                            evidence.agent_requested = Some(requested.to_owned());
+                            evidence.agent_fallback =
+                                Some(crate::harness::AGENT_FALLBACK_NOT_INSTALLED.to_owned());
                         }
                     }
                     // The scheduler thread is the only writer, so a worker
@@ -1746,6 +1760,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
             let id = record.session.trim();
             if !id.is_empty() {
                 evidence.session = Some(id.to_owned());
+            }
+            evidence.agent = record.agent.clone();
+            if let Some(requested) = step.declared_agent()
+                && record.agent.as_deref() != Some(requested)
+            {
+                evidence.agent_requested = Some(requested.to_owned());
+                evidence.agent_fallback =
+                    Some(crate::harness::AGENT_FALLBACK_NOT_INSTALLED.to_owned());
             }
         }
         self.write_evidence(step, task, attempt, history, outcome, evidence);
