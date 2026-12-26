@@ -154,9 +154,13 @@ starts. It is a cache, not run history.
 run-time fallback, editor Agent selector, creation auto-provision, flow-editor
 isolation actions, **Edit with Agent** chat and the run-screen fallback warning
 are implemented with core tests and app probes (AGENTS.md "Per-flow agent
-isolation", ADR-0030). Still open: real `opencode-v2` and `dsh` smoke runs, the
-`warp-notes` flow, and an orphan list in settings for a policy deleted outside
-Flow (explicit **Remove isolation** already uninstalls).
+isolation", ADR-0030). Real smoke passed on opencode v2.6.7 (a generated agent
+saw no external skills while the default agent saw the catalog) and DSH
+0.3.0-rc.5 (the web profile composed the preset and the live harness listed the
+agent); `warp-notes`' `implement` flow carries
+`warp-flow-warp-notes-implement-8c5d7a` at revision 9. Still open: an orphan
+list in settings for a policy deleted outside Flow (explicit **Remove
+isolation** already uninstalls).
 
 ## Not Doing
 

@@ -1,9 +1,9 @@
 # A flow may own its harness agent through a policy in the repository
 
-_Status: accepted. 2026-12-26. The engine, materializer, editor agent field,
-creation auto-provision, flow-editor isolation actions, isolation chat and run
-warning band are on `main`; real-harness smoke installation and the `warp-notes`
-flow are still pending (see `AGENTS.md`, "Per-flow agent isolation")._
+_Status: accepted. 2026-12-26. Implemented in warp-flow and smoke-checked on
+opencode v2.6.7 and DSH 0.3.0-rc.5; the `warp-notes` implement flow carries its
+own agent. A settings list of orphaned installs for a policy deleted outside
+Flow is still a follow-up._
 
 A flow's harness steps run as whatever agent the shared harness defaults to,
 with the whole personal skill catalog, the web tool, subagents and plugin

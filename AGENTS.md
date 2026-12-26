@@ -245,8 +245,13 @@ The run screen shows a durable warning band when any latest attempt evidence
 carries `agent_fallback`, naming the steps and the requested agent; it reads
 the evidence, not transient UI state.
 
-Not yet wired: real-harness smoke installation. Do not describe that as shipped
-until it lands.
+Real-harness smoke (2026-12-26, opencode v2.6.7 and DSH 0.3.0-rc.5): the
+generated OpenCode agent ran a real session that saw no external skills while
+the default agent saw the catalog; `warp-agent-cli harness call agents` listed
+the flow agent under both `opencode-v2` and `dsh`, and `dsh --profile web
+--dump-config` composed its preset. `warp-notes`' `implement` flow carries
+`warp-flow-warp-notes-implement-8c5d7a` at revision 9; `warp-flow-cli run …
+--dry-run` resolves it.
 
 Any probe that exercises the real materializer must point `HOME`,
 `XDG_CONFIG_HOME` and `DSH_HOME` at a scratch folder: the materializer honors
