@@ -32,6 +32,8 @@ use crate::graph::{StepKind, Workflow};
 use crate::layout;
 use crate::{Error, Result};
 
+pub mod materialize;
+
 /// The policy schema this build reads and writes.
 pub const SCHEMA: u32 = 1;
 
