@@ -1122,9 +1122,34 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// no verdict edge: `Done` with no readable artifact is not a finished step,
     /// because the next step (and the person reading the record) would read a
     /// file the session never wrote.
-    pub(crate) fn verdict_decision(&self, step: &Step, task: Option<&Task>) -> VerdictDecision {
+    pub(crate) fn verdict_decision(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+        artifact_before: Option<&str>,
+    ) -> VerdictDecision {
         if step.kind != StepKind::Harness {
             return VerdictDecision::none();
+        }
+        // The analyze step's contract has two outputs: `spec.md` and the task
+        // files it cuts. A plan with no task files would let every per-task
+        // step read as done over an empty list and the run finish with no work,
+        // so the engine refuses it at the plan boundary.
+        if let Some(failure) = self.missing_plan_tasks(step) {
+            return VerdictDecision {
+                trigger: None,
+                failure: Some(failure),
+            };
+        }
+        // An analyze step in a workflow without per-task steps has no task
+        // files to prove its output landed in the issue folder. There, an
+        // unchanged `spec.md` on its first production is the sign that the
+        // session wrote nowhere (or another folder).
+        if let Some(failure) = self.unchanged_analyze_spec(step, task, artifact_before) {
+            return VerdictDecision {
+                trigger: None,
+                failure: Some(failure),
+            };
         }
         let has_verdict_edge = step
             .edges
@@ -1203,8 +1228,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
         step: &Step,
         task: Option<&Task>,
         attempt: u32,
+        artifact_before: Option<&str>,
     ) -> Result<VerdictStep> {
-        let VerdictDecision { trigger, failure } = self.verdict_decision(step, task);
+        let VerdictDecision { trigger, failure } =
+            self.verdict_decision(step, task, artifact_before);
         if let Some(failure) = failure {
             // A refused verdict is a spent attempt (unlike taking an edge,
             // which deliberately leaves the sender's budget whole).
@@ -1278,6 +1305,129 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     "step `{}` wrote `{name}` with `verdict: {other}`; expected `ready` or \
                      `changes`",
                     step.id
+                ),
+                detail: None,
+            }),
+        }
+    }
+
+    /// The failure for an analyze step that left the raw `spec.md` in place.
+    ///
+    /// The check needs the bytes from before the attempt because the canonical
+    /// file is an input: the raw request already sits at `spec.md`. It applies
+    /// only when the workflow has no per-task step; with one, the task-file
+    /// check is the proof that analyze wrote its output in the issue folder and
+    /// analyze may legitimately leave a person's spec alone while cutting or
+    /// revising task files.
+    ///
+    /// Only the first production is required to change the bytes. Once an
+    /// earlier attempt changed the spec, `attempts/<artifact>-a<attempt>.md`
+    /// exists and a later attempt may leave the canonical file as it was.
+    fn unchanged_analyze_spec(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+        before: Option<&str>,
+    ) -> Option<Failure> {
+        let is_analyze = step.skill.as_deref() == Some("analyze") || step.id == "analyze";
+        if !is_analyze {
+            return None;
+        }
+        if self
+            .workflow
+            .steps
+            .iter()
+            .any(|candidate| candidate.enabled && candidate.per_task)
+        {
+            return None;
+        }
+        let before = before?;
+        let name = artifact_name(step, task)?;
+        let path = self.issue.join(&name);
+        let after = fs::read_to_string(&path).ok()?;
+        if after != before {
+            return None;
+        }
+        if self.artifact_was_produced(step, task) {
+            return None;
+        }
+        Some(Failure {
+            outcome: FailureOutcome::Blocked,
+            summary: format!(
+                "step `{}` finished without writing `{name}` in the issue folder: {} is \
+                 unchanged and no earlier attempt produced it",
+                step.id,
+                path.display()
+            ),
+            detail: Some(format!(
+                "The prompt names the issue folder as {}. Write the result to `{}`, creating \
+                 no other folder, and finish.",
+                self.issue.display(),
+                path.display()
+            )),
+        })
+    }
+
+    /// Whether an earlier attempt changed this step's declared artifact.
+    ///
+    /// The archive is written only when the artifact's bytes changed during an
+    /// attempt, so its presence is the durable fact that the step has produced
+    /// the file at least once.
+    fn artifact_was_produced(&self, step: &Step, task: Option<&Task>) -> bool {
+        let Some(name) = artifact_name(step, task) else {
+            return false;
+        };
+        let high = self
+            .next_history_attempt(&step.id, task.map(|task| task.number))
+            .saturating_sub(1);
+        (1..=high).any(|round| {
+            crate::evidence::artifact_attempt_path(&self.issue, &name, round).is_file()
+        })
+    }
+
+    /// The failure for an analyze step that produced no task files.
+    ///
+    /// `analyze` promises two outputs — `spec.md` and the task files under
+    /// `issues/` — and the rest of the run is per task. Without a task file the
+    /// engine's per-task steps would all be vacuously done and the run would
+    /// finish having built nothing. The check applies only when the workflow
+    /// actually has a per-task step.
+    fn missing_plan_tasks(&self, step: &Step) -> Option<Failure> {
+        let is_analyze = step.skill.as_deref() == Some("analyze") || step.id == "analyze";
+        if !is_analyze {
+            return None;
+        }
+        if !self
+            .workflow
+            .steps
+            .iter()
+            .any(|candidate| candidate.enabled && candidate.per_task)
+        {
+            return None;
+        }
+        let tasks = self.issue.join("issues");
+        match Issue::open(&self.issue) {
+            Ok(issue) if !issue.tasks().is_empty() => None,
+            Ok(_) => Some(Failure {
+                outcome: FailureOutcome::Blocked,
+                summary: format!(
+                    "step `{}` finished without writing any task file under `{}`; the run \
+                     cannot build an empty plan",
+                    step.id,
+                    tasks.display()
+                ),
+                detail: Some(format!(
+                    "Write `spec.md` and at least one `issues/NN-<slug>.md` task file under \
+                     `{}`; the per-task steps build from those files.",
+                    self.issue.display()
+                )),
+            }),
+            Err(error) => Some(Failure {
+                outcome: FailureOutcome::Blocked,
+                summary: format!(
+                    "step `{}` finished but its task files under `{}` cannot be read: {error}",
+                    step.id,
+                    tasks.display()
                 ),
                 detail: None,
             }),

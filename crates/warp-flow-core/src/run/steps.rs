@@ -129,7 +129,11 @@ pub(crate) enum StepRun {
 /// One harness attempt's result, before the step's loop turns it into a row.
 pub(crate) enum Attempt {
     /// The session finished and wrote whatever the step asked for.
-    Done,
+    Done {
+        /// The declared artifact's bytes before the session started. Analyze's
+        /// plan check uses them to refuse a raw `spec.md` left as it was found.
+        artifact_before: Option<String>,
+    },
     /// The session wrote a question and stopped: the run waits on a person,
     /// and the step is not done (ADR-0025).
     Waiting(PathBuf),
@@ -1039,7 +1043,8 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let mut verdict = None;
         let mut refused = None;
         if matches!(report.result, Ok(StepOutcome::Done { .. })) {
-            let decision = self.verdict_decision(&step, task.as_ref());
+            let decision =
+                self.verdict_decision(&step, task.as_ref(), report.artifact_before.as_deref());
             verdict = decision.trigger;
             refused = decision.failure;
         }
@@ -1513,14 +1518,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
             .saturating_add(1);
         loop {
             match self.attempt_harness(step, task, attempt)? {
-                Attempt::Done => {
+                Attempt::Done { artifact_before } => {
                     // A finished session is not a finished step: a step that
                     // declares a verdict edge is judged by the artifact it
                     // wrote, and `changes` sends the work back. This is the
                     // same decision `apply_report` makes for a dispatched
                     // step, deliberately, so a merge's inline turn cannot
                     // drop a verdict the ordinary path honours.
-                    match self.verdict_step(step, task, attempt)? {
+                    match self.verdict_step(step, task, attempt, artifact_before.as_deref())? {
                         VerdictStep::Ready => {
                             self.attempts.insert(key.clone(), attempt);
                             let outcome = "done";
@@ -1932,7 +1937,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     &mut evidence,
                     record.as_ref(),
                 );
-                Ok(Attempt::Done)
+                Ok(Attempt::Done { artifact_before })
             }
             StepOutcome::Blocked { reason } => {
                 let failure = Failure {
@@ -1953,6 +1958,41 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 Ok(Attempt::Failed(failure))
             }
         }
+    }
+
+    /// The newest archived review artifact for this step and task, with the
+    /// commit its `HEAD:` line names when that line can be read.
+    ///
+    /// A later review round is targeted at the previous round's findings and
+    /// the delta since the commit it reviewed. The archive under `attempts/`
+    /// is what makes that possible: the canonical `review-NN.md` is overwritten
+    /// each round, while `attempts/review-NN-a<round>.md` keeps what each round
+    /// actually reviewed.
+    fn prior_review_artifact(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+    ) -> Option<(u32, PathBuf, Option<String>)> {
+        let name = artifact_name(step, task)?;
+        let last = self
+            .next_history_attempt(&step.id, task.map(|task| task.number))
+            .saturating_sub(1);
+        for round in (1..=last).rev() {
+            let path = crate::evidence::artifact_attempt_path(&self.issue, &name, round);
+            if !path.is_file() {
+                continue;
+            }
+            let head = Document::read(&path).ok().and_then(|document| {
+                document.body.lines().find_map(|line| {
+                    line.trim()
+                        .strip_prefix("HEAD:")
+                        .map(|rest| rest.trim().trim_matches('`').trim().to_owned())
+                        .filter(|head| !head.is_empty())
+                })
+            });
+            return Some((round, path, head));
+        }
+        None
     }
 
     /// The prompt an engine session receives for one step.
@@ -2032,6 +2072,29 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     window.code_step
                 ));
             }
+        }
+        if step.kind == StepKind::Harness
+            && (step.skill.as_deref() == Some("review") || step.id == "review")
+            && let Some((round, path, head)) = self.prior_review_artifact(step, task)
+        {
+            let reviewed = match head.as_deref() {
+                Some(head) => format!(" and reviewed `{head}`"),
+                None => String::new(),
+            };
+            let delta = match head.as_deref() {
+                Some(head) => format!("`git diff {head}..HEAD`"),
+                None => "the range from the commit its `HEAD:` line names to HEAD".to_owned(),
+            };
+            prompt.push_str(&format!(
+                "\nThis is a later review round for this task. The previous review is `{}` \
+                 (round {round}){reviewed}. Read it first, verify every finding it recorded \
+                 against the current tree, and review only what changed since that commit: \
+                 {delta} and the tests added for the change. Do not re-review the whole \
+                 branch unless that commit is not an ancestor of HEAD; if the branch was \
+                 rewritten, review `git diff main...HEAD` and say why. Everything up to that \
+                 commit was already reviewed; the task's acceptance criteria still govern.\n",
+                path.display()
+            ));
         }
         if step.kind == StepKind::Harness {
             // A session may stop and ask instead of guessing. The protocol is

@@ -1766,6 +1766,111 @@ produces = "spec.md"
 }
 
 #[test]
+fn analyze_done_without_rewriting_the_raw_spec_is_a_failed_attempt() {
+    // The raw request already sits at `spec.md`. A session that says Done
+    // after writing its plan to another folder leaves those bytes in place;
+    // the engine must not read the request as a finished plan.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("spec.md"),
+        "# Raw request\n\nAdd an image context menu.\n",
+    )
+    .expect("raw spec");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script("analyze", done("planned"));
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert_eq!(run_rows(&issue, &["analyze"]), vec!["analyze - 1 blocked"]);
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("spec.md"), "{repair}");
+    assert!(
+        repair.contains("unchanged and no earlier attempt produced it"),
+        "{repair}"
+    );
+    assert!(
+        repair.contains(&issue.join("spec.md").display().to_string()),
+        "the repair names the absolute artifact path: {repair}"
+    );
+}
+
+#[test]
+fn analyze_done_without_task_files_is_a_failed_attempt() {
+    // analyze promises spec.md and the task files. A changed spec with no task
+    // files would let every per-task step read as done over an empty list.
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("spec.md"),
+        "# Raw request\n\nAdd an image context menu.\n",
+    )
+    .expect("raw spec");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    harness.script(
+        "analyze",
+        writes(
+            &issue,
+            "spec.md",
+            "# Plan\n\n**Risk:** low\n\n## Acceptance criteria\n".to_owned(),
+        ),
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    assert_eq!(run_rows(&issue, &["analyze"]), vec!["analyze - 1 blocked"]);
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
+    assert!(repair.contains("without writing any task file"), "{repair}");
+    assert!(repair.contains("issues"), "{repair}");
+    assert!(
+        runner
+            .harness()
+            .calls()
+            .iter()
+            .all(|call| call.step.id != "code"),
+        "no code session starts for an empty plan"
+    );
+}
+
+#[test]
 fn a_summary_step_writes_the_deterministic_report_with_no_session() {
     let dir = TempDir::new();
     let issue = issue(&dir);
@@ -2160,6 +2265,81 @@ fn a_per_task_rework_writes_one_artifact_per_task() {
             );
         }
     }
+}
+
+#[test]
+fn a_later_review_prompt_names_the_previous_head_and_artifact() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    fs::write(
+        issue.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task");
+    let mut harness = FakeHarness::new();
+    for _ in 0..2 {
+        harness.script("code", done("coded"));
+    }
+    harness.script(
+        "review",
+        writes(
+            &issue,
+            "review-01.md",
+            "---\nverdict: changes\n---\n\n# Review\n\nHEAD: 1111111111111111111111111111111111111111\n\nOne finding.\n"
+                .to_owned(),
+        ),
+    );
+    harness.script(
+        "review",
+        writes(
+            &issue,
+            "review-01.md",
+            "---\nverdict: ready\n---\n\n# Review\n\nHEAD: 2222222222222222222222222222222222222222\n\nAddressed.\n"
+                .to_owned(),
+        ),
+    );
+    let mut runner = rework_runner(rework_workflow(None, true), &issue, harness);
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let reviews: Vec<StepRequest> = runner
+        .harness()
+        .calls()
+        .into_iter()
+        .filter(|call| call.step.id == "review")
+        .collect();
+    assert_eq!(reviews.len(), 2, "one review session per round");
+    assert!(
+        !reviews[0].prompt.contains("later review round"),
+        "the first round reviews from scratch: {}",
+        reviews[0].prompt
+    );
+    let archived = issue.join("attempts/review-01-a1.md");
+    assert!(
+        reviews[1].prompt.contains(&archived.display().to_string()),
+        "the later round is pointed at the archived review: {}",
+        reviews[1].prompt
+    );
+    assert!(
+        reviews[1].prompt.contains(&format!(
+            "reviewed `1111111111111111111111111111111111111111`"
+        )),
+        "the later round is told the commit the earlier round reviewed: {}",
+        reviews[1].prompt
+    );
+    assert!(
+        reviews[1]
+            .prompt
+            .contains("`git diff 1111111111111111111111111111111111111111..HEAD`"),
+        "the later round is pointed at the delta, not the whole branch: {}",
+        reviews[1].prompt
+    );
+    assert!(
+        reviews[1]
+            .prompt
+            .contains("verify every finding it recorded"),
+        "the later round still answers the earlier findings: {}",
+        reviews[1].prompt
+    );
 }
 
 #[test]

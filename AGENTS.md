@@ -143,6 +143,20 @@ deadline.
   suffix counts that step/task's attempts over the whole run, so a review that
   sends work back and runs again gets a new suffix even though the engine's
   window attempt resets to 1.
+- **Analyze's plan must land in the issue folder.** Whenever the workflow has
+  a `per_task` step, analyze's `Done` is refused with a repair naming
+  `issues/` unless at least one task file exists there; a changed spec with an
+  empty task list would let every per-task step read as done over no tasks.
+  For a workflow without per-task steps, an analyze whose `spec.md` is
+  unchanged on its first production (and has no earlier archive) is refused
+  too, with a repair naming the absolute path. A later attempt may leave an
+  already produced spec unchanged, and analyze may leave a person's `spec.md`
+  unchanged when it cuts or rewrites task files.
+- **A later review round reviews the delta.** When `attempts/` holds an earlier
+  `review-NN-a<N>.md`, the review prompt names that archive and the `HEAD:` it
+  recorded; the review skill tells the reviewer to verify those findings and
+  review `git diff <that HEAD>..HEAD` rather than the whole branch, falling
+  back to `git diff main...HEAD` when the recorded commit is not an ancestor.
 - **The prompt names the issue folder by its absolute path.** A per-task
   session runs in its task worktree, so a relative `.scratch/<slug>` path would
   resolve there and a reviewer's artifact would land in the worktree instead of

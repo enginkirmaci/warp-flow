@@ -7,8 +7,9 @@ commit. Report what you find; you may not widen the task.
 ## Read first
 
 - The task file and `spec.md`, starting with the acceptance criteria.
-- The change under review: `git diff main...HEAD` in the worktree, plus the
-  files it touches in context.
+- The change under review: `git diff main...HEAD` in the worktree on the first
+  round; on a later round, the delta since the previous round's HEAD (see
+  below), plus the files it touches in context.
 - The repository's `AGENTS.md` and its standards docs, so you review against
   this codebase's rules rather than your preferences.
 - The branch and the commit you review: `git rev-parse --abbrev-ref HEAD`
@@ -65,9 +66,20 @@ commit. Report what you find; you may not widen the task.
   the conflict and stop without writing the review artifact, so a person can
   send the task back to the plan. A finding that only widens scope is not a
   `changes` verdict.
-- **Be consistent across rounds.** Earlier review rounds for this task are in
-  `attempts/review-NN-a*.md`; read them before returning `changes`, and do not
-  reverse an earlier finding without saying why.
+- **Be consistent across rounds, and review the delta.** Earlier review rounds
+  for this task are in `attempts/review-NN-a*.md`; read the newest one before
+  you start. Its `HEAD:` line records the commit that round reviewed. Do not
+  review the branch from scratch:
+  1. Verify every finding the earlier round recorded against the current tree,
+     naming the test or change that answers it.
+  2. Review only `git diff <that HEAD>..HEAD` (and the files and tests the new
+     commits touch) for regressions and unmet `Done when` / acceptance
+     criteria.
+  3. If that HEAD is not an ancestor of HEAD (the branch was rewritten), fall
+     back to `git diff main...HEAD` and say why.
+  4. Do not raise a finding about code the earlier round already reviewed and
+     accepted unless the new commits changed it or a criterion still fails.
+  Do not reverse an earlier finding without saying why.
 - Do not review other tasks, do not merge, do not push, do not touch `main`.
 
 ## Output

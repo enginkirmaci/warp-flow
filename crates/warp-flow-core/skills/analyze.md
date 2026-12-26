@@ -149,6 +149,11 @@ questions.
 
 ## Rules
 
+- **Write into the named issue folder.** The prompt names the issue folder by
+  its absolute path. `spec.md` and `issues/NN-*.md` must be written under that
+  exact folder; do not derive the folder name from the title or create a
+  variant of it. The engine refuses an attempt whose `spec.md` is unchanged
+  since the attempt started, or that wrote no task file under `issues/`.
 - **Scope.** Work from this checkout and the issue folder only. Never read
   other branches, remotes, stashes, reflogs, sibling repositories or an
   earlier run's solution (`git show <other-branch>:…`, `git log --all`,
