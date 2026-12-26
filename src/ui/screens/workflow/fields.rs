@@ -478,6 +478,21 @@ impl WorkflowScreen {
                         info.policy.agent, info.policy.revision
                     )),
             );
+            let skills = if info.policy.skills.len() == 1 && info.policy.skills[0] == "*" {
+                "all installed".to_owned()
+            } else if info.policy.skills.is_empty() {
+                "none".to_owned()
+            } else {
+                info.policy.skills.join(", ")
+            };
+            section = section.child(
+                div()
+                    .debug_selector(|| "flow-isolation-skills".into())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_dim())
+                    .whitespace_normal()
+                    .child(format!("Skills: {skills}")),
+            );
             let status = if let Some(error) = &info.last_error {
                 format!("Install failed on this machine: {error}")
             } else if info.current && info.approved && info.outdated_dsh {
@@ -576,14 +591,16 @@ impl WorkflowScreen {
                     let text = if self.loaded.is_none() {
                         format!(
                             "No agent yet. Saving this new flow adds `{}` for {steps} harness \
-                             step{} and installs it on this machine.",
+                             step{} with every skill installed on this machine, and installs it \
+                             here.",
                             policy.agent,
                             if steps == 1 { "" } else { "s" }
                         )
                     } else {
                         format!(
                             "No agent yet. Adding isolation gives this flow `{}` for {steps} \
-                             harness step{} and installs it on this machine.",
+                             harness step{} with every skill installed on this machine, and \
+                             installs it here.",
                             policy.agent,
                             if steps == 1 { "" } else { "s" }
                         )

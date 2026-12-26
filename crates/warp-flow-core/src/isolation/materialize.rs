@@ -469,7 +469,8 @@ pub fn plan(policy: &Policy, repo_root: &Path, env: &MachineEnv) -> Result<Insta
     policy.to_toml()?;
     let mut caveats = Vec::new();
 
-    let skill_links = resolve_skills(policy, repo_root, env)?;
+    let allowed_skills = effective_skills(policy, repo_root, env);
+    let skill_links = resolve_skills(policy, &allowed_skills, repo_root, env)?;
     let skills = if skill_links.is_empty() {
         None
     } else {
@@ -479,8 +480,8 @@ pub fn plan(policy: &Policy, repo_root: &Path, env: &MachineEnv) -> Result<Insta
         })
     };
 
-    let opencode = plan_opencode(policy, env, &mut caveats)?;
-    let dsh = plan_dsh(policy, env, &mut caveats)?;
+    let opencode = plan_opencode(policy, &allowed_skills, env, &mut caveats)?;
+    let dsh = plan_dsh(policy, &allowed_skills, env, &mut caveats)?;
     Ok(InstallPlan {
         agent: policy.agent.clone(),
         flow: policy.flow.clone(),
@@ -495,6 +496,7 @@ pub fn plan(policy: &Policy, repo_root: &Path, env: &MachineEnv) -> Result<Insta
 
 fn plan_opencode(
     policy: &Policy,
+    skills: &[String],
     env: &MachineEnv,
     caveats: &mut Vec<String>,
 ) -> Result<Option<OpencodePlan>> {
@@ -534,12 +536,13 @@ fn plan_opencode(
     }
     Ok(Some(OpencodePlan {
         path,
-        contents: render_opencode(policy),
+        contents: render_opencode(policy, skills),
     }))
 }
 
 fn plan_dsh(
     policy: &Policy,
+    skills: &[String],
     env: &MachineEnv,
     caveats: &mut Vec<String>,
 ) -> Result<Option<DshPlan>> {
@@ -577,7 +580,7 @@ fn plan_dsh(
             return Ok(None);
         }
     };
-    let patch = render_dsh_patch(policy, &skill_root(env, &policy.agent), caveats);
+    let patch = render_dsh_patch(policy, skills, &skill_root(env, &policy.agent), caveats);
     Ok(Some(DshPlan {
         package_json: dsh_package_json(&package),
         preset,
@@ -664,6 +667,20 @@ pub fn available_skills(repo_root: &Path, env: &MachineEnv) -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// The external skills a policy allows on this machine: the single wildcard
+/// `["*"]` expands to every skill installed in the standard folders at install
+/// time, and any other list is the explicit allowlist (`[]` allows none).
+///
+/// The wildcard is evaluated here, not stored expanded: the committed policy
+/// stays portable and each machine installs the skills it actually has.
+pub fn effective_skills(policy: &Policy, repo_root: &Path, env: &MachineEnv) -> Vec<String> {
+    if policy.skills.len() == 1 && policy.skills[0] == "*" {
+        available_skills(repo_root, env)
+    } else {
+        policy.skills.clone()
+    }
+}
+
 /// Resolve the policy's external-skill allowlist against the standard local
 /// skill roots and return the links the DSH skill root needs.
 ///
@@ -673,8 +690,13 @@ pub fn available_skills(repo_root: &Path, env: &MachineEnv) -> Vec<String> {
 /// bundle (`<name>/SKILL.md`) or a flat `<name>.md` file. A name no root
 /// provides is an error: an allowlist entry for a skill that does not exist
 /// is a typo the person must fix, not an empty mount.
-fn resolve_skills(policy: &Policy, repo_root: &Path, env: &MachineEnv) -> Result<Vec<SkillLink>> {
-    if policy.skills.is_empty() {
+fn resolve_skills(
+    policy: &Policy,
+    allowed: &[String],
+    repo_root: &Path,
+    env: &MachineEnv,
+) -> Result<Vec<SkillLink>> {
+    if allowed.is_empty() {
         return Ok(Vec::new());
     }
     let root = skill_root(env, &policy.agent);
@@ -687,7 +709,7 @@ fn resolve_skills(policy: &Policy, repo_root: &Path, env: &MachineEnv) -> Result
         env.opencode_config.join("skills"),
     ];
     let mut links = Vec::new();
-    for name in &policy.skills {
+    for name in allowed {
         let mut found = None;
         for folder in &roots {
             let bundle = folder.join(name);
@@ -728,7 +750,7 @@ fn resolve_skills(policy: &Policy, repo_root: &Path, env: &MachineEnv) -> Result
 /// The marker comment comes first so uninstall can tell our file from a
 /// person's agent of the same name. External skills are always denied by
 /// default; an allowlist entry adds a named allow rule.
-fn render_opencode(policy: &Policy) -> String {
+fn render_opencode(policy: &Policy, skills: &[String]) -> String {
     let hash = policy.content_hash();
     let short = &hash[..8.min(hash.len())];
     let description = json_string(&format!(
@@ -740,7 +762,7 @@ fn render_opencode(policy: &Policy) -> String {
          {description}\nmode: primary\npermission:\n  skill:\n    \"*\": deny\n",
         policy.agent, policy.revision
     );
-    for skill in &policy.skills {
+    for skill in skills {
         text.push_str(&format!("    {}: allow\n", json_string(skill)));
     }
     if !policy.capabilities.web {
@@ -836,7 +858,12 @@ fn strip_nested_plugins<'a>(lines: Vec<&'a str>, indent: usize, drop: &[&str]) -
 /// Render the DSH bundle's `cordis.patch.yml` from the embedded standard
 /// preset: rename the preset, insert the preset's name and description, and
 /// filter the plugins by the policy's capabilities and skill allowlist.
-fn render_dsh_patch(policy: &Policy, skills_dir: &Path, caveats: &mut Vec<String>) -> String {
+fn render_dsh_patch(
+    policy: &Policy,
+    skills: &[String],
+    skills_dir: &Path,
+    caveats: &mut Vec<String>,
+) -> String {
     let (header, plugins) = preset_plugins(DSH_STANDARD_PATCH);
     let has = |id: &str| {
         let nested = format!("- id: {id}");
@@ -867,7 +894,7 @@ fn render_dsh_patch(policy: &Policy, skills_dir: &Path, caveats: &mut Vec<String
             ));
         }
     }
-    if !policy.skills.is_empty() && !(has("skill-filesystem") && has("tool-skill")) {
+    if !skills.is_empty() && !(has("skill-filesystem") && has("tool-skill")) {
         caveats.push(
             "the skill allowlist is not enforceable on DSH: its shipped standard preset has no \
              skill plugins in this build"
@@ -909,7 +936,7 @@ fn render_dsh_patch(policy: &Policy, skills_dir: &Path, caveats: &mut Vec<String
 
     for plugin in plugins {
         let keep = match plugin.id {
-            "skill-filesystem" | "tool-skill" => !policy.skills.is_empty(),
+            "skill-filesystem" | "tool-skill" => !skills.is_empty(),
             "tool-web" => policy.capabilities.web,
             "delegation" => policy.capabilities.subagents,
             "planning" => policy.capabilities.plan_mode,
@@ -1931,5 +1958,105 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![AGENT, second]
         );
+    }
+
+    #[test]
+    fn a_wildcard_allows_every_installed_skill_at_install_time() {
+        let dir = TempDir::new();
+        let (env, repo) = machine(&dir);
+        fs::create_dir_all(repo.join(".agents/skills/alpha")).expect("skill folder");
+        fs::write(
+            repo.join(".agents/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: test\n---\n# Alpha\n",
+        )
+        .expect("skill file");
+        fs::create_dir_all(repo.join(".opencode/skills")).expect("flat skill folder");
+        fs::write(
+            repo.join(".opencode/skills/beta.md"),
+            "---\nname: beta\ndescription: test\n---\n# Beta\n",
+        )
+        .expect("flat skill");
+        fs::create_dir_all(env.home.join(".agents/skills/gamma")).expect("user skill folder");
+        fs::write(
+            env.home.join(".agents/skills/gamma/SKILL.md"),
+            "---\nname: gamma\ndescription: test\n---\n# Gamma\n",
+        )
+        .expect("user skill");
+
+        let mut policy = policy("example");
+        policy.skills = vec!["*".to_owned()];
+        let first = plan(&policy, &repo, &env).expect("plan");
+
+        let opencode = first.opencode.as_ref().expect("OpenCode plan");
+        assert!(opencode.contents.contains("\"*\": deny"));
+        for skill in ["alpha", "beta", "gamma"] {
+            assert!(
+                opencode.contents.contains(&format!("\"{skill}\": allow")),
+                "{skill} is allowed by the wildcard:\n{}",
+                opencode.contents
+            );
+        }
+        let skills = first.skills.as_ref().expect("a skill root");
+        assert_eq!(skills.dir, skill_root(&env, AGENT));
+        let names: Vec<&str> = skills
+            .links
+            .iter()
+            .map(|link| {
+                link.target
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("link name")
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["alpha", "beta.md", "gamma"],
+            "every installed skill"
+        );
+        assert_eq!(skills.links[0].source, repo.join(".agents/skills/alpha"));
+        assert_eq!(
+            skills.links[1].source,
+            repo.join(".opencode/skills/beta.md")
+        );
+        assert_eq!(
+            skills.links[2].source,
+            env.home.join(".agents/skills/gamma")
+        );
+        let dsh = first.dsh.as_ref().expect("DSH plan");
+        assert!(dsh.patch.contains("skill-filesystem"), "{}", dsh.patch);
+        assert!(dsh.patch.contains("tool-skill"), "{}", dsh.patch);
+        assert!(
+            dsh.patch.contains("includeDefaultRoots: false"),
+            "{}",
+            dsh.patch
+        );
+        assert!(dsh.patch.contains(&skills.dir.display().to_string()));
+        assert!(first.caveats.is_empty(), "{:?}", first.caveats);
+
+        install(&first, &env, &repo);
+        for name in ["alpha", "beta.md", "gamma"] {
+            assert!(
+                skill_root(&env, AGENT).join(name).exists(),
+                "the wildcard linked {name}"
+            );
+        }
+
+        // With no skills installed, the wildcard allows none and leaves the
+        // skill plugins and root out rather than mounting an empty catalog.
+        let empty = TempDir::new();
+        let (empty_env, empty_repo) = machine(&empty);
+        let none = plan(&policy, &empty_repo, &empty_env).expect("plan with no skills");
+        let opencode = none.opencode.as_ref().expect("OpenCode plan");
+        assert!(opencode.contents.contains("\"*\": deny"));
+        assert!(
+            !opencode.contents.contains(": allow"),
+            "no skill is allowed: {}",
+            opencode.contents
+        );
+        assert!(none.skills.is_none());
+        let dsh = none.dsh.as_ref().expect("DSH plan");
+        assert!(!dsh.patch.contains("skill-filesystem"), "{}", dsh.patch);
+        assert!(!dsh.patch.contains("tool-skill"), "{}", dsh.patch);
+        assert!(none.caveats.is_empty(), "{:?}", none.caveats);
     }
 }

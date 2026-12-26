@@ -3260,6 +3260,7 @@ fn a_new_repository_flow_save_adds_its_agent_and_policy(cx: &mut TestAppContext)
     let policy = warp_flow_core::isolation::Policy::read(&policy_path).expect("the policy file");
     assert_eq!(policy.flow, written.name);
     assert_eq!(policy.revision, 2);
+    assert_eq!(policy.skills, vec!["*".to_owned()]);
     let mut claimed: Vec<&str> = policy.steps.iter().map(String::as_str).collect();
     claimed.sort_unstable();
     harness.sort_unstable();
@@ -3281,6 +3282,7 @@ fn a_new_repository_flow_save_adds_its_agent_and_policy(cx: &mut TestAppContext)
     assert!(!declined);
     assert!(current, "the install finished against the saved policy");
     assert!(cx.debug_bounds("flow-isolation-install").is_some());
+    assert!(cx.debug_bounds("flow-isolation-skills").is_some());
     assert!(cx.debug_bounds("flow-isolation-remove").is_some());
 
     let _ = std::fs::remove_dir_all(&home);
@@ -3324,6 +3326,7 @@ fn an_existing_flow_adds_and_removes_isolation_from_the_editor(cx: &mut TestAppC
     let policy = warp_flow_core::isolation::Policy::read(&policy_path).expect("the policy file");
     assert_eq!(policy.flow, "implement");
     assert_eq!(policy.revision, 5);
+    assert_eq!(policy.skills, vec!["*".to_owned()]);
     assert_eq!(policy.steps, vec!["analyze".to_owned(), "code".to_owned()]);
 
     pump_until(cx, "the isolation section to show the policy", |cx| {

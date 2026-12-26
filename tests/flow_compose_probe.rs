@@ -1183,6 +1183,11 @@ fn assert_no_skill_or_builtin_labels(cx: &mut VisualTestContext) {
             !lower.contains("warp-flow-example-flow"),
             "the built-in example must never be offered: {label:?}"
         );
+        // The draft card names the flow's automatic agent isolation; that is
+        // a status line, not a skill or template entry the composer offers.
+        if lower.starts_with("agent isolation:") {
+            continue;
+        }
         assert!(
             !lower.contains("skill") && !lower.contains("template"),
             "the composer has no skill/template entry: {label:?}"
@@ -2194,7 +2199,8 @@ fn add_flow_with_harness_steps_writes_its_agent_policy(cx: &mut TestAppContext) 
     assert_eq!(policy.flow, "agentflow");
     assert_eq!(policy.revision, 1);
     assert_eq!(policy.steps, vec!["plan".to_owned(), "report".to_owned()]);
-    assert!(policy.skills.is_empty() && !policy.capabilities.web);
+    assert_eq!(policy.skills, vec!["*".to_owned()]);
+    assert!(!policy.capabilities.web);
     assert_no_selector(&mut cx, "flow-compose-notice");
     assert_eq!(compose_state(handle, &mut cx), ComposeState::Composing);
 

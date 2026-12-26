@@ -20,8 +20,8 @@ per machine.
 
 - **Policy in the repository.** `.flow/agents/<agent-id>.toml`, committed with
   the flow. It names the agent, the flow it belongs to, the steps assigned to
-  it, the external skills it may use (an allowlist, empty by default) and its
-  capabilities.
+  it, the external skills it may use (an allowlist; `["*"]` means every skill
+  installed on the machine at install time) and its capabilities.
 - **Identity.** `warp-flow-<repo>-<flow>-<hash6>`, computed once at creation
   from the repository path and the flow id and then stored; never recomputed.
   One id is a valid OpenCode agent name and DSH preset id.
@@ -89,8 +89,10 @@ present = false
 ```
 
 Everything not listed is denied. Core tools the flow needs (shell, files,
-jobs, compaction) are always on. The skills allowlist is empty by default:
-flow skills arrive in the prompt, not through a harness skill catalog.
+jobs, compaction) are always on. The auto-proposed skills allowlist is `["*"]`:
+every external skill installed on the machine at install time is allowed
+automatically, and the policy can narrow it to an explicit list or `[]`. Flow
+skills still arrive in the prompt, not through a harness skill catalog.
 
 **Isolation chat.** A new session (never the authoring/draft session and never
 a run session) in a temporary draft checkout. It receives the current policy,
@@ -154,11 +156,13 @@ starts. It is a cache, not run history.
 run-time fallback, editor Agent selector, creation auto-provision, flow-editor
 isolation actions, **Edit with Agent** chat and the run-screen fallback warning
 are implemented with core tests and app probes (AGENTS.md "Per-flow agent
-isolation", ADR-0030). Real smoke passed on opencode v2.6.7 (a generated agent
-saw no external skills while the default agent saw the catalog) and DSH
-0.3.0-rc.5 (the web profile composed the preset and the live harness listed the
-agent); `warp-notes`' `implement` flow carries
-`warp-flow-warp-notes-implement-8c5d7a` at revision 9. Settings → **Agents**
+isolation", ADR-0030). Real smoke passed on opencode v2.6.7 (an explicit-empty
+agent saw no external skills while the default agent saw the catalog; after
+auto-skills, the warp-notes agent resolved 44 skills and a real session listed
+five of them) and DSH 0.3.0-rc.5 (the web profile composed the preset with the
+per-agent skill root and the live harness listed the agent); `warp-notes`'
+`implement` flow carries `warp-flow-warp-notes-implement-8c5d7a` at revision 10.
+Settings → **Agents**
 lists every install and an orphan (policy removed or replaced outside Flow,
 flow or repository gone) has one explicit **Remove**; a live agents read retries
 a cold empty answer from an available harness.
@@ -179,8 +183,9 @@ a cold empty answer from an available harness.
 ## Decisions
 
 - **Capability set.** `web`, `subagents`, `workflow`, `plan_mode`, `plugins`,
-  `present`, all default false, with `skills` as an allowlist. No further
-  capability in the first version.
+  `present`, all default false, with `skills` as an allowlist. The auto-proposal
+  sets `skills = ["*"]` (every installed skill at install time); explicit lists
+  and `[]` remain available. No further capability in the first version.
 - **DSH upgrade.** Manual refresh: the installed agent keeps working on its
   recorded base list; the flow page marks it outdated and **Install** refreshes
   it. No automatic re-materialization on a DSH version change.

@@ -72,8 +72,10 @@ renamed.
   in its live catalog; the flow editor offers only selectable agents. A flow
   that wants its own agent keeps a policy at `.flow/agents/<agent-id>.toml`
   instead: the editor's **Agent isolation** section creates it and assigns the
-  harness steps. Do not hand-add `agent` fields that disagree with the policy —
-  the policy's `steps` and the flow's agent-named steps must match exactly.
+  harness steps, and its auto-proposal allows every skill installed on the
+  machine at install time (`skills = ["*"]`). Do not hand-add `agent` fields
+  that disagree with the policy — the policy's `steps` and the flow's
+  agent-named steps must match exactly.
 - `push = false` everywhere, with the merge in local mode.
 - No gate command may be left as `REPLACE: ...`, and no gate may name a binary
   or script the repository does not have.

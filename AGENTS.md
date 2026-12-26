@@ -181,9 +181,13 @@ A flow may own one harness agent through a policy committed at
 `.flow/agents/<agent-id>.toml` (`.flow/agents/` is not a flow slot). The policy
 names the flow, the agent id (`warp-flow-<repo>-<flow>-<hash6>`, generated once
 and stored, never recomputed), the revision it shares with the flow, the
-harness steps assigned to the agent, an external-skill allowlist (empty by
-default) and six deny-by-default capabilities (`web`, `subagents`, `workflow`,
-`plan_mode`, `plugins`, `present`). `isolation.rs` owns the schema, validation
+harness steps assigned to the agent, an external-skill allowlist and six
+deny-by-default capabilities (`web`, `subagents`, `workflow`, `plan_mode`,
+`plugins`, `present`). The allowlist is `[]` (none), an explicit list of
+kebab-case names, or the single wildcard `["*"]`; the wildcard means every skill
+installed in the standard skill folders on the machine at plan time, and
+`propose_policy` (the auto-proposal for new flows and Add isolation) sets it.
+`isolation.rs` owns the schema, validation
 and the two-file create/save; a save bumps the flow and the policy revision
 together and rolls the policy back if the flow write fails, and it refuses a
 second policy for one flow. The policy's `steps` and the workflow's
@@ -205,11 +209,16 @@ skills denied except the allowlist) and a DSH bundle under
 filtered by capability. The profile manifest is backed up and restored if
 `dsh plugin --profile web install` fails. Per-machine approval and install
 state live in `~/.warp/flow/agents/<agent-id>/state.json`; `apply` refuses an
-unapproved agent, and a decline is remembered. Skill allowlist entries must
-resolve in the standard local skill folders; the DSH preset mounts only a
-per-agent skill root. A harness whose config folder or profile is absent is
-skipped with a caveat, not an error. Agents are live catalog data, never
-settings cache: `CatalogEntry::agents` is not serialized.
+unapproved agent, and a decline is remembered. The wildcard expands at plan
+time with `available_skills`; it is never stored expanded in the committed
+policy, so the policy stays portable. Explicit allowlist entries must resolve in
+the standard local skill folders; the DSH preset mounts only a per-agent skill
+root, and a wildcard that finds no installed skills mounts none and drops the
+DSH skill plugins. A reinstall refreshes the skill snapshot; skill installs
+after a plan do not rewrite global definitions on a passive path. A harness
+whose config folder or profile is absent is skipped with a caveat, not an
+error. Agents are live catalog data, never settings cache: `CatalogEntry::agents`
+is not serialized.
 
 At run time `DoorHarnessFactory::with_flow_agent` (attached by the app and the
 CLI from `Prepared::policy`) installs a missing flow agent once when it is
@@ -223,19 +232,20 @@ The app's `isolation_install` module is the one bridge to the machine: it
 approves and materializes off the UI thread and turns a failed install into a
 notice, never a lost flow. Creating a flow — **Add flow** in the composer or
 the first Save of a fresh repository flow — auto-proposes the policy (every
-harness step assigned to the agent, base skills/capabilities), writes flow and
-policy together and installs the agent; the composer shows the proposal on the
-draft card before Add. The flow-scoped editor's inspector shows the policy,
-this machine's status and explicit **Install** / **Decline** / **Remove
-isolation** / **Add isolation** actions.
+harness step assigned to the agent, `skills = ["*"]`, every capability denied),
+writes flow and policy together and installs the agent; the composer shows the
+proposal on the draft card before Add. The flow-scoped editor's inspector
+shows the policy, this machine's status and explicit **Install** / **Decline** /
+**Remove isolation** / **Add isolation** actions.
 
 The flow-scoped editor's **Edit with Agent** panel runs a separate isolation
 session (never the drafting session) through `isolation_chat_host` and
 `isolation::chat`: the prompt carries the flow, current policy, available
 skills, earlier requests and the request; the session rewrites `policy.toml`
 in a private temporary workspace; `accept_proposal` fixes the agent id and
-flow, validates steps against the flow and skills against the available list,
-and returns a proposal. The panel shows a one-line change summary, and
+flow, validates steps against the flow and explicit skills against the
+available list (and accepts the single `["*"]` wildcard), and returns a
+proposal. The panel shows a one-line change summary, and
 **Apply to flow** saves it through `save_policy_and_flow` and installs it.
 Nothing is applied without that press, and unsaved graph edits are never swept
 into a session or an apply. `isolation_install` now owns the machine bridge
@@ -254,13 +264,15 @@ when the answer is an empty list (an OpenCode location can report none on its
 first call); a failed request is not retried and a harness that does not
 publish agents stays empty after one call.
 
-Real-harness smoke (2026-12-26, opencode v2.6.7 and DSH 0.3.0-rc.5): the
-generated OpenCode agent ran a real session that saw no external skills while
-the default agent saw the catalog; `warp-agent-cli harness call agents` listed
-the flow agent under both `opencode-v2` and `dsh`, and `dsh --profile web
---dump-config` composed its preset. `warp-notes`' `implement` flow carries
-`warp-flow-warp-notes-implement-8c5d7a` at revision 9; `warp-flow-cli run …
---dry-run` resolves it.
+Real-harness smoke (2026-12-26, opencode v2.6.7 and DSH 0.3.0-rc.5): an agent
+with an explicit empty allowlist ran a real session that saw no external skills
+while the default agent saw the catalog. After auto-proposal began granting
+`["*"]`, `warp-notes`' `implement` flow (`warp-flow-warp-notes-implement-8c5d7a`,
+revision 10) resolved 44 skills into 44 OpenCode allow rules and a 44-link DSH
+skill root, and a real session listed five available skills. `warp-agent-cli
+harness call agents` listed the flow agent under both `opencode-v2` and `dsh`,
+and `dsh --profile web --dump-config` composed its preset with `skill-filesystem`
+and `customSkillDirs`. `warp-flow-cli run … --dry-run` resolves it.
 
 Any probe that exercises the real materializer must point `HOME`,
 `XDG_CONFIG_HOME` and `DSH_HOME` at a scratch folder: the materializer honors

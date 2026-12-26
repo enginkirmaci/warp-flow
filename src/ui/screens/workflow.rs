@@ -2065,19 +2065,24 @@ fn policy_change_summary(base: &Policy, proposed: &Policy) -> String {
         parts.push(format!("steps: {}", proposed.steps.join(", ")));
     }
     if base.skills != proposed.skills {
-        parts.push(format!(
-            "skills: {}",
-            if proposed.skills.is_empty() {
-                "none".to_owned()
-            } else {
-                proposed.skills.join(", ")
-            }
-        ));
+        parts.push(format!("skills: {}", skills_summary(&proposed.skills)));
     }
     if parts.is_empty() {
         "No policy change.".to_owned()
     } else {
         parts.join("; ")
+    }
+}
+
+/// The words the isolation summary uses for an allowlist: `*` is every
+/// installed skill, an empty list is none.
+fn skills_summary(skills: &[String]) -> String {
+    if skills.len() == 1 && skills[0] == "*" {
+        "all installed".to_owned()
+    } else if skills.is_empty() {
+        "none".to_owned()
+    } else {
+        skills.join(", ")
     }
 }
 

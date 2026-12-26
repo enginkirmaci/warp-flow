@@ -284,7 +284,17 @@ impl Policy {
             )));
         }
         check_unique("step", &self.steps, &self.flow)?;
+        if self.skills.len() > 1 && self.skills.iter().any(|skill| skill == "*") {
+            return Err(Error::Flow(format!(
+                "agent policy for flow `{}` uses `*` alongside named skills; `*` must be the \
+                 only entry because it already allows every skill installed on the machine",
+                self.flow
+            )));
+        }
         for skill in &self.skills {
+            if skill == "*" {
+                continue;
+            }
             if !is_valid_skill_name(skill) {
                 return Err(Error::Flow(format!(
                     "agent policy for flow `{}` lists skill `{skill}`, which is not a kebab-case \
@@ -387,8 +397,9 @@ pub fn new_agent_id(repo_root: impl AsRef<Path>, flow_id: &str) -> String {
     format!("{AGENT_ID_PREFIX}{repo_part}-{flow_part}-{hash6}")
 }
 
-/// The auto-proposed policy for a flow: one agent for every harness step, no
-/// external skills and every capability denied.
+/// The auto-proposed policy for a flow: one agent for every harness step, every
+/// external skill installed on the machine at install time (`skills = ["*"]`)
+/// and every capability denied.
 ///
 /// Returns `None` when the flow has no harness step to assign: a flow of gates
 /// and questions has nothing to run in a session.
@@ -402,11 +413,13 @@ pub fn propose_policy(repo_root: impl AsRef<Path>, workflow: &Workflow) -> Optio
     if steps.is_empty() {
         return None;
     }
-    Some(Policy::base(
+    let mut policy = Policy::base(
         &workflow.name,
         &new_agent_id(repo_root, &workflow.name),
         steps,
-    ))
+    );
+    policy.skills = vec!["*".to_owned()];
+    Some(policy)
 }
 
 /// Write the policy's agent onto the harness steps the policy assigns.
@@ -1011,6 +1024,28 @@ depends_on = ["review"]
     }
 
     #[test]
+    fn a_skill_allowlist_may_be_a_single_wildcard() {
+        let workflow = flow_with_agent("example", AGENT);
+        let mut policy = policy_for("example", AGENT, &["code", "review"]);
+        policy.skills = vec!["*".to_owned()];
+        policy
+            .validate(&workflow, "example")
+            .expect("a single wildcard allows every installed skill");
+        policy.skills = vec!["*".to_owned(), "alpha".to_owned()];
+        let error = policy
+            .validate(&workflow, "example")
+            .expect_err("a wildcard beside named skills is refused");
+        assert!(
+            error.to_string().contains("alongside named skills"),
+            "{error}"
+        );
+        policy.skills = vec!["alpha".to_owned()];
+        policy
+            .validate(&workflow, "example")
+            .expect("an explicit allowlist is still accepted");
+    }
+
+    #[test]
     fn a_policy_must_name_the_flow_it_is_filed_under() {
         let workflow = flow_with_agent("example", AGENT);
         let policy = policy_for("other", AGENT, &["code", "review"]);
@@ -1512,7 +1547,8 @@ command = "true"
         assert_eq!(policy.steps, vec!["code".to_owned(), "review".to_owned()]);
         assert!(is_valid_agent_id(&policy.agent), "{}", policy.agent);
         assert_eq!(policy.revision, 1);
-        assert!(policy.skills.is_empty() && !policy.capabilities.web);
+        assert_eq!(policy.skills, vec!["*".to_owned()]);
+        assert!(!policy.capabilities.web);
         assign_flow_agent(&mut workflow, &policy);
         assert_eq!(
             workflow.steps[0].agent.as_deref(),

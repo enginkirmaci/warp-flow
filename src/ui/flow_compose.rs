@@ -2427,8 +2427,8 @@ impl FlowCompose {
         if let Some(policy) = propose_policy(&self.repo_path, workflow) {
             let count = policy.steps.len();
             let text = format!(
-                "Agent isolation: `{}` will run {} harness step{} — added with the flow and \
-                 installed on this machine.",
+                "Agent isolation: `{}` will run {} harness step{} with every skill installed on \
+                 this machine — added with the flow and installed here.",
                 policy.agent,
                 count,
                 if count == 1 { "" } else { "s" }

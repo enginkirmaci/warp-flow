@@ -145,8 +145,10 @@ pub fn compose_prompt(request: &ChatRequest, available_skills: &[String]) -> Str
          - `steps` must list one or more harness step ids from the flow above. The app writes \
          those steps' `agent` to `{agent}`; a harness step you leave out runs as the harness \
          default.\n\
-         - `skills` is an allowlist of external skills. Only names from the available list may \
-         be added; empty means no external skills.\n\
+         - `skills` is an allowlist of external skills. `[\"*\"]` allows every skill \
+         installed on the machine at install time; use it when the person wants all installed \
+         skills. Otherwise list only names from the available list, or `[]` to allow none. \
+         Never combine `*` with named skills.\n\
          - `[capabilities]` has six booleans, all false unless the person asks: web, subagents, \
          workflow, plan_mode, plugins, present.\n\
          - Change only what the person asked for; keep everything else as it is.\n\n\
@@ -222,17 +224,27 @@ pub fn accept_proposal(
         )));
     }
     policy.revision = current.revision.max(1);
-    for skill in &policy.skills {
-        if !available_skills.iter().any(|name| name == skill) {
-            return Err(Error::Flow(format!(
-                "the isolation session allowed skill `{skill}`, but no skill with that name is \
-                 available on this machine{}",
-                if available_skills.is_empty() {
-                    " (none were found)".to_owned()
-                } else {
-                    format!("; available: {}", available_skills.join(", "))
-                }
-            )));
+    let wildcard = policy.skills.iter().any(|skill| skill == "*");
+    if wildcard && policy.skills.len() > 1 {
+        return Err(Error::Flow(
+            "the isolation session used `*` alongside named skills; `*` must be the only entry \
+             because it already allows every skill installed on the machine"
+                .to_owned(),
+        ));
+    }
+    if !wildcard {
+        for skill in &policy.skills {
+            if !available_skills.iter().any(|name| name == skill) {
+                return Err(Error::Flow(format!(
+                    "the isolation session allowed skill `{skill}`, but no skill with that name \
+                     is available on this machine{}",
+                    if available_skills.is_empty() {
+                        " (none were found)".to_owned()
+                    } else {
+                        format!("; available: {}", available_skills.join(", "))
+                    }
+                )));
+            }
         }
     }
     let adjusted = workflow_for_policy(workflow, Some(&current.agent), &policy);
@@ -394,6 +406,10 @@ mod tests {
         assert!(prompt.contains("- allow planning"), "{prompt}");
         assert!(prompt.contains("non-interactive"), "{prompt}");
         assert!(prompt.contains("policy.toml"), "{prompt}");
+        assert!(
+            prompt.contains("`[\"*\"]` allows every skill installed on the machine"),
+            "{prompt}"
+        );
     }
 
     #[test]
@@ -523,6 +539,41 @@ present = false
             "{error}"
         );
         assert!(!is_skill_name("Not Kebab"));
+    }
+
+    #[test]
+    fn a_wildcard_proposal_allows_every_installed_skill_and_mixes_are_refused() {
+        let current = policy("warp-flow-repo-example-abcdef");
+        let base = workflow(Some("warp-flow-repo-example-abcdef"));
+        let proposal = |skills: &str| {
+            format!(
+                "schema = 1\nflow = \"example\"\nrevision = 1\nagent = \
+                 \"warp-flow-repo-example-abcdef\"\nbase = \"warp-flow@1\"\nsteps = [\"code\"]\n\
+                 skills = {skills}\n\n[capabilities]\nweb = false\nsubagents = false\nworkflow = \
+                 false\nplan_mode = false\nplugins = false\npresent = false\n"
+            )
+        };
+        let accepted = accept_proposal(
+            &proposal("[\"*\"]"),
+            &current,
+            &base,
+            "example",
+            &["alpha".to_owned(), "beta".to_owned()],
+        )
+        .expect("the wildcard allows every installed skill");
+        assert_eq!(accepted.skills, vec!["*".to_owned()]);
+        let error = accept_proposal(
+            &proposal("[\"*\", \"alpha\"]"),
+            &current,
+            &base,
+            "example",
+            &["alpha".to_owned()],
+        )
+        .expect_err("a wildcard beside named skills is refused");
+        assert!(
+            error.to_string().contains("alongside named skills"),
+            "{error}"
+        );
     }
 
     #[test]

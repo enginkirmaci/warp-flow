@@ -358,7 +358,8 @@ Agent** chat; the chat runs its own session and shows a one-line change
 summary before **Apply to flow** writes the policy. A flow with harness steps
 gets its policy automatically on the New flow composer's **Add flow** and on
 the first Save of a fresh repository flow; the draft card shows the proposed
-agent before Add. A failed agent install never loses the flow or policy — it
+agent before Add, and the auto-proposal allows every skill installed on the
+machine at install time. A failed agent install never loses the flow or policy — it
 leaves a notice. At run time a step whose flow agent is not installed on the
 machine runs as the harness default and the run screen shows a durable warning
 band naming the step and the requested agent. `Settings` is a list of groups —
@@ -495,9 +496,12 @@ the New flow composer's Add flow.
 A flow may also own one harness agent through a policy at
 `.flow/agents/<agent-id>.toml` (ADR-0030). The policy names the flow, its agent
 id (`warp-flow-<repo>-<flow>-<hash6>`), the revision it shares with the flow,
-the harness steps assigned to it, an external-skill allowlist (empty by
-default) and six deny-by-default capabilities (`web`, `subagents`, `workflow`,
-`plan_mode`, `plugins`, `present`). Flow and policy are written together and
+the harness steps assigned to it, an external-skill allowlist and six
+deny-by-default capabilities (`web`, `subagents`, `workflow`, `plan_mode`,
+`plugins`, `present`). `skills = ["*"]` is the auto-proposal's default: it
+allows every skill installed on the machine at install time. An explicit list
+allows only those names, and `[]` allows none. Flow and policy are written
+together and
 move to the same next revision; the `agent` fields on those harness steps must
 equal the policy's `steps`, and a manual agent that is not the flow's stays
 fail-closed. `.flow/agents/` is not a flow slot: discovery skips it and reads
@@ -507,7 +511,9 @@ On each machine the policy becomes harness definitions: an OpenCode agent at
 `~/.config/opencode/agents/<agent-id>.md` and a DSH bundle under
 `~/.warp/flow/agents/<agent-id>/dsh/` added to the shared `web` profile as
 `warp-flow-agent-<agent-id>`, with its own preset and a per-agent skill root
-when the allowlist is non-empty. Installing needs one approval per flow on
+when the resolved allowlist is non-empty (the wildcard expands at install time,
+so a machine with no skills installed gets none). Installing needs one approval
+per flow on
 that machine; a decline is remembered, an explicit **Install** still works, an
 absent harness config is a caveat, and a newer DSH base marks the install
 outdated until **Install** is pressed again. The generated OpenCode file is
