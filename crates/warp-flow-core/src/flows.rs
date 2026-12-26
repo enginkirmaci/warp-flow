@@ -6,6 +6,7 @@
 //! <repo>/.flow/workflow.toml   the legacy slot: the default flow, and the
 //!                              first flow of a repository with none
 //! <repo>/.flow/<id>.toml       an additional named flow
+//! <repo>/.flow/agents/<id>.toml one flow's agent isolation policy
 //! ```
 //!
 //! The legacy flow's identity is the `Workflow.name` inside it; a named flow's
@@ -25,6 +26,14 @@
 //! revision 1, and its path is claimed with a hard link from a fully-written
 //! temporary file so two concurrent creators can never overwrite each other.
 //! Edits keep using [`Workflow::save`] and its append/stale-revision rules.
+//!
+//! A flow may have an agent isolation policy under `.flow/agents/`, owned by
+//! [`crate::isolation`]. Discovery attaches a policy to the flow it names when
+//! the policy is valid for that flow's steps. A policy problem is a note on
+//! the flow (`FlowEntry::policy_problem`) or a repository note
+//! (`FlowSet::policy_problems`), never a reason the flow itself stops
+//! resolving; `.flow/agents/` is a subdirectory, so it is never read as a
+//! flow.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::graph::Workflow;
+use crate::isolation::{Policy, is_valid_agent_id};
 use crate::{Error, Result, layout};
 
 /// The id reserved for the legacy `.flow/workflow.toml` slot.
@@ -160,6 +170,12 @@ pub struct FlowEntry {
     pub revision: Option<u32>,
     /// The validated graph, present only when the flow has no problem.
     pub workflow: Option<Workflow>,
+    /// The agent policy committed for this flow, present when one exists and
+    /// matches the flow's steps.
+    pub policy: Option<Policy>,
+    /// Why this flow's agent policy cannot be used, or `None` when it is fine
+    /// or absent. A policy problem is a note, not a reason the flow cannot run.
+    pub policy_problem: Option<String>,
     /// Why the flow cannot be used, or `None` when it is valid.
     pub problem: Option<String>,
 }
@@ -186,23 +202,29 @@ impl FlowEntry {
 /// Discovery reads `.flow/workflow.toml` and `.flow/<valid-id>.toml` files
 /// only; unrelated files and subdirectories are ignored. A broken flow is an
 /// entry with a [`FlowEntry::problem`], never hidden; duplicate identities are
-/// refused when the set is discovered.
+/// refused when the set is discovered. `.flow/agents/*.toml` policies are
+/// attached to the flow they name; a policy problem is a note on the flow or
+/// on the set, never a reason discovery fails.
 #[derive(Debug, Clone)]
 pub struct FlowSet {
     repo_root: PathBuf,
     entries: Vec<FlowEntry>,
+    policy_problems: Vec<String>,
 }
 
 impl FlowSet {
     /// Read the flow set of `repo_root`.
     ///
     /// A repository without a `.flow/` folder has an empty set. The legacy
-    /// slot is listed first, then named flows in id order.
+    /// slot is listed first, then named flows in id order. Each flow's
+    /// `.flow/agents/*.toml` policy is read and checked against its steps; a
+    /// policy problem is recorded as a note, not returned as an error.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] when `.flow/` exists but cannot be read, and
-    /// [`Error::Flow`] when two flows claim the same identity.
+    /// Returns [`Error::Io`] when `.flow/` or `.flow/agents/` exists but
+    /// cannot be read, and [`Error::Flow`] when two flows claim the same
+    /// identity.
     pub fn discover(repo_root: impl AsRef<Path>) -> Result<Self> {
         let repo_root = repo_root.as_ref();
         let folder = layout::dir(repo_root);
@@ -212,6 +234,7 @@ impl FlowSet {
                 return Ok(Self {
                     repo_root: repo_root.to_path_buf(),
                     entries: Vec::new(),
+                    policy_problems: Vec::new(),
                 });
             }
             Err(error) => return Err(Error::io(&folder, error)),
@@ -240,10 +263,13 @@ impl FlowSet {
         }
         entries.sort_by(|left, right| left.source.cmp(&right.source));
         check_unique(&entries)?;
-        Ok(Self {
+        let mut set = Self {
             repo_root: repo_root.to_path_buf(),
             entries,
-        })
+            policy_problems: Vec::new(),
+        };
+        set.attach_policies()?;
+        Ok(set)
     }
 
     /// The repository this set was discovered in.
@@ -259,6 +285,15 @@ impl FlowSet {
     /// Whether the repository has no flow files at all.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Repository-level policy notes: a policy file that could not be read or
+    /// parsed, or one naming a flow this repository does not have.
+    ///
+    /// A policy problem that belongs to a flow is on
+    /// [`FlowEntry::policy_problem`] instead.
+    pub fn policy_problems(&self) -> &[String] {
+        &self.policy_problems
     }
 
     /// The legacy slot's entry, when `.flow/workflow.toml` exists.
@@ -356,6 +391,145 @@ impl FlowSet {
         }
     }
 
+    /// Attach `.flow/agents/*.toml` policies to the flows they name.
+    ///
+    /// A policy file is named after its agent id. A read or parse failure or
+    /// a policy naming a flow this repository does not have is a repository
+    /// note ([`FlowSet::policy_problems`]); a policy that belongs to a flow
+    /// but does not match its steps, or two policies claiming one flow, is a
+    /// note on that flow ([`FlowEntry::policy_problem`]) and leaves the flow
+    /// itself usable.
+    fn attach_policies(&mut self) -> Result<()> {
+        let folder = layout::agents_dir(&self.repo_root);
+        let read = match fs::read_dir(&folder) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                self.policy_problems.push(format!(
+                    "{} is not a directory; agent policies are ignored",
+                    folder.display()
+                ));
+                return Ok(());
+            }
+            Err(error) => return Err(Error::io(&folder, error)),
+        };
+
+        let mut files: Vec<(PathBuf, Policy)> = Vec::new();
+        for item in read {
+            let item = item.map_err(|error| Error::io(&folder, error))?;
+            let path = item.path();
+            if path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".toml") {
+                continue;
+            }
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    self.policy_problems.push(format!(
+                        "agent policy at {}: cannot read the policy file: {error}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            let policy = match Policy::parse(&text) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    self.policy_problems.push(format!(
+                        "agent policy at {}: {}",
+                        path.display(),
+                        policy_reason(error)
+                    ));
+                    continue;
+                }
+            };
+            files.push((path, policy));
+        }
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let mut by_flow: BTreeMap<String, Vec<(PathBuf, Policy)>> = BTreeMap::new();
+        for (path, policy) in files {
+            by_flow
+                .entry(policy.flow.clone())
+                .or_default()
+                .push((path, policy));
+        }
+        for (flow_id, mut candidates) in by_flow {
+            let Some(index) = self
+                .entries
+                .iter()
+                .position(|entry| entry.id.as_deref() == Some(flow_id.as_str()))
+            else {
+                for (path, _) in &candidates {
+                    self.policy_problems.push(format!(
+                        "agent policy at {} names flow `{flow_id}`, which this repository does not \
+                         have",
+                        path.display()
+                    ));
+                }
+                continue;
+            };
+            if candidates.len() > 1 {
+                let paths: Vec<String> = candidates
+                    .iter()
+                    .map(|(path, _)| path.display().to_string())
+                    .collect();
+                self.entries[index].policy_problem = Some(format!(
+                    "two agent policies claim flow `{flow_id}`: {}; keep one",
+                    paths.join(" and ")
+                ));
+                continue;
+            }
+            let (path, policy) = candidates.pop().expect("one candidate");
+            let stem = path.file_stem().and_then(|stem| stem.to_str());
+            if stem != Some(policy.agent.as_str()) {
+                self.entries[index].policy_problem = Some(format!(
+                    "agent policy at {} has the wrong file name; it must be `<agent-id>.toml` \
+                     for agent `{}`",
+                    path.display(),
+                    policy.agent
+                ));
+                continue;
+            }
+            if !is_valid_agent_id(&policy.agent) {
+                self.entries[index].policy_problem = Some(format!(
+                    "agent policy at {} names `{}`, which is not a valid agent id",
+                    path.display(),
+                    policy.agent
+                ));
+                continue;
+            }
+            let Some(workflow) = self.entries[index].workflow.clone() else {
+                self.entries[index].policy_problem = Some(format!(
+                    "agent policy at {} cannot be checked because flow `{flow_id}` has no valid \
+                     graph",
+                    path.display()
+                ));
+                continue;
+            };
+            match policy.validate(&workflow, &flow_id) {
+                Ok(()) => {
+                    self.entries[index].policy = Some(policy);
+                    self.entries[index].policy_problem = None;
+                }
+                Err(error) => {
+                    self.entries[index].policy_problem = Some(format!(
+                        "agent policy at {}: {}",
+                        path.display(),
+                        policy_reason(error)
+                    ));
+                }
+            }
+        }
+        self.policy_problems.sort();
+        Ok(())
+    }
+
     /// Turn a chosen entry into a usable flow, or report its problem.
     fn resolve_entry(&self, entry: &FlowEntry) -> Result<ResolvedFlow> {
         if let Some(problem) = &entry.problem {
@@ -383,6 +557,7 @@ impl FlowSet {
             id,
             path: entry.path.clone(),
             workflow,
+            policy: entry.policy.clone(),
         })
     }
 }
@@ -398,6 +573,8 @@ pub struct ResolvedFlow {
     pub path: PathBuf,
     /// The validated graph read from that file.
     pub workflow: Workflow,
+    /// The flow's agent policy, when a valid one is committed for it.
+    pub policy: Option<Policy>,
 }
 
 /// What [`create_flow`] wrote.
@@ -496,6 +673,8 @@ fn read_entry(source: FlowRef, path: PathBuf) -> FlowEntry {
         path: path.clone(),
         revision: None,
         workflow: None,
+        policy: None,
+        policy_problem: None,
         problem: None,
     };
 
@@ -553,6 +732,14 @@ fn check_unique(entries: &[FlowEntry]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The sentence inside a policy error, for a note that already names the file.
+fn policy_reason(error: Error) -> String {
+    match error {
+        Error::Flow(reason) => reason,
+        other => other.to_string(),
+    }
 }
 
 /// Create `path` with `contents` only when it does not exist yet.

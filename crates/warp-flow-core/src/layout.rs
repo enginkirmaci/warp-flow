@@ -10,6 +10,7 @@
 //! <repo>/.flow/workflow.toml   the legacy slot: the default flow and the
 //!                              first flow of a fresh repository
 //! <repo>/.flow/<id>.toml       an additional named flow (ADR-0028)
+//! <repo>/.flow/agents/<id>.toml one flow's agent isolation policy
 //! ```
 //!
 //! There is one kind of file, not two: a gate is a step that carries its own
@@ -32,6 +33,9 @@ pub const DIR: &str = ".flow";
 /// The workflow template's name inside [`DIR`].
 pub const WORKFLOW_FILE: &str = "workflow.toml";
 
+/// The subfolder of [`DIR`] that holds per-flow agent policies.
+pub const AGENTS_DIR: &str = "agents";
+
 /// `<repo>/.flow`: the folder a repository's warp-flow files live in.
 pub fn dir(repo_root: impl AsRef<Path>) -> PathBuf {
     repo_root.as_ref().join(DIR)
@@ -52,6 +56,22 @@ pub fn workflow_file(repo_root: impl AsRef<Path>) -> PathBuf {
 /// file names are flows. The helper only joins the path.
 pub fn named_flow_file(repo_root: impl AsRef<Path>, id: &str) -> PathBuf {
     dir(repo_root).join(format!("{id}.toml"))
+}
+
+/// `<repo>/.flow/agents`: the folder per-flow agent policies live in.
+///
+/// The folder is a subdirectory of `.flow/`, so flow discovery, which reads
+/// only `.flow/*.toml` files, never mistakes a policy for a flow.
+pub fn agents_dir(repo_root: impl AsRef<Path>) -> PathBuf {
+    dir(repo_root).join(AGENTS_DIR)
+}
+
+/// `<repo>/.flow/agents/<agent-id>.toml`: one flow's agent policy.
+///
+/// `agent_id` is a flow-owned agent id validated by
+/// [`crate::isolation::is_valid_agent_id`]; this helper only joins the path.
+pub fn agent_policy_file(repo_root: impl AsRef<Path>, agent_id: &str) -> PathBuf {
+    agents_dir(repo_root).join(format!("{agent_id}.toml"))
 }
 
 /// `<issue>/workflow.toml`: the revision a run pinned into its issue folder.
@@ -93,6 +113,16 @@ mod tests {
         assert_eq!(
             named_flow_file(root, "review").parent(),
             Some(dir(root).as_path())
+        );
+    }
+
+    #[test]
+    fn an_agent_policy_lives_in_the_agents_subfolder() {
+        let root = Path::new("/repo");
+        assert_eq!(agents_dir(root), Path::new("/repo/.flow/agents"));
+        assert_eq!(
+            agent_policy_file(root, "warp-flow-demo-flow-7f3a01"),
+            Path::new("/repo/.flow/agents/warp-flow-demo-flow-7f3a01.toml")
         );
     }
 

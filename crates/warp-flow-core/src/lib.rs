@@ -26,6 +26,7 @@ pub mod flows;
 pub mod gate;
 pub mod graph;
 pub mod harness;
+pub mod isolation;
 pub mod layout;
 pub mod lock;
 pub mod merge;
