@@ -14,18 +14,126 @@
 //! Its contents name the owner for the refusal message; the file itself is not
 //! the lock.
 
-use std::ffi::OsStr;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::run::timestamp;
 use crate::{Error, Result, VERSION};
 
 /// The lock file's name inside the folder it guards.
 const LOCK_FILE: &str = ".warp-flow.lock";
+
+/// How long a successful common-git-dir answer is reused when the checkout's
+/// topology has not moved. A marker change invalidates it at once; this bound
+/// only catches changes outside the checkout itself, such as git becoming
+/// unusable (for example a refused `safe.directory`).
+const COMMON_GIT_DIR_TTL: Duration = Duration::from_secs(30);
+
+/// The identity of the nearest `.git` marker above a checkout root, plus the
+/// environment variables that redirect git's answer.
+///
+/// A marker that appears, disappears or moves, a worktree whose `.git` pointer
+/// is rewritten, or a `commondir` that changes all produce a different stamp,
+/// so a cached lock folder is never reused for a different repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TopologyStamp {
+    marker: Option<GitMarkerStamp>,
+    env: GitEnvStamp,
+}
+
+impl TopologyStamp {
+    fn of(root: &Path) -> Self {
+        Self {
+            marker: marker_stamp(root),
+            env: GitEnvStamp {
+                dir: std::env::var_os("GIT_DIR"),
+                common_dir: std::env::var_os("GIT_COMMON_DIR"),
+                work_tree: std::env::var_os("GIT_WORK_TREE"),
+            },
+        }
+    }
+}
+
+/// The nearest ancestor holding `.git`, and what that marker says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitMarkerStamp {
+    holder: PathBuf,
+    /// The symlink target when `.git` is a symlink; `None` otherwise.
+    link: Option<String>,
+    entry: GitEntryStamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GitEntryStamp {
+    Directory,
+    /// A `.git` file: its pointer text and the `commondir` of the git
+    /// directory it names (present for linked worktrees, absent for a plain
+    /// separate git dir).
+    File {
+        content: Option<String>,
+        common: Option<String>,
+    },
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitEnvStamp {
+    dir: Option<OsString>,
+    common_dir: Option<OsString>,
+    work_tree: Option<OsString>,
+}
+
+/// One cached successful answer, keyed by the root it was asked for.
+struct CachedCommonDir {
+    stamp: TopologyStamp,
+    common: PathBuf,
+    checked: Instant,
+}
+
+/// Successful answers only: a failed probe must never pin a checkout to the
+/// `.scratch/` fallback for the rest of the process.
+static COMMON_GIT_DIRS: LazyLock<Mutex<HashMap<PathBuf, CachedCommonDir>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn marker_stamp(root: &Path) -> Option<GitMarkerStamp> {
+    let holder = root
+        .ancestors()
+        .find(|dir| dir.join(".git").symlink_metadata().is_ok())?;
+    let git = holder.join(".git");
+    let link = fs::symlink_metadata(&git)
+        .ok()
+        .filter(|meta| meta.file_type().is_symlink())
+        .and_then(|_| fs::read_link(&git).ok())
+        .map(|target| target.to_string_lossy().into_owned());
+    let entry = match fs::metadata(&git) {
+        Ok(meta) if meta.is_dir() => GitEntryStamp::Directory,
+        Ok(meta) if meta.is_file() => {
+            let content = fs::read_to_string(&git).ok();
+            let common = content.as_deref().and_then(|text| {
+                let pointer = text.trim().strip_prefix("gitdir:")?.trim();
+                let gitdir = if Path::new(pointer).is_absolute() {
+                    PathBuf::from(pointer)
+                } else {
+                    holder.join(pointer)
+                };
+                fs::read_to_string(gitdir.join("commondir")).ok()
+            });
+            GitEntryStamp::File { content, common }
+        }
+        _ => GitEntryStamp::Other,
+    };
+    Some(GitMarkerStamp {
+        holder: holder.to_path_buf(),
+        link,
+        entry,
+    })
+}
 
 /// The repository's common git directory, as `git rev-parse --git-common-dir`
 /// reports it.
@@ -35,7 +143,7 @@ const LOCK_FILE: &str = ".warp-flow.lock";
 /// A directory git does not see as a checkout, and a bare repository (whose
 /// common directory is `.`), both answer `None` so the caller keeps its old
 /// fallback.
-fn common_git_dir(root: &Path) -> Option<PathBuf> {
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -63,6 +171,48 @@ fn common_git_dir(root: &Path) -> Option<PathBuf> {
     } else {
         root.join(path)
     })
+}
+
+/// The common git directory for a passive reader (`run_driver`, `lock_path`),
+/// reusing a successful answer while the checkout's topology and environment
+/// are unchanged and the answer is still fresh. The scan loop asks this for
+/// every repository every poll; without the cache each poll spawned a `git`
+/// child for an answer that only moves with the checkout's topology.
+fn common_git_dir(root: &Path) -> Option<PathBuf> {
+    let stamp = TopologyStamp::of(root);
+    {
+        let cache = COMMON_GIT_DIRS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get(root)
+            && entry.stamp == stamp
+            && entry.checked.elapsed() < COMMON_GIT_DIR_TTL
+            && entry.common.is_dir()
+        {
+            return Some(entry.common.clone());
+        }
+    }
+    let computed = git_common_dir(root);
+    let mut cache = COMMON_GIT_DIRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match computed {
+        Some(common) => {
+            cache.insert(
+                root.to_path_buf(),
+                CachedCommonDir {
+                    stamp,
+                    common: common.clone(),
+                    checked: Instant::now(),
+                },
+            );
+            Some(common)
+        }
+        None => {
+            cache.remove(root);
+            None
+        }
+    }
 }
 
 /// The folder a run's cross-process lock lives in, for the same choice the
@@ -111,7 +261,9 @@ fn resolve_acquire_folder(folder: &Path) -> PathBuf {
         None
     };
     if let Some(root) = root
-        && let Some(common) = common_git_dir(root)
+        // Acquisition asks git fresh: this one-shot path must agree with
+        // another process's fresh answer even if the passive cache is stale.
+        && let Some(common) = git_common_dir(root)
     {
         return common;
     }
@@ -426,6 +578,99 @@ mod tests {
             lock_path(Some(&bare), &bare),
             bare.join(".scratch").join(LOCK_FILE),
             "a bare repository keeps the `.scratch/` fallback"
+        );
+    }
+
+    #[test]
+    fn a_successful_common_dir_answer_is_cached_while_the_checkout_stays() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let expected = root.join(".git").join(LOCK_FILE);
+        assert_eq!(lock_path(Some(&root), &root), expected);
+        let first = COMMON_GIT_DIRS
+            .lock()
+            .expect("common-dir cache")
+            .get(&root)
+            .expect("the successful answer is cached")
+            .checked;
+
+        assert_eq!(lock_path(Some(&root), &root), expected);
+        let second = COMMON_GIT_DIRS
+            .lock()
+            .expect("common-dir cache")
+            .get(&root)
+            .expect("the cached answer stays")
+            .checked;
+        assert_eq!(first, second, "the repeated read reused the cached answer");
+    }
+
+    #[test]
+    fn a_failed_answer_is_not_cached_and_a_changed_marker_is_seen() {
+        let dir = TempDir::new();
+        let root = dir.path().join("repo-later");
+        fs::create_dir(&root).expect("plain folder");
+        assert_eq!(
+            lock_path(Some(&root), &root),
+            root.join(".scratch").join(LOCK_FILE),
+            "a folder that is not a checkout keeps the fallback"
+        );
+        assert!(
+            !COMMON_GIT_DIRS
+                .lock()
+                .expect("common-dir cache")
+                .contains_key(&root),
+            "a failed probe is not cached"
+        );
+
+        git(&root, &["init", "--initial-branch=main", "--quiet"]);
+        assert_eq!(
+            lock_path(Some(&root), &root),
+            root.join(".git").join(LOCK_FILE),
+            "a repository created after the failed probe is seen"
+        );
+
+        fs::remove_dir_all(root.join(".git")).expect("remove .git");
+        assert_eq!(
+            lock_path(Some(&root), &root),
+            root.join(".scratch").join(LOCK_FILE),
+            "a removed .git marker falls back at once instead of keeping the cached path"
+        );
+    }
+
+    #[test]
+    fn a_rewritten_worktree_pointer_invalidates_the_cached_common_dir() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let linked = dir.path().join("linked");
+        linked_worktree(&root, &linked);
+        let before = lock_path(Some(&linked), &linked);
+        assert_eq!(
+            before
+                .parent()
+                .expect("lock folder")
+                .canonicalize()
+                .expect("lock folder canonical"),
+            root.join(".git").canonicalize().expect("common canonical"),
+            "the worktree starts on the main checkout's common dir"
+        );
+
+        // Move the main checkout; the worktree's `.git` pointer is now stale.
+        // The cached common dir must not be served for it.
+        let moved = dir.path().join("moved");
+        fs::rename(&root, &moved).expect("move main checkout");
+        assert_ne!(
+            lock_path(Some(&linked), &linked),
+            root.join(".git").join(LOCK_FILE),
+            "the moved common directory is not served from the cache"
+        );
+
+        // Repairing the worktree rewrites its `.git` pointer to the new
+        // common directory, and the fresh answer must be picked up.
+        git(&moved, &["worktree", "repair", &linked.to_string_lossy()]);
+        assert_eq!(
+            lock_path(Some(&linked), &linked),
+            moved.join(".git").join(LOCK_FILE),
+            "the repaired worktree's new common directory is used"
         );
     }
 }
