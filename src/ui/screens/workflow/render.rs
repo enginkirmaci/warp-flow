@@ -692,10 +692,6 @@ impl WorkflowScreen {
         if !step_issues.is_empty() {
             body = body.child(self.step_issues_panel(&step.id, &step_issues, cx));
         }
-        // How many steps a run may have in flight at once. It belongs to the
-        // graph, not to the selected step, so it sits above the fields rather
-        // than among them.
-        body = body.child(self.parallel_row(cx));
         body = body.child(self.kind_row(&step, cx));
         // A disabled step stays in the graph and never runs; its dependents
         // inherit its own dependencies, so switching it off closes the pipeline
@@ -745,6 +741,28 @@ impl WorkflowScreen {
             for field in CATALOG_FIELDS {
                 body = body.child(self.catalog_row(field, &step, window, cx));
             }
+            // Per-step MCP switch: Warp Agent disconnects the workspace's MCP
+            // servers for this step's session and reconnects them after it.
+            body = body.child(
+                kit::switch_row(
+                    "flow-step-disable-mcp",
+                    "Disable MCP",
+                    "flow-step-disable-mcp",
+                    step.disable_mcp,
+                    false,
+                    {
+                        let sheet = cx.entity();
+                        move |checked: &bool, _window, cx| {
+                            let checked = *checked;
+                            sheet.update(cx, |this, cx| {
+                                this.edit_step(cx, |step| step.disable_mcp = checked);
+                                cx.notify();
+                            });
+                        }
+                    },
+                )
+                .into_any_element(),
+            );
         }
         let mut rows: Vec<(&'static str, &'static str, Option<Entity<InputState>>)> = Vec::new();
         if step.kind == StepKind::Gate {

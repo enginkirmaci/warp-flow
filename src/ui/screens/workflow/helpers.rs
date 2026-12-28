@@ -328,6 +328,7 @@ fn new_step(id: &str, kind: StepKind, depends_on: Option<&[&str]>) -> Step {
         model: None,
         effort: None,
         agent: None,
+        disable_mcp: false,
         command: None,
         command_windows: None,
         cwd: None,

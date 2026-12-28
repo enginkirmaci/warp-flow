@@ -786,6 +786,14 @@ nothing, and a list waits for exactly those steps, so two steps with no
 dependency between them may run at the same time, up to the flow's
 `max_parallel` (ADR-0018).
 
+The step editor does not show a `max_parallel` ("Steps at once") control; edit
+`max_parallel` in `workflow.toml` when a flow needs a different cap. A harness
+step can set `disable_mcp = true` (or toggle **Disable MCP** in the editor):
+Warp Agent then disconnects the workspace's runtime MCP servers over the door
+before the step's session is created and reconnects them when the step ends.
+It touches no config file, leaves other workspaces' MCP servers connected and
+never creates the session if the door or harness cannot turn MCP off (ADR-0036).
+
 `warp-flow-core`'s `flows` and `layout` modules own these paths and rules, so the
 engine and the app cannot disagree about where a flow lives. A repository with
 no flows gets `.flow/` when its first flow is added — by the editor's save

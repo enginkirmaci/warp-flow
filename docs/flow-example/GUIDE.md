@@ -180,6 +180,7 @@ A command that is verified nowhere in the repository must not be a gate.
 | What | How |
 | --- | --- |
 | `name`, `revision`, `max_parallel` | A fresh file starts at `revision = 1`. `max_parallel` is how many `per_task` steps may overlap. |
+| `disable_mcp` | Optional on harness steps (`true` or omitted). Disconnects the workspace's runtime MCP servers in Warp Agent for that step's session and reconnects them afterwards; fails closed if the running Warp Agent host or harness cannot toggle MCP. |
 | Gate commands | Replace every `REPLACE: ...` with a verified command from the repository. Drop a gate the repository has no equivalent for and rewire `depends_on`. |
 | `version` gate | Keep it only if the repo has an equivalent version-consistency check; otherwise drop the step and give `format` `depends_on = ["code"]`. |
 | `bump` gate | Keep it only if the repo has its own bump script/tool. Otherwise drop the step; `merge` (no `depends_on`) still waits for everything above. |

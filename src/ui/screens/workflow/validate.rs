@@ -319,6 +319,7 @@ fn field_of(finding: &Diagnostic) -> Option<&'static str> {
         "agent-name-invalid" => "agent",
         "merge-not-per-task" => "per_task",
         "merge-carries-skill" | "non-harness-skill" | "harness-no-skill" => "skill",
+        "non-harness-disable-mcp" => "disable_mcp",
         "merge-mode-unknown" | "merge-mode-push-conflict" | "non-merge-policy" => "mode",
         "unknown-dependency" | "self-dependency" | "cycle" => "depends_on",
         "edge-self"

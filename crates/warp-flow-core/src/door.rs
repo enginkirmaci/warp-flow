@@ -1357,6 +1357,21 @@ impl DoorHarness {
         // managed one, and this client never opens a workspace instead.
         self.call("start", base_params(harness, &directory))?;
 
+        // A step that declares disable_mcp asks Warp Agent to disconnect this
+        // workspace's runtime MCP servers before the session exists, and turns
+        // them back on when the step leaves (every early return included). A
+        // door that cannot turn MCP off fails the step closed.
+        let _mcp_guard = if request.step.disable_mcp {
+            self.call("mcp_set", mcp_set_params(harness, &directory, false))?;
+            Some(McpRestoreGuard {
+                client: &self.client,
+                harness,
+                directory: directory.clone(),
+            })
+        } else {
+            None
+        };
+
         // The create reply cannot carry a session id (`id` is the reserved
         // request id and the door drops payload keys with that name), so
         // subscribe to the harness before create and learn the id from the
@@ -2295,6 +2310,29 @@ fn base_params(harness: &str, directory: &str) -> Value {
     json!({"harness": harness, "directory": directory})
 }
 
+/// Params of Warp Agent's runtime MCP toggle for one workspace (`mcp_set`).
+fn mcp_set_params(harness: &str, directory: &str, enabled: bool) -> Value {
+    json!({"harness": harness, "directory": directory, "enabled": enabled})
+}
+
+/// Restores a workspace's MCP servers when an MCP-off step leaves `run_step`,
+/// whether it finished, blocked or returned an error partway through.
+struct McpRestoreGuard<'a> {
+    client: &'a DoorClient,
+    harness: &'a str,
+    directory: String,
+}
+
+impl Drop for McpRestoreGuard<'_> {
+    fn drop(&mut self) {
+        let params = mcp_set_params(self.harness, &self.directory, true);
+        // Best-effort restore on drop, the same policy step interrupt uses.
+        let _ = self
+            .client
+            .request("harness", json!({"method": "mcp_set", "params": params}));
+    }
+}
+
 /// The params of `harness send_prompt` for one step's choice.
 ///
 /// The effort travels as the door's `variant`, which the `dsh` adapter applies
@@ -2590,6 +2628,7 @@ mod tests {
             model: None,
             effort: None,
             agent: None,
+            disable_mcp: false,
             command: None,
             command_windows: None,
             cwd: None,

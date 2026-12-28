@@ -287,6 +287,12 @@ pub struct Step {
     /// harness default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Disconnect the harness's runtime MCP servers for this step's session on
+    /// this workspace and reconnect them when the step ends. Harness steps
+    /// only; default `false`. The step fails closed if the harness or door
+    /// cannot turn MCP off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_mcp: bool,
     /// The shell command a gate step runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -510,6 +516,11 @@ impl Edge {
 /// The default for a field that is on unless the file says otherwise.
 fn yes() -> bool {
     true
+}
+
+/// Whether a `false` default should be omitted from serialized TOML.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A declared optional name, with an empty or whitespace-only string read as
@@ -979,6 +990,7 @@ impl Workflow {
                     ("effort", step.declared_effort().is_some()),
                     ("mode", step.mode.is_some()),
                     ("push", step.push),
+                    ("disable_mcp", step.disable_mcp),
                     ("produces", step.produces.is_some()),
                     ("edges", !step.edges.is_empty()),
                     ("on_conflict", step.on_conflict.is_some()),
@@ -1012,6 +1024,7 @@ impl Workflow {
                     ("effort", step.declared_effort().is_some()),
                     ("mode", step.mode.is_some()),
                     ("push", step.push),
+                    ("disable_mcp", step.disable_mcp),
                     ("edges", !step.edges.is_empty()),
                     ("on_conflict", step.on_conflict.is_some()),
                     ("on_gate_failed", step.on_gate_failed.is_some()),
@@ -1137,6 +1150,12 @@ impl Workflow {
             if step.kind != StepKind::Harness && step.skill.is_some() {
                 return Err(Error::Workflow(format!(
                     "step `{}` carries a skill but is not a harness step",
+                    step.id
+                )));
+            }
+            if step.kind != StepKind::Harness && step.disable_mcp {
+                return Err(Error::Workflow(format!(
+                    "step `{}` sets `disable_mcp` but is not a harness step",
                     step.id
                 )));
             }
@@ -1550,6 +1569,7 @@ impl Workflow {
                     ("effort", step.declared_effort().is_some()),
                     ("mode", step.mode.is_some()),
                     ("push", step.push),
+                    ("disable_mcp", step.disable_mcp),
                     ("produces", step.produces.is_some()),
                     ("edges", !step.edges.is_empty()),
                     ("on_conflict", step.on_conflict.is_some()),
@@ -1592,6 +1612,7 @@ impl Workflow {
                     ("effort", step.declared_effort().is_some()),
                     ("mode", step.mode.is_some()),
                     ("push", step.push),
+                    ("disable_mcp", step.disable_mcp),
                     ("edges", !step.edges.is_empty()),
                     ("on_conflict", step.on_conflict.is_some()),
                     ("on_gate_failed", step.on_gate_failed.is_some()),
@@ -1811,6 +1832,20 @@ impl Workflow {
                     ),
                     format!(
                         "remove `skill` or set `kind = \"harness\"` on step `{}`",
+                        step.id
+                    ),
+                ));
+            }
+            if step.kind != StepKind::Harness && step.disable_mcp {
+                out.push(Diagnostic::error(
+                    "non-harness-disable-mcp",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` sets `disable_mcp` but is not a harness step",
+                        step.id
+                    ),
+                    format!(
+                        "remove `disable_mcp` or set `kind = \"harness\"` on step `{}`",
                         step.id
                     ),
                 ));
@@ -3416,6 +3451,7 @@ mod tests {
             model: None,
             effort: None,
             agent: None,
+            disable_mcp: false,
             command: (kind == StepKind::Gate).then(|| "cargo test".to_owned()),
             command_windows: None,
             cwd: None,
@@ -5749,5 +5785,76 @@ kind = "question"
         assert_eq!(edges.len(), 2, "{findings:?}");
         assert!(edges.iter().all(|finding| finding.subject == "pick"));
         assert!(workflow.validate().is_err());
+    }
+
+    #[test]
+    fn disable_mcp_is_serialized_compactly_and_allowed_only_on_harness_steps() {
+        let mut workflow = Workflow::parse(
+            r#"
+schema = 3
+name = "mcpflow"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+
+[[step]]
+id = "gate"
+kind = "gate"
+command = "true"
+"#,
+        )
+        .expect("base flow parses");
+        assert!(!workflow.steps[0].disable_mcp);
+        assert!(
+            !workflow
+                .to_toml()
+                .expect("serializes")
+                .contains("disable_mcp")
+        );
+
+        workflow.steps[0].disable_mcp = true;
+        workflow.validate().expect("disable_mcp on a harness step");
+        assert!(
+            !workflow
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == "non-harness-disable-mcp")
+        );
+        let text = workflow.to_toml().expect("serializes");
+        assert!(text.contains("disable_mcp = true"), "{text}");
+        let round = Workflow::parse(&text).expect("re-parses");
+        assert!(round.steps[0].disable_mcp && !round.steps[1].disable_mcp);
+
+        let mut gate_off = workflow.clone();
+        gate_off.steps[1].disable_mcp = true;
+        let error = gate_off.validate().expect_err("gate refuses disable_mcp");
+        assert!(error.to_string().contains("disable_mcp"), "{error}");
+        assert!(
+            gate_off
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == "non-harness-disable-mcp")
+        );
+
+        let mut summary_off = Workflow::parse(
+            r#"
+schema = 3
+name = "sumflow"
+revision = 1
+
+[[step]]
+id = "summary"
+kind = "summary"
+"#,
+        )
+        .expect("summary flow parses");
+        summary_off.steps[0].disable_mcp = true;
+        let error = summary_off
+            .validate()
+            .expect_err("summary refuses disable_mcp");
+        assert!(error.to_string().contains("disable_mcp"), "{error}");
     }
 }

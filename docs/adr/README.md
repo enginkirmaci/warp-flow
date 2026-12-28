@@ -47,3 +47,4 @@ enforced.
 | [0033](0033-skip-and-rerun-are-recorded-dispositions.md) | Skipping a task and rerunning from a step are recorded dispositions, never success | accepted |
 | [0034](0034-question-steps-may-ask-select-multi-or-text.md) | A question step may ask select, multi or text, and only a person answers | accepted |
 | [0035](0035-pr-merge-mode-is-opt-in-and-never-auto-merges.md) | PR merge mode is opt-in, opens a pull request, and never auto-merges | accepted |
+| [0036](0036-per-step-mcp-off-uses-warp-agent-runtime-mcp.md) | A step disables MCP through Warp Agent's runtime MCP switch | accepted |

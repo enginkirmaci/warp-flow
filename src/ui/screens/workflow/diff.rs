@@ -264,6 +264,11 @@ fn diff_step(out: &mut Vec<String>, before: &Step, after: &Step) {
     field("mode", mode_text(before), mode_text(after));
     field("push", before.push.to_string(), after.push.to_string());
     field(
+        "disable_mcp",
+        before.disable_mcp.to_string(),
+        after.disable_mcp.to_string(),
+    );
+    field(
         "on_conflict",
         opt_text(before.on_conflict.as_deref()),
         opt_text(after.on_conflict.as_deref()),

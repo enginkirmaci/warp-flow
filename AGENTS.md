@@ -179,6 +179,31 @@ deadline.
   guard and `on_app_quit` is the second net, because gpui releases the view
   before it asks anyone to quit.
 
+## Per-step MCP switch and parallel editor row
+
+A harness step may set `disable_mcp = true` (default `false`, omitted from TOML
+when false). Non-harness steps, `summary` and `cleanup` refuse it in both
+`Workflow::validate` and `diagnostics` (`non-harness-disable-mcp`). In the
+flow editor's step settings it is the harness-only **Disable MCP** switch
+(`flow-step-disable-mcp` row, `switch-Disable MCP` control), and `diff_workflows`
+reports `disable_mcp` as an execution change.
+
+At run time `DoorHarness::run_step` reuses Warp Agent's runtime MCP switch over
+the existing protocol-4 door: after `harness start` and before `harness create`
+it calls `harness` method `mcp_set` with `{harness, directory, enabled: false}`,
+and its RAII `McpRestoreGuard` calls `mcp_set` with `enabled: true` on drop on
+every exit path (done, blocked, timeout, `?` error). If `mcp_set` fails — an
+older Warp Agent host that does not publish `mcp_set`, or a harness adapter
+without runtime MCP management such as `dsh` — the step fails closed and no
+session is created. The switch is runtime-only (no config file writes) and
+workspace-scoped: Warp Agent passes `location[directory]` to OpenCode's
+`/api/experimental/mcp/:server/disconnect|connect`, and Flow's one-checkout-one-
+step rule plus per-task worktrees keep concurrent steps apart. Non-`disable_mcp`
+steps never call `mcp_set`.
+
+The step editor no longer draws the `Steps at once` (`max_parallel`) chip row;
+`max_parallel` remains in `workflow.toml` schema and engine scheduling.
+
 ## Per-flow agent isolation
 
 A flow may own one harness agent through a policy committed at

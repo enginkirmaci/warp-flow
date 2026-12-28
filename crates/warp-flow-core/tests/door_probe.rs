@@ -84,6 +84,8 @@ enum Mode {
     DshStopped,
     /// Publish dsh enabled but stopped even after `harness start` answers ok.
     DshStillStopped,
+    /// Refuse `mcp_set` when it asks to disable MCP.
+    McpOffRefused,
 }
 
 /// How the fake door identifies itself on `ping`.
@@ -452,6 +454,20 @@ fn serve(
                 }
             }
             ("harness", Some("interrupt")) => send(&mut writer, &json!({"id": id, "ok": true})),
+            ("harness", Some("mcp_set")) => {
+                let enabled = params.get("enabled").and_then(Value::as_bool);
+                if matches!(mode, Mode::McpOffRefused) && enabled == Some(false) {
+                    send(
+                        &mut writer,
+                        &json!({"id": id, "ok": false, "error": "unsupported: harness operation mcp_servers"}),
+                    )
+                } else {
+                    send(
+                        &mut writer,
+                        &json!({"id": id, "ok": true, "servers": ["fakeprobe"], "changed": ["fakeprobe"]}),
+                    )
+                }
+            }
             ("open-workspace", _) => send(
                 &mut writer,
                 &json!({"id": id, "ok": false, "error": "the probe forbids open-workspace"}),
@@ -810,6 +826,7 @@ fn step_request(prompt: &str) -> StepRequest {
             model: None,
             effort: None,
             agent: None,
+            disable_mcp: false,
             command: None,
             command_windows: None,
             cwd: None,
@@ -2405,4 +2422,110 @@ fn run_dispatch_uses_the_shared_ensure_and_passive_paths_stay_passive() {
             }
         }
     }
+}
+
+#[test]
+fn an_mcp_off_step_disables_mcp_before_create_and_restores_it_afterward() {
+    let fake = FakeDoor::start(Mode::RoundTrip);
+    let mut harness = DoorHarness::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let mut request = step_request(PROMPT);
+    request.step.disable_mcp = true;
+    harness.run(&request).expect("the MCP-off step completes");
+
+    let records = fake.records();
+    let mcp_indices: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.cmd == "harness" && r.method.as_deref() == Some("mcp_set"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        mcp_indices.len(),
+        2,
+        "one disable and one restore: {mcp_indices:?}"
+    );
+    let off = &records[mcp_indices[0]].frame["params"];
+    let on = &records[mcp_indices[1]].frame["params"];
+    assert_eq!(off["enabled"], json!(false));
+    assert_eq!(on["enabled"], json!(true));
+
+    let create_idx = records
+        .iter()
+        .position(|r| r.cmd == "harness" && r.method.as_deref() == Some("create"))
+        .expect("create was sent");
+    let prompt_idx = records
+        .iter()
+        .position(|r| r.cmd == "harness" && r.method.as_deref() == Some("send_prompt"))
+        .expect("send_prompt was sent");
+    assert!(mcp_indices[0] < create_idx, "MCP off must precede create");
+    assert!(
+        mcp_indices[1] > prompt_idx,
+        "MCP restore must follow the turn"
+    );
+    assert_eq!(
+        off["directory"], records[create_idx].frame["params"]["directory"],
+        "both calls target the step's workspace directory"
+    );
+}
+
+#[test]
+fn an_mcp_off_step_restores_mcp_when_the_prompt_is_refused() {
+    let fake = FakeDoor::start(Mode::PromptError);
+    let mut harness = DoorHarness::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let mut request = step_request(PROMPT);
+    request.step.disable_mcp = true;
+    assert!(
+        harness.run(&request).is_err(),
+        "a refused prompt fails the run call"
+    );
+
+    let values: Vec<Value> = fake
+        .records()
+        .iter()
+        .filter(|r| r.cmd == "harness" && r.method.as_deref() == Some("mcp_set"))
+        .map(|r| r.frame["params"]["enabled"].clone())
+        .collect();
+    assert_eq!(values, vec![json!(false), json!(true)]);
+}
+
+#[test]
+fn an_mcp_off_step_fails_closed_when_the_door_cannot_disable_mcp() {
+    let fake = FakeDoor::start(Mode::McpOffRefused);
+    let mut harness = DoorHarness::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    let mut request = step_request(PROMPT);
+    request.step.disable_mcp = true;
+    let error = harness
+        .run(&request)
+        .expect_err("an unenforceable disable_mcp must fail the step");
+    assert!(
+        error.to_string().contains("mcp") || error.to_string().contains("unsupported"),
+        "the refusal reason names MCP: {error}"
+    );
+    let records = fake.records();
+    assert!(
+        !records
+            .iter()
+            .any(|r| r.cmd == "harness" && r.method.as_deref() == Some("create")),
+        "no session may be created when MCP could not be turned off"
+    );
+    let mcp_calls = records
+        .iter()
+        .filter(|r| r.cmd == "harness" && r.method.as_deref() == Some("mcp_set"))
+        .count();
+    assert_eq!(mcp_calls, 1, "only the failed disable call was sent");
+}
+
+#[test]
+fn a_step_without_disable_mcp_never_calls_mcp_set() {
+    let fake = FakeDoor::start(Mode::RoundTrip);
+    let mut harness = DoorHarness::connect(fake.port(), TOKEN).expect("connect to the fake door");
+    harness
+        .run(&step_request(PROMPT))
+        .expect("normal round trip");
+    assert!(
+        !fake
+            .records()
+            .iter()
+            .any(|r| r.cmd == "harness" && r.method.as_deref() == Some("mcp_set"))
+    );
 }

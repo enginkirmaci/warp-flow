@@ -310,36 +310,6 @@ impl WorkflowScreen {
         row.into_any_element()
     }
 
-    /// How many steps a run may have in flight at once.
-    ///
-    /// A graph-level setting, not a step's: the engine reads it from
-    /// `workflow.toml`'s `max_parallel`, and it is what lets two ready steps
-    /// run together.
-    pub(super) fn parallel_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self
-            .graph
-            .as_ref()
-            .map(|graph| graph.max_parallel)
-            .unwrap_or(1);
-        let row = label_row("flow-workflow-parallel", "Steps at once", false)
-            .debug_selector(|| "flow-workflow-parallel".into());
-        let mut chips = div().flex().items_center().gap(px(6.));
-        for count in [1u32, 2, 3, 4, 6, 8] {
-            let selected = current == count;
-            chips = chips.child(mode_chip(
-                format!("flow-workflow-parallel-{count}"),
-                count.to_string(),
-                format!("Run {count} steps at once"),
-                selected,
-                cx.listener(move |this, _, _, cx| {
-                    this.set_parallel(count, cx);
-                    cx.notify();
-                }),
-            ));
-        }
-        row.child(chips).into_any_element()
-    }
-
     /// A merge step's mode: `local` lands the branch itself, `pr` opens a pull
     /// request and waits for a person to merge it (ADR-0035).
     pub(super) fn merge_mode_row(&self, step: &Step, cx: &mut Context<Self>) -> AnyElement {
@@ -393,18 +363,6 @@ impl WorkflowScreen {
             },
         )
         .into_any_element()
-    }
-
-    /// Set the graph's `max_parallel` and mark it dirty.
-    fn set_parallel(&mut self, count: u32, cx: &mut Context<Self>) {
-        let Some(graph) = self.graph.as_mut() else {
-            return;
-        };
-        graph.max_parallel = count;
-        self.dirty = true;
-        self.status = None;
-        self.error = None;
-        cx.notify();
     }
 
     /// One catalog field as the select draws it: the step's value, the list of

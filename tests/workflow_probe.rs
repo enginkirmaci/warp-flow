@@ -2268,8 +2268,8 @@ fn merge_mode_diffs_on_the_execution_side(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A gate step's folder and timeout are editable, and the graph's parallelism
-/// is a field of its own.
+/// A gate step's folder and timeout are editable; the run-at-once row is gone
+/// from step settings and the MCP switch belongs to harness steps only.
 #[gpui_kit::gpui::test]
 fn a_gate_step_edits_its_folder_and_timeout(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -2308,14 +2308,50 @@ fn a_gate_step_edits_its_folder_and_timeout(cx: &mut TestAppContext) {
     assert_eq!(graph.steps[2].cwd.as_deref(), Some("src"));
     assert_eq!(graph.steps[2].timeout_secs, Some(45));
 
-    // the graph's parallelism is a chip row of its own
-    assert!(cx.debug_bounds("flow-workflow-parallel").is_some());
-    click(cx, "flow-workflow-parallel-4");
+    // The run-at-once row is removed from step settings, and a gate step has
+    // no MCP switch of its own.
+    assert!(cx.debug_bounds("flow-workflow-parallel").is_none());
+    assert!(cx.debug_bounds("flow-step-disable-mcp").is_none());
+
+    // A harness step has the Disable MCP switch, and toggling it sets and
+    // serializes `disable_mcp`.
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.select_for_probe(0, cx);
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-step-disable-mcp").is_some());
+    click(cx, "switch-Disable MCP");
     let graph = handle
         .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
         .expect("the window is open")
         .expect("a graph");
-    assert_eq!(graph.max_parallel, 4, "the graph carries the choice");
+    assert!(
+        graph.steps[0].disable_mcp,
+        "the switch turns disable_mcp on"
+    );
+    let toml = graph.to_toml().expect("the graph serializes");
+    assert!(
+        toml.contains("disable_mcp = true"),
+        "serialized TOML carries disable_mcp: {toml}"
+    );
+    click(cx, "switch-Disable MCP");
+    let graph = handle
+        .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
+        .expect("the window is open")
+        .expect("a graph");
+    assert!(
+        !graph.steps[0].disable_mcp,
+        "clicking again turns disable_mcp off"
+    );
+    let toml = graph.to_toml().expect("the graph serializes");
+    assert!(
+        !toml.contains("disable_mcp"),
+        "an omitted disable_mcp keeps TOML compact: {toml}"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }
