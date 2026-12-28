@@ -70,6 +70,70 @@ pub struct Settings {
     /// Which run events the window announces, and whether the desktop hears
     /// about them too. Additive, so an older document reads the defaults.
     pub notifications: Notifications,
+    /// The last view to reopen at the next launch: section, selected
+    /// repository, open run with its tab, and the board lens. It is the small
+    /// durable subset of view state; the query, per-run selections, scroll
+    /// offsets, list visibility and settings group stay session-only. Every
+    /// field is validated against the current scan when it is applied, and a
+    /// run or repository that disappeared falls back to the board. Additive,
+    /// so an older document without the key opens on the default Attention
+    /// First Runs board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_view: Option<LastView>,
+}
+
+/// The validated last view remembered in `settings.json`.
+///
+/// The keys are stable strings rather than Rust variant names, so an older or
+/// hand-edited document with an unknown section, tab or filter reads as the
+/// default instead of refusing the whole settings file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastView {
+    /// `runs`, `repos` or `settings`; unknown reads as `runs`.
+    pub section: String,
+    /// The configured repository selected as the board scope, when it still
+    /// exists. A repository that left the scan falls back to `All Repos`.
+    pub repo: Option<PathBuf>,
+    /// The open run and its tab, when the run still exists. A run that left
+    /// the scan falls back to the board instead of reopening an empty pane.
+    pub run: Option<LastRunView>,
+    /// `attention-first`, `all`, `need`, `running`, `landed` or `archived`;
+    /// unknown reads as the default `attention-first`.
+    pub filter: String,
+}
+
+impl Default for LastView {
+    fn default() -> Self {
+        Self {
+            section: "runs".to_owned(),
+            repo: None,
+            run: None,
+            filter: "attention-first".to_owned(),
+        }
+    }
+}
+
+/// The open run and tab remembered by [`LastView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastRunView {
+    /// The configured repository path the run belongs to.
+    pub repo: PathBuf,
+    /// The issue folder name (`run.md`'s issue id).
+    pub id: String,
+    /// `run`, `changes` or `documents`; unknown reads as `run`.
+    pub tab: String,
+}
+
+impl Default for LastRunView {
+    fn default() -> Self {
+        Self {
+            repo: PathBuf::new(),
+            id: String::new(),
+            tab: "run".to_owned(),
+        }
+    }
 }
 
 /// The remembered sort's stable key in `settings.json`: [`RepoSort::key`], so
@@ -991,6 +1055,7 @@ depends_on = ["code"]
             title: format!("Task {number:02}"),
             intent: None,
             status: Status::ReadyForAgent,
+            skipped: None,
             blocked_by: blocked_by.to_vec(),
             branch: None,
             worktree: None,
@@ -2180,6 +2245,8 @@ depends_on = []
             produces: None,
             edges: Vec::new(),
             per_task: false,
+            ask: None,
+            options: None,
             mode: None,
             push: false,
             on_conflict: None,
@@ -2399,6 +2466,8 @@ depends_on = []
             produces: None,
             edges: Vec::new(),
             per_task: true,
+            ask: None,
+            options: None,
             mode: None,
             push: false,
             on_conflict: None,
@@ -2586,6 +2655,39 @@ depends_on = []
         assert!(
             back.agents.is_empty(),
             "agents come from the live read, not the settings cache"
+        );
+    }
+
+    #[test]
+    fn the_last_view_round_trips_and_an_older_document_defaults() {
+        let view = LastView {
+            section: "repos".to_owned(),
+            repo: Some(PathBuf::from("/repos/alpha")),
+            run: Some(LastRunView {
+                repo: PathBuf::from("/repos/alpha"),
+                id: "demo".to_owned(),
+                tab: "changes".to_owned(),
+            }),
+            filter: "attention-first".to_owned(),
+        };
+        let settings = Settings {
+            last_view: Some(view.clone()),
+            ..Settings::default()
+        };
+        let json = serde_json::to_value(&settings).expect("settings serialize");
+        assert_eq!(json["last_view"]["section"], "repos");
+        assert_eq!(json["last_view"]["run"]["tab"], "changes");
+        let back: Settings = serde_json::from_value(json).expect("settings deserialize");
+        assert_eq!(back.last_view, Some(view));
+
+        let older: Settings = serde_json::from_str(r#"{"schema_version":1,"repos":[]}"#)
+            .expect("an older document still reads");
+        assert_eq!(older.last_view, None, "absent last view opens the default");
+        let fresh = Settings::default();
+        let json = serde_json::to_value(&fresh).expect("fresh settings serialize");
+        assert!(
+            json.get("last_view").is_none(),
+            "no last view is written until one is remembered: {json}"
         );
     }
 }

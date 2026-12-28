@@ -1,6 +1,6 @@
 # Step evidence and durable changes — task list
 
-Plan: [`plan.md`](plan.md) · Spec: [`../SPEC-step-evidence.md`](../SPEC-step-evidence.md)
+Plan: [`step-evidence-plan.md`](step-evidence-plan.md) · Spec: [`../../SPEC-step-evidence.md`](../../SPEC-step-evidence.md)
 
 ## Phase 1 — Durable references and diffs
 

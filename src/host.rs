@@ -25,12 +25,14 @@ use warp_flow_core::door::DoorHarnessFactory;
 use warp_flow_core::prepare::{Prepared, prepare, prepare_with_flow};
 pub use warp_flow_core::review::{
     ApproveHeldResultApplied, ApproveHeldResultEligibility, ApproveHeldResultOutcome,
-    RequestChangesApplied, RequestChangesEligibility, RequestChangesOutcome,
-    RestartFromCodeApplied, RestartFromCodeEligibility, RestartFromCodeOutcome,
-    RestoreLastGoodApplied, RestoreLastGoodEligibility, RestoreLastGoodOutcome, ReviewEligibility,
+    RequestChangesApplied, RequestChangesEligibility, RequestChangesOutcome, RerunFromStepApplied,
+    RerunFromStepEligibility, RerunFromStepOutcome, RestartFromCodeApplied,
+    RestartFromCodeEligibility, RestartFromCodeOutcome, RestoreLastGoodApplied,
+    RestoreLastGoodEligibility, RestoreLastGoodOutcome, ReviewEligibility, SkipTaskApplied,
+    SkipTaskEligibility, SkipTaskOutcome,
 };
 use warp_flow_core::run::{
-    LogSink, ResumeReason, RunStatus, closed_record_refusal, is_closed_status, timestamp,
+    LogSink, ResumeReason, RunStatus, closed_record_refusal, is_closed_record, timestamp,
 };
 
 /// The version of the snapshot document S4b publishes on the door.
@@ -374,6 +376,17 @@ impl HostSnapshot {
             .find(|run| run.is_driving() && run.repo == repo)
     }
 
+    /// The run a worker is driving that holds `repo_root`'s run lock, by the
+    /// same rule [`Host::begin`] refuses a second run with: the resolved repo
+    /// matches, or the run's issue folder lives under it. The UI reads this to
+    /// disable Start/Resume and name the active run before the click instead
+    /// of letting the host refuse after it.
+    pub fn driving_in_repo(&self, repo_root: &Path) -> Option<&RunSnapshot> {
+        self.runs.iter().find(|run| {
+            run.is_driving() && (run.repo == repo_root || run.issue.starts_with(repo_root))
+        })
+    }
+
     /// Every run a worker is driving right now.
     pub fn driving(&self) -> impl Iterator<Item = &RunSnapshot> {
         self.runs.iter().filter(|run| run.is_driving())
@@ -514,9 +527,7 @@ impl Host {
         // A closed record has nothing left to abandon, and its status is the
         // record's final word: refuse it like every other verb rather than
         // starting a synthetic resume worker it would only decline to drive.
-        if let Some(status) = run_record_status(&issue)
-            && is_closed_status(&status)
-        {
+        if let Some(status) = closed_record_status(&issue) {
             return Err(closed_record_refusal(&issue_id(&issue), &status));
         }
         let shared = {
@@ -605,7 +616,10 @@ impl Host {
                 restore_last_good: RestoreLastGoodEligibility::Refused {
                     reason: reason.clone(),
                 },
-                approve_held_result: ApproveHeldResultEligibility::Refused { reason },
+                approve_held_result: ApproveHeldResultEligibility::Refused {
+                    reason: reason.clone(),
+                },
+                skip_task: SkipTaskEligibility::Refused { reason },
             });
         }
         warp_flow_core::review::eligibility(&issue, task)
@@ -670,7 +684,9 @@ impl Host {
             ReviewActionApplied::RequestChanges(applied) => applied,
             ReviewActionApplied::RestartFromCode(_)
             | ReviewActionApplied::RestoreLastGood(_)
-            | ReviewActionApplied::ApproveHeldResult(_) => {
+            | ReviewActionApplied::ApproveHeldResult(_)
+            | ReviewActionApplied::SkipTask(_)
+            | ReviewActionApplied::RerunFromStep(_) => {
                 unreachable!("request_changes dispatches the Request changes verb")
             }
         })
@@ -696,7 +712,9 @@ impl Host {
                 ReviewActionApplied::RestartFromCode(applied) => applied,
                 ReviewActionApplied::RequestChanges(_)
                 | ReviewActionApplied::RestoreLastGood(_)
-                | ReviewActionApplied::ApproveHeldResult(_) => {
+                | ReviewActionApplied::ApproveHeldResult(_)
+                | ReviewActionApplied::SkipTask(_)
+                | ReviewActionApplied::RerunFromStep(_) => {
                     unreachable!("restart_from_code dispatches the Restart from code verb")
                 }
             })
@@ -721,7 +739,9 @@ impl Host {
                 ReviewActionApplied::RestoreLastGood(applied) => applied,
                 ReviewActionApplied::RequestChanges(_)
                 | ReviewActionApplied::RestartFromCode(_)
-                | ReviewActionApplied::ApproveHeldResult(_) => {
+                | ReviewActionApplied::ApproveHeldResult(_)
+                | ReviewActionApplied::SkipTask(_)
+                | ReviewActionApplied::RerunFromStep(_) => {
                     unreachable!("restore_last_good dispatches the Restore last good verb")
                 }
             })
@@ -746,10 +766,108 @@ impl Host {
                 ReviewActionApplied::ApproveHeldResult(applied) => applied,
                 ReviewActionApplied::RequestChanges(_)
                 | ReviewActionApplied::RestartFromCode(_)
-                | ReviewActionApplied::RestoreLastGood(_) => {
+                | ReviewActionApplied::RestoreLastGood(_)
+                | ReviewActionApplied::SkipTask(_)
+                | ReviewActionApplied::RerunFromStep(_) => {
                     unreachable!("approve_held_result dispatches the Approve held result verb")
                 }
             })
+    }
+
+    /// Record a durable skip disposition on one task through the engine.
+    ///
+    /// The action runs on a host worker under the host's per-repository lock:
+    /// the worker prepares the run, invokes the engine's Skip task action and,
+    /// when the engine applies it, drives the continuation (a skip parks one
+    /// task so the rest of the run can proceed, and a run with only skipped
+    /// tasks remaining may finish). A refused action, a busy worker and a
+    /// preparation/engine failure are returned to the caller; a failure while
+    /// the continuation drives surfaces through [`Host::snapshot`] and the
+    /// engine log, as every host worker does.
+    pub fn skip_task(
+        &self,
+        issue: &Path,
+        task: u32,
+        reason: &str,
+    ) -> std::result::Result<SkipTaskApplied, ReviewActionError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(ReviewActionError::Refused {
+                reason: "Write why the task is being skipped before skipping it.".to_owned(),
+            });
+        }
+        self.review_action(
+            issue,
+            ReviewAction::SkipTask {
+                task,
+                reason: reason.to_owned(),
+            },
+        )
+        .map(|applied| match applied {
+            ReviewActionApplied::SkipTask(applied) => applied,
+            ReviewActionApplied::RequestChanges(_)
+            | ReviewActionApplied::RestartFromCode(_)
+            | ReviewActionApplied::RestoreLastGood(_)
+            | ReviewActionApplied::ApproveHeldResult(_)
+            | ReviewActionApplied::RerunFromStep(_) => {
+                unreachable!("skip_task dispatches the Skip task verb")
+            }
+        })
+    }
+
+    /// The engine's read-only, run-scoped answer to whether `step` can be
+    /// rerun from now.
+    ///
+    /// Like [`Host::held_result_eligibility`] it writes nothing and starts no
+    /// worker; while any worker of this host is actively driving the run or its
+    /// repository it reports the in-flight refusal so a view disables the
+    /// action instead of racing the engine.
+    pub fn rerun_from_step_eligibility(
+        &self,
+        issue: &Path,
+        step: &str,
+    ) -> std::result::Result<RerunFromStepEligibility, ReviewActionError> {
+        let issue = canonical_issue(issue);
+        let refusal = {
+            let runs = lock(&self.runs);
+            driving_refusal(&runs, &issue)
+        };
+        if let Some(reason) = refusal {
+            return Ok(RerunFromStepEligibility::Refused { reason });
+        }
+        warp_flow_core::review::rerun_from_step_eligibility(&issue, step)
+            .map_err(|error| ReviewActionError::Engine(error.to_string()))
+    }
+
+    /// Rerun a run from `step` through the engine, driving the continuation.
+    ///
+    /// The action runs on a host worker under the host's per-repository lock:
+    /// the worker prepares the run, invokes the engine's Rerun from step action
+    /// (which records `step_windows: <step>@<row index>` and un-completes the
+    /// target and its enabled downstream closure) and, when applied, drives the
+    /// run from the reopened target. A refused action, a busy worker and a
+    /// preparation/engine failure are returned to the caller.
+    pub fn rerun_from_step(
+        &self,
+        issue: &Path,
+        step: &str,
+    ) -> std::result::Result<RerunFromStepApplied, ReviewActionError> {
+        self.review_action(
+            issue,
+            ReviewAction::RerunFromStep {
+                step: step.to_owned(),
+            },
+        )
+        .map(|applied| match applied {
+            ReviewActionApplied::RerunFromStep(applied) => applied,
+            ReviewActionApplied::RequestChanges(_)
+            | ReviewActionApplied::RestartFromCode(_)
+            | ReviewActionApplied::RestoreLastGood(_)
+            | ReviewActionApplied::ApproveHeldResult(_)
+            | ReviewActionApplied::SkipTask(_) => {
+                unreachable!("rerun_from_step dispatches the Rerun from step verb")
+            }
+        })
     }
 
     /// Dispatch one typed review verb on a host worker under the repository
@@ -891,9 +1009,7 @@ impl Host {
         // A closed record — finished, merged, abandoned or won't-fix — is not
         // restarted, resumed, retried or abandoned by any verb; the sentence
         // names its status so a person sees why.
-        if let Some(status) = run_record_status(&issue)
-            && is_closed_status(&status)
-        {
+        if let Some(status) = closed_record_status(&issue) {
             return Err(closed_record_refusal(&id, &status));
         }
         if mode.is_resume() && !issue.join("run.md").is_file() {
@@ -1025,6 +1141,10 @@ enum ReviewAction {
     RestoreLastGood { task: u32 },
     /// Approve the result an earlier `approve-result` `no` left on hold.
     ApproveHeldResult,
+    /// Skip one task as wontfix with the person's required reason.
+    SkipTask { task: u32, reason: String },
+    /// Rerun the run from one step with a fresh attempt window.
+    RerunFromStep { step: String },
 }
 
 impl ReviewAction {
@@ -1076,6 +1196,28 @@ impl ReviewAction {
                     }
                 }
             }
+            Self::SkipTask { task, reason } => {
+                match warp_flow_core::review::skip_task(issue, *task, reason)? {
+                    // A skip parks one task so the rest of the run continues,
+                    // and a run with only skipped tasks remaining may finish.
+                    SkipTaskOutcome::Applied(applied) => Ok(ReviewActionDecision::Continue(
+                        ReviewActionApplied::SkipTask(applied),
+                    )),
+                    SkipTaskOutcome::Refused { reason } => {
+                        Ok(ReviewActionDecision::Refused { reason })
+                    }
+                }
+            }
+            Self::RerunFromStep { step } => {
+                match warp_flow_core::review::rerun_from_step(issue, step)? {
+                    RerunFromStepOutcome::Applied(applied) => Ok(ReviewActionDecision::Continue(
+                        ReviewActionApplied::RerunFromStep(applied),
+                    )),
+                    RerunFromStepOutcome::Refused { reason } => {
+                        Ok(ReviewActionDecision::Refused { reason })
+                    }
+                }
+            }
         }
     }
 }
@@ -1096,6 +1238,8 @@ enum ReviewActionApplied {
     RestartFromCode(RestartFromCodeApplied),
     RestoreLastGood(RestoreLastGoodApplied),
     ApproveHeldResult(ApproveHeldResultApplied),
+    SkipTask(SkipTaskApplied),
+    RerunFromStep(RerunFromStepApplied),
 }
 
 /// What the review worker reports to the caller before driving (or exiting).
@@ -1517,9 +1661,13 @@ struct RunSlot {
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// The status `run.md` records, when the file exists and parses.
-fn run_record_status(issue: &Path) -> Option<String> {
+/// The status of a closed `run.md` record: one of the closed words and owing
+/// no record commit (ADR-0032).
+fn closed_record_status(issue: &Path) -> Option<String> {
     let document = Document::read(issue.join("run.md")).ok()?;
+    if !is_closed_record(&document) {
+        return None;
+    }
     document.front.get("status").map(str::to_owned)
 }
 
@@ -1706,6 +1854,28 @@ mod tests {
                 .is_none(),
             "a configured checkout nested inside the running repository is separate"
         );
+    }
+
+    #[test]
+    fn driving_in_repo_names_the_run_that_holds_the_repositories_lock() {
+        let mut snapshot = HostSnapshot::default();
+        snapshot.runs.push(driving_run("001-demo", Phase::Running));
+        // `driving_in_repo` follows the rule `Host::begin` refuses with:
+        // a matching resolved root or an issue folder under that root.
+        let active = snapshot
+            .driving_in_repo(Path::new("/repos/demo"))
+            .expect("the running run holds the repository");
+        assert_eq!(active.issue, PathBuf::from("/repos/demo/.scratch/001-demo"));
+        assert!(
+            snapshot
+                .driving_in_repo(Path::new("/repos/other"))
+                .is_none(),
+            "another repository is not blocked by this run"
+        );
+        // A finished run names nothing: the lock it held is released.
+        let mut finished = HostSnapshot::default();
+        finished.runs.push(driving_run("001-demo", Phase::Done));
+        assert!(finished.driving_in_repo(Path::new("/repos/demo")).is_none());
     }
 
     #[test]

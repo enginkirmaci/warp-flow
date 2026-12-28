@@ -195,7 +195,9 @@ surface, which calls these APIs rather than rebuilding paths.
 
 ## Out of Scope (Deferred)
 
-- Flow rename/delete/reorder/import/export, templates and manifests.
+- Flow rename/delete/duplicate/export/import were out of scope for V1 and were
+  added later in the flow lifecycle; flow reorder, templates and manifests
+  remain out of scope.
 - `based_on` persistence or any schema field.
 - New run/CLI/UI wiring (`flow-run`, `flow-views`, `repos-flows` own those).
-- A flow picker inside the workflow editor beyond its flow-scoped path.
+- A flow picker inside the flow editor beyond its flow-scoped path.

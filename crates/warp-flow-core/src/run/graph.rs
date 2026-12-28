@@ -206,7 +206,22 @@ fn exhausted_failure(
 /// (K01) leaves no ancestry for `-d` to accept.
 pub(crate) fn run_cleanup(repo: &Repo, tasks: &[Task]) -> Result<StepOutcome> {
     let mut removed = 0usize;
+    let mut skipped = 0usize;
+    let mut left = 0usize;
     for task in tasks {
+        // A skipped task was never merged: its branch and worktree are debris
+        // for gc, not cleanup's to remove (ADR-0033).
+        if task.is_skipped() {
+            left += 1;
+            continue;
+        }
+        // A branch or worktree is removed only on the strength of a verified
+        // merge (ADR-0031). The caller already filters by verified settlement;
+        // this second check keeps a direct caller honest.
+        if !crate::merge::verify_task_merge(Some(repo), "main", task, true).is_verified() {
+            skipped += 1;
+            continue;
+        }
         // The task file records the branch the engine created (a clash appends
         // a suffix); with the worktree already gone the same record names the
         // branch. A task with no recorded branch has no worktree this run may
@@ -238,9 +253,21 @@ pub(crate) fn run_cleanup(repo: &Repo, tasks: &[Task]) -> Result<StepOutcome> {
         removed += 1;
     }
     let pruned = crate::worktree::prune(repo)?;
+    let skipped_note = if skipped > 0 {
+        format!("; skipped {skipped} task(s) whose merge does not verify")
+    } else {
+        String::new()
+    };
+    let left_note = if left > 0 {
+        format!("; left {left} skipped task(s) in place for gc")
+    } else {
+        String::new()
+    };
     Ok(StepOutcome::Done {
         wrote: Vec::new(),
-        text: format!("cleaned up {removed} merged task(s); pruned {pruned} worktree(s)"),
+        text: format!(
+            "cleaned up {removed} merged task(s); pruned {pruned} worktree(s){skipped_note}{left_note}"
+        ),
     })
 }
 
@@ -294,6 +321,9 @@ pub(crate) fn edge_rounds_in(
 /// The run record field that names each task's fresh attempt window.
 pub(crate) const TASK_WINDOWS_KEY: &str = "task_attempt_windows";
 
+/// The run record field that names each rerun-from-step window.
+pub(crate) const STEP_WINDOWS_KEY: &str = "step_windows";
+
 /// The run record field that says why each task's fresh attempt window opened.
 pub(crate) const RESTARTED_KEY: &str = "restarted";
 
@@ -320,6 +350,13 @@ pub(crate) const WAITING_FOR_KEY: &str = "waiting_for";
 /// The `waiting_for` value for a run waiting on warp-agent's door.
 pub(crate) const WAITING_FOR_WARP_AGENT: &str = "warp-agent";
 
+/// The run record field naming the question file the run is waiting on,
+/// relative to the issue folder (ADR-0031).
+pub(crate) const WAITING_QUESTION_KEY: &str = "waiting_question";
+
+/// The run record field carrying the nonce that question file must hold.
+pub(crate) const WAITING_NONCE_KEY: &str = "waiting_nonce";
+
 /// The fresh attempt window a Restart from code opened for one task's lane.
 ///
 /// The window is the row boundary the action recorded before it wrote
@@ -336,6 +373,95 @@ pub(crate) struct TaskWindow {
     pub(crate) floor: usize,
     /// The reopened steps for this task.
     pub(crate) steps: BTreeSet<String>,
+}
+
+/// The fresh attempt window a Rerun from step opened for the target and its
+/// downstream closure.
+///
+/// Every entry names its target step and the row boundary the action recorded.
+/// The closure is the target plus every enabled step downstream of it over the
+/// read-down dependencies; the action un-completes all of them for all tasks
+/// and hides earlier attempts for them from the attempt budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepWindow {
+    /// The step the person chose to rerun from.
+    pub(crate) step: String,
+    /// Log rows before this index belong to the earlier attempt window.
+    pub(crate) floor: usize,
+    /// The target and the enabled steps downstream of it.
+    pub(crate) steps: BTreeSet<String>,
+}
+
+/// The forward closure of `id` over read-down dependencies: `id` itself and
+/// every enabled step that waits for it, directly or transitively, in
+/// declaration order.
+///
+/// [`Workflow::resolve`] looks through a disabled step, so a dependent of a
+/// disabled intermediary still counts. An unknown or disabled `id` has no
+/// closure.
+pub(crate) fn step_downstream_closure(workflow: &Workflow, id: &str) -> Vec<String> {
+    let Some(target) = workflow.step(id) else {
+        return Vec::new();
+    };
+    if !target.enabled {
+        return Vec::new();
+    }
+    workflow
+        .steps
+        .iter()
+        .filter(|step| {
+            step.enabled
+                && (step.id == id
+                    || workflow
+                        .resolve(step)
+                        .iter()
+                        .any(|dependency| dependency == id))
+        })
+        .map(|step| step.id.clone())
+        .collect()
+}
+
+/// Read `run.md`'s `step_windows` value (`step@<row index>, ...`).
+fn parse_step_windows(raw: &str) -> Vec<(String, usize)> {
+    let mut windows = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((step, floor)) = entry.split_once('@') else {
+            continue;
+        };
+        let Ok(floor) = floor.trim().parse::<usize>() else {
+            continue;
+        };
+        let step = step.trim();
+        if step.is_empty() {
+            continue;
+        }
+        windows.push((step.to_owned(), floor));
+    }
+    windows
+}
+
+/// Render the step windows for `run.md`'s `step_windows` field.
+pub(crate) fn format_step_windows(windows: &[StepWindow]) -> String {
+    windows
+        .iter()
+        .map(|window| format!("{}@{}", window.step, window.floor))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The row boundary a step's attempts and edge rounds restart from, when a
+/// rerun window covers it.
+pub(crate) fn step_window_floor(step_windows: &[StepWindow], step: &str) -> usize {
+    step_windows
+        .iter()
+        .filter(|window| window.steps.contains(step))
+        .map(|window| window.floor)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Read `run.md`'s `task_attempt_windows` value (`code@01=7, ...`).
@@ -395,6 +521,45 @@ pub(crate) fn task_edge_floor(
         .map_or(edge_floor, |window| edge_floor.max(window.floor))
 }
 
+/// The repository and task snapshot replay trusts when it checks merge rows.
+pub(crate) struct ReplayTrust<'a> {
+    /// The repository the run's merges landed in, when there is one.
+    pub(crate) repo: Option<&'a Repo>,
+    /// The issue folder's tasks as they stand at load.
+    pub(crate) issue: &'a Issue,
+    /// The integration base a merge commit must be an ancestor of.
+    pub(crate) base: &'a str,
+}
+
+impl ReplayTrust<'_> {
+    /// Whether the task's recorded merge verifies in git (the row being
+    /// replayed is the recorded merge row).
+    fn merge_verifies(&self, task: u32) -> bool {
+        let Some(task) = self.issue.task(task) else {
+            return false;
+        };
+        crate::merge::verify_task_merge(self.repo, self.base, task, true).is_verified()
+    }
+}
+
+/// Whether the run's rows carry a successful merge row for `task` on a merge
+/// step.
+///
+/// The row's presence alone never settles a task; [`verify_task_merge`] also
+/// requires the repository commit and branch trailer, and replay drops a
+/// `merged` completion whose merge does not verify.
+pub(crate) fn has_merge_row(workflow: &Workflow, rows: &[String], task: u32) -> bool {
+    rows.iter()
+        .filter_map(|line| LogRow::parse(line))
+        .any(|row| {
+            row.task == Some(task)
+                && row.outcome == "merged"
+                && workflow
+                    .step(&row.step)
+                    .is_some_and(|step| step.kind == StepKind::Merge)
+        })
+}
+
 /// What `run.md`'s log table replays to: the sets and rows both the resumed
 /// scheduler and a read-only review query read.
 pub(crate) struct RunReplay {
@@ -410,6 +575,8 @@ pub(crate) struct RunReplay {
     pub(crate) record: Vec<String>,
     /// Fresh attempt windows Restart from code opened, by task number.
     pub(crate) task_windows: BTreeMap<u32, TaskWindow>,
+    /// Fresh attempt windows Rerun from step opened, in record order.
+    pub(crate) step_windows: Vec<StepWindow>,
 }
 
 /// Replay a `run.md` document's rows into completion, attempt and record state.
@@ -426,6 +593,22 @@ pub(crate) struct RunReplay {
 /// nothing to the sets. `edge_floor` is the retry boundary: rounds before it
 /// belong to the previous attempt window and do not count.
 pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: usize) -> RunReplay {
+    replay_run_with_trust(workflow, document, edge_floor, None)
+}
+
+/// [`replay_run`] with the repository trust context a resumed runner has.
+///
+/// With `trust`, a `merged` row completes its merge step only when the task's
+/// recorded merge verifies against git; an unverified merge row is still kept
+/// in `rows` for the record but no longer completes the step (ADR-0031). A
+/// non-`merged` row on a merge step never completes it. `None` is the
+/// read-only review view, which only consumes `rows`.
+pub(crate) fn replay_run_with_trust(
+    workflow: &Workflow,
+    document: &Document,
+    edge_floor: usize,
+    trust: Option<&ReplayTrust<'_>>,
+) -> RunReplay {
     let mut replay = RunReplay {
         rows: Vec::new(),
         done: BTreeSet::new(),
@@ -433,6 +616,7 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
         attempts: BTreeMap::new(),
         record: Vec::new(),
         task_windows: BTreeMap::new(),
+        step_windows: Vec::new(),
     };
     let raw_windows = document
         .front
@@ -464,6 +648,25 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
     for (task, window) in &task_windows {
         boundaries.entry(window.floor).or_default().push(*task);
     }
+    let mut step_windows: Vec<StepWindow> = Vec::new();
+    for (step, floor) in document
+        .front
+        .get(STEP_WINDOWS_KEY)
+        .map(parse_step_windows)
+        .unwrap_or_default()
+    {
+        let steps: BTreeSet<String> = step_downstream_closure(workflow, &step)
+            .into_iter()
+            .collect();
+        if steps.is_empty() {
+            continue;
+        }
+        step_windows.push(StepWindow { step, floor, steps });
+    }
+    let mut step_boundaries: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, window) in step_windows.iter().enumerate() {
+        step_boundaries.entry(window.floor).or_default().push(index);
+    }
     for line in document.body.split_inclusive('\n') {
         if let Some(note) = line.trim().strip_prefix("**Record:**") {
             let note = note.trim();
@@ -481,6 +684,11 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
                 apply_task_window(&mut replay, &task_windows, task);
             }
         }
+        if let Some(indices) = step_boundaries.remove(&index) {
+            for step_index in indices {
+                apply_step_window(&mut replay, &step_windows[step_index].steps);
+            }
+        }
         replay.rows.push(row.line);
         if row.outcome == "skipped" {
             continue;
@@ -496,7 +704,28 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
             .strip_prefix("sent-back:")
             .and_then(|key| key.split(':').next())
             .map(str::to_owned);
-        let success = matches!(row.outcome.as_str(), "done" | "passed" | "merged");
+        let success = if step.kind == StepKind::Merge {
+            if row.outcome != "merged" {
+                false
+            } else {
+                match (row.task, trust) {
+                    (Some(task), Some(trust)) => trust.merge_verifies(task),
+                    (_, None) => true,
+                    (None, Some(_)) => false,
+                }
+            }
+        } else {
+            matches!(row.outcome.as_str(), "done" | "passed" | "merged")
+        };
+        // The log's third column is the durable round identity of the row
+        // (the `attempts/` suffix), so the spent attempt count is the number
+        // of attempt rows in this window, not the highest round printed in the
+        // column: a review that took an edge round can reach round 3 while
+        // only one attempt of its budget is spent. A question step's `waiting`
+        // row is the ask that its answered row replaces, not another attempt;
+        // a harness's `waiting` row is the attempt whose session asked.
+        let counts_as_attempt = !row.outcome.starts_with("sent-back")
+            && !(row.outcome == "waiting" && step.kind == StepKind::Question);
         // The newest attempt number per step and task is the window's
         // high-water mark, so a resumed run continues its budgets instead of
         // handing every step a fresh one. A `sent-back` row is not a spent
@@ -504,16 +733,19 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
         // not raise the mark. A task window opened by Restart from code hides
         // its reopened lane's rows before the boundary from the attempt count,
         // without touching another task's budgets.
-        if !row.outcome.starts_with("sent-back") && index >= edge_floor {
+        if counts_as_attempt && index >= edge_floor {
             let in_earlier_window = row.task.is_some_and(|number| {
                 task_windows
                     .get(&number)
                     .is_some_and(|window| index < window.floor && window.steps.contains(&row.step))
             });
-            if !in_earlier_window {
+            let in_earlier_step_window = step_windows
+                .iter()
+                .any(|window| index < window.floor && window.steps.contains(&row.step));
+            if !in_earlier_window && !in_earlier_step_window {
                 let key = (row.step.clone(), row.task);
                 let spent = replay.attempts.entry(key).or_insert(0);
-                *spent = (*spent).max(row.attempt);
+                *spent = spent.saturating_add(1);
             }
         }
         if per_task {
@@ -550,10 +782,19 @@ pub(crate) fn replay_run(workflow: &Workflow, document: &Document, edge_floor: u
             apply_task_window(&mut replay, &task_windows, task);
         }
     }
+    for (_, indices) in step_boundaries {
+        for step_index in indices {
+            apply_step_window(&mut replay, &step_windows[step_index].steps);
+        }
+    }
     for window in task_windows.values_mut() {
         window.floor = window.floor.min(replay.rows.len());
     }
+    for window in step_windows.iter_mut() {
+        window.floor = window.floor.min(replay.rows.len());
+    }
     replay.task_windows = task_windows;
+    replay.step_windows = step_windows;
     replay
 }
 
@@ -564,6 +805,30 @@ fn apply_task_window(replay: &mut RunReplay, task_windows: &BTreeMap<u32, TaskWi
     };
     let span: Vec<String> = window.steps.iter().cloned().collect();
     uncomplete_span_in(&mut replay.done, &mut replay.completed, &span, Some(task));
+}
+
+/// Un-complete a rerun window's closure: the target and every downstream step,
+/// for every task when the step is per-task.
+fn apply_step_window(replay: &mut RunReplay, steps: &BTreeSet<String>) {
+    for step in steps {
+        replay.done.remove(step);
+        replay.completed.remove(step);
+    }
+}
+
+/// The last `**Run stopped:**` sentence of a record's body, if it has one.
+///
+/// A load-time obligation retry renders `run.md` before the drive loop runs,
+/// so it must not drop the stopping sentence the record carried.
+pub(crate) fn recorded_stop_note(body: &str) -> Option<String> {
+    body.lines()
+        .rev()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("**Run stopped:**")
+                .map(|note| note.trim().to_owned())
+        })
+        .filter(|note| !note.is_empty())
 }
 
 impl<H: Harness + Send + 'static> Runner<H> {
@@ -631,6 +896,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let target = edge.to.clone();
         let budget = edge.budget();
         let rounds = self.edge_rounds(&step.id, edge, task) + 1;
+        // The durable round of the attempt that is taking the edge: the
+        // evidence and session archives number rounds over the whole run, so
+        // two edge rounds are distinct even though the attempt budget stays
+        // whole.
+        let round = self.durable_round(&step.id, task.map(|task| task.number), attempt);
         if rounds > budget {
             if edge.exhausted() == OnExhausted::Continue {
                 if edge_succeeds(edge.when) {
@@ -686,7 +956,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             // The triggering failure is the record of why the last round did
             // not clear the loop; its repair lands before the budget's.
             if let Some(trigger_failure) = source.failure {
-                self.write_repair(step, task, attempt, trigger_failure)?;
+                self.write_repair_round(step, task, attempt, round, trigger_failure, Some(budget))?;
             }
             // `Retry::Never` is what makes this the step's last attempt: the
             // loop has run its course, whatever the attempt budget still says.
@@ -700,9 +970,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // The round is within budget: the sender's findings repair (when the
         // trigger was a failure) lands before the row that moves the work back.
         if let Some(failure) = source.failure {
-            self.write_repair(step, task, attempt, failure)?;
+            self.write_repair_round(step, task, attempt, round, failure, Some(budget))?;
         }
-        self.record_row(step, task, attempt, &format!("sent-back:{}", edge.key()))?;
+        // A `sent-back` row records the round the edge took, not a spent
+        // attempt: the column is the round's durable identity, so two rounds
+        // of the same edge are two different rows even when the attempt budget
+        // stayed whole.
+        self.record_row_round(step, task, rounds, &format!("sent-back:{}", edge.key()))?;
         // A question that sent the work back has spent its answer: the round
         // that follows must ask again, or the same `no` would fire the edge on
         // every pass until the budget ran out. The engine owns the question
@@ -771,6 +1045,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.restarted.clear();
         self.restored.clear();
         self.task_windows.clear();
+        self.step_windows.clear();
         self.agent_fallback.clear();
         self.held_result = false;
         self.edge_floor = 0;
@@ -778,6 +1053,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.note = None;
         self.door_wait = false;
         self.inline_door_wait = None;
+        self.pending_commit = None;
+        self.waiting_question = None;
+        self.waiting_nonce = None;
         // One timestamp for the record and the skipped rows: they are written
         // together, before anything runs.
         let now = timestamp(SystemTime::now());
@@ -787,11 +1065,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
         for step in self.workflow.steps.iter().filter(|step| !step.enabled) {
             self.rows.push(row_line(&step.id, None, 0, "skipped", &now));
         }
-        self.write_run()?;
         // The first of the engine's commit points (AGENTS.md): a fresh run's
         // folder — spec, tasks, the pinned graph and the opening `run.md` —
         // lands before the first step reads it.
-        self.commit_issue(&format!("flow: issue {}", self.issue_name()))?;
+        // The obligation is written into `run.md` before the commit is
+        // attempted and cleared only once it succeeds (ADR-0032).
+        self.commit_obligation(PendingCommit::Issue)?;
         let line = format!(
             "run: `{}` revision {} on {}",
             self.workflow.name,
@@ -829,6 +1108,17 @@ impl<H: Harness + Send + 'static> Runner<H> {
             Err(error) => return Err(Error::io(&path, error)),
         };
         let document = Document::parse(&text).map_err(|error| error.at_path(&path))?;
+        // A tampered pin is refused before any step can be driven; the record
+        // and the pin are left untouched for a person (ADR-0031).
+        crate::prepare::verify_pin_hashes(&self.issue, &document)?;
+        // A record-commit obligation is retried before anything can be driven
+        // or reported closed (ADR-0032). It takes precedence over the closed
+        // status a record may already carry: a failed closing commit is not a
+        // finished run until its commit lands.
+        let pending = document
+            .front
+            .get(PENDING_COMMIT_KEY)
+            .and_then(|value| PendingCommit::parse(value));
         // The agent-fallback warning is part of the record's history: keep it
         // even when this record is closed and will not be rewritten.
         if let Some(list) = document.front.get(AGENT_FALLBACK_KEY) {
@@ -839,13 +1129,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 .map(str::to_owned)
                 .collect();
         }
-        // A closed record is not continued (task 09): mark the runner with the
-        // status the record already carries and stop here. `run()` returns that
-        // status without running a step or rewriting `run.md`, so a direct
-        // resume of a `done`, `merged`, `abandoned` or `wontfix` record leaves
-        // the file exactly as the closing writer left it.
-        if let Some(status) = document.front.get("status")
+        // A record a person closed (`abandoned`, `wontfix`) is not continued
+        // and is not rewritten. A finished record (`done`, `merged`) is
+        // checked below against each task's verified merge before it may say
+        // it is finished (ADR-0031).
+        if pending.is_none()
+            && let Some(status) = document.front.get("status")
             && let Some(closed) = closed_run_status(status)
+            && closed == RunStatus::Abandoned
         {
             self.status = closed;
             self.closed = Some(closed);
@@ -874,18 +1165,35 @@ impl<H: Harness + Send + 'static> Runner<H> {
             .get("attempt_window")
             .and_then(|value| value.trim().parse::<usize>().ok())
             .unwrap_or(0);
-        let replay = replay_run(&self.workflow, &document, edge_floor);
+        let issue_snapshot = Issue::open(&self.issue)?;
+        let trust = ReplayTrust {
+            repo: self.repo.as_ref(),
+            issue: &issue_snapshot,
+            base: "main",
+        };
+        let replay = replay_run_with_trust(&self.workflow, &document, edge_floor, Some(&trust));
         self.done = replay.done;
         self.premerge_done.clear();
         self.completed = replay.completed;
         self.attempts = replay.attempts;
         self.rows = replay.rows;
         self.task_windows = replay.task_windows;
+        self.step_windows = replay.step_windows;
         self.pending_questions.clear();
         self.held_result = document
             .front
             .get(HELD_RESULT_KEY)
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+        self.waiting_question = document
+            .front
+            .get(WAITING_QUESTION_KEY)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self.waiting_nonce = document
+            .front
+            .get(WAITING_NONCE_KEY)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         self.record = replay.record;
         self.door_wait = false;
         self.inline_door_wait = None;
@@ -914,6 +1222,73 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 .map(str::to_owned)
                 .collect();
         }
+        if let Some(pending) = pending {
+            let status_word = document.front.get("status").map(str::trim).unwrap_or("");
+            self.status = run_status_of_word(status_word).unwrap_or(RunStatus::Running);
+            self.note = recorded_stop_note(&document.body);
+            if pending == PendingCommit::Done {
+                // The run finished; the closing commit is what is owed.
+                self.status = RunStatus::Done;
+                self.note = None;
+            }
+            self.retry_pending_commit(pending)?;
+            self.pending_commit = None;
+        }
+        // A finished record is closed only while every task its record says
+        // resolved is backed by a verified merge, and no task is left
+        // unresolved. Otherwise it is reopened to blocked with a repair naming
+        // the task, so a forged record is not presented as finished (ADR-0031).
+        let intent = if pending == Some(PendingCommit::Done) {
+            Some(RunStatus::Done)
+        } else {
+            closed_run_status(document.front.get("status").map(str::trim).unwrap_or(""))
+        };
+        if intent == Some(RunStatus::Done) {
+            // Only a task the record claims resolved (or that once was) can
+            // make a finished record a forgery: a task that is simply unresolved
+            // is ordinary work the flow did not cover. A bare `resolved` line
+            // without a verified merge is the forgery ADR-0031 closes.
+            let unsettled: Vec<(Task, String)> = issue_snapshot
+                .tasks()
+                .iter()
+                .filter(|task| task.status.is_resolved() && !self.task_settled(task))
+                .map(|task| {
+                    let reason = self
+                        .task_merge_verification(task)
+                        .reason()
+                        .unwrap_or("the recorded merge does not verify")
+                        .to_owned();
+                    (task.clone(), reason)
+                })
+                .collect();
+            if unsettled.is_empty() {
+                self.status = RunStatus::Done;
+                self.closed = Some(RunStatus::Done);
+                self.resumed = true;
+                return Ok(());
+            }
+            self.pending_commit = None;
+            let mut named = Vec::new();
+            for (task, reason) in &unsettled {
+                let failure = self.unverified_merge_failure(task, reason);
+                if let Some(step) = self.trust_repair_step().cloned() {
+                    self.write_repair(&step, Some(task), 1, &failure)?;
+                }
+                named.push(format!("{:02} `{}`", task.number, task.title));
+            }
+            let note = format!(
+                "closed record reopened: {} is not backed by a verified merge",
+                named.join(", ")
+            );
+            self.status = RunStatus::Blocked;
+            self.closed = Some(RunStatus::Blocked);
+            self.resumed = true;
+            self.note = Some(note.clone());
+            self.record.push(format!("record reopened: {note}"));
+            self.log_line(&note);
+            self.write_run()?;
+            return Ok(());
+        }
         // A person's retry of a blocked run opens a new attempt window: the
         // numbers start again at 1, and this line is the record that says why.
         // Only the caller's [`ResumeReason::Retry`] reaches this: every other
@@ -941,6 +1316,130 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
         self.resumed = true;
         Ok(())
+    }
+
+    /// Retry an outstanding `flow: issue` / `flow: done` obligation, then
+    /// clear its marker with a second write (ADR-0032).
+    ///
+    /// The retry is a no-op when `HEAD` already carries the same commit for a
+    /// clean issue folder; an issue outside the repository or a checkout off
+    /// `main` keeps its existing note and does not leave the marker pending.
+    pub(crate) fn retry_pending_commit(&mut self, pending: PendingCommit) -> Result<()> {
+        let message = pending.message(&self.issue_name());
+        match self.commit_issue_outcome(&message)? {
+            CommitOutcome::NotOnMain { root, branch } => {
+                self.pending_commit = Some(pending);
+                self.note_uncommitted_off_main(&root, &branch)?;
+            }
+            CommitOutcome::OutsideRepository { root } => {
+                self.pending_commit = Some(pending);
+                self.note_uncommitted_issue(&root)?;
+            }
+            CommitOutcome::Committed
+            | CommitOutcome::AlreadyLanded
+            | CommitOutcome::NothingToCommit => {}
+        }
+        self.pending_commit = None;
+        self.write_run()?;
+        self.amend_issue_commit(&message)
+    }
+
+    /// Reopen every resolved task whose recorded merge does not verify, so its
+    /// lane runs again instead of silently completing (ADR-0031).
+    ///
+    /// A task marked `resolved` without a verified merge is treated as
+    /// unresolved: its `**Status:**` returns to `ready-for-agent`, a repair
+    /// naming the task and the reason is written, and the record notes the
+    /// reopen. Returns whether any task changed; the caller reopens the issue
+    /// snapshot after a change.
+    pub(crate) fn reconcile_unverified_resolved(&mut self) -> Result<bool> {
+        let mut issue = Issue::open(&self.issue)?;
+        let unverified = self.unverified_resolved_tasks(&issue);
+        if unverified.is_empty() {
+            return Ok(false);
+        }
+        for (number, reason) in &unverified {
+            let Some(task) = issue.task(*number).cloned() else {
+                continue;
+            };
+            if let Some(step) = self.trust_repair_step().cloned() {
+                let failure = self.unverified_merge_failure(&task, reason);
+                self.write_repair(&step, Some(&task), 1, &failure)?;
+            }
+            issue.set_status(*number, Status::ReadyForAgent)?;
+            let note = format!(
+                "task {number:02} was marked resolved without a verifiable merge; its lane was \
+                 reopened"
+            );
+            if !self.record.contains(&note) {
+                self.record.push(note);
+            }
+            let line = format!("task {number:02}: {reason}; reopened for its lane to run");
+            self.log_line(&line);
+        }
+        self.write_run()?;
+        Ok(true)
+    }
+
+    /// Block the run when any task is a bare `**Status:** wontfix` without the
+    /// engine's `**Skipped:**` marker (ADR-0033).
+    ///
+    /// A hand-written `wontfix` is a request, not a completed disposition. The
+    /// engine records a repair naming the task and stops before any step runs;
+    /// the Skip task action is what records the disposition (or the person
+    /// restores the task's status). Returns the blocking status when it blocked.
+    pub(crate) fn block_bare_wontfix(&mut self) -> Result<Option<RunStatus>> {
+        let issue = Issue::open(&self.issue)?;
+        let bare: Vec<Task> = issue
+            .tasks()
+            .iter()
+            .filter(|task| task.is_bare_wontfix())
+            .cloned()
+            .collect();
+        if bare.is_empty() {
+            return Ok(None);
+        }
+        let mut named = Vec::new();
+        for task in &bare {
+            let summary = format!(
+                "task {:02} is wontfix but was not skipped by the engine; use Skip task to \
+                 record it",
+                task.number
+            );
+            if let Some(step) = self.trust_repair_step().cloned() {
+                let failure = Failure {
+                    outcome: FailureOutcome::Blocked,
+                    summary: summary.clone(),
+                    detail: Some(format!(
+                        "Task {:02} carries `**Status:** wontfix` without the engine-owned \
+                         `**Skipped:**` line. A hand-written wontfix is a request, not a \
+                         completed disposition (ADR-0033). Run `skip task {:02} --reason <text>` \
+                         (or the Skip task action) to record it, or restore the task's status.",
+                        task.number, task.number
+                    )),
+                };
+                self.write_repair(&step, Some(task), 1, &failure)?;
+            }
+            named.push(format!("{:02} `{}`", task.number, task.title));
+        }
+        let note = if bare.len() == 1 {
+            format!(
+                "task {:02} `{}` is wontfix but was not skipped by the engine; use Skip task to \
+                 record it",
+                bare[0].number, bare[0].title
+            )
+        } else {
+            format!(
+                "tasks {} are wontfix but were not skipped by the engine; use Skip task to record \
+                 them",
+                named.join(", ")
+            )
+        };
+        self.status = RunStatus::Blocked;
+        self.note = Some(note.clone());
+        self.write_run()?;
+        self.log_line(&format!("run blocked: {note}"));
+        Ok(Some(RunStatus::Blocked))
     }
 
     /// The steps that may run in this pass, in declaration order.
@@ -1014,6 +1513,116 @@ impl<H: Harness + Send + 'static> Runner<H> {
         })
     }
 
+    /// The merge verification of one task against the repository and the
+    /// current record rows (ADR-0031).
+    pub(crate) fn task_merge_verification(&self, task: &Task) -> crate::merge::MergeVerification {
+        // A workflow with no merge step cannot write a merge row. For such a
+        // flow (for example a cleanup-only flow started after the merge) the
+        // git-verifiable merge commit is the whole check; every flow with a
+        // merge step must also show its successful row for the task.
+        let has_merge_step = self
+            .workflow
+            .steps
+            .iter()
+            .any(|step| step.kind == StepKind::Merge);
+        let merged_row = !has_merge_step || has_merge_row(&self.workflow, &self.rows, task.number);
+        crate::merge::verify_task_merge(self.repo.as_ref(), "main", task, merged_row)
+    }
+
+    /// Whether `task` counts as settled for per-task steps.
+    ///
+    /// A task is settled only when it is resolved, has a successful merge row,
+    /// and its recorded merge commit verifies in the repository. With no
+    /// repository nothing can be verified, so nothing is settled: a bare
+    /// `resolved` line never silently completes a lane.
+    pub(crate) fn task_settled(&self, task: &Task) -> bool {
+        self.task_merge_verification(task).is_verified()
+    }
+
+    /// Whether the task's recorded merge verifies in git, independent of a
+    /// merge row in `run.md`.
+    ///
+    /// Cleanup uses this: a branch or worktree is removed only when the task
+    /// is resolved and its recorded merge commit exists on `main` with the
+    /// matching `Flow-Branch` trailer. A cleanup-only flow has no merge step
+    /// to write a row, so the git check is the gate there.
+    pub(crate) fn task_merge_git_verified(&self, task: &Task) -> bool {
+        task.status.is_resolved()
+            && crate::merge::verify_task_merge(self.repo.as_ref(), "main", task, true).is_verified()
+    }
+
+    /// The resolved tasks whose recorded merge does not verify, with the reason.
+    pub(crate) fn unverified_resolved_tasks(&self, issue: &Issue) -> Vec<(u32, String)> {
+        issue
+            .tasks()
+            .iter()
+            .filter(|task| task.status.is_resolved())
+            .filter_map(|task| match self.task_merge_verification(task) {
+                crate::merge::MergeVerification::Verified { .. } => None,
+                crate::merge::MergeVerification::Unverified { reason } => {
+                    Some((task.number, reason))
+                }
+            })
+            .collect()
+    }
+
+    /// The tasks that can start now, with every blocker verified settled.
+    ///
+    /// [`Issue::ready_tasks`] trusts a blocker's `resolved` line; this trusts
+    /// only a blocker whose merge verifies (ADR-0031).
+    pub(crate) fn ready_tasks<'a>(&self, issue: &'a Issue) -> Vec<&'a Task> {
+        let settled: BTreeSet<u32> = issue
+            .tasks()
+            .iter()
+            .filter(|task| self.task_settled(task))
+            .map(|task| task.number)
+            .collect();
+        issue
+            .tasks()
+            .iter()
+            .filter(|task| {
+                task.status == Status::ReadyForAgent
+                    && task
+                        .blocked_by
+                        .iter()
+                        .all(|blocker| settled.contains(blocker))
+            })
+            .collect()
+    }
+
+    /// The step a repair naming an unverified task is recorded under.
+    fn trust_repair_step(&self) -> Option<&Step> {
+        self.workflow
+            .steps
+            .iter()
+            .find(|step| step.kind == StepKind::Merge)
+            .or_else(|| {
+                self.workflow
+                    .steps
+                    .iter()
+                    .find(|step| step.per_task && step.enabled)
+            })
+            .or_else(|| self.workflow.steps.iter().find(|step| step.enabled))
+            .or_else(|| self.workflow.steps.first())
+    }
+
+    /// The repair failure for one unverified resolved task.
+    fn unverified_merge_failure(&self, task: &Task, reason: &str) -> Failure {
+        Failure {
+            outcome: FailureOutcome::Blocked,
+            summary: format!(
+                "task {:02} `{}` is marked resolved, but its merge does not verify: {reason}",
+                task.number, task.title
+            ),
+            detail: Some(format!(
+                "Task {:02} is not settled: a merge counts only with a verified merge commit \
+                 and merge row. Fix the task's `**Status:**`/`**Merged:**` or restore its \
+                 merge commit; a task resolved without a verified merge has its lane reopened.",
+                task.number
+            )),
+        }
+    }
+
     /// The graph-done set: steps with no outstanding work at all.
     ///
     /// A per-task step is done when every task is either resolved (no work
@@ -1032,7 +1641,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// last task, that task waits for an earlier one to be resolved, and only
     /// the merge the join holds back resolves it.
     pub(crate) fn graph_done_before_merge(&self, issue: &Issue) -> BTreeSet<String> {
-        let ready: BTreeSet<u32> = issue.ready_tasks().iter().map(|task| task.number).collect();
+        let ready: BTreeSet<u32> = self
+            .ready_tasks(issue)
+            .iter()
+            .map(|task| task.number)
+            .collect();
         self.graph_done_where(issue, |task| ready.contains(&task.number))
     }
 
@@ -1057,6 +1670,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
         issue: &Issue,
         counts: impl Fn(&Task) -> bool,
     ) -> BTreeSet<String> {
+        // Settlement is a git check per resolved task; do it once for this
+        // fixed-point pass rather than once per step and task.
+        let settled: BTreeSet<u32> = issue
+            .tasks()
+            .iter()
+            .filter(|task| self.task_settled(task))
+            .map(|task| task.number)
+            .collect();
         let mut done = self.done.clone();
         loop {
             let mut changed = false;
@@ -1071,7 +1692,8 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 }
                 let complete = self.deps_met_in(step, None, &done)
                     && issue.tasks().iter().all(|task| {
-                        task.status.is_resolved()
+                        settled.contains(&task.number)
+                            || task.is_skipped()
                             || !counts(task)
                             || self
                                 .completed
@@ -1096,21 +1718,50 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// The note names each one and its status, because a person deciding what
     /// to do next needs to see all of them, not the first one twice.
     pub(crate) fn stall_reason(&self, issue: &Issue) -> String {
-        let unresolved: Vec<&Task> = issue
+        let skipped: BTreeSet<u32> = issue
             .tasks()
             .iter()
-            .filter(|task| !task.status.is_resolved())
+            .filter(|task| task.is_skipped())
+            .map(|task| task.number)
+            .collect();
+        let unresolved: Vec<(String, &Task)> = issue
+            .tasks()
+            .iter()
+            .filter(|task| !self.task_settled(task) && !task.is_skipped())
+            .map(|task| {
+                let status = if task.status.is_resolved() {
+                    "resolved, merge unverified".to_owned()
+                } else {
+                    let blockers: Vec<u32> = task
+                        .blocked_by
+                        .iter()
+                        .copied()
+                        .filter(|blocker| skipped.contains(blocker))
+                        .collect();
+                    if blockers.is_empty() {
+                        task.status.to_string()
+                    } else {
+                        let names = blockers
+                            .iter()
+                            .map(|number| format!("{number:02}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("{}, blocked by skipped task {names}", task.status)
+                    }
+                };
+                (status, task)
+            })
             .collect();
         match unresolved.as_slice() {
             [] => "no step can run".to_owned(),
-            [task] => format!(
+            [(status, task)] => format!(
                 "task {:02} `{}` is not resolved ({}) and no step can advance it",
-                task.number, task.title, task.status
+                task.number, task.title, status
             ),
             tasks => {
                 let named = tasks
                     .iter()
-                    .map(|task| format!("{:02} `{}` ({})", task.number, task.title, task.status))
+                    .map(|(status, task)| format!("{:02} `{}` ({status})", task.number, task.title))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("tasks {named} are not resolved and no step can advance them")
@@ -1494,13 +2145,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// edges count their rounds apart (ADR-0023).
     pub(crate) fn edge_rounds(&self, step: &str, edge: &Edge, task: Option<&Task>) -> u32 {
         let task_number = task.map(|task| task.number);
-        edge_rounds_in(
-            &self.rows,
-            task_edge_floor(&self.task_windows, self.edge_floor, step, task_number),
-            step,
-            edge,
-            task_number,
-        )
+        let floor = task_edge_floor(&self.task_windows, self.edge_floor, step, task_number)
+            .max(step_window_floor(&self.step_windows, step));
+        edge_rounds_in(&self.rows, floor, step, edge, task_number)
     }
 
     /// Whether this step has taken any edge back to `target` for this task.

@@ -12,7 +12,10 @@ use gpui_platform::application;
 use crate::author_host::AuthorHost;
 use crate::door::{Door, SharedBoard};
 use crate::host::Host;
-use crate::ui::window::{Back, FlowApp, FocusSearch, ShowShortcuts, ToggleList};
+use crate::ui::window::{
+    Back, FlowApp, FocusSearch, OpenActionPanel, OpenPalette, OpenRepos, OpenRuns, OpenSettings,
+    ShowShortcuts, ToggleList,
+};
 
 /// The window's own keys, registered in the bootstrap like every app-wide
 /// table. `Ctrl+\` is the title bar's list toggle from the keyboard, and
@@ -29,6 +32,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-left", Back, None),
         KeyBinding::new("ctrl-k", FocusSearch, None),
         KeyBinding::new("cmd-k", FocusSearch, None),
+        KeyBinding::new("ctrl-1", OpenRuns, None),
+        KeyBinding::new("ctrl-2", OpenRepos, None),
+        KeyBinding::new("ctrl-3", OpenSettings, None),
+        KeyBinding::new("ctrl-p", OpenPalette, None),
+        KeyBinding::new("cmd-p", OpenPalette, None),
+        KeyBinding::new("ctrl-shift-a", OpenActionPanel, None),
+        KeyBinding::new("cmd-shift-a", OpenActionPanel, None),
     ]);
 }
 

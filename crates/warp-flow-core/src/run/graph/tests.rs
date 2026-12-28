@@ -151,7 +151,7 @@ edges = [{ to = "code", when = "gate_passed", max = 1, on_exhausted = "continue"
             "code - 1 done",
             "test - 1 sent-back:code:gate_passed",
             "code - 2 done",
-            "test - 1 passed",
+            "test - 2 passed",
         ],
         "the pass is a row, then the budget is spent and `continue` keeps the gate's \
              own outcome: {}",
@@ -204,7 +204,7 @@ edges = [{ to = "code", when = "verdict_ready", max = 1, on_exhausted = "continu
             "code - 1 done",
             "review - 1 sent-back:code:verdict_ready",
             "code - 2 done",
-            "review - 1 done",
+            "review - 2 done",
         ]
     );
 }
@@ -212,7 +212,7 @@ edges = [{ to = "code", when = "verdict_ready", max = 1, on_exhausted = "continu
 #[test]
 fn a_stalled_run_names_every_unresolved_task_and_its_status() {
     // The join waits for every task to be resolved. A plan may leave
-    // `needs-info` or `wontfix` behind, and the run cannot finish them by
+    // `needs-info` or `needs-triage` behind, and the run cannot finish them by
     // itself: the sentence a person reads names all of them, with the
     // status that says why each one is still open.
     let dir = TempDir::new();
@@ -224,7 +224,7 @@ fn a_stalled_run_names_every_unresolved_task_and_its_status() {
     .expect("first task");
     fs::write(
         issue.join("issues/02-second.md"),
-        task_text(2, "Second task", "wontfix"),
+        task_text(2, "Second task", "needs-triage"),
     )
     .expect("second task");
     let workflow = workflow(
@@ -260,7 +260,7 @@ per_task = true
         .find_map(|line| line.trim().strip_prefix("**Run stopped:**"))
         .expect("the blocked run carries its sentence");
     assert!(note.contains("01 `First task` (needs-info)"), "{note}");
-    assert!(note.contains("02 `Second task` (wontfix)"), "{note}");
+    assert!(note.contains("02 `Second task` (needs-triage)"), "{note}");
 }
 
 #[test]
@@ -986,7 +986,7 @@ fn a_changes_verdict_sends_the_work_back_and_code_runs_again() {
             "code - 1 done",
             "review - 1 sent-back:code:verdict_changes",
             "code - 2 done",
-            "review - 1 done"
+            "review - 2 done"
         ],
         "`changes` is a row, not a done: the run walks back to code, and review's \
              attempt number is not charged"
@@ -1038,10 +1038,10 @@ fn a_rework_round_is_not_charged_to_the_reworking_steps_attempts() {
             "code - 1 done",
             "review - 1 sent-back:code:verdict_changes",
             "code - 2 done",
-            "review - 1 sent-back:code:verdict_changes",
+            "review - 2 sent-back:code:verdict_changes",
             "code - 3 done",
-            "review - 1 blocked",
-            "review - 2 done"
+            "review - 3 blocked",
+            "review - 4 done"
         ]
     );
 }
@@ -1206,8 +1206,8 @@ fn the_third_changes_blocks_the_run_with_the_rework_budget() {
         run_rows(&issue, &["review"]),
         vec![
             "review - 1 sent-back:code:verdict_changes",
-            "review - 1 sent-back:code:verdict_changes",
-            "review - 1 blocked"
+            "review - 2 sent-back:code:verdict_changes",
+            "review - 3 blocked"
         ],
         "a round over budget is a failed attempt, not one more sent-back row"
     );
@@ -1326,11 +1326,11 @@ edges = [{ to = "code", when = "gate_failed", max = 2 }]
             "code - 1 done",
             "test - 1 sent-back:code:gate_failed",
             "code - 2 done",
-            "test - 1 sent-back:code:gate_failed",
+            "test - 2 sent-back:code:gate_failed",
             "code - 3 done",
-            "test - 1 blocked",
+            "test - 3 blocked",
         ],
-        "the gate's own attempt number is not charged by the rounds it sends back"
+        "the gate's row carries its durable round while its attempt budget stays whole"
     );
 }
 
@@ -1377,9 +1377,9 @@ edges = [{ to = "code", when = "gate_failed", max = 1, on_exhausted = "continue"
             "code - 1 done",
             "test - 1 sent-back:code:gate_failed",
             "code - 2 done",
-            "test - 1 failed",
             "test - 2 failed",
             "test - 3 failed",
+            "test - 4 failed",
         ],
         "the gate's own attempts fail and then block once the attempt budget is spent"
     );
@@ -2202,9 +2202,9 @@ fn a_per_task_rework_writes_one_artifact_per_task() {
         run_rows(&issue, &["review"]),
         vec![
             "review 01 1 sent-back:code:verdict_changes",
-            "review 01 1 done",
+            "review 01 2 done",
             "review 02 1 sent-back:code:verdict_changes",
-            "review 02 1 done"
+            "review 02 2 done"
         ]
     );
 
@@ -2447,8 +2447,8 @@ fn a_resumed_run_continues_a_rework_mid_loop() {
         run_rows(&issue, &["review"]),
         vec![
             "review - 1 sent-back:code:verdict_changes",
-            "review - 1 sent-back:code:verdict_changes",
-            "review - 1 blocked"
+            "review - 2 sent-back:code:verdict_changes",
+            "review - 3 blocked"
         ],
         "the round number came from the rows, so the budget did not start over"
     );
@@ -2557,7 +2557,7 @@ edges = [{ to = "code", when = "verdict_changes" }]
             "review - 1 sent-back:code:verdict_changes",
             "code - 2 done",
             "test - 2 passed",
-            "review - 1 done"
+            "review - 2 done"
         ],
         "the gate between the target and the return measures the rebuilt work"
     );
@@ -2623,7 +2623,7 @@ edges = [{ to = "code", when = "blocked" }]
             "review - 1 sent-back:code:blocked",
             "code 01 2 done",
             "code 02 2 done",
-            "review - 1 done",
+            "review - 2 done",
         ],
         "{}",
         run_md(&issue).body
@@ -2726,10 +2726,10 @@ edges = [{ to = "code", when = "blocked" }]
             "code - 1 done",
             "review 01 1 sent-back:code:blocked",
             "code - 2 done",
-            "review 01 1 done",
+            "review 01 2 done",
             "review 02 1 sent-back:code:blocked",
             "code - 3 done",
-            "review 02 1 done",
+            "review 02 2 done",
         ],
         "{}",
         run_md(&issue).body
@@ -2827,4 +2827,160 @@ skill = "analyze"
             "`{status}` was not rewritten as running or given a new row"
         );
     }
+}
+
+/// EN-07: two edge rounds carry distinct durable identities in the log rows,
+/// the repairs and the evidence, and those identities match the `attempts/`
+/// file names.
+#[test]
+fn two_edge_rounds_have_distinct_round_identities_matching_attempts_files() {
+    use crate::evidence::StepEvidence;
+
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "echo 'token=SENTINEL_GATE_SECRET'; echo boom >&2; exit 1"
+cwd = "."
+timeout_secs = 5
+depends_on = ["code"]
+edges = [{ to = "code", when = "gate_failed", max = 2 }]
+"#,
+    );
+    let mut harness = FakeHarness::new();
+    for _ in 0..3 {
+        harness.script("code", done("coded"));
+    }
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+
+    let rows = run_rows(&issue, &["test"]);
+    assert_eq!(
+        rows,
+        vec![
+            "test - 1 sent-back:code:gate_failed",
+            "test - 2 sent-back:code:gate_failed",
+            "test - 3 blocked",
+        ],
+        "each edge round has its own identity: {}",
+        run_md(&issue).body
+    );
+
+    // The evidence for the two rounds lives at matching `attempts/` names and
+    // carries the durable round beside the window attempt.
+    for (round, attempt) in [(1, 1), (2, 1), (3, 1)] {
+        let path = issue.join(format!("attempts/test-a{round}.md"));
+        let evidence = StepEvidence::read(&path).unwrap_or_else(|e| {
+            panic!("attempt {round} evidence reads: {e}");
+        });
+        assert_eq!(evidence.round, Some(round));
+        assert_eq!(evidence.attempt, attempt);
+    }
+
+    // Each edge round's repair carries the round it belongs to and the edge's
+    // round budget, while the window attempt stays separate.
+    for (file, round) in [("repairs/01.md", "1"), ("repairs/02.md", "2")] {
+        let repair = Document::read(issue.join(file)).expect("repair parses");
+        assert_eq!(repair.front.get("round"), Some(round), "{file}");
+        assert_eq!(repair.front.get("round_of"), Some("2"), "{file}");
+        assert_eq!(repair.front.get("attempt"), Some("1"), "{file}");
+        assert_eq!(repair.front.get("of"), Some("3"), "{file}");
+        assert!(
+            repair
+                .body
+                .contains(&format!("(round {round} of 2, attempt 1 of 3)")),
+            "{file}: {}",
+            repair.body
+        );
+    }
+
+    // The gate's printed secret was redacted before any record was stored.
+    for file in [
+        "steps/test.md",
+        "attempts/test-a1.md",
+        "attempts/test-a2.md",
+        "repairs/01.md",
+        "repairs/02.md",
+    ] {
+        let raw = fs::read_to_string(issue.join(file)).expect("record reads");
+        assert!(
+            !raw.contains("SENTINEL_GATE_SECRET"),
+            "{file} leaked the gate's secret:\n{raw}"
+        );
+    }
+}
+
+#[test]
+fn a_step_window_uncompletes_its_closure_and_hides_earlier_attempts() {
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "a"
+kind = "gate"
+command = "true"
+
+[[step]]
+id = "b"
+kind = "gate"
+command = "true"
+depends_on = ["a"]
+
+[[step]]
+id = "c"
+kind = "gate"
+command = "true"
+depends_on = ["b"]
+"#,
+    );
+    let document = Document::parse(
+        "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+         step_windows: b@3\n---\n\n# Run: implement\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n| --- | --- | --- | --- | --- |\n\
+         | a | - | 1 | done | x |\n\
+         | b | - | 1 | done | x |\n\
+         | c | - | 1 | done | x |\n\
+         | b | - | 2 | failed | x |\n",
+    )
+    .expect("document parses");
+    let replay = replay_run(&workflow, &document, 0);
+    assert!(replay.done.contains("a"), "a stays done");
+    assert!(
+        !replay.done.contains("b"),
+        "the target and its closure clear at the boundary"
+    );
+    assert!(
+        !replay.done.contains("c"),
+        "the downstream step clears when the window opens after its earlier row"
+    );
+    assert_eq!(
+        replay.attempts.get(&("b".to_owned(), None)).copied(),
+        Some(1),
+        "only the attempt after the window counts: {:?}",
+        replay.attempts
+    );
+    assert_eq!(
+        replay.step_windows.len(),
+        1,
+        "the window is kept for the runner's edge floors"
+    );
+    assert!(replay.step_windows[0].steps.contains("c"));
 }

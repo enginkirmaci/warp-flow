@@ -21,22 +21,24 @@
 //! `render`, the editable form rows in `fields`, and the small pieces both use
 //! in `helpers`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Focusable as _, ScrollHandle, SharedString, Window,
 };
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use warp_flow_core::author::DraftCancel;
 use warp_flow_core::flows::{FlowRef, FlowSet, flow_path, validate_id};
 use warp_flow_core::graph::{Step, StepKind, Workflow};
 use warp_flow_core::isolation::chat::{self, ChatReply, ChatRequest};
 use warp_flow_core::isolation::{
-    Policy, assign_flow_agent, propose_policy, remove_policy_and_flow, save_policy_and_flow,
+    Policy, PolicyDelta, assign_flow_agent, policy_delta, propose_policy, remove_policy_and_flow,
+    save_policy_and_flow, sync_policy_to_flow,
 };
 use warp_flow_core::layout;
+use warp_flow_core::repo_map::RepoMapMode;
 use warp_flow_core::worktree::Repo;
 
 use crate::isolation_chat_host::IsolationChat;
@@ -49,8 +51,15 @@ use super::ScreenRun;
 mod fields;
 mod helpers;
 mod render;
+mod validate;
 
-use helpers::{log_step_meta, new_graph, sibling_index, step_meta, time_of_day};
+mod diff;
+
+use diff::{WorkflowDiff, diff_workflows};
+use helpers::{
+    log_step_meta, new_graph, save_repaired_workflow, sibling_index, step_meta, time_of_day,
+};
+use validate::Issue;
 
 /// Where a new step goes, which decides what it waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +183,115 @@ struct Revision {
     who: &'static str,
     /// The time it landed, `—` for a revision this screen did not write.
     at: String,
+    /// The graph that revision held, kept in memory so the Revisions card can
+    /// diff it and restore it into the editor. Older history than this session
+    /// remains in git; a revision the screen never loaded is not invented here.
+    graph: Workflow,
+}
+
+/// The context a run's **Template** hand-off gives the repository editor: what
+/// the run pinned and which repository flow the editor opened instead.
+///
+/// The pinned copy is read, never written. A run keeps its own
+/// `.scratch/<slug>/workflow.toml`; this context only lets the editor say how
+/// the repository flow now differs from the revision that run started on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct TemplatePin {
+    /// `run.md`'s recorded workflow label, such as `build@01`.
+    pub run_workflow: String,
+    /// The run's recorded flow name, without its revision, when it names one.
+    pub run_flow_name: Option<String>,
+    /// The revision `run.md` pins, else the pinned graph's own revision.
+    pub pinned_revision: Option<u32>,
+    /// The pinned graph read from `.scratch/<slug>/workflow.toml`, when that
+    /// copy exists and parses.
+    pub pinned: Option<Workflow>,
+    /// Why the pinned copy could not be read, when it is absent or broken.
+    pub pinned_note: Option<String>,
+    /// Whether a repository flow matched the run's recorded flow name. `false`
+    /// means the flow is gone and the editor is showing the repository default.
+    pub matched_flow: bool,
+    /// The identity of the repository flow the editor opened.
+    pub shown_identity: Option<String>,
+}
+
+/// One environment row in the editor: the key and value inputs, with a stable
+/// id so a subscription finds its row after a rebuild.
+#[derive(Clone)]
+struct EnvRow {
+    key: Entity<InputState>,
+    value: Entity<InputState>,
+}
+
+/// The graph-level inputs: `[env]` rows and the `repo_map` fields. They belong
+/// to the graph, so they persist while the selected step changes.
+struct GraphFields {
+    env_rows: Vec<EnvRow>,
+    repo_map_cmd: Entity<InputState>,
+    repo_map_command: Entity<InputState>,
+    repo_map_max_bytes: Entity<InputState>,
+    repo_map_timeout: Entity<InputState>,
+}
+
+/// The raw TOML editor for a file that exists but does not parse.
+///
+/// Nothing is written from here: the person edits the text, the parse feedback
+/// updates with the TOML error (including its line and column), and **Parse &
+/// continue** only takes a graph that parses into the normal editor, still as
+/// unsaved work. The broken bytes on disk stay untouched until an explicit Save
+/// of a parsed, validated graph.
+struct RawRepair {
+    input: Option<Entity<TextareaState>>,
+    original: String,
+    text: String,
+    error: Option<String>,
+    live_error: Option<String>,
+    live_summary: Option<String>,
+}
+
+impl RawRepair {
+    fn edited(&self) -> bool {
+        self.text != self.original
+    }
+
+    fn refresh(&mut self) {
+        match Workflow::parse(&self.text) {
+            Ok(graph) => {
+                self.live_error = None;
+                self.live_summary = Some(format!(
+                    "parses — {} steps, revision {}; Parse & continue opens it in the editor",
+                    graph.steps.len(),
+                    graph.revision
+                ));
+            }
+            Err(error) => {
+                self.live_error = Some(error.to_string());
+                self.live_summary = None;
+            }
+        }
+    }
+}
+
+/// A repaired file waiting for its explicit Save. Until then the bytes on disk
+/// are still the broken ones, and the original text is remembered so an
+/// external change is refused instead of overwritten.
+struct BrokenRepair {
+    original: String,
+    initial_error: String,
+}
+
+impl Revision {
+    /// A revision as the screen loaded it from the file (or the fresh menu).
+    fn loaded(graph: &Workflow) -> Self {
+        Self {
+            number: graph.revision,
+            steps: graph.steps.len(),
+            who: "the file",
+            at: "—".to_owned(),
+            graph: graph.clone(),
+        }
+    }
 }
 
 /// One step as a list row and, read-only, as a form of values: the graph's
@@ -255,6 +373,9 @@ struct Fields {
     cwd: Entity<InputState>,
     timeout: Entity<InputState>,
     produces: Entity<InputState>,
+    /// One input per declared option of a `select`/`multi` question, in
+    /// declaration order. Rebuilt when the shape or option count changes.
+    options: Vec<Entity<InputState>>,
     /// The step a merge hands its conflicted branch to (ADR-0020); empty names
     /// none, which is a merge that blocks on a conflict instead.
     on_conflict: Entity<InputState>,
@@ -294,6 +415,14 @@ pub struct WorkflowScreen {
     fields: Option<Fields>,
     /// Set when a field changed the graph.
     dirty: bool,
+    /// What a step removal rewired, shown until the next edit or save.
+    notice: Option<String>,
+    /// The last save's clean-tree warning: which live runs a dirty `.flow/`
+    /// checkout blocks from Start and Resume until the file is committed.
+    save_warning: Option<String>,
+    /// The repository's active runs as `title (state)` labels, refreshed from
+    /// the window's scan; empty when none are live or none are known yet.
+    live_runs: Vec<String>,
     status: Option<String>,
     error: Option<String>,
     /// The workflow files a save is in flight for, so a second Save on the
@@ -325,10 +454,38 @@ pub struct WorkflowScreen {
     isolation_notice: Option<String>,
     /// The last isolation action's error.
     isolation_error: Option<String>,
+    /// The graph snapshot for which the person explicitly chose **Update
+    /// policy to match flow**. Save writes the graph and its synced policy
+    /// together while this still matches the working graph; any later edit
+    /// clears the choice.
+    isolation_sync: Option<Workflow>,
     /// The injected isolation chat turn: production or a probe fake.
     isolation_chat: IsolationChat,
     /// The open **Edit with Agent** panel, if any.
     isolation_chat_panel: Option<IsolationChatState>,
+    /// The repository graph's structured settings: `[env]` rows and
+    /// `[repo_map]` fields. Rebuilt whenever the working graph is replaced.
+    graph_fields: Option<GraphFields>,
+    /// Raw TOML repair, when the file on disk exists but does not parse.
+    repair: Option<RawRepair>,
+    /// A repaired graph that parsed into the editor but has not been saved over
+    /// the broken file yet.
+    broken_repair: Option<BrokenRepair>,
+    /// Findings whose source is a draft input the graph cannot hold yet (for
+    /// example an invalid repo-map number), so live validation names them
+    /// before Save would silently fall back to the unset default.
+    field_issues: Vec<Issue>,
+    /// Snapshots before edits, for in-memory Undo.
+    undo_stack: Vec<Workflow>,
+    /// Which revision in the Revisions card is being compared with the working
+    /// copy, by its index in `revisions`.
+    diff_revision: Option<usize>,
+    /// The selected step's edge whose link is focused, by index in
+    /// `step.edges`.
+    focused_edge: Option<usize>,
+    /// What the run's **Template** hand-off pinned, while the repository editor
+    /// was opened from a run.
+    template_pin: Option<TemplatePin>,
 }
 
 /// The repository's default flow slot, resolved through the engine's flow set.
@@ -373,6 +530,9 @@ impl WorkflowScreen {
             selected: 0,
             fields: None,
             dirty: false,
+            notice: None,
+            save_warning: None,
+            live_runs: Vec::new(),
             status: None,
             error: None,
             saving: HashSet::new(),
@@ -392,8 +552,17 @@ impl WorkflowScreen {
             isolation_problem: None,
             isolation_notice: None,
             isolation_error: None,
+            isolation_sync: None,
             isolation_chat: crate::isolation_chat_host::real_chat(),
             isolation_chat_panel: None,
+            graph_fields: None,
+            repair: None,
+            broken_repair: None,
+            field_issues: Vec::new(),
+            undo_stack: Vec::new(),
+            diff_revision: None,
+            focused_edge: None,
+            template_pin: None,
         }
     }
 
@@ -470,6 +639,17 @@ impl WorkflowScreen {
         self.repo = None;
         self.repo_root = None;
         self.flow = None;
+        self.notice = None;
+        self.save_warning = None;
+        self.live_runs.clear();
+        self.repair = None;
+        self.broken_repair = None;
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.undo_stack.clear();
+        self.diff_revision = None;
+        self.focused_edge = None;
+        self.template_pin = None;
         self.isolation = None;
         self.isolation_problem = None;
         self.isolation_notice = None;
@@ -578,6 +758,12 @@ impl WorkflowScreen {
             if self.dirty {
                 return;
             }
+            // A file being repaired in the raw editor keeps its text through a
+            // poll: a two-second refresh must never overwrite what the person
+            // is typing, exactly like an unsaved graph edit.
+            if self.repair.is_some() {
+                return;
+            }
             // A poll that changed nothing must not rebuild the editor (and
             // drop the selected step, the open fields or the status). Reload
             // only when this flow's file on disk actually differs.
@@ -600,6 +786,17 @@ impl WorkflowScreen {
         self.repo_root = repo_root;
         self.repo = Some(repo);
         self.flow = Some(flow);
+        self.notice = None;
+        self.save_warning = None;
+        self.live_runs.clear();
+        self.repair = None;
+        self.broken_repair = None;
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.undo_stack.clear();
+        self.diff_revision = None;
+        self.focused_edge = None;
+        self.template_pin = None;
         self.load_graph(cx);
         self.refresh_catalog(cx);
         self.isolation_notice = None;
@@ -629,19 +826,41 @@ impl WorkflowScreen {
         self.selected = 0;
         self.fields = None;
         self.dirty = false;
+        self.notice = None;
+        self.save_warning = None;
         self.status = None;
         self.error = Some(message);
         self.revisions.clear();
+        self.repair = None;
+        self.broken_repair = None;
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.undo_stack.clear();
+        self.diff_revision = None;
+        self.focused_edge = None;
+        self.template_pin = None;
         self.isolation = None;
         self.isolation_problem = None;
         self.isolation_notice = None;
         self.isolation_error = None;
+        self.isolation_sync = None;
         cx.notify();
     }
 
     /// Seed the working copy from the scan (no filesystem read: the scan already
     /// carries the parsed graph).
     fn load_graph(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.save_warning = None;
+        self.isolation_sync = None;
+        self.repair = None;
+        self.broken_repair = None;
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.undo_stack.clear();
+        self.diff_revision = None;
+        self.focused_edge = None;
+        self.template_pin = None;
         let Some(run) = self.run.clone() else {
             self.load_template(cx);
             return;
@@ -665,14 +884,7 @@ impl WorkflowScreen {
         self.fields = None;
         self.revisions = graph
             .as_ref()
-            .map(|graph| {
-                vec![Revision {
-                    number: graph.revision,
-                    steps: graph.steps.len(),
-                    who: "the file",
-                    at: "—".to_owned(),
-                }]
-            })
+            .map(|graph| vec![Revision::loaded(graph)])
             .unwrap_or_default();
         self.graph = graph;
         cx.notify();
@@ -682,6 +894,16 @@ impl WorkflowScreen {
     /// file is a note and the shipped shape, never an empty editor: a person
     /// opened this tab to write one.
     fn load_template(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.save_warning = None;
+        self.isolation_sync = None;
+        self.repair = None;
+        self.broken_repair = None;
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.undo_stack.clear();
+        self.diff_revision = None;
+        self.focused_edge = None;
         let Some(path) = self.path() else {
             return;
         };
@@ -706,10 +928,43 @@ impl WorkflowScreen {
             self.fields = None;
             self.revisions.clear();
             self.graph = None;
+            self.repair = None;
+            self.broken_repair = None;
             cx.notify();
             return;
         }
         let read = Workflow::read(&path);
+        if path.is_file()
+            && let Err(error) = &read
+        {
+            // A file that exists but does not parse opens the raw repair
+            // editor instead of a dead end. The default menu is never offered
+            // over it: `graph` stays `None`, so neither Save nor Add can write
+            // the shipped shape over the graph a person wrote.
+            let error = error.to_string();
+            let original = std::fs::read_to_string(&path).unwrap_or_default();
+            self.selected = 0;
+            self.loaded = None;
+            self.dirty = false;
+            self.status = None;
+            self.error = Some(format!(
+                "{error}\nThe file is left alone until it parses: repair the TOML below, \
+                 or fix it outside Warp Flow and reload."
+            ));
+            self.repair = Some(RawRepair {
+                input: None,
+                original: original.clone(),
+                text: original,
+                error: Some(error.clone()),
+                live_error: Some(error),
+                live_summary: None,
+            });
+            self.fields = None;
+            self.revisions.clear();
+            self.graph = None;
+            cx.notify();
+            return;
+        }
         let error = read.as_ref().err().map(|error| {
             if path.is_file() {
                 format!("{error}")
@@ -720,41 +975,16 @@ impl WorkflowScreen {
             }
         });
         let graph = read.as_ref().ok().cloned();
-        // A file that exists but will not parse is not a file that is absent.
-        // Offering the default document over a broken one would let Save replace
-        // the graph a person wrote with the all-off menu, so the editor refuses
-        // to work until the file is fixed outside it.
-        let broken = graph.is_none() && path.is_file();
         self.selected = 0;
         self.loaded = graph.clone();
-        self.dirty = graph.is_none() && !broken;
+        self.dirty = graph.is_none();
         self.status = None;
-        self.error = error.map(|error| {
-            if broken {
-                format!(
-                    "{error}\nThe file is left alone until it parses: fix it outside Warp Flow, \
-                     then reopen this tab."
-                )
-            } else {
-                error
-            }
-        });
+        self.error = error;
         self.fields = None;
-        let working = if broken {
-            None
-        } else {
-            graph.clone().or_else(|| Some(new_graph()))
-        };
+        let working = graph.clone().or_else(|| Some(new_graph()));
         self.revisions = working
             .as_ref()
-            .map(|graph| {
-                vec![Revision {
-                    number: graph.revision,
-                    steps: graph.steps.len(),
-                    who: "the file",
-                    at: "—".to_owned(),
-                }]
-            })
+            .map(|graph| vec![Revision::loaded(graph)])
             .unwrap_or_default();
         self.graph = working;
         cx.notify();
@@ -776,6 +1006,7 @@ impl WorkflowScreen {
     fn reload_isolation(&mut self) {
         self.isolation = None;
         self.isolation_problem = None;
+        self.isolation_sync = None;
         if self.read_only || self.repo.is_none() {
             return;
         }
@@ -840,6 +1071,78 @@ impl WorkflowScreen {
             last_error,
             caveats,
         });
+    }
+
+    /// Whether the person explicitly chose **Update policy to match flow** for
+    /// the graph the editor is still holding.
+    fn isolation_sync_active(&self) -> bool {
+        let Some(info) = self.isolation.as_ref() else {
+            return false;
+        };
+        let Some(graph) = self.graph.as_ref() else {
+            return false;
+        };
+        self.isolation_sync
+            .as_ref()
+            .is_some_and(|snapshot| snapshot == graph)
+            && sync_policy_to_flow(&info.policy, graph).is_ok()
+    }
+
+    /// The committed policy's difference from the working graph, when both
+    /// exist.
+    fn isolation_delta(&self) -> Option<PolicyDelta> {
+        let info = self.isolation.as_ref()?;
+        let graph = self.graph.as_ref()?;
+        Some(policy_delta(&info.policy, graph))
+    }
+
+    /// **Update policy to match flow**: the person's explicit resolution for
+    /// the policy delta. It never saves by itself; it assigns the joining
+    /// steps to the flow agent in the working graph and remembers the choice,
+    /// so the next Save writes the graph and the synced policy together.
+    fn sync_isolation_policy(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || self.saving_in_place() {
+            return;
+        }
+        self.isolation_error = None;
+        self.isolation_notice = None;
+        let Some(info) = self.isolation.clone() else {
+            return;
+        };
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        if policy_delta(&info.policy, &graph).is_empty() {
+            return;
+        }
+        match sync_policy_to_flow(&info.policy, &graph) {
+            Ok((synced_workflow, _synced_policy)) => {
+                if synced_workflow != graph {
+                    self.record_undo();
+                    self.graph = Some(synced_workflow.clone());
+                    self.selected = self
+                        .selected
+                        .min(synced_workflow.steps.len().saturating_sub(1));
+                    self.fields = None;
+                    self.graph_fields = None;
+                    self.focused_edge = None;
+                }
+                self.isolation_sync = Some(synced_workflow);
+                self.refresh_dirty();
+                self.error = None;
+                self.status = None;
+                self.notice = None;
+                self.save_warning = None;
+            }
+            Err(error) => {
+                self.isolation_sync = None;
+                self.isolation_error = Some(format!(
+                    "Cannot update the flow's agent policy to match this graph: {error}. Add a \
+                     harness step to keep on the flow agent, or use Remove isolation."
+                ));
+            }
+        }
+        cx.notify();
     }
 
     /// The file this tab writes: the repository's template, or — on a run's
@@ -944,6 +1247,8 @@ impl WorkflowScreen {
 
     /// Edit the selected step and mark the graph dirty.
     fn edit_step(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Step)) {
+        self.record_undo();
+        self.isolation_sync = None;
         let Some(graph) = self.graph.as_mut() else {
             return;
         };
@@ -952,7 +1257,96 @@ impl WorkflowScreen {
         };
         edit(step);
         self.dirty = true;
+        self.focused_edge = None;
+        self.notice = None;
+        self.save_warning = None;
         self.status = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Keep a snapshot of the working graph before a mutation, for Undo.
+    fn record_undo(&mut self) {
+        if let Some(graph) = self.graph.as_ref() {
+            self.undo_stack.push(graph.clone());
+            if self.undo_stack.len() > 64 {
+                self.undo_stack.remove(0);
+            }
+        }
+    }
+
+    /// Whether the working graph differs from the graph the file holds.
+    ///
+    /// A fresh repository slot starts from the default menu with no file yet;
+    /// anything other than that untouched menu is unsaved work. A run with no
+    /// pinned file starts dirty (its shape is still unwritten), as before.
+    fn refresh_dirty(&mut self) {
+        self.dirty = match &self.loaded {
+            Some(saved) => self.graph.as_ref() != Some(saved),
+            None if self.broken_repair.is_some() => true,
+            None if self.run.is_some() => self.graph.is_some(),
+            None => self.graph.as_ref() != Some(&new_graph()),
+        };
+    }
+
+    /// Undo the last in-memory graph mutation. The restored graph is unsaved
+    /// work: Save is still the one way to write it.
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || self.saving_in_place() {
+            return;
+        }
+        let Some(previous) = self.undo_stack.pop() else {
+            return;
+        };
+        self.graph = Some(previous);
+        self.isolation_sync = None;
+        self.selected = self.selected.min(
+            self.graph
+                .as_ref()
+                .map_or(0, |graph| graph.steps.len().saturating_sub(1)),
+        );
+        self.fields = None;
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.focused_edge = None;
+        self.refresh_dirty();
+        self.notice = Some(format!(
+            "Undid the last edit{}. The graph is still unsaved until Save.",
+            if self.undo_stack.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} more to undo)", self.undo_stack.len())
+            }
+        ));
+        self.error = None;
+        self.status = None;
+        self.save_warning = None;
+        cx.notify();
+    }
+
+    /// Whether a save for this screen's file is in flight.
+    fn saving_in_place(&self) -> bool {
+        self.path().is_some_and(|path| self.saving.contains(&path))
+    }
+
+    /// Toggle the selected step's **Enabled** switch. Enabling a gate whose
+    /// command is still a `REPLACE:` placeholder is refused with its reason, so
+    /// a parked default-menu gate cannot be switched on to a graph Save would
+    /// then refuse.
+    fn set_step_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(step) = self.step() else {
+            return;
+        };
+        if enabled && step.kind == StepKind::Gate && step.placeholder_command().is_some() {
+            self.error = Some(format!(
+                "gate step `{}` still has an unfilled REPLACE: placeholder; write the \
+                 repository's own command before enabling it",
+                step.id
+            ));
+            cx.notify();
+            return;
+        }
+        self.edit_step(cx, |step| step.enabled = enabled);
         cx.notify();
     }
 
@@ -1022,6 +1416,32 @@ impl WorkflowScreen {
             step.on_gate_failed.clone().unwrap_or_default(),
             "the step that fixes a failed per-task gate; empty names none",
         );
+        let mut options = Vec::new();
+        for (index, option) in step
+            .options
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            let input = make(window, cx, option, "an answer option");
+            let watched = input.clone();
+            let read = input.clone();
+            cx.subscribe(&watched, move |this, _, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let text = read.read(cx).value().to_string();
+                this.edit_step(cx, |step| {
+                    let options = step.options.get_or_insert_with(Vec::new);
+                    if let Some(slot) = options.get_mut(index) {
+                        *slot = text;
+                    }
+                });
+            })
+            .detach();
+            options.push(input);
+        }
         let watched: Vec<(Entity<InputState>, Field)> = vec![
             (id.clone(), Field::Id),
             (skill.clone(), Field::Skill),
@@ -1067,6 +1487,7 @@ impl WorkflowScreen {
             cwd,
             timeout,
             produces,
+            options,
             on_conflict,
             on_gate_failed,
         };
@@ -1079,6 +1500,18 @@ impl WorkflowScreen {
         let Some(step) = self.step().cloned() else {
             return;
         };
+        let option_values = step.options.clone().unwrap_or_default();
+        if self
+            .fields
+            .as_ref()
+            .is_some_and(|fields| fields.options.len() != option_values.len())
+        {
+            // A different question shape or option count needs fresh inputs:
+            // rebuilding on the next frame keeps each subscription bound to
+            // its own option.
+            self.fields = None;
+            return;
+        }
         let Some(fields) = self.fields.as_ref() else {
             return;
         };
@@ -1120,6 +1553,13 @@ impl WorkflowScreen {
                 }
             });
         }
+        for (input, value) in fields.options.iter().zip(option_values) {
+            input.update(cx, |state, cx| {
+                if state.value().as_ref() != value {
+                    state.set_value(SharedString::from(value), window, cx);
+                }
+            });
+        }
     }
 
     /// Set the selected step's kind, keeping the merge step's fixed shape.
@@ -1134,6 +1574,12 @@ impl WorkflowScreen {
         };
         self.edit_step(cx, |step| {
             step.kind = kind;
+            if kind != StepKind::Question {
+                // The question shape and its options belong to a question step
+                // (ADR-0034).
+                step.ask = None;
+                step.options = None;
+            }
             if kind != StepKind::Merge {
                 // `on_conflict` is a merge's field and nobody else's:
                 // validation refuses it (or `on_gate_failed`) on another kind,
@@ -1231,6 +1677,8 @@ impl WorkflowScreen {
     /// at the end it names nothing — which is "every step above it". With no
     /// selected step, "After" falls back to the end.
     fn add_step(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.record_undo();
+        self.isolation_sync = None;
         let Some(graph) = self.graph.as_mut() else {
             return;
         };
@@ -1273,6 +1721,8 @@ impl WorkflowScreen {
             produces: None,
             edges: Vec::new(),
             per_task: false,
+            ask: None,
+            options: None,
             mode: None,
             push: false,
             on_conflict: None,
@@ -1289,13 +1739,27 @@ impl WorkflowScreen {
         self.selected = at.min(graph.steps.len().saturating_sub(1));
         self.fields = None;
         self.dirty = true;
+        self.focused_edge = None;
+        self.notice = None;
+        self.save_warning = None;
         self.error = None;
         self.list_scroll.scroll_to_item(self.selected);
         cx.notify();
     }
 
-    /// Remove the selected step, and every dependency on it.
+    /// Remove the selected step, moving explicit dependents onto the removed
+    /// step's resolved dependencies so no dependent silently becomes a root.
+    ///
+    /// Implicit dependents (`depends_on` omitted) already read downwards from
+    /// the file and lose only the removed step. An explicit `depends_on` list
+    /// that named the removed step inherits what that step waited for (with
+    /// disabled steps flattened by [`Workflow::resolve`]); a removed root's
+    /// dependents stay roots, which is what waiting only for that root meant.
+    /// The editor names the edges it rewired in a notice; Discard restores the
+    /// last saved graph if the person did not want that change.
     fn remove_step(&mut self, cx: &mut Context<Self>) {
+        self.record_undo();
+        self.isolation_sync = None;
         let Some(graph) = self.graph.as_mut() else {
             return;
         };
@@ -1303,14 +1767,37 @@ impl WorkflowScreen {
             return;
         }
         if graph.steps.len() == 1 {
-            self.error = Some("A workflow needs at least one step.".to_owned());
+            self.error = Some("A flow needs at least one step.".to_owned());
             cx.notify();
             return;
         }
+        let inherited = graph
+            .steps
+            .get(self.selected)
+            .map(|step| graph.resolve(step))
+            .unwrap_or_default();
         let removed = graph.steps.remove(self.selected);
+        let mut rewired: Vec<(String, Vec<String>)> = Vec::new();
         for step in &mut graph.steps {
             if let Some(named) = step.depends_on.as_mut() {
-                named.retain(|id| id != &removed.id);
+                let mut depended = false;
+                let mut next: Vec<String> = Vec::with_capacity(named.len() + inherited.len());
+                for id in named.drain(..) {
+                    if id == removed.id {
+                        depended = true;
+                        for dependency in &inherited {
+                            if dependency != &step.id && !next.contains(dependency) {
+                                next.push(dependency.clone());
+                            }
+                        }
+                    } else if id != step.id && !next.contains(&id) {
+                        next.push(id);
+                    }
+                }
+                *named = next;
+                if depended {
+                    rewired.push((step.id.clone(), named.clone()));
+                }
             }
             step.edges.retain(|edge| edge.to != removed.id);
             if step.on_conflict.as_deref() == Some(removed.id.as_str()) {
@@ -1320,9 +1807,12 @@ impl WorkflowScreen {
                 step.on_gate_failed = None;
             }
         }
+        self.notice = Some(removal_notice(&removed.id, &rewired));
         self.selected = self.selected.min(graph.steps.len().saturating_sub(1));
         self.fields = None;
         self.dirty = true;
+        self.focused_edge = None;
+        self.save_warning = None;
         self.error = None;
         cx.notify();
     }
@@ -1335,6 +1825,8 @@ impl WorkflowScreen {
     /// and trading a step with a cousin changes nothing a person can see, which
     /// is why the buttons are off when there is no sibling to trade places with.
     fn move_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.record_undo();
+        self.isolation_sync = None;
         let Some(graph) = self.graph.as_mut() else {
             return;
         };
@@ -1346,6 +1838,9 @@ impl WorkflowScreen {
         graph.steps.insert(to, step);
         self.selected = to;
         self.dirty = true;
+        self.focused_edge = None;
+        self.notice = None;
+        self.save_warning = None;
         self.list_scroll.scroll_to_item(to);
         cx.notify();
     }
@@ -1358,8 +1853,207 @@ impl WorkflowScreen {
             .is_some_and(|graph| sibling_index(graph, self.selected, delta).is_some())
     }
 
+    /// Whether the editor holds work a navigation would lose: a real edit
+    /// against the loaded file, or a changed fresh-repository default menu.
+    pub(crate) fn has_unsaved_edits(&self) -> bool {
+        if let Some(repair) = &self.repair {
+            return repair.edited();
+        }
+        if self.broken_repair.is_some() {
+            return true;
+        }
+        if !self.dirty {
+            return false;
+        }
+        if self.loaded.is_some() {
+            return true;
+        }
+        // A fresh legacy slot starts from the default menu with no file yet.
+        // Leaving the untouched menu loses nothing; any edit does.
+        self.graph.as_ref() != Some(&new_graph())
+    }
+
+    /// Whether Save has something to write: a dirty graph, or the first
+    /// revision of a fresh repository slot.
+    pub(crate) fn can_save(&self) -> bool {
+        if self.repair.is_some() {
+            return !self.read_only
+                && self.repair.as_ref().is_some_and(RawRepair::edited)
+                && !self.saving_in_place();
+        }
+        self.graph.is_some()
+            && !self.read_only
+            && (self.dirty
+                || (self.loaded.is_none()
+                    && self.repo.is_some()
+                    && self.repair.is_none()
+                    && self.broken_repair.is_none()))
+    }
+
+    /// Whether a save is in flight for this screen.
+    pub(crate) fn save_in_flight(&self) -> bool {
+        !self.saving.is_empty()
+    }
+
+    /// Save from the page-level button or `Ctrl+S`.
+    pub(crate) fn save_from_shortcut(&mut self, cx: &mut Context<Self>) {
+        if !self.can_save() {
+            return;
+        }
+        self.save(cx);
+    }
+
+    /// The repository's active runs as `title (state)` labels, refreshed from
+    /// the window's scan; a save's clean-tree warning names them.
+    pub(crate) fn set_live_runs(&mut self, runs: Vec<String>, cx: &mut Context<Self>) {
+        if self.live_runs != runs {
+            self.live_runs = runs;
+            cx.notify();
+        }
+    }
+
+    /// Drop the unsaved graph and return to the loaded file (or the untouched
+    /// default menu for a fresh repository slot). Returns whether it restored
+    /// anything; used by both the page's Discard and the navigation guard.
+    pub(crate) fn discard_changes(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.read_only || self.path().is_some_and(|path| self.saving.contains(&path)) {
+            return false;
+        }
+        if let Some(repair) = self.repair.as_mut() {
+            if !repair.edited() {
+                return false;
+            }
+            repair.text = repair.original.clone();
+            repair.live_error = repair.error.clone();
+            repair.live_summary = None;
+            // The textarea is rebuilt from `text` on the next frame; dropping
+            // its entity keeps the restore independent of a window handle.
+            repair.input = None;
+            let original_error = repair.error.clone();
+            self.error = original_error.map(|error| {
+                format!(
+                    "{error}\nThe file is left alone until it parses: repair the TOML below, \
+                     or fix it outside Warp Flow and reload."
+                )
+            });
+            self.notice = Some(
+                "Discarded the unsaved repair edits; the file's raw text is shown again."
+                    .to_owned(),
+            );
+            cx.notify();
+            return true;
+        }
+        if let Some(broken) = self.broken_repair.take() {
+            self.graph = None;
+            self.loaded = None;
+            self.dirty = false;
+            self.selected = 0;
+            self.fields = None;
+            self.graph_fields = None;
+            self.field_issues.clear();
+            self.focused_edge = None;
+            self.undo_stack.clear();
+            self.diff_revision = None;
+            self.status = None;
+            self.save_warning = None;
+            self.error = Some(format!(
+                "{}\nThe file is left alone until it parses: repair the TOML below, \
+                 or fix it outside Warp Flow and reload.",
+                broken.initial_error
+            ));
+            self.repair = Some(RawRepair {
+                input: None,
+                original: broken.original.clone(),
+                text: broken.original,
+                error: Some(broken.initial_error.clone()),
+                live_error: Some(broken.initial_error),
+                live_summary: None,
+            });
+            self.revisions.clear();
+            self.notice = Some(
+                "Discarded the repaired graph; the file is still unreadable and was not touched."
+                    .to_owned(),
+            );
+            cx.notify();
+            return true;
+        }
+        if !self.has_unsaved_edits() {
+            return false;
+        }
+        match self.loaded.clone() {
+            Some(saved) => {
+                let steps = saved.steps.len();
+                self.graph = Some(saved);
+                self.isolation_sync = None;
+                self.selected = self.selected.min(steps.saturating_sub(1));
+                self.dirty = false;
+                self.notice = Some(
+                    "Discarded the unsaved changes; the editor is back to the last saved \
+                     revision."
+                        .to_owned(),
+                );
+            }
+            None => {
+                // A fresh repository slot and a run with no pinned file both
+                // start from the shipped default menu. A missing named flow
+                // has no document to restore and is left alone.
+                if self.flow.as_ref().is_some_and(|flow| !flow.is_legacy()) {
+                    return false;
+                }
+                self.graph = Some(new_graph());
+                self.isolation_sync = None;
+                self.dirty = true;
+                self.selected = self.selected.min(
+                    self.graph
+                        .as_ref()
+                        .map_or(0, |graph| graph.steps.len().saturating_sub(1)),
+                );
+                self.notice =
+                    Some("Discarded the edits; the editor is back to the default menu.".to_owned());
+            }
+        }
+        self.fields = None;
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.focused_edge = None;
+        self.diff_revision = None;
+        self.error = None;
+        self.status = None;
+        self.save_warning = None;
+        self.reload_isolation();
+        cx.notify();
+        true
+    }
+
+    /// The clean-tree warning one save states, naming the live runs it will
+    /// block from Start and Resume when there are any.
+    fn save_warning_text(&self) -> String {
+        if self.live_runs.is_empty() {
+            "The save is uncommitted: the clean-tree check refuses Start and Resume in this \
+             repository until .flow/ is committed."
+                .to_owned()
+        } else {
+            format!(
+                "The save is uncommitted: until .flow/ is committed, the clean-tree check \
+                 refuses Start and Resume for {}.",
+                self.live_runs.join(", ")
+            )
+        }
+    }
+
     /// Validate and write the graph as the next revision.
     fn save(&mut self, cx: &mut Context<Self>) {
+        // Save from the raw repair editor is still explicit: it parses the
+        // edited text first, and a parse error keeps the file untouched with
+        // the error and its location on screen. A graph that parses proceeds
+        // through the same validation and append-only write as Parse &
+        // continue followed by Save.
+        if self.graph.is_none() && self.repair.is_some() {
+            self.parse_repair(cx);
+            if self.graph.is_none() {
+                return;
+            }
+        }
         let (Some(mut graph), Some(path)) = (self.graph.clone(), self.path()) else {
             return;
         };
@@ -1368,18 +2062,57 @@ impl WorkflowScreen {
         if self.saving.contains(&path) {
             return;
         }
+        self.notice = None;
+        self.save_warning = None;
         let root = self.repo_root.clone().or_else(|| self.repo.clone());
+        let repair_original = self
+            .broken_repair
+            .as_ref()
+            .map(|broken| broken.original.clone());
         // The first save of a fresh flow auto-provisions its agent: the flow
         // and its policy are written together and the agent is installed on
         // this machine. A run's pinned copy never gets a policy here.
-        let first_save = self.loaded.is_none() && self.repo.is_some();
-        let policy = if first_save {
+        let first_save = self.loaded.is_none() && self.repo.is_some() && repair_original.is_none();
+        let sync_active = self.isolation_sync_active();
+        let committed_policy = (!first_save && repair_original.is_none())
+            .then(|| self.isolation.as_ref().map(|info| info.policy.clone()))
+            .flatten();
+        let mut policy = if first_save {
             root.as_deref()
                 .and_then(|root| propose_policy(root, &graph))
         } else {
             None
         };
-        if let Some(policy) = &policy {
+        if let Some(committed) = &committed_policy {
+            if sync_active {
+                // The person explicitly chose **Update policy to match flow**:
+                // write the synced graph and policy together, both revision-
+                // bumped. Any edit since the choice cleared the flag, so this
+                // only runs for the graph they chose it for.
+                match sync_policy_to_flow(committed, &graph) {
+                    Ok((synced_graph, synced_policy)) => {
+                        graph = synced_graph;
+                        policy = Some(synced_policy);
+                    }
+                    Err(error) => {
+                        self.error = Some(format!(
+                            "Cannot update the flow's agent policy to match this graph: {error}. \
+                             Add a harness step to keep on the flow agent, or use Remove isolation."
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                // Keep a policy-carrying flow's revisions in step even when
+                // only non-policy fields changed; validation below refuses any
+                // unresolved policy delta before this path is reached.
+                policy = Some(committed.clone());
+            }
+        }
+        if let Some(policy) = &policy
+            && first_save
+        {
             assign_flow_agent(&mut graph, policy);
             // Keep the working copy in step with the agent fields the save
             // writes, so the user's next edit is based on what landed.
@@ -1393,18 +2126,29 @@ impl WorkflowScreen {
                 }
             }
         }
-        self.error = graph.validate().err().map(|error| error.to_string());
-        if let Some(policy) = &policy
-            && let Err(error) = policy.validate(&graph, &graph.name)
-        {
-            self.error = Some(format!("the flow and its agent policy disagree: {error}"));
-        }
-        if let Some(info) = &self.isolation
-            && let Err(error) = info.policy.validate(&graph, &graph.name)
-        {
-            self.error = Some(format!("the flow and its agent policy disagree: {error}"));
-        }
-        if self.error.is_some() {
+        // Every blocking finding, not merely the first refusal the engine
+        // stops at: the same collection the inspector shows live is the error
+        // band Save writes. The authoritative engine checks stay too, so a
+        // future rule with no diagnostic still refuses rather than writes.
+        let active_policy = policy
+            .as_ref()
+            .or_else(|| self.isolation.as_ref().map(|info| &info.policy));
+        let resolved = first_save || sync_active;
+        let findings = validate::issues_with_policy(&graph, active_policy, resolved);
+        let blocking = validate::blockers(&findings);
+        let authoritative = graph
+            .validate()
+            .and_then(|()| graph.validate_no_placeholders())
+            .err()
+            .map(|error| error.to_string());
+        if !blocking.is_empty() || authoritative.is_some() {
+            let mut lines: Vec<String> = blocking.iter().map(|finding| finding.line()).collect();
+            if lines.is_empty()
+                && let Some(error) = authoritative
+            {
+                lines.push(error);
+            }
+            self.error = Some(lines.join("\n"));
             cx.notify();
             return;
         }
@@ -1426,7 +2170,11 @@ impl WorkflowScreen {
                             let outcome = isolation_install::install(&saved.policy, &root);
                             Ok((saved.workflow, outcome.warning))
                         }
-                        _ => graph.save(&path).map(|saved| (saved, None)),
+                        _ => match repair_original {
+                            Some(original) => save_repaired_workflow(&graph, &path, &original)
+                                .map(|saved| (saved, None)),
+                            None => graph.save(&path).map(|saved| (saved, None)),
+                        },
                     }
                 })
                 .await;
@@ -1466,8 +2214,12 @@ impl WorkflowScreen {
                         steps: saved.steps.len(),
                         who: "you",
                         at: time_of_day(),
+                        graph: saved.clone(),
                     });
                 }
+                let was_repair = self.broken_repair.take().is_some();
+                self.diff_revision = None;
+                self.field_issues.clear();
                 // A run reads the graph it pinned when it started, so a save
                 // reaches the runs started after it and never the one already
                 // driving. The second sentence is the other fact a person
@@ -1475,8 +2227,11 @@ impl WorkflowScreen {
                 // at the merge.
                 self.status = Some(if appended {
                     format!(
-                        "Saved — revision {}. A run that is already driving keeps the copy it                          pinned; this revision reaches the next run. Commit the file before a run                          reaches its merge: the queue refuses a dirty checkout.",
-                        saved.revision
+                        "Saved — revision {}{}. A run that is already driving keeps the copy it \
+                         pinned; this revision reaches the next run. Commit the file before a run \
+                         reaches its merge: the queue refuses a dirty checkout.",
+                        saved.revision,
+                        if was_repair { " (repaired)" } else { "" }
                     )
                 } else {
                     format!(
@@ -1484,12 +2239,16 @@ impl WorkflowScreen {
                         saved.revision
                     )
                 });
+                self.save_warning = Some(self.save_warning_text());
                 self.isolation_notice = warning;
                 self.isolation_error = None;
+                self.isolation_sync = None;
                 self.loaded = Some(saved.clone());
                 if self.graph.as_ref() == Some(saved_from) {
                     self.graph = Some(saved);
                     self.dirty = false;
+                } else {
+                    self.refresh_dirty();
                 }
                 self.error = None;
                 self.reload_isolation();
@@ -1685,6 +2444,7 @@ impl WorkflowScreen {
                                 steps: removed.steps.len(),
                                 who: "you",
                                 at: time_of_day(),
+                                graph: removed.clone(),
                             });
                         }
                         this.status = Some(format!(
@@ -1697,6 +2457,7 @@ impl WorkflowScreen {
                         this.error = None;
                         this.isolation_notice = warning;
                         this.isolation_error = None;
+                        this.isolation_sync = None;
                         this.reload_isolation();
                         cx.notify();
                     }
@@ -2015,6 +2776,664 @@ impl WorkflowScreen {
         .detach();
         cx.notify();
     }
+
+    // ---- live validation, pin context, revisions, repair, graph settings ----
+
+    /// The findings the inspector and the Save guard show right now.
+    ///
+    /// The engine's collected diagnostics own the rules; the flow's committed
+    /// policy is checked beside them because it lives in another file. Draft
+    /// input the graph cannot hold yet (an unparseable repo-map number) is
+    /// appended so Save never silently falls back to the unset default.
+    fn validation_issues(&self) -> Vec<Issue> {
+        let Some(graph) = &self.graph else {
+            return self.field_issues.clone();
+        };
+        let mut issues = match &self.isolation {
+            Some(info) if self.isolation_sync_active() => {
+                match sync_policy_to_flow(&info.policy, graph) {
+                    Ok((synced_graph, synced_policy)) => {
+                        validate::issues_with_policy(&synced_graph, Some(&synced_policy), true)
+                    }
+                    Err(_) => validate::issues_with_policy(graph, Some(&info.policy), false),
+                }
+            }
+            Some(info) => validate::issues_with_policy(graph, Some(&info.policy), false),
+            None => validate::issues(graph, None),
+        };
+        for issue in &self.field_issues {
+            if !issues.contains(issue) {
+                issues.push(issue.clone());
+            }
+        }
+        issues.sort_by_key(|issue| !issue.blocking);
+        issues
+    }
+
+    /// The flow-scoped editor opened from a run's **Template** hand-off: keep
+    /// the run's pinned revision in view while the repository flow is edited.
+    /// The pinned copy itself is never written.
+    pub(crate) fn set_template_pin(&mut self, pin: Option<TemplatePin>, cx: &mut Context<Self>) {
+        if self.template_pin != pin {
+            self.template_pin = pin;
+            cx.notify();
+        }
+    }
+
+    /// The pinned-run banner, when the repository flow no longer matches what
+    /// the run pinned. Returns the title, the execution-affecting diff lines
+    /// and the metadata-only lines.
+    fn pin_banner(&self) -> Option<(String, Vec<String>, Vec<String>)> {
+        let pin = self.template_pin.as_ref()?;
+        let graph = self.loaded.as_ref().or(self.graph.as_ref());
+        let repo_rev = graph.map(|graph| graph.revision);
+        let pinned_rev = pin
+            .pinned_revision
+            .or_else(|| pin.pinned.as_ref().map(|graph| graph.revision));
+        let run_name = pin
+            .run_flow_name
+            .clone()
+            .or_else(|| {
+                pin.run_workflow
+                    .rsplit_once('@')
+                    .map(|(name, _)| name.trim().to_owned())
+            })
+            .filter(|name| !name.is_empty() && name != "—");
+        let shown = self
+            .flow_identity()
+            .or_else(|| pin.shown_identity.clone())
+            .unwrap_or_else(|| "the repository default".to_owned());
+
+        let diff = match (&pin.pinned, graph) {
+            (Some(pinned), Some(current)) => Some(diff_workflows(pinned, current)),
+            _ => None,
+        };
+        let dirty_content = diff.as_ref().is_some_and(WorkflowDiff::affects_execution)
+            || diff.as_ref().is_some_and(|diff| !diff.metadata.is_empty());
+        if pin.matched_flow && pinned_rev == repo_rev && !dirty_content && pin.pinned_note.is_none()
+        {
+            return None;
+        }
+
+        let rev_text = |revision: Option<u32>| {
+            revision.map_or_else(
+                || "an unknown revision".to_owned(),
+                |rev| format!("rev {rev}"),
+            )
+        };
+        let repo_text = repo_rev.map_or_else(
+            || "the repository flow is not readable".to_owned(),
+            |rev| format!("repository flow now rev {rev}"),
+        );
+        let title = if !pin.matched_flow {
+            let target = run_name.as_deref().unwrap_or("its recorded flow");
+            format!(
+                "this run pinned flow `{target}` ({}), which is no longer in the repository · \
+                 showing repository flow `{shown}` ({})",
+                rev_text(pinned_rev),
+                repo_rev.map_or_else(|| "unreadable".to_owned(), |rev| format!("rev {rev}"))
+            )
+        } else if pinned_rev != repo_rev {
+            format!("this run pinned {} · {}", rev_text(pinned_rev), repo_text)
+        } else if let Some(note) = &pin.pinned_note {
+            format!(
+                "this run pinned {} · its pinned copy is unavailable ({note}) · {}",
+                rev_text(pinned_rev),
+                repo_text
+            )
+        } else {
+            format!(
+                "this run pinned {} at the same revision as the repository flow, but the graph \
+                 differs",
+                rev_text(pinned_rev)
+            )
+        };
+        let (execution, metadata) = diff
+            .map(|diff| (diff.execution, diff.metadata))
+            .unwrap_or_default();
+        Some((title, execution, metadata))
+    }
+
+    /// The revision row being compared with the working copy, and the diff.
+    fn revision_diff(&self) -> Option<(u32, WorkflowDiff)> {
+        let index = self.diff_revision?;
+        let revision = self.revisions.get(index)?;
+        let working = self.graph.as_ref()?;
+        Some((revision.number, diff_workflows(&revision.graph, working)))
+    }
+
+    fn toggle_revision_diff(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.diff_revision = (self.diff_revision != Some(index)).then_some(index);
+        cx.notify();
+    }
+
+    /// Restore an earlier saved revision into the working copy as unsaved
+    /// work. The revision number becomes the file's current revision so the
+    /// next Save appends the next revision; history is never rewritten.
+    fn restore_revision(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(snapshot) = self
+            .revisions
+            .get(index)
+            .map(|revision| (revision.number, revision.graph.clone()))
+        else {
+            return;
+        };
+        let (number, mut restored) = snapshot;
+        self.record_undo();
+        self.isolation_sync = None;
+        if let Some(loaded) = &self.loaded {
+            restored.revision = loaded.revision;
+        }
+        let changed = match &self.loaded {
+            Some(saved) => &restored != saved,
+            None => self.graph.as_ref() != Some(&restored),
+        };
+        self.graph = Some(restored);
+        self.selected = self.selected.min(
+            self.graph
+                .as_ref()
+                .map_or(0, |graph| graph.steps.len().saturating_sub(1)),
+        );
+        self.fields = None;
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.focused_edge = None;
+        self.diff_revision = None;
+        self.refresh_dirty();
+        self.notice = Some(if changed {
+            format!(
+                "Restored revision {number} into the editor as unsaved changes; Save appends \
+                 the next revision."
+            )
+        } else {
+            format!("The editor already matches revision {number}.")
+        });
+        self.error = None;
+        self.status = None;
+        self.save_warning = None;
+        self.reload_isolation();
+        cx.notify();
+    }
+
+    /// The textarea for the raw repair editor, created on first render (the
+    /// screen can be opened without a window).
+    fn ensure_repair_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TextareaState>> {
+        let repair = self.repair.as_mut()?;
+        if let Some(input) = &repair.input {
+            return Some(input.clone());
+        }
+        let text = repair.text.clone();
+        let input = cx.new(|cx| TextareaState::new(window, cx).rows(16).default_value(text));
+        let watched = input.clone();
+        let on_change = watched.clone();
+        cx.subscribe(&on_change, move |this, _, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let text = watched.read(cx).value().to_string();
+            let Some(repair) = this.repair.as_mut() else {
+                return;
+            };
+            repair.text = text;
+            repair.refresh();
+            let live = repair.live_error.clone();
+            let summary = repair.live_summary.clone();
+            this.error = live
+                .as_ref()
+                .map(|error| format!("{error}\nThe file was not changed."));
+            if live.is_none() {
+                this.notice = summary;
+            }
+            cx.notify();
+        })
+        .detach();
+        if let Some(repair) = self.repair.as_mut() {
+            repair.input = Some(input.clone());
+        }
+        Some(input)
+    }
+
+    /// **Parse & continue** in the raw repair editor: parse only, never write.
+    /// A graph that parses opens in the normal editor as unsaved work over the
+    /// broken file; an error keeps the raw text and points at its line.
+    fn parse_repair(&mut self, cx: &mut Context<Self>) {
+        let Some(repair) = self.repair.as_ref() else {
+            return;
+        };
+        let text = repair.text.clone();
+        let original = repair.original.clone();
+        let initial_error = repair.error.clone().unwrap_or_default();
+        match Workflow::parse(&text) {
+            Ok(graph) => {
+                let steps = graph.steps.len();
+                self.repair = None;
+                self.broken_repair = Some(BrokenRepair {
+                    original,
+                    initial_error,
+                });
+                self.graph = Some(graph.clone());
+                self.loaded = None;
+                self.selected = 0;
+                self.fields = None;
+                self.graph_fields = None;
+                self.field_issues.clear();
+                self.focused_edge = None;
+                self.undo_stack.clear();
+                self.diff_revision = None;
+                self.revisions = vec![Revision {
+                    number: graph.revision,
+                    steps,
+                    who: "the repaired file",
+                    at: "—".to_owned(),
+                    graph,
+                }];
+                self.refresh_dirty();
+                self.notice = Some(format!(
+                    "The repaired TOML parses ({steps} steps). Review the graph, then Save to \
+                     write it over the broken file."
+                ));
+                self.error = None;
+                self.status = None;
+                self.save_warning = None;
+                self.reload_isolation();
+                cx.notify();
+            }
+            Err(error) => {
+                let error = error.to_string();
+                if let Some(repair) = self.repair.as_mut() {
+                    repair.live_error = Some(error.clone());
+                    repair.live_summary = None;
+                }
+                self.error = Some(format!("{error}\nThe file was not changed."));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Reload the raw file for a broken graph. If an external fix made it
+    /// parse, the normal editor opens it; otherwise the textarea follows the
+    /// file's current bytes.
+    fn reload_repair(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path() else {
+            return;
+        };
+        match Workflow::read(&path) {
+            Ok(_) => {
+                self.repair = None;
+                self.load_template(cx);
+                self.reload_isolation();
+            }
+            Err(error) => {
+                let error = error.to_string();
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                if let Some(repair) = self.repair.as_mut() {
+                    repair.input = None;
+                    repair.original = text.clone();
+                    repair.text = text;
+                    repair.error = Some(error.clone());
+                    repair.live_error = Some(error.clone());
+                    repair.live_summary = None;
+                }
+                self.error = Some(format!(
+                    "{error}\nThe file is left alone until it parses: repair the TOML below, \
+                     or fix it outside Warp Flow and reload."
+                ));
+                self.notice = Some("Reloaded the file's current raw text.".to_owned());
+                cx.notify();
+            }
+        }
+    }
+
+    /// The graph-level inputs: `[env]` rows and `repo_map` fields. Built once
+    /// per working graph and rebuilt whenever the graph is replaced.
+    fn ensure_graph_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.graph_fields.is_some() {
+            return;
+        }
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        let make =
+            |window: &mut Window, cx: &mut Context<Self>, text: String, hint: &'static str| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(text)
+                        .placeholder(hint)
+                })
+            };
+        let repo_map_cmd = make(
+            window,
+            cx,
+            graph.repo_map_cmd.clone().unwrap_or_default(),
+            "the repository's own symbol-map command; empty unset",
+        );
+        let repo_map_command = make(
+            window,
+            cx,
+            graph.repo_map.command.clone().unwrap_or_default(),
+            "the [repo_map] command; empty unset",
+        );
+        let repo_map_max_bytes = make(
+            window,
+            cx,
+            graph
+                .repo_map
+                .max_bytes
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            "bytes the injected map may take; empty is 16384",
+        );
+        let repo_map_timeout = make(
+            window,
+            cx,
+            graph
+                .repo_map
+                .timeout_secs
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            "seconds a map command may run; empty is 60",
+        );
+        let mut env_rows = Vec::new();
+        for (key, value) in &graph.env {
+            let key_input = make(window, cx, key.clone(), "variable name");
+            let value_input = make(window, cx, value.clone(), "value");
+            let watched_key = key_input.clone();
+            cx.subscribe(&watched_key, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.env_row_changed(cx);
+                }
+            })
+            .detach();
+            let watched_value = value_input.clone();
+            cx.subscribe(&watched_value, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.env_row_changed(cx);
+                }
+            })
+            .detach();
+            env_rows.push(EnvRow {
+                key: key_input,
+                value: value_input,
+            });
+        }
+        let watched = repo_map_cmd.clone();
+        let on_change = watched.clone();
+        cx.subscribe(&on_change, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = watched.read(cx).value().trim().to_owned();
+                this.set_repo_map_textfield(RepoMapField::Cmd, text, cx);
+            }
+        })
+        .detach();
+        let watched = repo_map_command.clone();
+        let on_change = watched.clone();
+        cx.subscribe(&on_change, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = watched.read(cx).value().trim().to_owned();
+                this.set_repo_map_textfield(RepoMapField::Command, text, cx);
+            }
+        })
+        .detach();
+        let watched = repo_map_max_bytes.clone();
+        let on_change = watched.clone();
+        cx.subscribe(&on_change, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = watched.read(cx).value().trim().to_owned();
+                this.set_repo_map_number(RepoMapNumber::MaxBytes, text, cx);
+            }
+        })
+        .detach();
+        let watched = repo_map_timeout.clone();
+        let on_change = watched.clone();
+        cx.subscribe(&on_change, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = watched.read(cx).value().trim().to_owned();
+                this.set_repo_map_number(RepoMapNumber::Timeout, text, cx);
+            }
+        })
+        .detach();
+        self.graph_fields = Some(GraphFields {
+            env_rows,
+            repo_map_cmd,
+            repo_map_command,
+            repo_map_max_bytes,
+            repo_map_timeout,
+        });
+    }
+
+    /// One environment row's key or value changed: rebuild `[env]` from every
+    /// row so adding, renaming and removing keys all stay in one map.
+    fn env_row_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(fields) = self.graph_fields.as_ref() else {
+            return;
+        };
+        let rows = fields.env_rows.clone();
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
+        for row in rows {
+            let key = row.key.read(cx).value().to_string();
+            let value = row.value.read(cx).value().to_string();
+            env.insert(key, value);
+        }
+        if self.graph.as_ref().is_some_and(|graph| graph.env == env) {
+            return;
+        }
+        self.record_undo();
+        if let Some(graph) = self.graph.as_mut() {
+            graph.env = env;
+        }
+        self.dirty = true;
+        self.notice = None;
+        self.save_warning = None;
+        self.status = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// **Add variable**: one empty `[env]` row. An existing empty name is
+    /// finished or removed first so two rows cannot collapse into one key.
+    fn add_env_row(&mut self, cx: &mut Context<Self>) {
+        let Some(graph) = self.graph.as_ref() else {
+            return;
+        };
+        if graph.env.contains_key("") {
+            self.error = Some(
+                "Finish or remove the empty environment variable before adding another.".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.record_undo();
+        if let Some(graph) = self.graph.as_mut() {
+            graph.env.insert(String::new(), String::new());
+        }
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.dirty = true;
+        self.notice = None;
+        self.save_warning = None;
+        self.status = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Remove the `[env]` row whose key is `key` (the row's remove chip passes
+    /// the key the map is keyed by).
+    fn remove_env_row(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(graph) = self.graph.as_ref() else {
+            return;
+        };
+        if !graph.env.contains_key(&key) {
+            return;
+        }
+        self.record_undo();
+        if let Some(graph) = self.graph.as_mut() {
+            graph.env.remove(&key);
+        }
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.dirty = true;
+        self.notice = None;
+        self.save_warning = None;
+        self.status = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// A repo-map text field changed (`repo_map_cmd` or `[repo_map] command`).
+    fn set_repo_map_textfield(
+        &mut self,
+        which: RepoMapField,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let value = (!text.is_empty()).then_some(text);
+        let already_same = self.graph.as_ref().is_some_and(|graph| match which {
+            RepoMapField::Cmd => graph.repo_map_cmd == value,
+            RepoMapField::Command => graph.repo_map.command == value,
+        });
+        if already_same {
+            return;
+        }
+        self.record_undo();
+        if let Some(graph) = self.graph.as_mut() {
+            match which {
+                RepoMapField::Cmd => graph.repo_map_cmd = value,
+                RepoMapField::Command => graph.repo_map.command = value,
+            }
+        }
+        self.dirty = true;
+        self.notice = None;
+        self.save_warning = None;
+        self.status = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// A repo-map numeric field changed. Invalid text stays in the field with
+    /// a blocking finding; the graph keeps its previous value until the text
+    /// parses or is cleared, so Save never silently drops the number.
+    fn set_repo_map_number(&mut self, which: RepoMapNumber, text: String, cx: &mut Context<Self>) {
+        let (code, field, label) = match which {
+            RepoMapNumber::MaxBytes => ("repo-map-max-bytes-draft", "repo_map", "max_bytes"),
+            RepoMapNumber::Timeout => ("repo-map-timeout-draft", "repo_map", "timeout_secs"),
+        };
+        // Empty text is the schema's default (field omitted); otherwise the
+        // whole number is the new value, or the draft is made a blocking
+        // finding without touching the graph.
+        let new_value: Option<Option<u64>> = if text.is_empty() {
+            Some(None)
+        } else {
+            let parsed = text.parse::<u64>().ok().and_then(|value| match which {
+                RepoMapNumber::MaxBytes => usize::try_from(value).ok().map(|_| value),
+                RepoMapNumber::Timeout => Some(value),
+            });
+            parsed.map(Some)
+        };
+        if new_value.is_none() {
+            let message = format!("repo_map.{label} `{text}` is not a whole number");
+            let issue = Issue {
+                step: None,
+                field: Some(field),
+                code,
+                blocking: true,
+                message,
+                hint: "enter a positive whole number, or leave the field empty for the default"
+                    .to_owned(),
+            };
+            if !self
+                .field_issues
+                .iter()
+                .any(|existing| existing.code == code)
+            {
+                self.field_issues.push(issue);
+            }
+            self.error = None;
+            cx.notify();
+            return;
+        }
+        self.field_issues.retain(|existing| existing.code != code);
+        let Some(new_value) = new_value else {
+            return;
+        };
+        let already_same = self.graph.as_ref().is_some_and(|graph| match which {
+            RepoMapNumber::MaxBytes => {
+                graph.repo_map.max_bytes == new_value.and_then(|value| usize::try_from(value).ok())
+            }
+            RepoMapNumber::Timeout => graph.repo_map.timeout_secs == new_value,
+        });
+        if already_same {
+            cx.notify();
+            return;
+        }
+        self.record_undo();
+        if let Some(graph) = self.graph.as_mut() {
+            match which {
+                RepoMapNumber::MaxBytes => {
+                    graph.repo_map.max_bytes =
+                        new_value.and_then(|value| usize::try_from(value).ok());
+                }
+                RepoMapNumber::Timeout => graph.repo_map.timeout_secs = new_value,
+            }
+        }
+        self.dirty = true;
+        self.notice = None;
+        self.save_warning = None;
+        self.status = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Set `repo_map.enabled` (`None` restores the schema default).
+    fn set_repo_map_enabled(&mut self, value: Option<bool>, cx: &mut Context<Self>) {
+        if self
+            .graph
+            .as_ref()
+            .is_some_and(|graph| graph.repo_map.enabled == value)
+        {
+            return;
+        }
+        self.record_undo();
+        if let Some(graph) = self.graph.as_mut() {
+            graph.repo_map.enabled = value;
+        }
+        self.dirty = true;
+        self.notice = None;
+        self.save_warning = None;
+        self.status = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Set `repo_map.mode` (`None` restores the schema default `auto`).
+    fn set_repo_map_mode(&mut self, value: Option<RepoMapMode>, cx: &mut Context<Self>) {
+        if self
+            .graph
+            .as_ref()
+            .is_some_and(|graph| graph.repo_map.mode == value)
+        {
+            return;
+        }
+        self.record_undo();
+        if let Some(graph) = self.graph.as_mut() {
+            graph.repo_map.mode = value;
+        }
+        self.dirty = true;
+        self.notice = None;
+        self.save_warning = None;
+        self.status = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Focus or unfocus one of the selected step's loop edges in the diagram.
+    fn toggle_edge_focus(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.focused_edge = (self.focused_edge != Some(index)).then_some(index);
+        cx.notify();
+    }
 }
 
 impl Drop for WorkflowScreen {
@@ -2023,6 +3442,32 @@ impl Drop for WorkflowScreen {
             panel.cancel.cancel();
         }
     }
+}
+
+/// What one step removal did to the graph, as the editor's notice states.
+fn removal_notice(removed: &str, rewired: &[(String, Vec<String>)]) -> String {
+    if rewired.is_empty() {
+        return format!("Removed `{removed}`; no step named it in an explicit depends_on.");
+    }
+    let edges: Vec<String> = rewired
+        .iter()
+        .map(|(id, deps)| {
+            if deps.is_empty() {
+                format!("`{id}` waits for nothing (a root)")
+            } else {
+                let list = deps
+                    .iter()
+                    .map(|dep| format!("`{dep}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("`{id}` now waits for {list}")
+            }
+        })
+        .collect();
+    format!(
+        "Removed `{removed}`. Rewired dependents: {}.",
+        edges.join("; ")
+    )
 }
 
 /// A one-line account of what a proposed policy changes against its base.
@@ -2100,6 +3545,30 @@ enum Field {
     OnGateFailed,
 }
 
+/// Which repo-map text field changed.
+#[derive(Clone, Copy)]
+enum RepoMapField {
+    Cmd,
+    Command,
+}
+
+/// Which repo-map numeric field changed.
+#[derive(Clone, Copy)]
+enum RepoMapNumber {
+    MaxBytes,
+    Timeout,
+}
+
+/// One declared graph link as the diagram-focus probe reads it: `(from, to,
+/// trigger, drawn_as_loop, touches_selected_step, is_focused_edge)`.
+#[doc(hidden)]
+pub type DiagramLinkFocus = (String, String, Option<&'static str>, bool, bool, bool);
+
+/// One live finding as the validation probe reads it: `(step, field, blocking,
+/// message, fix hint)`.
+#[doc(hidden)]
+pub type ValidationFinding = (Option<String>, Option<&'static str>, bool, String, String);
+
 impl WorkflowScreen {
     /// The working graph, for a probe that drives the editor without typing.
     #[doc(hidden)]
@@ -2111,7 +3580,12 @@ impl WorkflowScreen {
     #[doc(hidden)]
     pub fn set_graph_for_probe(&mut self, graph: Workflow, cx: &mut Context<Self>) {
         self.graph = Some(graph);
+        self.isolation_sync = None;
         self.fields = None;
+        self.graph_fields = None;
+        self.field_issues.clear();
+        self.focused_edge = None;
+        self.error = None;
         self.dirty = true;
         self.selected = self.selected.min(
             self.graph
@@ -2162,14 +3636,17 @@ impl WorkflowScreen {
     pub fn select_for_probe(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index;
         self.fields = None;
+        self.focused_edge = None;
         cx.notify();
     }
 
     /// Toggle the selected step's `enabled`, as the switch does.
     #[doc(hidden)]
     pub fn toggle_enabled_for_probe(&mut self, cx: &mut Context<Self>) {
-        self.edit_step(cx, |step| step.enabled = !step.enabled);
-        cx.notify();
+        let Some(enabled) = self.step().map(|step| step.enabled) else {
+            return;
+        };
+        self.set_step_enabled(!enabled, cx);
     }
 
     /// The revisions the card lists, newest last, for a probe.
@@ -2229,6 +3706,32 @@ impl WorkflowScreen {
         })
     }
 
+    /// The committed policy the isolation section shows, for probes that check
+    /// its agent, steps, skills and capabilities.
+    #[doc(hidden)]
+    pub fn isolation_policy_for_probe(&self) -> Option<Policy> {
+        self.isolation.as_ref().map(|info| info.policy.clone())
+    }
+
+    /// The policy delta between the committed policy and the working graph.
+    #[doc(hidden)]
+    pub fn isolation_delta_for_probe(&self) -> Option<PolicyDelta> {
+        self.isolation_delta()
+    }
+
+    /// Whether the person's explicit **Update policy to match flow** choice is
+    /// active for the current graph.
+    #[doc(hidden)]
+    pub fn isolation_sync_active_for_probe(&self) -> bool {
+        self.isolation_sync_active()
+    }
+
+    /// Press **Update policy to match flow** without clicking.
+    #[doc(hidden)]
+    pub fn sync_isolation_policy_for_probe(&mut self, cx: &mut Context<Self>) {
+        self.sync_isolation_policy(cx);
+    }
+
     /// Replace the isolation chat turn with a probe fake.
     #[doc(hidden)]
     pub fn set_isolation_chat_for_probe(&mut self, chat: IsolationChat) {
@@ -2275,5 +3778,220 @@ impl WorkflowScreen {
     #[doc(hidden)]
     pub fn flow_identity_for_probe(&self) -> Option<String> {
         self.flow_identity()
+    }
+
+    /// Whether a navigation would lose unsaved edits, for guard probes.
+    #[doc(hidden)]
+    pub fn has_unsaved_edits_for_probe(&self) -> bool {
+        self.has_unsaved_edits()
+    }
+
+    /// The last save's clean-tree warning, for probes that check it names the
+    /// blocked live runs.
+    #[doc(hidden)]
+    pub fn save_warning_for_probe(&self) -> Option<&str> {
+        self.save_warning.as_deref()
+    }
+
+    /// The notice a step removal or discard set, for probes.
+    #[doc(hidden)]
+    pub fn notice_for_probe(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// The last save's status line, for probes that check a repaired save.
+    #[doc(hidden)]
+    pub fn status_for_probe(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// Seed the active-run labels a save warns about, as the window does.
+    #[doc(hidden)]
+    pub fn set_live_runs_for_probe(&mut self, runs: Vec<String>, cx: &mut Context<Self>) {
+        self.set_live_runs(runs, cx);
+    }
+
+    /// Discard unsaved edits, as the page's Discard and the guard do.
+    #[doc(hidden)]
+    pub fn discard_for_probe(&mut self, cx: &mut Context<Self>) {
+        self.discard_changes(cx);
+    }
+
+    /// Save from the page-level action or `Ctrl+S`.
+    #[doc(hidden)]
+    pub fn save_shortcut_for_probe(&mut self, cx: &mut Context<Self>) {
+        self.save_from_shortcut(cx);
+    }
+
+    /// Live findings as `(step, field, blocking, message, hint)`.
+    #[doc(hidden)]
+    pub fn validation_for_probe(&self) -> Vec<ValidationFinding> {
+        self.validation_issues()
+            .into_iter()
+            .map(|issue| {
+                (
+                    issue.step,
+                    issue.field,
+                    issue.blocking,
+                    issue.message,
+                    issue.hint,
+                )
+            })
+            .collect()
+    }
+
+    /// Seed the run's pinned context, as the window's Template hand-off does.
+    #[doc(hidden)]
+    pub fn set_template_pin_for_probe(&mut self, pin: Option<TemplatePin>, cx: &mut Context<Self>) {
+        self.set_template_pin(pin, cx);
+    }
+
+    /// The pinned-run banner: title, execution-affecting diff lines and
+    /// metadata-only diff lines.
+    #[doc(hidden)]
+    pub fn pin_banner_for_probe(&self) -> Option<(String, Vec<String>, Vec<String>)> {
+        self.pin_banner()
+    }
+
+    /// The diff between revision `number` and the working copy.
+    #[doc(hidden)]
+    pub fn revision_diff_for_probe(&self, number: u32) -> Option<(Vec<String>, Vec<String>)> {
+        let revision = self
+            .revisions
+            .iter()
+            .find(|revision| revision.number == number)?;
+        let working = self.graph.as_ref()?;
+        let diff = diff_workflows(&revision.graph, working);
+        Some((diff.execution, diff.metadata))
+    }
+
+    /// Toggle the revision diff panel for revision `number`.
+    #[doc(hidden)]
+    pub fn select_revision_diff_for_probe(&mut self, number: u32, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .revisions
+            .iter()
+            .position(|revision| revision.number == number)
+        {
+            self.toggle_revision_diff(index, cx);
+        }
+    }
+
+    /// Restore revision `number` into the working copy as unsaved changes.
+    #[doc(hidden)]
+    pub fn restore_revision_for_probe(&mut self, number: u32, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .revisions
+            .iter()
+            .position(|revision| revision.number == number)
+        {
+            self.restore_revision(index, cx);
+        }
+    }
+
+    /// Undo the last in-memory edit.
+    #[doc(hidden)]
+    pub fn undo_for_probe(&mut self, cx: &mut Context<Self>) {
+        self.undo(cx);
+    }
+
+    /// How many edits the Undo stack holds.
+    #[doc(hidden)]
+    pub fn undo_depth_for_probe(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Raw repair state: the textarea text, the current parse error and the
+    /// parse summary when the text parses.
+    #[doc(hidden)]
+    pub fn repair_for_probe(&self) -> Option<(String, Option<String>, Option<String>)> {
+        let repair = self.repair.as_ref()?;
+        Some((
+            repair.text.clone(),
+            repair.live_error.clone(),
+            repair.live_summary.clone(),
+        ))
+    }
+
+    /// Replace the raw repair text, as typing into the textarea does.
+    #[doc(hidden)]
+    pub fn set_repair_text_for_probe(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(repair) = self.repair.as_mut() else {
+            return;
+        };
+        repair.text = text.to_owned();
+        repair.input = None;
+        repair.refresh();
+        let live = repair.live_error.clone();
+        let summary = repair.live_summary.clone();
+        self.error = live
+            .as_ref()
+            .map(|error| format!("{error}\nThe file was not changed."));
+        if live.is_none() {
+            self.notice = summary;
+        }
+        cx.notify();
+    }
+
+    /// Press **Parse & continue** without clicking.
+    #[doc(hidden)]
+    pub fn parse_repair_for_probe(&mut self, cx: &mut Context<Self>) {
+        self.parse_repair(cx);
+    }
+
+    /// Whether the editor holds a parsed repair waiting for Save.
+    #[doc(hidden)]
+    pub fn broken_repair_for_probe(&self) -> bool {
+        self.broken_repair.is_some()
+    }
+
+    /// Toggle focus on the selected step's edge `index`.
+    #[doc(hidden)]
+    pub fn toggle_edge_focus_for_probe(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.toggle_edge_focus(index, cx);
+    }
+
+    /// The declared graph links with their focus state: `(from, to, trigger,
+    /// back, incident_to_selected, focused_edge)`.
+    #[doc(hidden)]
+    pub fn diagram_focus_for_probe(&self) -> Vec<DiagramLinkFocus> {
+        let Some(graph) = self.graph.as_ref() else {
+            return Vec::new();
+        };
+        let layout = crate::ui::graph::live_layout(graph);
+        let selected = self.step().map(|step| step.id.as_str());
+        let selected_edge = self.step().and_then(|step| {
+            self.focused_edge
+                .and_then(|index| step.edges.get(index))
+                .map(|edge| (step.id.as_str(), edge.to.as_str(), edge.when))
+        });
+        layout
+            .links
+            .iter()
+            .map(|link| {
+                let from = layout
+                    .nodes
+                    .get(link.from)
+                    .map(|node| node.id.clone())
+                    .unwrap_or_default();
+                let to = layout
+                    .nodes
+                    .get(link.to)
+                    .map(|node| node.id.clone())
+                    .unwrap_or_default();
+                let incident = selected.is_some_and(|id| id == from || id == to);
+                let focused = selected_edge.is_some_and(|(wanted_from, wanted_to, when)| {
+                    wanted_from == from && wanted_to == to && link.trigger == Some(when)
+                });
+                (
+                    from,
+                    to,
+                    link.trigger.map(|trigger| trigger.as_str()),
+                    link.back,
+                    incident,
+                    focused,
+                )
+            })
+            .collect()
     }
 }

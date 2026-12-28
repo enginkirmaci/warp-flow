@@ -20,7 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use warp_flow::host::{
     ApproveHeldResultEligibility, Driver, DriverContext, Host, Phase, RequestChangesEligibility,
-    RestartFromCodeEligibility, RestoreLastGoodEligibility, ReviewActionError, ReviewEligibility,
+    RerunFromStepEligibility, RestartFromCodeEligibility, RestoreLastGoodEligibility,
+    ReviewActionError, ReviewEligibility,
 };
 use warp_flow_core::harness::{FakeHarness, Harness, Scripted, StepOutcome, StepRequest};
 use warp_flow_core::run::{RunStatus, Runner};
@@ -571,6 +572,33 @@ impl Fixture {
         issue
             .set_status(1, Status::Resolved)
             .expect("task resolved");
+        // ADR-0031: a resolved task is settled only through a verified merge.
+        // Give task 01 a real landed commit on `main` carrying its branch
+        // trailer and record it as `**Merged:**`, so cleanup has a verified
+        // merged task to remove after the held result is approved.
+        let tip = git_stdout(&self.repo, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        let body = format!("Flow-Branch: {branch}\nFlow-Tip: {tip}");
+        run_git(
+            &self.repo,
+            &[
+                "commit",
+                "--allow-empty",
+                "--quiet",
+                "-m",
+                "squash task 01",
+                "-m",
+                &body,
+            ],
+        );
+        let merged = git_stdout(&self.repo, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        let mut issue = Issue::open(&self.issue).expect("issue opens");
+        issue
+            .set_merged(1, &merged)
+            .expect("task merged commit recorded");
         (branch, worktree)
     }
 
@@ -718,6 +746,21 @@ fn review_host(harness: FakeHarness, gate: Option<Arc<ProbeGate>>) -> (Host, Arc
         }) as Box<dyn Driver + Send>)
     });
     (host, counts)
+}
+
+/// Hold the run lock the way a live engine process does, so a `running:`
+/// marker in `run.md` is trustworthy under RSK-06 while the probe asks the
+/// host for the refusal. Drop the guard to release the lock.
+fn hold_run_lock(fixture: &Fixture) -> Runner<FakeHarness> {
+    let workflow = warp_flow_core::graph::Workflow::read(warp_flow_core::layout::pinned_workflow(
+        &fixture.issue,
+    ))
+    .expect("workflow parses");
+    let mut config =
+        warp_flow_core::RunnerConfig::new(&fixture.issue, workflow, FakeHarness::new());
+    config.repo = Repo::open(&fixture.repo).ok();
+    config.require_clean = false;
+    Runner::new(config).expect("a live runner holds the run lock")
 }
 
 /// Wait until the run reaches `phase`, failing the probe after ten seconds.
@@ -1133,6 +1176,7 @@ fn eligibility_is_read_only_and_matches_the_engine_answer() {
                          the result on hold — resume the run or answer its question instead."
                     .to_owned(),
             },
+            skip_task: warp_flow_core::review::SkipTaskEligibility::Eligible { task: 1 },
         }
     );
     assert_eq!(
@@ -1508,6 +1552,7 @@ fn a_landed_merge_is_refused_without_mutation_or_a_worker() {
 fn a_merge_in_flight_is_refused_without_mutation_or_a_worker() {
     let fixture = Fixture::new("merge-in-flight", REVIEW_MERGE_WORKFLOW);
     fixture.seed_reviewed_run(1);
+    let _live = hold_run_lock(&fixture);
     fixture.set_running("merge@01");
     let (host, counts) = review_host(FakeHarness::new(), None);
     let reason = refused_action(&host, &fixture.issue, 1, "Fix it.", &counts);
@@ -1515,6 +1560,22 @@ fn a_merge_in_flight_is_refused_without_mutation_or_a_worker() {
         reason.contains("merge") && reason.contains("in flight"),
         "{reason}"
     );
+}
+
+/// RSK-06: a `running:` merge marker left by a crashed engine (no process
+/// holds the run lock) must not block the review actions.
+#[test]
+fn a_stale_merge_in_flight_marker_is_ignored_without_a_live_holder() {
+    let fixture = Fixture::new("merge-in-flight-stale", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.set_running("merge@01");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+    let query = eligible(&host, &fixture.issue, 1);
+    assert!(
+        matches!(query, RequestChangesEligibility::Eligible { .. }),
+        "a stale marker must not block the action: {query:?}"
+    );
+    assert_eq!(counts.drivers(), 0, "the eligibility query built a driver");
 }
 
 #[test]
@@ -2115,7 +2176,7 @@ fn restart_from_code_refuses_a_workflow_without_a_code_step() {
     let (host, counts) = review_host(FakeHarness::new(), None);
     let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
     assert!(
-        reason.contains("pinned workflow") && reason.contains("code step"),
+        reason.contains("pinned flow") && reason.contains("code step"),
         "{reason}"
     );
 }
@@ -2178,6 +2239,7 @@ fn restart_from_code_refuses_a_landed_merge_without_mutation_or_a_worker() {
 fn restart_from_code_refuses_an_in_flight_merge_without_mutation_or_a_worker() {
     let fixture = Fixture::new("restart-merge-in-flight", REVIEW_MERGE_WORKFLOW);
     fixture.seed_reviewed_run(1);
+    let _live = hold_run_lock(&fixture);
     fixture.set_running("merge@01");
     let (host, counts) = review_host(FakeHarness::new(), None);
     let reason = restart_refused_action(&host, &fixture.issue, 1, &counts);
@@ -2613,7 +2675,7 @@ fn restore_last_good_refuses_a_workflow_without_a_code_step() {
     let (host, counts) = review_host(FakeHarness::new(), None);
     let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
     assert!(
-        reason.contains("pinned workflow") && reason.contains("code step"),
+        reason.contains("pinned flow") && reason.contains("code step"),
         "{reason}"
     );
 }
@@ -2648,6 +2710,7 @@ fn restore_last_good_refuses_a_landed_merge_without_mutation_or_a_worker() {
 fn restore_last_good_refuses_an_in_flight_merge_without_mutation_or_a_worker() {
     let fixture = Fixture::new("restore-merge-in-flight", REVIEW_MERGE_WORKFLOW);
     fixture.seed_reviewed_run(1);
+    let _live = hold_run_lock(&fixture);
     fixture.set_running("merge@01");
     let (host, counts) = review_host(FakeHarness::new(), None);
     let reason = restore_refused_action(&host, &fixture.issue, &fixture.repo, 1, &counts);
@@ -2926,6 +2989,7 @@ fn approve_held_result_refuses_an_in_flight_merge_without_mutation_or_a_worker()
          | review | 01 | 1 | done | 2026-01-01T00:03:00Z |\n",
     );
     fixture.set_held(true);
+    let _live = hold_run_lock(&fixture);
     fixture.set_running("merge@01");
     let (host, counts) = review_host(FakeHarness::new(), None);
     let reason = held_refused_action(
@@ -2936,4 +3000,265 @@ fn approve_held_result_refuses_an_in_flight_merge_without_mutation_or_a_worker()
         &["merge", "in flight"],
     );
     assert!(reason.contains("in flight"), "{reason}");
+}
+
+#[test]
+fn refusals_point_at_a_new_run_when_the_pinned_flow_lacks_a_feature() {
+    let no_edge = Fixture::new("refusal-copy-no-edge", REVIEW_NO_EDGE_WORKFLOW);
+    no_edge.seed_reviewed_run(1);
+    let (host, _counts) = review_host(FakeHarness::new(), None);
+    let reason = match eligible(&host, &no_edge.issue, 1) {
+        RequestChangesEligibility::Refused { reason } => reason,
+        other => panic!("the no-edge flow must refuse Request changes, got {other:?}"),
+    };
+    assert!(
+        reason.contains("pinned flow is fixed for this run") && reason.contains("start a new run"),
+        "the no-edge refusal explains the immutable pin and names the real way forward: {reason}"
+    );
+    assert!(reason.contains("verdict_changes"), "{reason}");
+    for unfollowable in [
+        "add one",
+        "add a harness",
+        "add a `code`",
+        "raise the edge",
+        "restore the pinned",
+    ] {
+        assert!(
+            !reason.contains(unfollowable),
+            "the refusal must not send a person to edit the pinned flow ({unfollowable}): {reason}"
+        );
+    }
+    host.shutdown_within(Duration::from_millis(500));
+
+    let no_code = Fixture::new("refusal-copy-no-code", REVIEW_NO_CODE_WORKFLOW);
+    no_code.seed_reviewed_run(1);
+    let (host, _counts) = review_host(FakeHarness::new(), None);
+    let restart = match restart_eligible(&host, &no_code.issue, 1) {
+        RestartFromCodeEligibility::Refused { reason } => reason,
+        other => panic!("the no-code flow must refuse Restart from code, got {other:?}"),
+    };
+    assert!(
+        restart.contains("pinned flow is fixed for this run")
+            && restart.contains("start a new run")
+            && restart.contains("code step"),
+        "the no-code restart refusal names the immutable pin and a new run: {restart}"
+    );
+    let restore = match restore_eligible(&host, &no_code.issue, 1) {
+        RestoreLastGoodEligibility::Refused { reason } => reason,
+        other => panic!("the no-code flow must refuse Restore last good, got {other:?}"),
+    };
+    assert!(
+        restore.contains("pinned flow is fixed for this run")
+            && restore.contains("start a new run")
+            && restore.contains("code step"),
+        "the no-code restore refusal names the immutable pin and a new run: {restore}"
+    );
+    for reason in [&restart, &restore] {
+        assert!(
+            !reason.contains("add a `code`"),
+            "the refusal must not send a person to edit the pinned flow: {reason}"
+        );
+    }
+    host.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn the_post_merge_refusal_explains_the_limit_and_a_new_run_file() {
+    let fixture = Fixture::new("refusal-copy-merge", REVIEW_MERGE_WORKFLOW);
+    fixture.seed_reviewed_run(1);
+    fixture.append_row("| merge | 01 | 1 | merged | 2026-01-01T00:04:00Z |");
+    let (host, _counts) = review_host(FakeHarness::new(), None);
+    let request = match eligible(&host, &fixture.issue, 1) {
+        RequestChangesEligibility::Refused { reason } => reason,
+        other => panic!("a landed merge must refuse Request changes, got {other:?}"),
+    };
+    let restart = match restart_eligible(&host, &fixture.issue, 1) {
+        RestartFromCodeEligibility::Refused { reason } => reason,
+        other => panic!("a landed merge must refuse Restart from code, got {other:?}"),
+    };
+    let restore = match restore_eligible(&host, &fixture.issue, 1) {
+        RestoreLastGoodEligibility::Refused { reason } => reason,
+        other => panic!("a landed merge must refuse Restore last good, got {other:?}"),
+    };
+    for reason in [&request, &restart, &restore] {
+        assert!(
+            reason.contains("landed a merge"),
+            "the refusal names the real merged row: {reason}"
+        );
+        assert!(
+            reason.contains("for the rest of this run"),
+            "the refusal says the restriction lasts the whole run: {reason}"
+        );
+        assert!(
+            reason.contains("Start a new run"),
+            "the refusal names the real way to do more work: {reason}"
+        );
+        assert!(
+            !reason.contains("add ") && !reason.contains("raise the edge"),
+            "the refusal does not send a person to edit the pinned flow: {reason}"
+        );
+    }
+    host.shutdown_within(Duration::from_millis(500));
+}
+
+const SKIP_HOST_WORKFLOW: &str = r#"
+schema = 3
+name = "skip-host-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "touch .scratch/demo/checked"
+cwd = "."
+timeout_secs = 30
+per_task = true
+"#;
+
+const RERUN_HOST_WORKFLOW: &str = r#"
+schema = 3
+name = "rerun-host-probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "a"
+kind = "gate"
+command = "touch .scratch/demo/a-ran"
+cwd = "."
+timeout_secs = 30
+
+[[step]]
+id = "b"
+kind = "gate"
+command = "touch .scratch/demo/b-ran"
+cwd = "."
+timeout_secs = 30
+depends_on = ["a"]
+"#;
+
+#[test]
+fn skip_task_applies_through_a_worker_continues_the_run_and_refuses_bad_states() {
+    let fixture = Fixture::new("host-skip", SKIP_HOST_WORKFLOW);
+    fixture.write_run("blocked", "");
+    let (host, counts) = review_host(FakeHarness::new(), None);
+
+    // An empty reason is refused before any worker starts.
+    let before = snapshot(&fixture.issue);
+    match host.skip_task(&fixture.issue, 1, "   ") {
+        Err(ReviewActionError::Refused { reason }) => {
+            assert!(reason.contains("Write why"), "{reason}");
+        }
+        other => panic!("an empty skip reason must be refused: {other:?}"),
+    }
+    assert_eq!(snapshot(&fixture.issue), before);
+    assert_eq!(counts.drivers(), 0);
+
+    let applied = host
+        .skip_task(&fixture.issue, 1, "not worth building")
+        .expect("skip applies");
+    assert_eq!(applied.task, 1);
+    assert_eq!(applied.reason, "not worth building");
+    assert_eq!(applied.record, "task 01 skipped: not worth building");
+    wait_for_phase(&host, &fixture.issue, Phase::Done);
+    let task = fs::read_to_string(fixture.issue.join("issues/01-first.md")).expect("task");
+    assert!(task.contains("**Status:** wontfix"), "{task}");
+    assert!(
+        task.contains("**Skipped:** not worth building · "),
+        "{task}"
+    );
+    let run = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    assert_eq!(run.front.get("status"), Some("done"));
+    assert!(
+        run.body
+            .contains("**Record:** task 01 skipped: not worth building"),
+        "{}",
+        run.body
+    );
+    assert!(
+        !run.body.contains("| check | 01 |"),
+        "no work ran: {}",
+        run.body
+    );
+    assert!(
+        !fixture.issue.join("checked").exists(),
+        "the skipped task's gate never ran"
+    );
+    assert_eq!(counts.live(), 0);
+    host.shutdown_within(Duration::from_millis(500));
+
+    // A closed record and an already-skipped task are refused without mutation.
+    let fixture = Fixture::new("host-skip-closed", SKIP_HOST_WORKFLOW);
+    fixture.write_run("done", "");
+    let (host, _counts) = review_host(FakeHarness::new(), None);
+    let before = snapshot(&fixture.issue);
+    match host.skip_task(&fixture.issue, 1, "parked") {
+        Err(ReviewActionError::Refused { reason }) => {
+            assert!(reason.contains("closed"), "{reason}");
+        }
+        other => panic!("a closed record must refuse skip: {other:?}"),
+    }
+    assert_eq!(snapshot(&fixture.issue), before);
+    host.shutdown_within(Duration::from_millis(500));
+}
+
+#[test]
+fn rerun_from_step_applies_through_a_worker_reruns_the_closure_and_refuses_bad_steps() {
+    let fixture = Fixture::new("host-rerun", RERUN_HOST_WORKFLOW);
+    fixture.write_run(
+        "blocked",
+        "| a | - | 1 | done | 2026-01-01T00:01:00Z |\n\
+         | b | - | 1 | failed | 2026-01-01T00:02:00Z |\n",
+    );
+    let (host, counts) = review_host(FakeHarness::new(), None);
+
+    match host
+        .rerun_from_step_eligibility(&fixture.issue, "a")
+        .expect("eligibility")
+    {
+        RerunFromStepEligibility::Eligible { step, reopened } => {
+            assert_eq!(step, "a");
+            assert_eq!(reopened, vec!["a".to_owned(), "b".to_owned()]);
+        }
+        other => panic!("rerun from a must be eligible: {other:?}"),
+    }
+    let before = snapshot(&fixture.issue);
+    match host.rerun_from_step(&fixture.issue, "nope") {
+        Err(ReviewActionError::Refused { reason }) => {
+            assert!(reason.contains("no step `nope`"), "{reason}");
+        }
+        other => panic!("an unknown step must be refused: {other:?}"),
+    }
+    assert_eq!(snapshot(&fixture.issue), before);
+    assert_eq!(counts.drivers(), 0);
+
+    let applied = host
+        .rerun_from_step(&fixture.issue, "a")
+        .expect("rerun applies");
+    assert_eq!(applied.step, "a");
+    assert_eq!(applied.reopened, vec!["a".to_owned(), "b".to_owned()]);
+    assert_eq!(applied.attempt_window, 2);
+    assert_eq!(applied.window, "a@2");
+    wait_for_phase(&host, &fixture.issue, Phase::Done);
+    let run = Document::read(fixture.issue.join("run.md")).expect("run.md");
+    assert_eq!(run.front.get("step_windows"), Some("a@2"));
+    assert_eq!(run.front.get("status"), Some("done"));
+    assert_eq!(run.body.matches("| a | - |").count(), 2, "{}", run.body);
+    assert_eq!(run.body.matches("| b | - |").count(), 2, "{}", run.body);
+    assert!(fixture.issue.join("a-ran").exists());
+    assert!(fixture.issue.join("b-ran").exists());
+    assert_eq!(counts.live(), 0);
+
+    // A closed record refuses a rerun without mutation.
+    let before = snapshot(&fixture.issue);
+    match host.rerun_from_step(&fixture.issue, "a") {
+        Err(ReviewActionError::Refused { reason }) => {
+            assert!(reason.contains("closed"), "{reason}");
+        }
+        other => panic!("a closed record must refuse rerun: {other:?}"),
+    }
+    assert_eq!(snapshot(&fixture.issue), before);
+    assert_eq!(counts.drivers(), 1, "no driver was built for the refusal");
+    host.shutdown_within(Duration::from_millis(500));
 }

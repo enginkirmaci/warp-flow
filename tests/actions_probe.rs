@@ -229,7 +229,13 @@ fn open_app(
         page = Some(cx.entity());
         app
     });
-    (handle, page.expect("the window entity exists"))
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    (handle, page)
 }
 
 /// Let the background scan and the host poll land, then paint the frame.
@@ -1911,6 +1917,172 @@ fn a_driving_row_names_its_motion_and_two_driving_rows_do_not_collide(cx: &mut T
     assert_ne!(
         labels[0], labels[1],
         "the two named spans are two places in the frame"
+    );
+
+    stop_host(cx, &page);
+    cleanup(home);
+}
+
+const HELD_WORKFLOW: &str = r#"schema = 3
+name = "probe"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "summary"
+kind = "harness"
+skill = "summary"
+produces = "summary.md"
+
+[[step]]
+id = "approve-result"
+kind = "question"
+depends_on = ["summary"]
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+depends_on = ["approve-result"]
+"#;
+
+/// FL-07: a held result is its own state. No surface offers Resume, the
+/// overflow menu's one Run verb is Approve result (Abandon stays), and the
+/// rail progress does not count the held result gate as done.
+#[gpui_kit::gpui::test]
+fn a_held_result_offers_approve_result_not_resume_and_does_not_count_the_gate_done(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("held-state");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let (repo, issue) = seed_repo(&home, "repo-a", true);
+    fs::write(
+        warp_flow_core::layout::pinned_workflow(&issue),
+        HELD_WORKFLOW,
+    )
+    .expect("the pinned held workflow");
+    fs::write(issue.join("summary.md"), "# Summary\n\nOne landed task.\n").expect("summary.md");
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: probe\nrevision: 1\nstatus: blocked\n\
+         step: approve-result\nheld_result: true\n---\n\n# Run: probe\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n\
+         | summary | - | 1 | done | 2026-11-21 12:00 |\n\
+         | approve-result | - | 1 | held | 2026-11-21 12:01 |\n",
+    )
+    .expect("held run.md");
+
+    let (handle, _page) = open_app(cx, vec![repo], fake_host());
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_run_screen(cx);
+
+    assert!(
+        cx.debug_bounds("flow-run-held").is_some(),
+        "the held result is its own focus card"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-approve-result").is_some(),
+        "the held card's one verb is Approve result"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-focus-resume").is_none()
+            && cx.debug_bounds("flow-run-resume").is_none(),
+        "no Resume is offered for a held result"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-blocked").is_none(),
+        "a held result is not drawn as an ordinary blocked card"
+    );
+
+    // The result gate is held, not done: only summary counts in the rail.
+    assert!(
+        cx.update(|window, _| window.try_find_by_label("1 / 3 done").is_some()),
+        "the rail counts only the finished summary, never the held result gate"
+    );
+    assert!(
+        cx.update(|window, _| window.try_find_by_label("2 / 3 done").is_none()),
+        "the held gate is not counted done"
+    );
+
+    open_run_menu(cx);
+    assert!(
+        cx.debug_bounds("flow-run-menu-resume").is_none(),
+        "the overflow menu does not offer Resume for a held result"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-menu-approve-result").is_some(),
+        "the overflow menu offers Approve result"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-abandon").is_some(),
+        "Abandon stays eligible for a held result"
+    );
+    close_run_menu(cx);
+
+    cleanup(home);
+}
+
+/// FL-15: while another run drives the repository, Start/Resume is disabled
+/// with the active run named before any click; pressing it never reaches the
+/// host.
+#[gpui_kit::gpui::test]
+fn another_run_driving_the_repo_disables_start_with_its_name(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("repo-busy");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let (repo, issue) = seed_repo(&home, "repo-a", true);
+    let other = repo.join(".scratch/other");
+    fs::create_dir_all(other.join("issues")).expect("other issue folder");
+    fs::write(
+        other.join("spec.md"),
+        "---\nstatus: ready-for-agent\n---\n\n# Other run\n\nBody.\n",
+    )
+    .expect("other spec.md");
+    let other = other.canonicalize().expect("canonical other issue");
+    fs::write(
+        warp_flow_core::layout::pinned_workflow(&other),
+        "schema = 3\nname = \"probe\"\nrevision = 1\n\n[[step]]\n\
+         id = \"work\"\nkind = \"harness\"\nskill = \"code\"\n",
+    )
+    .expect("other workflow");
+
+    let (handle, page) = open_app(cx, vec![repo], fake_host());
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_run_screen(cx);
+    click(cx, "flow-run-start");
+    pump_until_phase(cx, &page, &issue, "demo to be driven", Phase::is_driving);
+    click(cx, "flow-run-back");
+    click(cx, "flow-card-repo-a-other");
+    settle(cx);
+
+    let reason = "Waiting for run `demo` to finish; one run per repository at a time.";
+    assert!(
+        cx.debug_bounds("flow-run-focus-ready").is_some(),
+        "the second ready run opens on its Start focus"
+    );
+    assert!(
+        cx.update(|window, _| window.try_find_by_label(reason).is_some()),
+        "the busy reason names the active run before the click"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-start").is_some(),
+        "the Start verb stays visible while busy, disabled rather than hidden"
+    );
+
+    click(cx, "flow-run-start");
+    settle(cx);
+    assert_eq!(
+        phase_of(cx, &page, &other),
+        None,
+        "the disabled Start never reaches the host"
     );
 
     stop_host(cx, &page);

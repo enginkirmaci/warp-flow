@@ -80,7 +80,13 @@ operator answering a gate while it runs.
   that heading.
 - A gate records its command, exit code (when it exited), its real `took`
   duration and the 20-line tail on **pass and on failure**. A timeout records
-  the duration and outcome but no exit code. No full gate log is kept.
+  the duration and outcome but no exit code or log artifact. A gate that
+  produced output also keeps a bounded, redacted full combined log at
+  `attempts/<step>[-task-NN]-a<N>-gate.log` (the last `gate::FULL_LOG_BYTES`,
+  2 MiB); the evidence records its relative path in `output_log:` and sets
+  `output_truncated: true` when the bound dropped the beginning of the output.
+  The 20-line tail stays in the evidence body as the fallback for records
+  written before full logs were kept.
 - A harness attempt records its real measured duration and session id. A merge
   records its commit. A question step records when it was asked and, once
   answered, `waited_ms`; human wait is never added to `duration_ms`.
@@ -128,8 +134,10 @@ operator answering a gate while it runs.
 ## Success Criteria
 
 - A passing gate in a core run writes `steps/<step>[-task-NN].md` with exit
-  code 0, a positive real duration and the last 20 lines of its output; a
-  failing gate writes the same with its exit code and tail. A harness run
+  code 0, a positive real duration and the last 20 lines of its output, and a
+  bounded, redacted `attempts/<step>[-task-NN]-a<N>-gate.log` named by
+  `output_log:`; a failing gate writes the same with its exit code and tail.
+  A harness run
   writes its measured duration and session id; a question step writes its wait.
 - A second attempt keeps the first attempt's step evidence, session record and
   produced artifact under `attempts/`, while `steps/`, `sessions/` and the
@@ -160,13 +168,14 @@ operator answering a gate while it runs.
   before each commit; keep the merge/approval semantics unchanged.
 - Ask first: adding a new dependency, changing the door's published snapshot
   schema, or changing review/cleanup eligibility rules.
-- Never: store full gate logs, store full patch snapshots in the issue folder,
-  invent durations or outputs for old runs, or let a session write evidence
-  itself.
+- Never: store unbounded or unredacted gate logs (the gate log is one bounded,
+  redacted artifact), store full patch snapshots in the issue folder, invent
+  durations or outputs for old runs, or let a session write evidence itself.
 
 ## Out of Scope (Deferred)
 
-- Full gate logs beyond the 20-line tail.
+- Unbounded gate logs; the stored gate log is a bounded, redacted 2 MiB
+  artifact, and older records without one keep the 20-line tail fallback.
 - Full patch snapshots in the issue folder (Direction B of the idea).
 - A unified Run/Changes workspace (Direction C of the idea).
 - Live streaming evidence while a step runs (the existing live log remains).

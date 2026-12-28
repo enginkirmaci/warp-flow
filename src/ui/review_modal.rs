@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -26,7 +27,7 @@ use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::controls;
 use warpui_kit_core::shell;
 
-use crate::host::{ApproveHeldResultEligibility, ReviewEligibility};
+use crate::host::{ApproveHeldResultEligibility, RerunFromStepEligibility, ReviewEligibility};
 use crate::store::RunKey;
 use crate::theme;
 use crate::ui::changes_model::{
@@ -48,6 +49,7 @@ pub(crate) struct ReviewModalRequest {
     pub(crate) action: ReviewAction,
     pub(crate) eligibility: Option<ReviewEligibility>,
     pub(crate) held_eligibility: Option<ApproveHeldResultEligibility>,
+    pub(crate) rerun_eligibility: Option<RerunFromStepEligibility>,
     pub(crate) stats: BTreeMap<u32, TaskStats>,
     pub(crate) branches: BTreeMap<u32, TaskBranch>,
 }
@@ -64,6 +66,25 @@ impl ReviewModalRequest {
             action: ReviewAction::ApproveResultHeld,
             eligibility: None,
             held_eligibility,
+            rerun_eligibility: None,
+            stats: BTreeMap::new(),
+            branches: BTreeMap::new(),
+        }
+    }
+
+    /// The Run selected-step request: rerun from one step, with the engine's
+    /// eligibility for the confirmation table. The task facts are not needed.
+    pub(crate) fn rerun_from_step(
+        key: RunKey,
+        step: String,
+        rerun_eligibility: Option<RerunFromStepEligibility>,
+    ) -> Self {
+        Self {
+            key,
+            action: ReviewAction::RerunFromStep { step },
+            eligibility: None,
+            held_eligibility: None,
+            rerun_eligibility,
             stats: BTreeMap::new(),
             branches: BTreeMap::new(),
         }
@@ -78,6 +99,7 @@ pub(crate) struct ReviewModalState {
     action: ReviewAction,
     eligibility: Option<ReviewEligibility>,
     held_eligibility: Option<ApproveHeldResultEligibility>,
+    rerun_eligibility: Option<RerunFromStepEligibility>,
     stats: BTreeMap<u32, TaskStats>,
     branches: BTreeMap<u32, TaskBranch>,
     content: ConfirmContent,
@@ -126,6 +148,7 @@ impl FlowApp {
             action: &request.action,
             eligibility: request.eligibility.as_ref(),
             held_eligibility: request.held_eligibility.as_ref(),
+            rerun_eligibility: request.rerun_eligibility.as_ref(),
             stats: &request.stats,
             branches: &request.branches,
         });
@@ -152,6 +175,7 @@ impl FlowApp {
             action: request.action.clone(),
             eligibility: request.eligibility,
             held_eligibility: request.held_eligibility,
+            rerun_eligibility: request.rerun_eligibility,
             stats: request.stats,
             branches: request.branches,
             content,
@@ -215,6 +239,7 @@ impl FlowApp {
                     action: &modal.action,
                     eligibility: modal.eligibility.as_ref(),
                     held_eligibility: modal.held_eligibility.as_ref(),
+                    rerun_eligibility: modal.rerun_eligibility.as_ref(),
                     stats: &modal.stats,
                     branches: &modal.branches,
                 });
@@ -237,6 +262,22 @@ impl FlowApp {
     ) {
         self.open_review_modal(
             ReviewModalRequest::approve_held(key, held_eligibility),
+            window,
+            cx,
+        );
+    }
+
+    /// Open the confirmation for rerunning the run from one selected step.
+    pub(crate) fn open_rerun_modal(
+        &mut self,
+        key: RunKey,
+        step: String,
+        rerun_eligibility: Option<RerunFromStepEligibility>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_review_modal(
+            ReviewModalRequest::rerun_from_step(key, step, rerun_eligibility),
             window,
             cx,
         );
@@ -291,8 +332,14 @@ impl FlowApp {
         let modal_created_step = modal.created_step;
         let note = self.review_note.read(cx).value().trim().to_owned();
         if action.note_required() && note.is_empty() {
+            let message = match action {
+                ReviewAction::SkipTask { .. } => {
+                    "Write why the task is being skipped before skipping it."
+                }
+                _ => "Write what should change before sending it back.",
+            };
             if let Some(modal) = self.run_ui.review_modal.as_mut() {
-                modal.error = Some("Write what should change before sending it back.".to_owned());
+                modal.error = Some(message.to_owned());
             }
             cx.notify();
             return;
@@ -330,6 +377,16 @@ impl FlowApp {
                 .restore_last_good(&issue, *task)
                 .map(|_| ())
                 .map_err(|error| error.to_string()),
+            ReviewAction::SkipTask { task } => self
+                .host
+                .skip_task(&issue, *task, &note)
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            ReviewAction::RerunFromStep { step } => self
+                .host
+                .rerun_from_step(&issue, step)
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
         };
 
         match outcome {
@@ -347,7 +404,9 @@ impl FlowApp {
                     }
                     ReviewAction::RequestChanges { .. }
                     | ReviewAction::RestartFromCode { .. }
-                    | ReviewAction::RestoreLastGood { .. } => {}
+                    | ReviewAction::RestoreLastGood { .. }
+                    | ReviewAction::SkipTask { .. }
+                    | ReviewAction::RerunFromStep { .. } => {}
                 }
                 self.run_ui.review_modal = None;
                 self.review_note.update(cx, |state, cx| {
@@ -397,11 +456,11 @@ impl FlowApp {
         let close_scrim = cx.listener(|this, _, window, cx| {
             this.close_review_modal(window, cx);
         });
-        let close_cancel = cx.listener(|this, _, window, cx| {
+        let close_cancel = cx.listener(|this, _: &(), window, cx| {
             cx.stop_propagation();
             this.close_review_modal(window, cx);
         });
-        let confirm_click = cx.listener(|this, _, window, cx| {
+        let confirm_click = cx.listener(|this, _: &(), window, cx| {
             cx.stop_propagation();
             this.confirm_review_modal(window, cx);
         });
@@ -468,6 +527,13 @@ impl FlowApp {
         body = body.child(table);
 
         if content.note_required {
+            let note_label = match modal.action {
+                ReviewAction::SkipTask { .. } => {
+                    "Why is this task being skipped? This reason is saved on the task file and \
+                     in the run record."
+                }
+                _ => "What should change? This note goes back to code.",
+            };
             body = body.child(
                 div()
                     .flex()
@@ -478,12 +544,12 @@ impl FlowApp {
                             .id("flow-review-note-label")
                             .debug_selector(|| "flow-review-note-label".into())
                             .role(Role::Status)
-                            .aria_label("What should change? This note goes back to code.")
+                            .aria_label(note_label)
                             .test_support()
                             .text_size(px(theme::font_meta()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
-                            .child("What should change? This note goes back to code."),
+                            .child(note_label),
                     )
                     .child(warpui_kit_core::field::text(
                         "flow-review-note",
@@ -521,8 +587,16 @@ impl FlowApp {
             );
         }
 
-        let cancel = review_button("flow-review-cancel", "Cancel", None, !pending, close_cancel);
-        let confirm_button = review_button(
+        let cancel = review_button_action(
+            "flow-review-cancel",
+            "Cancel",
+            None,
+            !pending,
+            move |window, cx| {
+                close_cancel(&(), window, cx);
+            },
+        );
+        let confirm_button = review_button_action(
             "flow-review-confirm",
             content.confirm_label,
             Some(if content.destructive {
@@ -531,7 +605,9 @@ impl FlowApp {
                 theme::accent()
             }),
             can_confirm,
-            confirm_click,
+            move |window, cx| {
+                confirm_click(&(), window, cx);
+            },
         );
         let mut confirm = div().child(confirm_button);
         if content.destructive {
@@ -655,6 +731,83 @@ pub(crate) fn review_button(
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .on_click(on_click)
+        .child(label.to_owned());
+    button = match accent {
+        Some(fill) => button
+            .bg(fill)
+            .text_color(theme::on_accent())
+            .when(enabled, |button| button.hover(|style| style.opacity(0.9))),
+        None => button
+            .border_1()
+            .border_color(theme::line_strong())
+            .bg(theme::panel())
+            .text_color(theme::text())
+            .when(enabled, |button| {
+                button.hover(|style| style.bg(theme::raised()))
+            }),
+    };
+    if !enabled {
+        button = button.opacity(0.5);
+    }
+    button.into_any_element()
+}
+
+/// The keyboard-operable review control used by the shared confirmation and
+/// the Changes review bar: a real tab stop that activates on Enter or Space,
+/// with its accessible name and a visible focus treatment. A disabled one
+/// stays visible at half opacity, announces itself as unavailable, and its
+/// handlers guard the activation.
+type Activate = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
+pub(crate) fn review_button_action(
+    id: impl Into<SharedString>,
+    label: &str,
+    accent: Option<gpui::Rgba>,
+    enabled: bool,
+    on_activate: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let selector: SharedString = id.into();
+    let debug = selector.clone();
+    let activate: Activate = Rc::new(on_activate);
+    let click_activate = Rc::clone(&activate);
+    let key_activate = activate;
+    let accessible = if enabled {
+        label.to_owned()
+    } else {
+        format!("{label}, unavailable")
+    };
+    let mut button = div()
+        .id(selector)
+        .debug_selector(move || debug.to_string())
+        .role(Role::Button)
+        .aria_label(accessible)
+        .test_support()
+        .tab_index(0)
+        .focus_visible(|style| style.bg(theme::raised()))
+        .flex_shrink_0()
+        .h(shell::control_height())
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .rounded(px(6.))
+        .text_size(px(theme::font_control()))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .on_click(move |_, window, cx| {
+            if enabled {
+                click_activate(window, cx);
+            }
+        })
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                if enabled {
+                    key_activate(window, cx);
+                }
+            }
+        })
         .child(label.to_owned());
     button = match accent {
         Some(fill) => button

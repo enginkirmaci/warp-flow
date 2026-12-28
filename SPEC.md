@@ -1,6 +1,6 @@
 # Spec: Runs section redesign — V1
 
-Status: proposed  
+Status: implemented (2026-12-28; umbrella amended for the delivered modules)  
 Date: 2026-12-19  
 Design source: OpenDesign project `warp-flow` (formerly `workflow`; the project
 id is still `workflow`) — Kapsam (P2), `prototype-p2-kapsam.html` and its
@@ -33,18 +33,23 @@ Each module has its own spec under `spec/`.
 
 - **In scope:** Runs board, repository scope list, title-bar shell (status
   group/detail, Ctrl-K search, back/history, list width/auto-fold), New run,
-  Run page head/tabs, Run workspace plus Steps/Workflow rail, Changes and
+  Run page head/tabs, Run workspace plus Steps/Flow rail, Changes and
   Documents tabs.
 - **Out of scope:** Repos, Settings and About redesign; Jira; merge-queue/PR
-  decisions; structured question kinds the engine does not produce; external
-  “Open commit” links; the retired History and top-level Workflow tabs.
+  decisions; external “Open commit” links; the retired History and top-level
+  Workflow tabs.
+- **Added after V1:** structured question kinds `select`, `multi` and `text`
+  (ADR-0034), and typed questions are produced by the engine; the flow store
+  and lifecycle, agent isolation, doctor and gc modules also grew in
+  `warp-flow-core` after the redesign.
 - **Real capabilities added:** separate Paused lane; real repository-document
   sources and source-only New run; real Request changes, Restart from code,
   Restore last good and later approval of a held result.
 - **Kept:** Documents remains a reader with guarded editing of owner files when
   the engine is idle.
-- **Search scope:** Ctrl-K search filters Runs and Repos lists in this version.
-  Settings/About search is deferred.
+- **Search scope:** Ctrl-K search filters Runs and Repos lists, and the
+  Settings/About sections have their own single filter (“Search settings…”);
+  the earlier deferral of Settings/About search was lifted.
 - **Persistent vs session state:** history, selections, rail ratio/collapse,
   scope/filter/query and scroll restoration are in-memory view state. Only
   settings that already persist (for example list width and favorites) keep
@@ -53,8 +58,9 @@ Each module has its own spec under `spec/`.
 ## Tech Stack
 
 - Rust, edition 2024; GPUI `0.3.0` and `gpui-kit` `1.0` for the desktop app.
-- `warpui-kit-core` (`0.2.203`), `warpui-kit-markdown`, `warpui-kit-diff` and
-  `warpui-kit-picker` for shared controls, markdown, diffs and pickers.
+- `warpui-kit-core`, `warpui-kit-markdown`, `warpui-kit-diff` and
+  `warpui-kit-picker` for shared controls, markdown, diffs and pickers,
+  pinned by the `kits-v…` tag in `Cargo.toml`.
 - `warp-flow-core` path dependency for the engine. It stays UI-free, model-free
   and network-free; the app talks to harnesses through the door.
 - Durable state is markdown under `.scratch/<feature-slug>/` only. No database
@@ -95,7 +101,9 @@ spec/
 src/ui/                     app views; existing modules are evolved, new
                             composites live beside them
 src/store/                  scanned run model and pure selectors
-crates/warp-flow-core/      engine; only review-actions changes it
+crates/warp-flow-core/      engine: the run engine plus the flow store,
+                            isolation, doctor, gc and review-action modules;
+                            no UI
 tests/                      headless GPUI probes (existing pattern)
 docs/adr/                   accepted decisions; review actions add ADR(s)
 ```
@@ -153,8 +161,8 @@ Conventions that follow the codebase:
 - **UI probes:** headless GPUI probes for board, title-bar status/search/back,
   New run, Run workspace, Changes and Documents. Rewrite the probes whose
   assumptions change (`board_probe`, `board_reveal_probe`, `run_probe`,
-  `actions_probe`, `new_run_probe`, `screens_probe`, `diff_probe`,
-  `artifacts_probe`, `workflow_probe`, `shortcuts_probe`, `repo_refresh_probe`)
+  `actions_probe`, `new_run_probe`, `screens_probe`, `changes_probe`,
+  `documents_probe`, `workflow_probe`, `shortcuts_probe`, `repo_refresh_probe`)
   and add focused probes for new modules.
 - **Manual check:** run the app at 1500×960 and below 1180 px; check the board
   scroll, 60/40 rail split, waiting question, Changes modals, Documents reader
@@ -195,7 +203,7 @@ Conventions that follow the codebase:
    with real previews, supports source-only creation, copies sources into the
    issue folder durably, and opens the created run in Triage after a scan.
 5. The Run page has exactly Run, Changes and Documents tabs; the Run tab is a
-   resizable 60/40 workspace with a Steps/Workflow rail, a persistent waiting
+   resizable 60/40 workspace with a Steps/Flow rail, a persistent waiting
    question, real selected-step/task records, inline documents and diffs, and
    no fixture-only description of a step.
 6. Changes provides the real task rail, review bar, file list and diff, and
@@ -225,12 +233,15 @@ dependency order:
 - Jira integration (read/write) and the prototype's Jira fixture tickets.
 - Pull-request/merge-queue decisions (`Wait / Skip / Stop`) and external forge
   integrations; warp-flow's merge mode stays local.
-- New structured question kinds (`select`, `multi`, `text`) and per-option
-  intent metadata; engine-generated approval questions remain `yes`/`no`.
+- Per-option intent metadata on question steps; structured question kinds
+  (`select`, `multi`, `text`) were added after V1 (ADR-0034) and the engine
+  generates them, while approval questions remain `yes`/`no`.
 - One-click “Open commit” or “Open in Jira” external links without a real handle.
-- Full-width Repos workflow editor, workflow rename/re-parent fixes, Repos
-  Overview/Gates pages, Settings/About redesign.
-- Adding Ctrl-K search to Settings/About.
+- Full-width Repos flow editor, Repos Overview/Gates pages,
+  Settings/About redesign. Flow rename/duplicate/export/import/delete were
+  added later (flow lifecycle in Repos and `warp-flow-cli flow`).
+- Settings/About search was added later as the section's own single filter
+  (“Search settings…”); it is no longer deferred.
 - Persisting history, per-run selections, rail ratio or collapsed state across
   restarts.
 - A separate `?` shortcut binding (Ctrl+/ remains the shortcut sheet).

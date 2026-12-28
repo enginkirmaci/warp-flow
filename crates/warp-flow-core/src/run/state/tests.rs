@@ -790,10 +790,8 @@ skill = "code"
 
     assert_eq!(runner.run().expect("run"), RunStatus::Done);
     assert!(
-        run_md(&issue)
-            .body
-            .contains("| code | - | 4294967295 | done |"),
-        "the saturated attempt stays a valid row instead of panicking"
+        run_md(&issue).body.contains("| code | - | 2 | done |"),
+        "the saturated row is one spent attempt and the next identity does not wrap"
     );
 }
 

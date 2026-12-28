@@ -1,6 +1,6 @@
 # Spec: Runs shell and board — V1
 
-Status: proposed  
+Status: implemented  
 Depends on: `runs-foundation`  
 Umbrella: [`../SPEC.md`](../SPEC.md) · Map: [`capability-map.md`](capability-map.md)
 
@@ -30,14 +30,17 @@ not auto-folded below 1180 px.
 ### Title-bar lane-status group and detail
 
 - One compact control in the title bar carries exactly one label, on the
-  attention entry: `N waiting on you` in the attention hue and semibold,
-  leading the group. The word is the popover's own heading for that lane, so
-  the bar and the popover cannot drift, and the entry replaces that lane's
-  icon rather than sitting beside it. Every other non-empty lane is an icon
-  and count, in **workflow order** Triage → Landed, with no individual
-  backgrounds. Icons use the lane hues; Running spins respecting reduced
-  motion; Waiting/Blocked/Landed use their attention/live/done hues. With no
-  attention runs the worded entry is simply absent and the icon entries stay.
+  attention entry: `N needs you` — Waiting on you + Blocked as one count — in
+  the attention hue and semibold, leading the group. The word is the same
+  attention concept the rail pip and the OS title use, so the bar and the
+  popover cannot drift, and the entry replaces both attention lanes' icons
+  rather than sitting beside them. Every other non-empty lane is an icon and
+  count, in **flow order** Triage → Landed, with no individual backgrounds.
+  Icons use the lane hues; Running spins respecting reduced motion;
+  Waiting/Blocked/Landed use their attention/live/done hues. With no attention
+  runs the worded entry is absent and the icon entries stay; below 1180 px the
+  group compacts to that attention entry (or a quiet run total when attention
+  is zero).
 - The attention number is the one the rail pip and the OS title show: the runs
   of the active repositories in Waiting on you and Blocked, through the same
   predicate, drawn in the same attention hue. The pip counts no second
@@ -47,8 +50,8 @@ not auto-folded below 1180 px.
   run. A run leaving a lane, or a repository being archived, updates the group
   on the next frame/scan. A scope that names an archived repository still
   shows its runs on the board but contributes nothing to this global group.
-- Accessible name announces the counts of every lane in workflow order (e.g.,
-  "Run statuses: 3 waiting on you, …"). Activating the group opens one
+- Accessible name announces the counts of every lane in flow order (e.g.,
+  "Run statuses: 3 needs you (…), …"). Activating the group opens one
   popover, anchored under it, with a header ("Run statuses", total runs and
   repositories), a section per non-empty lane
   in workflow order, and each lane's runs (title, `repo · step · task` or state
@@ -60,10 +63,11 @@ not auto-folded below 1180 px.
 
 ### Search (Ctrl K)
 
-- The title-bar search field is active on Runs and Repos. Ctrl/Cmd-K focuses
-  and selects it. Its placeholder is "Search runs, repos, gates…" on Runs and
-  "Search repositories…" on Repos. On Settings/About it is not active and no
-  Settings/About search is added (deferred).
+- The title-bar search field is active on Runs, Repos and Settings/About.
+  Ctrl/Cmd-K focuses and selects it. Its placeholder is "Search runs, repos,
+  steps…" on Runs, "Search repositories…" on Repos and "Search settings…" in
+  Settings/About; the Settings/About filter spans the section's groups, the
+  selected group's rows and, on About, the installed family.
 - On Runs, the query filters the board's cards by title, id, repository, lane
   word, current step and task. The Runs list keeps every repository; the board
   header summary and counts reflect the matching cards, and repositories with
@@ -93,8 +97,8 @@ not auto-folded below 1180 px.
 ### Repository scope list (Runs list pane)
 
 - List pane header: "Runs", Refresh and the one filled primary **New run**, then
-  the triage summary `A of M need attention · R runs · D dirty`, Warp Station's
-  segmented repository scope `All / Needs attention / Favorites / Archive`
+  the summary `A of M needs you · R runs · D dirty`, Warp Station's
+  segmented repository scope `All / Repos with work / Favorites / Archive`
   with counts (all four segments always drawn), then a tools row holding only
   the right-aligned `Sort: Attention first / Updated / Name` trigger — there is
   no Tag control. Its menu lists `Attention first`, `Updated` and `Name` as
@@ -105,7 +109,7 @@ not auto-folded below 1180 px.
 - All Repos is the default scope row: active runs at the right and the state
   summary in words beneath (attention-first summary order, non-zero lanes).
   Favorites and Repositories bands follow, using active repositories in the
-  active filter/sort order; a filter without favorites uses `Needs attention`
+  active filter/sort order; a filter without favorites uses `Repos with work`
   or `Archive` as the rest band. A repository row shows its star, name with
   latest age, and states as icon + full word + count (e.g., `1 running`,
   `1 triage`); a dirty tree adds an `uncommitted` mark and label. Repositories
@@ -113,7 +117,8 @@ not auto-folded below 1180 px.
   error shows its note rather than disappearing. Archived repositories are
   excluded from All, attention and the summary, and appear only under the
   Archive chip.
-- Attention means a waiting/blocked run or a dirty tree. Archive is the same
+- "Repos with work" counts a waiting/blocked run or a dirty tree in that
+  repository. Archive is the same
   persisted, reversible marker as in the Repositories list and is global:
   archived repositories leave both lists, the All Repos board and all run
   counts; the Archive chip shows them and selecting one scopes the board to
@@ -141,8 +146,11 @@ not auto-folded below 1180 px.
 
 - The board fills the detail pane. Its header shows the scope title ("All
   Repos" or the repository), the visible state summary in words, the visible
-  run count and the filter menu (`All runs`, `Needs you`, `Running`, `Landed`;
-  `Clear filters` when active). `Needs you` means Waiting on you or Blocked.
+  run count and the filter menu (`Attention First`, `All runs`, `Needs you`,
+  `Running`, `Landed`, `Archived runs`; `Clear filters` when a filter other
+  than the default is active). `Attention First` is the default lens: it
+  narrows the board to Waiting on you and Blocked, and `All runs` restores
+  the full seven-lane order. `Needs you` means Waiting on you or Blocked.
 - Columns are the seven lanes in workflow order: Triage, Ready, Running,
   Waiting on you, Blocked, Paused, Landed. Lane headers show a state dot, the
   lane label and the visible count; only one hairline sits under the header and
@@ -289,10 +297,11 @@ pub(crate) fn board_rows<'a>(
 ## Out of Scope (Deferred)
 
 - Repos/Settings/About visual redesign and Setup/Overview/Gates pages.
-- Search inside Settings/About, persisted history/selection/scroll.
+- Persisted history/selection/scroll; Settings/About search was added later
+  as the section's single filter.
 - A `?` shortcut binding; notifications/desktop badge changes.
 - PR/merge-queue data on cards or when opening a repo.
-- Changing the workflow editor or issue-folder protocol.
+- Changing the flow editor or issue-folder protocol.
 
 ## Open Questions
 

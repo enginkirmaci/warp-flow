@@ -2,8 +2,9 @@
 //!
 //! A gate is nothing language-specific: a command, a working directory, a
 //! timeout and an exit code. On Unix the command runs through `sh -c`; on
-//! Windows through `cmd /C` with `CREATE_NO_WINDOW`, and a timeout reaches the
-//! children `cmd` started with `taskkill /T`. The dispatched gate and the
+//! Windows through `cmd /C`. Both run in their own process group through the
+//! shared [`crate::process`] helper, so a timeout terminates the whole tree
+//! while the captured output stays bounded. The dispatched gate and the
 //! one-shot [`run_once`] the desktop screen offers share that path, so a gate
 //! that passes on one platform is measured by the same code as the other.
 
@@ -19,7 +20,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How many lines of a gate's combined output are kept.
 const TAIL_LINES: usize = 20;
 
-/// How many bytes of a gate's captured output are read back.
+/// How many bytes of a gate's captured output are read back for the
+/// twenty-line tail.
 ///
 /// Only the last [`TAIL_LINES`] lines are ever kept, so reading the whole
 /// capture would load a command's entire output — a build log, a test run —
@@ -28,6 +30,15 @@ const TAIL_LINES: usize = 20;
 /// nineteen more), and it bounds the read whatever the command printed.
 const TAIL_BYTES: u64 = 64 * 1024;
 
+/// The most of a gate's output that is kept as its full log artifact.
+///
+/// The complete output of a failed gate is what a person needs to diagnose the
+/// failure, but an unbounded capture is a record that grows with every retry.
+/// Two megabytes holds a long test or build run while keeping every committed
+/// issue folder bounded; a longer output keeps its last two megabytes and is
+/// marked truncated.
+pub const FULL_LOG_BYTES: usize = 2 * 1024 * 1024;
+
 /// The shell a gate's command runs through, named for error messages.
 #[cfg(unix)]
 const SHELL_NAME: &str = "sh -c";
@@ -35,10 +46,6 @@ const SHELL_NAME: &str = "sh -c";
 /// The shell a one-shot gate's command runs through, named for error messages.
 #[cfg(windows)]
 const SHELL_NAME: &str = "cmd /C";
-
-/// On Windows no console may flash for a command the app runs.
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A check a step's result must pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +75,12 @@ pub enum GateOutcome {
         took: Duration,
         /// The last 20 lines of combined stdout and stderr.
         tail: String,
+        /// The bounded full combined output, after secret redaction. It keeps
+        /// the last [`FULL_LOG_BYTES`] bytes of the command's output.
+        full: String,
+        /// Whether the command printed more than [`FULL_LOG_BYTES`] and the
+        /// beginning of `full` was dropped.
+        truncated: bool,
     },
     /// The command exited non-zero.
     Failed {
@@ -77,6 +90,12 @@ pub enum GateOutcome {
         took: Duration,
         /// The last 20 lines of combined stdout and stderr.
         tail: String,
+        /// The bounded full combined output, after secret redaction. It keeps
+        /// the last [`FULL_LOG_BYTES`] bytes of the command's output.
+        full: String,
+        /// Whether the command printed more than [`FULL_LOG_BYTES`] and the
+        /// beginning of `full` was dropped.
+        truncated: bool,
     },
     /// The command was killed after its timeout.
     TimedOut {
@@ -89,10 +108,11 @@ impl Gate {
     /// Run the gate and report what it did.
     ///
     /// On Unix this spawns `sh -c <command>` with both output streams captured
-    /// together, polls for exit every 50 ms, and kills the whole process group
-    /// on timeout so a shell's children cannot outlive it. On Windows it
-    /// spawns `cmd /C` without a console window and kills the process tree
-    /// with `taskkill /T` on timeout.
+    /// together into a bounded capture (the last [`FULL_LOG_BYTES`] bytes),
+    /// polls for exit every 50 ms, and on timeout sends TERM to the whole
+    /// process group, waits a short grace, then KILLs the group so a shell's
+    /// children cannot outlive it. On Windows it spawns `cmd /C` without a
+    /// console window and ends the process tree with `taskkill /T` on timeout.
     pub fn run(&self) -> Result<GateOutcome> {
         if !self.cwd.is_dir() {
             return Err(Error::Gate {
@@ -103,8 +123,13 @@ impl Gate {
                 ),
             });
         }
-        let executed = execute(self, &self.cwd)?;
-        let tail = tail_lines(&executed.output, TAIL_LINES);
+        let executed = execute(self, &self.cwd, FULL_LOG_BYTES)?;
+        // Redact the whole capture before keeping the last lines: a
+        // multi-line private-key block must be recognized before its header
+        // falls outside the 20-line tail, and a secret must never reach a
+        // record that is committed with the issue folder.
+        let full = crate::redact::redact(&executed.output);
+        let tail = tail_lines(&full, TAIL_LINES);
         Ok(match executed.status {
             None => GateOutcome::TimedOut {
                 took: executed.took,
@@ -112,11 +137,15 @@ impl Gate {
             Some(status) if status.success() => GateOutcome::Passed {
                 took: executed.took,
                 tail,
+                full,
+                truncated: executed.truncated,
             },
             Some(status) => GateOutcome::Failed {
                 code: status.code().unwrap_or(-1),
                 took: executed.took,
                 tail,
+                full,
+                truncated: executed.truncated,
             },
         })
     }
@@ -170,12 +199,12 @@ pub fn run_once(gate: &Gate, repo: &Path) -> Result<GateReport> {
             reason: format!("working directory {} is not a directory", cwd.display()),
         });
     }
-    let executed = execute(gate, &cwd)?;
+    let executed = execute(gate, &cwd, TAIL_BYTES as usize)?;
     Ok(GateReport {
         exit: executed.status.and_then(|status| status.code()),
         timed_out: executed.status.is_none(),
         took: executed.took,
-        tail: tail_lines(&executed.output, TAIL_LINES),
+        tail: tail_lines(&crate::redact::redact(&executed.output), TAIL_LINES),
     })
 }
 
@@ -185,171 +214,55 @@ struct Executed {
     status: Option<ExitStatus>,
     /// How long the command ran.
     took: Duration,
-    /// The command's stdout and stderr, together.
+    /// The command's stdout and stderr, together: the last `limit` bytes of
+    /// the capture.
     output: String,
+    /// Whether the capture held more than `limit` bytes and its beginning was
+    /// dropped.
+    truncated: bool,
 }
 
-/// Run a gate's shell command in `cwd`, capturing both output streams.
+/// Run a gate's shell command in `cwd`, capturing at most the last `limit`
+/// bytes of its combined output.
+///
+/// The bounded capture is held in memory while the command runs, so a noisy
+/// command cannot fill the disk or grow the process without bound. The
+/// timeout, process-group termination and bounded reader join live in
+/// [`crate::process::run`].
 #[cfg(any(unix, windows))]
-fn execute(gate: &Gate, cwd: &Path) -> Result<Executed> {
-    use std::fs;
-    use std::process::Stdio;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::thread;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let capture = std::env::temp_dir().join(format!(
-        "warp-flow-gate-{}-{}-{nanos}.log",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-
-    // Create a new, private capture file: a predictable existing path could
-    // be a pre-created symlink, and a world-readable capture leaks a command's
-    // output to other local users.
-    let stdout = match create_private_capture(&capture) {
-        Ok(file) => file,
-        Err(error) => return Err(Error::io(&capture, error)),
-    };
-    let stderr = match stdout.try_clone() {
-        Ok(file) => file,
-        Err(error) => {
-            let _ = fs::remove_file(&capture);
-            return Err(Error::io(&capture, error));
-        }
-    };
-
-    let started = Instant::now();
+fn execute(gate: &Gate, cwd: &Path, limit: usize) -> Result<Executed> {
     let mut command = shell(&gate.command);
+    command.current_dir(cwd);
     let environment = gate_environment(&gate.env);
     command.envs(
         environment
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str())),
     );
-    let mut child = match command
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = fs::remove_file(&capture);
-            return Err(Error::Gate {
-                gate: gate.name.clone(),
-                reason: format!("could not start `{SHELL_NAME}`: {error}"),
-            });
-        }
-    };
-
-    // A workflow may name any `u64` as `timeout_secs`; `Instant + Duration`
-    // panics when that lands past the clock's representable range. A timeout
-    // with no reachable deadline just means the command may run to completion.
-    let deadline = started.checked_add(gate.timeout);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
-            Err(error) => {
-                kill_tree(&mut child);
-                let _ = fs::remove_file(&capture);
-                return Err(Error::Gate {
-                    gate: gate.name.clone(),
-                    reason: format!("could not wait for the command: {error}"),
-                });
-            }
-        }
-        let now = Instant::now();
-        if let Some(deadline) = deadline {
-            if now >= deadline {
-                kill_tree(&mut child);
-                break None;
-            }
-            thread::sleep(deadline.saturating_duration_since(now).min(POLL_INTERVAL));
-        } else {
-            thread::sleep(POLL_INTERVAL);
-        }
-    };
-    let took = started.elapsed();
-
-    // The capture is already a file, so the tail is a seek and a bounded read:
-    // a command that printed a hundred megabytes costs one 64 KiB read, and a
-    // read that fails is reported instead of reading as "the command said
-    // nothing". The file stays until the tail has been read; a failed cleanup
-    // is not worth failing the gate over.
-    let output = read_tail(&capture, TAIL_BYTES);
-    let _ = fs::remove_file(&capture);
-
+    let mut options =
+        crate::process::Options::new(gate.timeout, crate::process::Capture::Combined { limit });
+    options.poll_interval = POLL_INTERVAL;
+    let captured = crate::process::run(command, options).map_err(|failure| match failure {
+        crate::process::Failure::Spawn(error) => Error::Gate {
+            gate: gate.name.clone(),
+            reason: format!("could not start `{SHELL_NAME}`: {error}"),
+        },
+        crate::process::Failure::Wait(error) => Error::Gate {
+            gate: gate.name.clone(),
+            reason: format!("could not wait for the command: {error}"),
+        },
+    })?;
     Ok(Executed {
-        status,
-        took,
-        output,
+        status: captured.status,
+        took: captured.took,
+        output: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        truncated: captured.truncated,
     })
-}
-
-/// Create a freshly named capture file only this user may read.
-#[cfg(unix)]
-fn create_private_capture(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-/// Create a freshly named capture file with exclusive creation.
-#[cfg(not(unix))]
-fn create_private_capture(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-}
-
-/// The last `limit` bytes of `path`, as text.
-///
-/// Reading starts at `len - limit` and runs to the end, so the cost is the cap
-/// and never the file's size. A seek can land in the middle of a character
-/// (`from_utf8_lossy` replaces the split bytes) and on a line boundary it may
-/// land mid-line; the caller keeps the last [`TAIL_LINES`] lines either way, and
-/// a partial first line changes nothing it would have shown.
-///
-/// A read failure is text, not silence: it reaches the gate's own report as a
-/// sentence naming the file, because an empty tail would read like a command
-/// that printed nothing.
-fn read_tail(path: &Path, limit: u64) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let read = (|| -> std::io::Result<String> {
-        let mut file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        let start = len.saturating_sub(limit);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::with_capacity((len - start) as usize);
-        file.read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    })();
-    match read {
-        Ok(text) => text,
-        Err(error) => format!(
-            "[gate output could not be read back from {}: {error}]",
-            path.display()
-        ),
-    }
 }
 
 /// Run a gate's shell command in `cwd`, capturing both output streams.
 #[cfg(not(any(unix, windows)))]
-fn execute(_gate: &Gate, _cwd: &Path) -> Result<Executed> {
+fn execute(_gate: &Gate, _cwd: &Path, _limit: usize) -> Result<Executed> {
     Err(Error::Unsupported(
         "gates need a shell; this platform has none",
     ))
@@ -383,66 +296,17 @@ fn gate_environment(env: &[(String, String)]) -> Vec<(String, String)> {
 /// The shell command for `line`, ready for `spawn`.
 #[cfg(unix)]
 fn shell(line: &str) -> std::process::Command {
-    use std::os::unix::process::CommandExt as _;
-
     let mut command = std::process::Command::new("sh");
     command.arg("-c").arg(line);
-    // The child leads its own process group so a timeout reaches every
-    // grandchild a compound command left behind.
-    command.process_group(0);
     command
 }
 
-/// The shell command for `line`, ready for `spawn`, without a console window.
+/// The shell command for `line`, ready for `spawn`.
 #[cfg(windows)]
 fn shell(line: &str) -> std::process::Command {
-    use std::os::windows::process::CommandExt as _;
-
     let mut command = std::process::Command::new("cmd");
     command.arg("/C").arg(line);
-    command.creation_flags(CREATE_NO_WINDOW);
     command
-}
-
-/// Kill the child and every process in its group, then reap it.
-#[cfg(unix)]
-fn kill_tree(child: &mut std::process::Child) {
-    use std::process::{Command, Stdio};
-
-    let pid = child.id();
-    // `process_group(0)` made the child its own group leader, so a negative pid
-    // reaches the grandchildren a compound `sh -c` command may have left.
-    let _ = Command::new("sh")
-        .arg("-c")
-        .arg(format!("kill -s KILL -- -{pid}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Kill the child and its whole process tree, then reap it.
-#[cfg(windows)]
-fn kill_tree(child: &mut std::process::Child) {
-    use std::os::windows::process::CommandExt as _;
-    use std::process::{Command, Stdio};
-
-    // `taskkill /T` is how a Windows timeout reaches the children `cmd /C`
-    // started; the flag keeps its own console from flashing.
-    let _ = Command::new("taskkill")
-        .arg("/T")
-        .arg("/F")
-        .arg("/PID")
-        .arg(child.id().to_string())
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// The last `count` lines of `text`, without their line endings.
@@ -645,70 +509,108 @@ mod tests {
         assert!(report.tail.ends_with("line 40"), "{}", report.tail);
     }
 
-    /// A gate that prints far more than [`TAIL_BYTES`] still reports the right
-    /// end of it, and the read back is bounded by the cap rather than the
-    /// file's size.
-    ///
-    /// The check is structural, not timed: a capture written by hand is read
-    /// through [`read_tail`] with the production cap, and the answer is the
-    /// last 20 lines of a file the cap could not have held whole. The proof
-    /// that nothing larger is read is the cap itself — `read_tail` seeks to
-    /// `len - limit` — so the assertion is that the head of the output is
-    /// absent from the tail while the end is exact.
+    /// The full log keeps what the twenty-line tail drops, still redacted;
+    /// the tail stays the fallback it always was.
     #[test]
-    fn a_tail_read_is_bounded_by_the_cap_and_still_right() {
+    fn a_gate_keeps_a_full_redacted_log_past_the_twenty_line_tail() {
         let dir = TempDir::new();
-        let capture = dir.path().join("capture.log");
-        // ~1 MiB of numbered lines, sixteen times the read cap: line 1 is far
-        // outside any 64 KiB tail, line 20000 is the last one.
-        let mut text = String::with_capacity(1_100_000);
-        for number in 1..=20_000 {
-            text.push_str(&format!("line {number} padding padding padding\n"));
+        let command = "for i in $(seq 1 40); do echo \"line $i\"; done; \
+                       echo 'token=SENTINEL_FULL_GATE_TOKEN'; exit 3";
+        let outcome = gate(command, dir.path(), 5_000).run().expect("run");
+        match outcome {
+            GateOutcome::Failed {
+                tail,
+                full,
+                truncated,
+                ..
+            } => {
+                assert_eq!(tail.lines().count(), 20, "{tail}");
+                assert!(tail.starts_with("line 22"), "{tail}");
+                assert!(full.contains("line 1\n"), "the head is kept: {full}");
+                assert!(full.contains("line 40"), "the end is kept: {full}");
+                assert!(
+                    !full.contains("SENTINEL_FULL_GATE_TOKEN"),
+                    "the full log is redacted: {full}"
+                );
+                assert!(full.contains("<redacted>"), "{full}");
+                assert!(!truncated, "40 lines fit in the 2 MiB bound");
+            }
+            other => panic!("expected a failure, got {other:?}"),
         }
-        std::fs::write(&capture, &text).expect("capture");
-        assert!(
-            text.len() as u64 > TAIL_BYTES * 8,
-            "the fixture must dwarf the cap to prove the read is bounded: {}",
-            text.len()
-        );
-
-        let tail = read_tail(&capture, TAIL_BYTES);
-        assert!(
-            tail.len() as u64 <= TAIL_BYTES,
-            "the read is capped at {TAIL_BYTES} bytes, got {}",
-            tail.len()
-        );
-        let lines: Vec<&str> = tail.lines().collect();
-        assert!(
-            lines.len() > TAIL_LINES,
-            "the cap leaves room for far more than {TAIL_LINES} lines, got {}",
-            lines.len()
-        );
-        assert_eq!(tail_lines(&tail, TAIL_LINES), tail_lines(&text, TAIL_LINES));
-        assert!(
-            tail.trim_end()
-                .ends_with("line 20000 padding padding padding"),
-            "the end of the output survives: {:?}",
-            &tail[tail.len().saturating_sub(60)..]
-        );
-        assert!(
-            !tail.contains("line 1 padding"),
-            "the head of a 1 MiB capture is not read back"
-        );
     }
 
-    /// A capture that cannot be opened is a sentence in the report, never an
-    /// empty tail that reads like a silent command.
+    /// RSK-03: a gate's capture is bounded while the command runs, so a noisy
+    /// command cannot grow the capture without limit. The stored full log
+    /// keeps only the last [`FULL_LOG_BYTES`] and is marked truncated; the
+    /// twenty-line tail still names the end.
     #[test]
-    fn an_unreadable_capture_is_a_message_not_silence() {
+    fn a_noisy_gate_capture_is_bounded_to_the_full_log_limit() {
         let dir = TempDir::new();
-        let missing = dir.path().join("gone.log");
-        let tail = read_tail(&missing, TAIL_BYTES);
+        let command = "printf 'FIRST LINE\\n'; \
+                       yes 'gate padding padding padding padding padding padding padding' \
+                           | head -c 6000000; \
+                       printf '\\nLAST LINE\\n'";
+        let outcome = gate(command, dir.path(), 20_000).run().expect("run");
+        match outcome {
+            GateOutcome::Passed {
+                full,
+                tail,
+                truncated,
+                ..
+            } => {
+                assert!(truncated, "6 MB of output is past the 2 MiB full-log bound");
+                assert!(
+                    full.len() <= FULL_LOG_BYTES,
+                    "the capture kept {} bytes, over the {FULL_LOG_BYTES}-byte bound",
+                    full.len()
+                );
+                assert!(
+                    full.len() > FULL_LOG_BYTES - 1024,
+                    "the full log keeps the whole bounded tail, got {} bytes",
+                    full.len()
+                );
+                assert!(
+                    !full.contains("FIRST LINE"),
+                    "the head of the output was dropped"
+                );
+                assert!(
+                    full.trim_end().ends_with("LAST LINE"),
+                    "the end of the output is kept: {:?}",
+                    &full[full.len().saturating_sub(80)..]
+                );
+                assert!(
+                    tail.trim_end().ends_with("LAST LINE"),
+                    "the twenty-line tail names the end: {tail}"
+                );
+            }
+            other => panic!("expected a pass, got {other:?}"),
+        }
+        assert_eq!(FULL_LOG_BYTES, 2 * 1024 * 1024);
+    }
+
+    /// A gate that prints far more than the one-shot tail cap (`TAIL_BYTES`)
+    /// still reports the exact end of its output; the capture never grows past
+    /// what the helper retains.
+    #[test]
+    fn a_noisy_one_shot_gate_keeps_its_tail_bounded() {
+        let dir = TempDir::new();
+        let command = "printf 'HEAD\\n'; \
+                       yes 'line padding padding padding padding padding padding' \
+                           | head -c 500000; \
+                       printf '\\nTAIL END\\n'";
+        let report = run_once(&gate(command, dir.path(), 20_000), dir.path()).expect("run once");
+        assert!(report.passed(), "{report:?}");
         assert!(
-            tail.contains("could not be read back") && tail.contains("gone.log"),
-            "the failure names itself and the file: {tail}"
+            report.tail.len() <= TAIL_BYTES as usize,
+            "the tail kept {} bytes, over the {TAIL_BYTES}-byte bound",
+            report.tail.len()
         );
-        assert!(!tail.is_empty());
+        assert!(
+            report.tail.ends_with("TAIL END"),
+            "the tail keeps the end: {:?}",
+            &report.tail[report.tail.len().saturating_sub(80)..]
+        );
+        assert!(!report.tail.contains("HEAD"), "the head is not in the tail");
     }
 
     #[test]
@@ -718,5 +620,41 @@ mod tests {
         gate.cwd = PathBuf::from("missing");
         let error = run_once(&gate, dir.path()).expect_err("missing cwd");
         assert!(error.to_string().contains("working directory"), "{error}");
+    }
+
+    /// RSK-02: a gate's output is redacted before it is returned, so a secret
+    /// a command prints never reaches an evidence file, a repair or a record.
+    #[test]
+    fn a_gate_tail_redacts_secrets_from_the_capture() {
+        let dir = TempDir::new();
+        let command = "echo 'token=SENTINEL_GATE_TAIL_TOKEN'; \
+                       echo 'ghp_SENTINEL_GATE_TAIL_PREFIX'; \
+                       echo 'password: SENTINEL_GATE_TAIL_PASSWORD'; exit 1";
+        let outcome = gate(command, dir.path(), 5_000).run().expect("run");
+        match outcome {
+            GateOutcome::Failed { tail, .. } => {
+                for secret in [
+                    "SENTINEL_GATE_TAIL_TOKEN",
+                    "SENTINEL_GATE_TAIL_PREFIX",
+                    "SENTINEL_GATE_TAIL_PASSWORD",
+                ] {
+                    assert!(!tail.contains(secret), "{secret} leaked in {tail}");
+                }
+                assert!(tail.contains("<redacted>"), "{tail}");
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+
+        let report = run_once(
+            &gate("echo 'token=SENTINEL_ONCE_TOKEN'", dir.path(), 5_000),
+            dir.path(),
+        )
+        .expect("run once");
+        assert!(
+            !report.tail.contains("SENTINEL_ONCE_TOKEN"),
+            "{:?}",
+            report.tail
+        );
+        assert!(report.tail.contains("<redacted>"), "{:?}", report.tail);
     }
 }

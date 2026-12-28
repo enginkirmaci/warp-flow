@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -14,18 +14,6 @@ use super::*;
 
 /// The attempt budget a run starts with; a repair is one more attempt.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
-
-/// The one shape of question the engine asks: a yes/no approval, with the
-/// `options: yes, no` that goes with it.
-///
-/// The engine is the only producer of `questions/<NN>.md`, so a question's
-/// `kind:` is written here, never read: there is no second author whose word
-/// could override it. A step-declared shape (`select`, `multi`, `text`) is a
-/// graph change — a schema revision, an ADR, an editor field, and an answer
-/// vocabulary that says what `answer_yes`/`answer_no` mean for an answer that
-/// is not yes or no — not an engine tidy. Until then the engine asks exactly
-/// what this constant says.
-pub(crate) const QUESTION_KIND: &str = "approve";
 
 /// Where the engine writes its human-readable log lines.
 ///
@@ -134,6 +122,20 @@ pub fn closed_record_refusal(id: &str, status: &str) -> String {
     format!("`{id}` is closed (`{status}`); there is nothing to start, resume, retry or abandon.")
 }
 
+/// Whether a live engine process holds the run lock for `issue`.
+///
+/// RSK-06: `run.md`'s `running:` field is what a crashed engine leaves behind,
+/// so it is trusted only while this answers true. An issue outside a repository
+/// keeps its lock in the issue folder (the same choice [`Runner::build`] makes);
+/// inside a repository the lock lives in `.git/` when it is a directory and
+/// `.scratch/` otherwise.
+pub(crate) fn live_run_holder(issue: &Path) -> bool {
+    let repo = crate::worktree::Repo::open(issue)
+        .ok()
+        .map(|repo| repo.root);
+    crate::lock::run_driver(repo.as_deref(), issue).is_some()
+}
+
 /// The engine status a closed record stands for: a finished record (`done`,
 /// `merged`) reads as [`RunStatus::Done`], one a person stopped (`abandoned`,
 /// `wontfix`) as [`RunStatus::Abandoned`]. `None` for any other word.
@@ -141,6 +143,20 @@ pub(crate) fn closed_run_status(status: &str) -> Option<RunStatus> {
     match status {
         "done" | "merged" => Some(RunStatus::Done),
         "abandoned" | "wontfix" => Some(RunStatus::Abandoned),
+        _ => None,
+    }
+}
+
+/// The engine status a `run.md` status word names, including the engine's
+/// non-closed `closing` word. `None` for an unknown word.
+pub(crate) fn run_status_of_word(status: &str) -> Option<RunStatus> {
+    match status.trim() {
+        "running" => Some(RunStatus::Running),
+        "waiting" => Some(RunStatus::Waiting),
+        "paused" => Some(RunStatus::Paused),
+        "abandoned" | "wontfix" => Some(RunStatus::Abandoned),
+        "blocked" => Some(RunStatus::Blocked),
+        "done" | "merged" | "closing" => Some(RunStatus::Done),
         _ => None,
     }
 }
@@ -163,6 +179,70 @@ pub enum ResumeReason {
     /// A person's retry of a blocked run: the attempt budgets start again at
     /// 1, and `run.md` says who retried what and when.
     Retry,
+}
+
+/// The front-matter field that records an engine commit obligation (ADR-0032).
+pub(crate) const PENDING_COMMIT_KEY: &str = "pending_commit";
+
+/// The status word a record carries while its closing commit is still owed.
+///
+/// It is not one of the four closed words, so the CLI and app do not present
+/// the run as finished while `pending_commit: done` remains. A record written
+/// by an older engine with `status: done` and the marker is still treated as
+/// owing its commit by [`Runner::load_run`].
+pub(crate) const PENDING_CLOSE_STATUS: &str = "closing";
+
+/// One of the engine's two record-commit obligations (ADR-0032).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingCommit {
+    /// The opening `flow: issue <slug>` commit is owed.
+    Issue,
+    /// The closing `flow: done <slug>` commit is owed.
+    Done,
+}
+
+impl PendingCommit {
+    /// The word recorded in `run.md`'s `pending_commit:` field.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::Done => "done",
+        }
+    }
+
+    /// Parse the recorded word; an unknown word is not an obligation.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "issue" => Some(Self::Issue),
+            "done" => Some(Self::Done),
+            _ => None,
+        }
+    }
+
+    /// The commit subject for the obligation, unchanged from the two commit
+    /// points the engine has always written.
+    pub(crate) fn message(self, issue: &str) -> String {
+        match self {
+            Self::Issue => format!("flow: issue {issue}"),
+            Self::Done => format!("flow: done {issue}"),
+        }
+    }
+}
+
+/// The pending commit obligation a parsed `run.md` records, if any.
+///
+/// Exposed for the CLI and app so they can avoid presenting a record with
+/// `pending_commit: done` as finished without re-reading the engine's rules.
+pub fn pending_commit_of(document: &Document) -> Option<&str> {
+    let value = document.front.get(PENDING_COMMIT_KEY)?.trim();
+    PendingCommit::parse(value).map(PendingCommit::as_str)
+}
+
+/// Whether a parsed `run.md` is a closed record: its status is one of the
+/// closed words and it owes no record commit.
+pub fn is_closed_record(document: &Document) -> bool {
+    let status = document.front.get("status").map(str::trim).unwrap_or("");
+    is_closed_status(status) && pending_commit_of(document).is_none()
 }
 
 /// What a [`Runner`] needs to drive a workflow.
@@ -357,6 +437,8 @@ pub struct Runner<H> {
     /// Each window names the code step and the row boundary before which the
     /// task's lane attempts and edge rounds belong to the previous window.
     pub(crate) task_windows: BTreeMap<u32, TaskWindow>,
+    /// Fresh attempt windows opened by Rerun from step, in record order.
+    pub(crate) step_windows: Vec<StepWindow>,
     /// Whether the run's result is on hold after an `approve-result` `no`.
     ///
     /// The durable marker is `held_result: true` in `run.md`'s front matter.
@@ -390,6 +472,28 @@ pub struct Runner<H> {
     /// block was the door being unavailable, so the run waits instead of
     /// blocking and no attempt, repair or edge is recorded.
     pub(crate) inline_door_wait: Option<Error>,
+    /// The durable record-commit obligation recorded in `run.md`
+    /// (`pending_commit: issue` or `done`, ADR-0032). Set before the commit is
+    /// attempted and cleared only after it succeeds.
+    pub(crate) pending_commit: Option<PendingCommit>,
+    /// The question file this run recorded it is waiting on, relative to the
+    /// issue folder (ADR-0031). `None` for a legacy record: its answer is read
+    /// with the newest-file rule until the next wait binds one.
+    pub(crate) waiting_question: Option<String>,
+    /// The nonce the recorded waiting question file must carry. `None` when
+    /// the record predates the binding.
+    pub(crate) waiting_nonce: Option<String>,
+    /// The SHA-256 hex digest of the pinned `workflow.toml` recorded in
+    /// `run.md` (ADR-0031), fixed when this runner opens the record so a pin
+    /// edited during the run cannot be laundered by a later engine write.
+    pub(crate) pin_hash: Option<String>,
+    /// The pinned agent policy's content hash recorded in `run.md` (ADR-0031),
+    /// fixed the same way.
+    pub(crate) policy_hash: Option<String>,
+    /// Whether the current merge turn stopped to wait for a person to merge a
+    /// pull request (ADR-0035). The wait is not a failed attempt: the evidence
+    /// writer records it as `waiting`, and no row or repair is written.
+    pub(crate) pr_waiting: bool,
 }
 
 /// One failed attempt, as the repair record and the log need it.
@@ -484,7 +588,12 @@ pub(crate) struct LogRow {
     pub(crate) step: String,
     /// The task number in the second column, or `None` for `-`.
     pub(crate) task: Option<u32>,
-    /// The attempt number in the third column.
+    /// The row's durable identity in the third column.
+    ///
+    /// For a harness, gate, merge, cleanup or summary row this is the durable
+    /// round number (`attempts/` suffix) of the attempt; for a `sent-back`
+    /// row it is the round the rework edge took; a question step's row keeps
+    /// its answer-window number.
     pub(crate) attempt: u32,
     /// The outcome in the fourth column.
     pub(crate) outcome: String,
@@ -585,11 +694,54 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
         Issue::open(&issue)?;
 
+        // Pin digests are fixed when the runner opens the issue and verified
+        // against the record when it already carries them (ADR-0031). A pin
+        // edited while the run is live stays mismatched on the next load
+        // instead of being re-hashed into the record by a later write.
+        let mut pin_hash = None;
+        let mut policy_hash = None;
+        let record_path = issue.join("run.md");
+        if let Ok(text) = std::fs::read_to_string(&record_path)
+            && let Ok(document) = Document::parse(&text)
+        {
+            crate::prepare::verify_pin_hashes(&issue, &document)?;
+            pin_hash = document
+                .front
+                .get(crate::prepare::PIN_HASH_KEY)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            policy_hash = document
+                .front
+                .get(crate::prepare::POLICY_HASH_KEY)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+        }
+        if pin_hash.is_none() {
+            pin_hash = crate::prepare::pinned_workflow_hash(&issue)?;
+        }
+        if policy_hash.is_none()
+            && let Some(policy) = &policy
+        {
+            policy_hash =
+                crate::prepare::pinned_policy_hash_for_write(&issue, Some(&policy.agent))?;
+        }
+
         // The dirty-tree rule is the engine's, not a driver's (AGENTS.md,
         // decision 13). It was enforced by the two drivers before this, so a
         // future driver could assemble a `Runner` by hand, start on someone
         // else's uncommitted work, spend its sessions, and only learn at the
         // merge, where `DirtyMain` refuses a checkout the run cannot clean.
+        //
+        // The start preflight also refuses any checkout that is not on `main`
+        // (including a detached HEAD) before a session can start: the commit
+        // points and the merge queue only work on `main` (EN-03). The branch
+        // check is the engine's invariant whether or not a probe opts out of
+        // the dirty-tree check.
+        if let Some(repo) = &repo {
+            crate::prepare::require_main_checkout(&repo.root)?;
+        }
         if require_clean && let Some(repo) = &repo {
             crate::prepare::require_clean_tree(&repo.root)?;
         }
@@ -612,7 +764,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         };
         let run_lock = crate::lock::RunLock::acquire(&lock_folder)?;
 
-        Ok(Self {
+        let mut runner = Self {
             issue,
             workflow,
             policy,
@@ -640,6 +792,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             restarted: Vec::new(),
             restored: Vec::new(),
             task_windows: BTreeMap::new(),
+            step_windows: Vec::new(),
             held_result: false,
             resume,
             edge_floor: 0,
@@ -647,7 +800,22 @@ impl<H: Harness + Send + 'static> Runner<H> {
             agent_fallback: Vec::new(),
             door_wait: false,
             inline_door_wait: None,
-        })
+            pending_commit: None,
+            waiting_question: None,
+            waiting_nonce: None,
+            pin_hash,
+            policy_hash,
+            pr_waiting: false,
+        };
+        let warnings = runner
+            .repo
+            .as_ref()
+            .map(|repo| crate::prepare::preflight_warnings(&repo.root))
+            .unwrap_or_default();
+        for warning in warnings {
+            runner.log_line(&format!("warning: {warning}"));
+        }
+        Ok(runner)
     }
 
     /// Build a runner whose harnesses come from `factory`, one per step.

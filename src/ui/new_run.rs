@@ -27,7 +27,7 @@ use gpui::{
     WeakEntity, Window, div, px, relative,
 };
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use warp_flow_core::graph::Workflow;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, FontTokens, controls, field, fonts, icon, shell};
@@ -38,24 +38,26 @@ use warpui_kit_picker::{
 };
 
 use crate::run_create::{
-    Attachment, FlowChoices, FlowOption, MAX_ATTACHMENT_BYTES, RunEffort, Source,
-    create_issue_with_sources_and_flow_and_effort, flow_choices, folder_for,
-    folder_for_request_or_sources, ready, repository_documents, scratch_folder,
-    unique_attachment_name,
+    Attachment, FlowChoices, FlowOption, MAX_ATTACHMENT_BYTES, RunEffort, RunNaming, Source,
+    create_issue_with_naming, flow_choices, ready, repository_documents, resolve_identity,
+    scratch_folder, title_for_request_or_sources, unique_attachment_name,
 };
 use crate::run_effort::{self, EffortPlan, EffortRow, EffortUnavailable, NotListed};
 use crate::store;
 use crate::theme;
 use crate::ui::plural;
+use crate::ui::run_help::{self, ChecklistState};
 use crate::ui::source_preview::{self, PreviewKind};
 use crate::ui::window::{FlowApp, repo_label};
 
 /// The history overlay key while the New run page is the detail route.
 pub(crate) const NEW_RUN_OVERLAY: &str = "new-run";
 
-/// The honest empty state when the repository has no flow files at all.
-const NO_FLOW_MESSAGE: &str = "No flows in this repository. The run is created unpinned; Start resolves the repository \
-     default.";
+/// The honest empty state when the repository has no flow files at all: the
+/// engine refuses a Start without a flow, so the page never offers an unpinned
+/// run.
+const NO_FLOW_MESSAGE: &str =
+    "No flows in this repository. A run needs a flow to start; create one first.";
 
 /// The step-id column of the Breakdown: wide enough for the longest shipped
 /// step id, narrow enough to leave the model room.
@@ -189,6 +191,23 @@ pub(crate) struct NewRunForm {
     /// The request itself: its first line becomes `spec.md`'s heading and the
     /// rest of the document its body when it is non-empty.
     pub(crate) request: Entity<TextareaState>,
+    /// The optional title field, seeded from the derived request/first-source
+    /// title until a person edits it.
+    pub(crate) title_field: Entity<InputState>,
+    /// The optional slug field, seeded from the effective title's slug until a
+    /// person edits it.
+    pub(crate) slug_field: Entity<InputState>,
+    /// Whether the title field has been edited by a person; while false,
+    /// changes to the request or sources keep re-seeding it.
+    pub(crate) title_edited: bool,
+    /// Whether the slug field has been edited by a person; while false,
+    /// changes to the effective title keep re-seeding it.
+    pub(crate) slug_edited: bool,
+    /// Whether the Flow + Run Setting disclosure is open. The compact summary
+    /// row is always visible; the controls live behind its **Change** action.
+    pub(crate) settings_open: bool,
+    /// The keyboard focus stop for the summary row's **Change** action.
+    pub(crate) settings_focus: FocusHandle,
     /// The repository flow to pin at creation: follow the default until a
     /// person picks another flow, and reset when the repository changes.
     pub(crate) flow_choice: NewRunFlowChoice,
@@ -226,6 +245,10 @@ pub(crate) struct NewRunForm {
     /// Source ids are unique for this page's lifetime, so a re-read after a
     /// remove never reuses a preview key.
     next_source_id: u64,
+    /// The read-only doctor report for the repository and selected flow, and
+    /// the key it was computed for. The preflight band reads the cached report.
+    preflight: Option<warp_flow_core::doctor::DoctorReport>,
+    preflight_key: Option<crate::ui::preflight::NewRunPreflightKey>,
 }
 
 impl NewRunForm {
@@ -297,7 +320,12 @@ impl FlowApp {
 
     /// Move the open page to `repo`: the folder it will write, the slug it
     /// shows and the repository documents its picker lists follow.
-    fn pick_new_run_repository(&mut self, repo: PathBuf, cx: &mut Context<Self>) {
+    fn pick_new_run_repository(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let scratch = scratch_folder(&repo);
         let documents = repository_documents(&document_root(&repo));
         if let Some(form) = self.new_run.as_mut() {
@@ -312,7 +340,7 @@ impl FlowApp {
             form.error = None;
         }
         self.update_new_run_document_rows();
-        self.refresh_new_run_slug(cx);
+        self.refresh_new_run_identity(window, cx);
         cx.notify();
     }
 
@@ -356,8 +384,8 @@ impl FlowApp {
                         theme::accent(),
                         theme::font_control(),
                         true,
-                        cx.listener(move |this, _, _, cx| {
-                            this.pick_new_run_repository(path.clone(), cx)
+                        cx.listener(move |this, _, window, cx| {
+                            this.pick_new_run_repository(path.clone(), window, cx)
                         }),
                     )),
             );
@@ -380,14 +408,56 @@ impl FlowApp {
         let request =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("What should the run do?"));
         // a keystroke changes the derived folder and arms Create
-        cx.subscribe(&request, |this, _, _: &InputEvent, cx| {
-            this.refresh_new_run_slug(cx);
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &request,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_new_run_identity(window, cx);
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        let title_field = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Defaults to the request's first line")
+        });
+        let slug_field =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Generated from the title"));
+        // Editing a name stops the field from following the request again; a
+        // programmatic `set_value` emits no Change, so seeding never counts as
+        // a person's edit.
+        cx.subscribe_in(
+            &title_field,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(form) = this.new_run.as_mut() {
+                        form.title_edited = true;
+                    }
+                    this.refresh_new_run_identity(window, cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &slug_field,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(form) = this.new_run.as_mut() {
+                        form.slug_edited = true;
+                    }
+                    this.refresh_new_run_identity(window, cx);
+                    cx.notify();
+                }
+            },
+        )
         .detach();
         let request_focus = request.read(cx).focus_handle(cx);
+        let settings_focus = cx.focus_handle().tab_stop(true);
         let scratch = scratch_folder(&repo);
-        let slug = folder_for(&scratch, "");
         let id = next_form_id();
         let documents = repository_documents(&document_root(&repo));
         let document_rows: Rc<RefCell<Vec<NewRunDocumentRow>>> = Rc::new(RefCell::new(
@@ -412,12 +482,18 @@ impl FlowApp {
             repo,
             scratch,
             request: request.clone(),
+            title_field,
+            slug_field,
+            title_edited: false,
+            slug_edited: false,
+            settings_open: false,
+            settings_focus,
             flow_choice: NewRunFlowChoice::Default,
             effort_choice: None,
             breakdown_open: false,
             sources: Vec::new(),
             selected: None,
-            slug,
+            slug: String::new(),
             ready: false,
             error: None,
             paste_count: 0,
@@ -426,6 +502,8 @@ impl FlowApp {
             document_rows,
             preview: None,
             next_source_id: 1,
+            preflight: None,
+            preflight_key: None,
         });
         // The workflow editor caches the door's catalog; pick up the file's
         // copy so a refresh that happened after this window loaded is visible,
@@ -475,17 +553,32 @@ impl FlowApp {
 
     /// The flow the page would pin if Create ran now.
     ///
-    /// Following the default resolves to the scanned default when one exists;
-    /// an explicitly picked flow is kept even when a newer scan no longer
-    /// lists it, so the engine refuses it instead of the page silently
-    /// switching to another flow. With no choice the creation stays unpinned.
+    /// Only a flow the current scan offers as usable resolves: the default
+    /// when one exists, or an explicitly picked flow that is still in the
+    /// options. A repository with no flows, an unreadable flow set, a broken
+    /// default or multiple named flows with no choice resolved `None`, and
+    /// Create stays off: the engine refuses an unpinned Start, so creating one
+    /// would only turn a disabled button into a failed Start.
     fn new_run_flow_for_create(&self, form: &NewRunForm) -> Option<String> {
-        match &form.flow_choice {
-            NewRunFlowChoice::Default => self
-                .new_run_flow_choices(&form.repo)
-                .and_then(|choices| choices.default),
-            NewRunFlowChoice::Selected(id) => Some(id.clone()),
-        }
+        let choices = self.new_run_flow_choices(&form.repo)?;
+        let id = self.effective_new_run_flow(form, &choices)?;
+        self.new_run_flow_graph(&form.repo, &id)?
+            .validate_no_placeholders()
+            .ok()?;
+        Some(id)
+    }
+
+    /// Why the resolved flow cannot be pinned yet: an enabled gate still
+    /// carries a `REPLACE:` placeholder, which Save/Add refuse too. `None`
+    /// when no flow resolves or the resolved graph has no placeholders.
+    fn new_run_flow_placeholder_problem(&self, form: &NewRunForm) -> Option<String> {
+        let choices = self.new_run_flow_choices(&form.repo)?;
+        let id = self.effective_new_run_flow(form, &choices)?;
+        let graph = self.new_run_flow_graph(&form.repo, &id)?;
+        graph
+            .validate_no_placeholders()
+            .err()
+            .map(|error| error.to_string())
     }
 
     /// The flow currently shown as picked: the default while following it, or
@@ -609,6 +702,58 @@ impl FlowApp {
         cx.notify();
     }
 
+    /// Open or close the Flow + Run Setting disclosure behind the compact
+    /// summary row.
+    fn toggle_new_run_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_mut() else {
+            return;
+        };
+        form.settings_open = !form.settings_open;
+        cx.notify();
+    }
+
+    /// Open the Flow + Run Setting controls without collapsing them when they
+    /// are already open.
+    fn expand_new_run_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.new_run.as_mut() else {
+            return;
+        };
+        if !form.settings_open {
+            form.settings_open = true;
+            cx.notify();
+        }
+    }
+
+    /// The compact one-line summary above the Flow and Run Setting controls:
+    /// the resolved flow and the chosen effort, with the defaults named as
+    /// `flow max` rather than a value the person has to understand.
+    fn new_run_settings_summary(&self, form: &NewRunForm) -> String {
+        let flow = match self.new_run_flow_choices(&form.repo) {
+            None => "reading flows…".to_owned(),
+            Some(choices) if choices.unavailable_message().is_some() => "unavailable".to_owned(),
+            Some(choices) if !choices.has_flows => "no flow".to_owned(),
+            Some(choices) => self
+                .effective_new_run_flow(form, &choices)
+                .unwrap_or_else(|| "choose a flow".to_owned()),
+        };
+        let effort = match self.new_run_run_setting(form) {
+            RunSetting::Ready(plan) => {
+                if plan.shift == 0 {
+                    "flow max".to_owned()
+                } else {
+                    plan.tier.clone()
+                }
+            }
+            RunSetting::Unavailable(reason) => match reason {
+                EffortUnavailable::NoExplicitEffort => "model default".to_owned(),
+                EffortUnavailable::NoHarnessSteps => "no harness steps".to_owned(),
+                _ => "unavailable".to_owned(),
+            },
+            RunSetting::NoFlow => "—".to_owned(),
+        };
+        format!("Flow: {flow} · Max effort: {effort}")
+    }
+
     /// Pick the usable flow `id` for the page's repository.
     fn select_new_run_flow(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(repo) = self.new_run.as_ref().map(|form| form.repo.clone()) else {
@@ -661,21 +806,99 @@ impl FlowApp {
                 .into_any_element();
         };
         if let Some(message) = choices.unavailable_message() {
+            let repo = form.repo.clone();
             return section
                 .child(flow_message(
                     "flow-new-run-flow-unavailable",
                     message,
                     theme::WARN,
                 ))
+                .child(flow_message(
+                    "flow-new-run-flow-refusal",
+                    "Create run is off until this repository has a usable flow. Open flows to \
+                     fix or create one first."
+                        .to_owned(),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .debug_selector(|| "flow-new-run-open-flows".into())
+                        .child(controls::button(
+                            "flow-new-run-open-flows-button",
+                            "Open flows",
+                            controls::BtnKind::Primary(theme::on_accent()),
+                            theme::accent(),
+                            theme::font_control(),
+                            true,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_flows_from_new_run(repo.clone(), window, cx);
+                            }),
+                        )),
+                )
                 .into_any_element();
         }
         if !choices.has_flows {
+            let repo = form.repo.clone();
+            let reopen_repo = repo.clone();
+            let flows_repo = repo.clone();
             return section
                 .child(flow_message(
                     "flow-new-run-flow-empty",
                     NO_FLOW_MESSAGE.to_owned(),
                     theme::text_muted(),
                 ))
+                .child(flow_message(
+                    "flow-new-run-flow-refusal",
+                    "Create run is off until this repository has a flow; a run without a flow \
+                     cannot start."
+                        .to_owned(),
+                    theme::text_muted(),
+                ))
+                .child(
+                    div()
+                        .debug_selector(|| "flow-new-run-flow-actions".into())
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-new-run-example-flow".into())
+                                .child(controls::button(
+                                    "flow-new-run-example-flow-button",
+                                    "Set up the example flow",
+                                    controls::BtnKind::Primary(theme::on_accent()),
+                                    theme::accent(),
+                                    theme::font_control(),
+                                    true,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_example_flow_from_new_run(
+                                            reopen_repo.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-new-run-create-flow".into())
+                                .child(controls::button(
+                                    "flow-new-run-create-flow-button",
+                                    "Create a flow first",
+                                    controls::BtnKind::Chip,
+                                    theme::accent(),
+                                    theme::font_control(),
+                                    true,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_flows_from_new_run(
+                                            flows_repo.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )),
+                        ),
+                )
                 .into_any_element();
         }
         let selected = self.effective_new_run_flow(form, &choices);
@@ -692,13 +915,383 @@ impl FlowApp {
         }
         section = section.child(options);
         if let Some(note) = choices.note(form.flow_choice.id()) {
+            let note = note.replace("; or leave the run unpinned.", ".");
+            let note = note.replace(", or leave the run unpinned.", ".");
             section = section.child(flow_message(
                 "flow-new-run-flow-note",
                 note,
                 theme::text_muted(),
             ));
         }
+        if let Some(problem) = self.new_run_flow_placeholder_problem(form) {
+            let repo = form.repo.clone();
+            section = section
+                .child(flow_message(
+                    "flow-new-run-flow-placeholders",
+                    format!(
+                        "The selected flow still has an unfilled REPLACE: gate command: \
+                         {problem}. Edit the flow and write its own commands; Create run is off \
+                         until then."
+                    ),
+                    theme::WARN,
+                ))
+                .child(
+                    div()
+                        .debug_selector(|| "flow-new-run-open-flows".into())
+                        .child(controls::button(
+                            "flow-new-run-open-flows-button",
+                            "Open flows",
+                            controls::BtnKind::Primary(theme::on_accent()),
+                            theme::accent(),
+                            theme::font_control(),
+                            true,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_flows_from_new_run(repo.clone(), window, cx);
+                            }),
+                        )),
+                );
+        } else if selected.is_none() {
+            section = section.child(flow_message(
+                "flow-new-run-flow-required",
+                "Choose one of the flows above to pin it. Create run is off until a flow is \
+                 selected."
+                    .to_owned(),
+                theme::text_muted(),
+            ));
+        }
         section.into_any_element()
+    }
+
+    /// The compact Flow + Run Setting summary row: the resolved flow and the
+    /// chosen effort in one line, with a **Change** action that opens the
+    /// controls on demand. The default flow and effort stay zero-config.
+    fn render_new_run_settings_summary(
+        &self,
+        form: &NewRunForm,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let summary = self.new_run_settings_summary(form);
+        let open = form.settings_open;
+        let accessible = if open {
+            format!("{summary}. Hide flow and run setting")
+        } else {
+            format!("{summary}. Change")
+        };
+        let change_label = if open { "Done" } else { "Change" };
+        let change_focus = form.settings_focus.clone();
+        div()
+            .id("flow-new-run-settings-summary")
+            .debug_selector(|| "flow-new-run-settings-summary".into())
+            .role(gpui::Role::Status)
+            .aria_label(accessible)
+            .test_support()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::well())
+            .px(px(10.))
+            .py(px(6.))
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-settings-summary-text".into())
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(summary),
+            )
+            .child(
+                div()
+                    .id("flow-new-run-settings-change")
+                    .debug_selector(|| "flow-new-run-settings-change".into())
+                    .track_focus(&form.settings_focus)
+                    .a11y_button(change_label)
+                    .aria_expanded(open)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .h(shell::control_height())
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme::line_strong())
+                    .bg(theme::panel())
+                    .text_size(px(theme::font_control()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .hover(|style| style.bg(theme::raised()))
+                    .focus_visible(|style| style.bg(theme::raised()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&change_focus, cx);
+                        this.toggle_new_run_settings(cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            this.toggle_new_run_settings(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(change_label),
+            )
+            .into_any_element()
+    }
+
+    /// The optional Title and Slug fields. Both start empty and are seeded from
+    /// the request/first source as it changes; with nothing to derive yet they
+    /// show their placeholders. They are optional: Create stays off until a
+    /// request or a source exists, regardless of what is typed here.
+    fn render_new_run_identity_fields(
+        &self,
+        form: &NewRunForm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .debug_selector(|| "flow-new-run-name-row".into())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(12.))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-name-title".into())
+                    .flex_1()
+                    .min_w(px(220.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(label("Title (optional)"))
+                    .child(
+                        field::text("flow-new-run-title-field", &form.title_field, window, cx)
+                            .aria_label("Run title"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child("Defaults to the request's first line"),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "flow-new-run-name-slug".into())
+                    .flex_1()
+                    .min_w(px(220.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(label("Slug (optional)"))
+                    .child(
+                        field::mono("flow-new-run-slug-field", &form.slug_field, window, cx)
+                            .aria_label("Run folder slug"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child("The folder under .scratch/; made unique if taken"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The compact blocking-flow callout shown while the Flow + Run Setting
+    /// controls are collapsed. It keeps the fix and its actions in reach — a
+    /// no-flow repository offers the one-click example flow without making the
+    /// person find **Change** first — and disappears once the controls open.
+    fn render_new_run_flow_callout(
+        &self,
+        form: &NewRunForm,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let choices = self.new_run_flow_choices(&form.repo)?;
+        let section = div()
+            .debug_selector(|| "flow-new-run-flow".into())
+            .flex()
+            .flex_col()
+            .gap(px(6.));
+        let body = div()
+            .debug_selector(|| "flow-new-run-flow-callout".into())
+            .flex()
+            .flex_col()
+            .gap(px(6.));
+        if let Some(message) = choices.unavailable_message() {
+            let repo = form.repo.clone();
+            return Some(
+                section
+                    .child(
+                        body.child(flow_message(
+                            "flow-new-run-flow-unavailable",
+                            message,
+                            theme::WARN,
+                        ))
+                        .child(flow_message(
+                            "flow-new-run-flow-refusal",
+                            "Create run is off until this repository has a usable flow. Open flows \
+                             to fix or create one first."
+                                .to_owned(),
+                            theme::text_muted(),
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-new-run-open-flows".into())
+                                .child(controls::button(
+                                    "flow-new-run-open-flows-button",
+                                    "Open flows",
+                                    controls::BtnKind::Primary(theme::on_accent()),
+                                    theme::accent(),
+                                    theme::font_control(),
+                                    true,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_flows_from_new_run(repo.clone(), window, cx);
+                                    }),
+                                )),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if !choices.has_flows {
+            let reopen_repo = form.repo.clone();
+            let flows_repo = form.repo.clone();
+            return Some(
+                section
+                    .child(
+                        body.child(flow_message(
+                            "flow-new-run-flow-empty",
+                            NO_FLOW_MESSAGE.to_owned(),
+                            theme::text_muted(),
+                        ))
+                        .child(flow_message(
+                            "flow-new-run-flow-refusal",
+                            "Create run is off until this repository has a flow; a run without a \
+                             flow cannot start."
+                                .to_owned(),
+                            theme::text_muted(),
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-new-run-flow-actions".into())
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .debug_selector(|| "flow-new-run-example-flow".into())
+                                        .child(controls::button(
+                                            "flow-new-run-example-flow-button",
+                                            "Set up the example flow",
+                                            controls::BtnKind::Primary(theme::on_accent()),
+                                            theme::accent(),
+                                            theme::font_control(),
+                                            true,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_example_flow_from_new_run(
+                                                    reopen_repo.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(|| "flow-new-run-create-flow".into())
+                                        .child(controls::button(
+                                            "flow-new-run-create-flow-button",
+                                            "Create a flow first",
+                                            controls::BtnKind::Chip,
+                                            theme::accent(),
+                                            theme::font_control(),
+                                            true,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_flows_from_new_run(
+                                                    flows_repo.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )),
+                                ),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let selected = self.effective_new_run_flow(form, &choices);
+        if let Some(problem) = self.new_run_flow_placeholder_problem(form) {
+            let repo = form.repo.clone();
+            return Some(
+                section
+                    .child(
+                        body.child(flow_message(
+                            "flow-new-run-flow-placeholders",
+                            format!(
+                                "The selected flow still has an unfilled REPLACE: gate command: \
+                                 {problem}. Edit the flow and write its own commands; Create run \
+                                 is off until then."
+                            ),
+                            theme::WARN,
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-new-run-open-flows".into())
+                                .child(controls::button(
+                                    "flow-new-run-open-flows-button",
+                                    "Open flows",
+                                    controls::BtnKind::Primary(theme::on_accent()),
+                                    theme::accent(),
+                                    theme::font_control(),
+                                    true,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_flows_from_new_run(repo.clone(), window, cx);
+                                    }),
+                                )),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if selected.is_none() && !choices.options.is_empty() {
+            return Some(
+                section
+                    .child(
+                        body.child(flow_message(
+                            "flow-new-run-flow-required",
+                            "Choose one of the flows above to pin it. Create run is off until a \
+                             flow is selected."
+                                .to_owned(),
+                            theme::text_muted(),
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-new-run-flow-choose".into())
+                                .child(controls::button(
+                                    "flow-new-run-flow-choose-button",
+                                    "Choose a flow",
+                                    controls::BtnKind::Chip,
+                                    theme::accent(),
+                                    theme::font_control(),
+                                    true,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.expand_new_run_settings(cx);
+                                    }),
+                                )),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        None
     }
 
     /// One usable flow in the Flow choice.
@@ -1007,16 +1600,84 @@ impl FlowApp {
             .into_any_element()
     }
 
-    /// Keep the shown folder and readiness in step with the request and the
-    /// selected path-backed sources.
-    fn refresh_new_run_slug(&mut self, cx: &mut Context<Self>) {
+    /// Keep the seeded title/slug fields, the shown folder and readiness in
+    /// step with the request and the selected path-backed sources.
+    ///
+    /// A field a person has not edited follows the derivation again on every
+    /// change; once edited, it keeps what they typed and the preview resolves
+    /// it through the same blank/unsafe fallback Create uses. Programmatic
+    /// seeding uses `set_value`, which emits no Change, so it never marks a
+    /// field as edited.
+    fn refresh_new_run_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.new_run.as_ref() else {
             return;
         };
-        let request = form.request.read(cx).value().to_string();
+        let request_entity = form.request.clone();
+        let title_entity = form.title_field.clone();
+        let slug_entity = form.slug_field.clone();
+        let scratch = form.scratch.clone();
+        let title_edited = form.title_edited;
+        let slug_edited = form.slug_edited;
+        let request = request_entity.read(cx).value().to_string();
         let sources = form.path_sources();
         let ready = ready(&request, &sources);
-        let slug = folder_for_request_or_sources(&form.scratch, &request, &sources);
+        let derived_title = if ready {
+            title_for_request_or_sources(&request, &sources)
+        } else {
+            String::new()
+        };
+
+        // Seed the title field while it still follows the request/source.
+        if !title_edited {
+            let current = title_entity.read(cx).value().to_string();
+            if current != derived_title {
+                title_entity.update(cx, |state, cx| {
+                    state.set_value(derived_title.clone(), window, cx);
+                });
+            }
+        }
+        let title_text = title_entity.read(cx).value().to_string();
+        let title_naming = title_edited.then_some(title_text.as_str());
+
+        // Seed the slug field from the effective title while it follows it.
+        if !slug_edited {
+            let desired_slug = if ready {
+                resolve_identity(
+                    &scratch,
+                    &request,
+                    &sources,
+                    RunNaming {
+                        title: title_naming,
+                        slug: None,
+                    },
+                )
+                .slug
+            } else {
+                String::new()
+            };
+            let current = slug_entity.read(cx).value().to_string();
+            if current != desired_slug {
+                slug_entity.update(cx, |state, cx| {
+                    state.set_value(desired_slug.clone(), window, cx);
+                });
+            }
+        }
+        let slug_text = slug_entity.read(cx).value().to_string();
+        let slug_naming = slug_edited.then_some(slug_text.as_str());
+        let slug = if ready {
+            resolve_identity(
+                &scratch,
+                &request,
+                &sources,
+                RunNaming {
+                    title: title_naming,
+                    slug: slug_naming,
+                },
+            )
+            .slug
+        } else {
+            String::new()
+        };
         if let Some(form) = self.new_run.as_mut() {
             form.ready = ready;
             form.slug = slug;
@@ -1030,7 +1691,12 @@ impl FlowApp {
     /// 10 MiB file must not stall a frame, so the reads run on the background
     /// executor and only the outcomes come back to the page; the page may have
     /// closed by then, and then nothing is adopted.
-    pub(crate) fn attach_new_run_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn attach_new_run_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(form) = self.new_run.as_ref() else {
             return;
         };
@@ -1040,7 +1706,7 @@ impl FlowApp {
             .iter()
             .map(|source| source.attachment.name.clone())
             .collect();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let outcomes = cx
                 .background_executor()
                 .spawn(async move {
@@ -1059,8 +1725,8 @@ impl FlowApp {
                     outcomes
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.adopt_new_run_sources(form_id, outcomes, cx)
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.adopt_new_run_sources(form_id, outcomes, window, cx)
             });
         })
         .detach();
@@ -1073,6 +1739,7 @@ impl FlowApp {
         &mut self,
         form_id: u64,
         outcomes: Vec<Result<(Source, Attachment), String>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(form) = self.new_run.as_mut() else {
@@ -1098,25 +1765,23 @@ impl FlowApp {
             }
         }
         form.error = (!refusals.is_empty()).then(|| refusals.join(" "));
-        self.refresh_new_run_slug(cx);
+        self.refresh_new_run_identity(window, cx);
         cx.notify();
     }
 
     /// Open the platform's file picker and attach what it returns.
-    pub(crate) fn pick_new_run_attachments(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn pick_new_run_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Attach files".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = task.await {
-                let _ = this.update(cx, |this, cx| this.attach_new_run_paths(paths, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.attach_new_run_paths(paths, window, cx)
+                });
             }
         })
         .detach();
@@ -1129,7 +1794,12 @@ impl FlowApp {
     /// page, so a second paste lands as `paste-2.png` even after one was
     /// removed. A closed page adopts nothing: the paste was for a request that
     /// no longer exists.
-    fn attach_new_run_image(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    fn attach_new_run_image(
+        &mut self,
+        bytes: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if bytes.len() > MAX_ATTACHMENT_BYTES as usize {
             if let Some(form) = self.new_run.as_mut() {
                 form.error =
@@ -1159,13 +1829,13 @@ impl FlowApp {
             },
         );
         form.error = None;
-        self.refresh_new_run_slug(cx);
+        self.refresh_new_run_identity(window, cx);
         cx.notify();
     }
 
     /// Take one source back out; removing the selected tab picks a remaining
     /// source, or the empty state when none is left.
-    fn remove_new_run_source(&mut self, name: &str, cx: &mut Context<Self>) {
+    fn remove_new_run_source(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.new_run.as_mut() else {
             return;
         };
@@ -1187,7 +1857,7 @@ impl FlowApp {
                 Some(selected) => Some(selected.min(form.sources.len() - 1)),
             }
         };
-        self.refresh_new_run_slug(cx);
+        self.refresh_new_run_identity(window, cx);
         cx.notify();
     }
 
@@ -1209,7 +1879,7 @@ impl FlowApp {
     }
 
     /// Add the repository document `label` from the current repository, once.
-    fn add_new_run_document(&mut self, label: &str, cx: &mut Context<Self>) {
+    fn add_new_run_document(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.new_run.as_ref() else {
             return;
         };
@@ -1245,7 +1915,7 @@ impl FlowApp {
                     form.push_source(Some(source), attachment);
                     form.error = None;
                 }
-                self.refresh_new_run_slug(cx);
+                self.refresh_new_run_identity(window, cx);
                 cx.notify();
             }
             Err(error) => {
@@ -1258,7 +1928,8 @@ impl FlowApp {
     }
 
     /// Whether the form can create: a configured repository and a prompt or a
-    /// path-backed source, the very rule the pure layer applies.
+    /// path-backed source, the very rule the pure layer applies, plus a flow
+    /// the scan resolves to pin. A run without a flow cannot start.
     fn new_run_can_create(&self, request: &str) -> bool {
         let Some(form) = self.new_run.as_ref() else {
             return false;
@@ -1268,7 +1939,40 @@ impl FlowApp {
             .repos
             .iter()
             .any(|repo| store::same_path(repo, &form.repo));
-        configured && ready(request, &form.path_sources())
+        configured
+            && ready(request, &form.path_sources())
+            && self.new_run_flow_for_create(form).is_some()
+    }
+
+    /// Leave the New run page for `repo`'s flow view, where the manual
+    /// **Create from default menu** route and the New flow composer live. The
+    /// page already pushed the view it replaced, so closing it consumes that
+    /// entry and opening the repository adds the Repos stop on top.
+    fn open_flows_from_new_run(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.new_run.is_some() {
+            self.close_new_run(window, cx);
+        }
+        self.open_repo_flows(repo, window, cx);
+    }
+
+    /// Leave the New run page for the existing manual first-flow path: the
+    /// flow-scoped editor on the legacy slot carrying the shipped default
+    /// menu. No Agent session is involved and nothing is written until Save.
+    fn open_example_flow_from_new_run(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.new_run.is_some() {
+            self.close_new_run(window, cx);
+        }
+        self.open_default_menu_editor(repo, window, cx);
     }
 
     /// Whether the open document picker is up, for the page's Esc precedence.
@@ -1384,11 +2088,21 @@ impl FlowApp {
         let request = form.request.read(cx).value().to_string();
         let sources = form.path_sources();
         let attachments = form.pasted_attachments();
+        let title_text = form.title_field.read(cx).value().to_string();
+        let slug_text = form.slug_field.read(cx).value().to_string();
+        let naming = RunNaming {
+            title: form.title_edited.then_some(title_text.as_str()),
+            slug: form.slug_edited.then_some(slug_text.as_str()),
+        };
         if !self.new_run_can_create(&request) {
             return;
         }
         let flow = self.new_run_flow_for_create(form);
-        match create_issue_with_sources_and_flow_and_effort(
+        debug_assert!(
+            flow.is_some(),
+            "create is armed only when a flow resolves to pin"
+        );
+        match create_issue_with_naming(
             &repo,
             &request,
             &attachments,
@@ -1398,6 +2112,7 @@ impl FlowApp {
                 tier: form.effort_choice.as_deref(),
                 catalog: &self.settings.catalog,
             },
+            naming,
         ) {
             Ok(key) => {
                 self.pending_run = Some(key);
@@ -1418,6 +2133,59 @@ impl FlowApp {
         }
     }
 
+    /// Refresh the page's read-only preflight when the repository, the
+    /// selected flow or the scanned flow set moved. The report is the same
+    /// collected doctor the CLI prints; the cache lives on the form so a
+    /// render never runs git again for an unchanged page.
+    fn refresh_new_run_preflight(&mut self) {
+        let Some(form) = self.new_run.as_ref() else {
+            return;
+        };
+        let repo = form.repo.clone();
+        let flow = self
+            .new_run_flow_choices(&repo)
+            .and_then(|choices| match &form.flow_choice {
+                NewRunFlowChoice::Default => choices.default.clone(),
+                NewRunFlowChoice::Selected(id) => choices
+                    .options
+                    .iter()
+                    .any(|o| &o.id == id)
+                    .then(|| id.clone()),
+            });
+        let view = self.new_run_repo_view(&repo);
+        let dirty = view.is_some_and(|view| view.dirty);
+        let driver = view.and_then(|view| view.driver.clone());
+        let flows: Vec<crate::ui::preflight::FlowSignature> = view
+            .map(|view| {
+                view.flows
+                    .iter()
+                    .map(|flow| {
+                        (
+                            flow.id.clone(),
+                            flow.revision,
+                            flow.is_valid(),
+                            flow.problem.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let key =
+            crate::ui::preflight::new_run_preflight_key(&repo, flow.clone(), dirty, driver, flows);
+        if self
+            .new_run
+            .as_ref()
+            .is_some_and(|form| form.preflight_key.as_ref() == Some(&key))
+        {
+            return;
+        }
+        let report = warp_flow_core::doctor::doctor_with_flow(&repo, flow.as_deref());
+        if let Some(form) = self.new_run.as_mut() {
+            form.preflight_key = Some(key);
+            form.preflight = Some(report);
+        }
+    }
+
     /// The page itself: header with Back to runs, title/subtitle, Cancel and
     /// Create run; the request and context on the left and the Sources tabs
     /// with the large preview on the right.
@@ -1428,6 +2196,7 @@ impl FlowApp {
     ) -> AnyElement {
         self.ensure_new_run_preview(window, cx);
         self.update_new_run_document_rows();
+        self.refresh_new_run_preflight();
         let Some(form) = self.new_run.as_ref() else {
             return div().into_any_element();
         };
@@ -1435,19 +2204,52 @@ impl FlowApp {
         let request_value = request.read(cx).value().to_string();
         let path_sources = form.path_sources();
         let armed = self.new_run_can_create(&request_value);
-        let folder = if !ready(&request_value, &path_sources) {
+        let request_ready = ready(&request_value, &path_sources);
+        let flow_ready = self.new_run_flow_for_create(form).is_some();
+        let folder = if !request_ready {
             ".scratch/…".to_owned()
         } else {
-            format!(
-                ".scratch/{}",
-                folder_for_request_or_sources(&form.scratch, &request_value, &path_sources)
-            )
+            format!(".scratch/{}", form.slug)
         };
         let repo_configured = self
             .settings
             .repos
             .iter()
             .any(|repo| store::same_path(repo, &form.repo));
+        let checkout_dirty = self
+            .new_run_repo_view(&form.repo)
+            .is_some_and(|view| view.dirty);
+        let settings_open = form.settings_open;
+        let flow_section = if settings_open {
+            Some((
+                self.render_new_run_flow(form, cx),
+                self.render_new_run_run_setting(form, cx),
+            ))
+        } else {
+            None
+        };
+        let flow_callout = if settings_open {
+            None
+        } else {
+            self.render_new_run_flow_callout(form, cx)
+        };
+        let settings_summary = self.render_new_run_settings_summary(form, cx);
+        let identity_fields = self.render_new_run_identity_fields(form, window, cx);
+        let preflight_band = form.preflight.as_ref().and_then(|report| {
+            crate::ui::preflight::render_band(
+                report,
+                "flow-new-run-preflight",
+                "Preflight",
+                crate::ui::preflight::NEW_RUN_SKIP,
+            )
+        });
+        let checklist = (!armed).then(|| {
+            run_help::first_run_checklist(ChecklistState {
+                repo_configured,
+                request_ready,
+                flow_ready,
+            })
+        });
 
         let header = div()
             .debug_selector(|| "flow-new-run-head".into())
@@ -1529,7 +2331,7 @@ impl FlowApp {
             "flow-new-run-request",
             &request_focus,
             window,
-            px(theme::scaled(170.)),
+            px(theme::scaled(140.)),
         )
         .min_h(px(0.))
         .flex_col()
@@ -1540,17 +2342,21 @@ impl FlowApp {
             // `field::area` exposes no paste hook, so the request is the same
             // public pieces: the design's box and the chrome-less editor.
             field::bare_area(&request).h_full().on_paste(
-                move |item: &gpui::ClipboardItem, _, cx| {
+                move |item: &gpui::ClipboardItem, window, cx| {
                     for entry in item.entries() {
                         match entry {
                             gpui::ClipboardEntry::Image(image) => {
                                 let bytes = image.bytes.clone();
-                                flow.update(cx, |this, cx| this.attach_new_run_image(bytes, cx));
+                                flow.update(cx, |this, cx| {
+                                    this.attach_new_run_image(bytes, window, cx);
+                                });
                                 return true;
                             }
                             gpui::ClipboardEntry::ExternalPaths(paths) => {
                                 let paths = paths.paths().to_vec();
-                                flow.update(cx, |this, cx| this.attach_new_run_paths(paths, cx));
+                                flow.update(cx, |this, cx| {
+                                    this.attach_new_run_paths(paths, window, cx);
+                                });
                                 return true;
                             }
                             gpui::ClipboardEntry::String(_) => {}
@@ -1562,17 +2368,16 @@ impl FlowApp {
         );
 
         let picker_element = form.document_picker.clone().into_any_element();
-        let mut left = div()
-            .id("flow-new-run-left-scroll")
-            .debug_selector(|| "flow-new-run-left".into())
+        let mut left_content = div()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .flex_1()
+            .gap(px(10.))
+            .flex_shrink_0()
+            .w_full()
             .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(theme::scaled(shell::DETAIL_PADDING)))
+            .child(label("Request"))
+            .child(request_area)
+            .child(identity_fields)
             .child(label("Repository"))
             .child(self.new_run_repositories(&form.repo, cx))
             .child(
@@ -1600,10 +2405,41 @@ impl FlowApp {
                         )
                     }),
             )
-            .child(self.render_new_run_flow(form, cx))
-            .child(self.render_new_run_run_setting(form, cx))
-            .child(label("Request"))
-            .child(request_area)
+            .when(checkout_dirty, |column| {
+                column.child(
+                    div()
+                        .id("flow-new-run-dirty")
+                        .debug_selector(|| "flow-new-run-dirty".into())
+                        .role(gpui::Role::Status)
+                        .aria_label(
+                            "Uncommitted changes in this checkout: Start and Resume refuse a \
+                             dirty tree outside .scratch/ until they are committed or stashed.",
+                        )
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .bg(theme::well())
+                        .border_1()
+                        .border_color(theme::hairline())
+                        .px(px(8.))
+                        .py(px(6.))
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::WARN)
+                        .whitespace_normal()
+                        .child(
+                            "Uncommitted changes in this checkout: Start and Resume refuse a \
+                             dirty tree outside .scratch/ until they are committed or stashed.",
+                        ),
+                )
+            })
+            .child(settings_summary)
+            .when_some(flow_section, |column, (flow, run_setting)| {
+                column.child(flow).child(run_setting)
+            })
+            .when_some(flow_callout, |column, callout| column.child(callout))
+            .when_some(preflight_band, |column, band| column.child(band))
             .child(label("Context"))
             .child(
                 div()
@@ -1662,7 +2498,7 @@ impl FlowApp {
                     .child(folder),
             );
         if let Some(error) = form.error.clone() {
-            left = left.child(
+            left_content = left_content.child(
                 div()
                     .debug_selector(|| "flow-new-run-error".into())
                     .text_size(px(theme::font_sub()))
@@ -1670,6 +2506,17 @@ impl FlowApp {
                     .child(error),
             );
         }
+        let left = div()
+            .id("flow-new-run-left-scroll")
+            .debug_selector(|| "flow-new-run-left".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(theme::scaled(shell::DETAIL_PADDING)))
+            .child(left_content);
 
         let mut right = div()
             .debug_selector(|| "flow-new-run-sources".into())
@@ -1702,6 +2549,7 @@ impl FlowApp {
         if form.sources.is_empty() {
             right = right.child(
                 div()
+                    .id("flow-new-run-sources-empty")
                     .debug_selector(|| "flow-new-run-sources-empty".into())
                     .flex()
                     .flex_col()
@@ -1710,6 +2558,7 @@ impl FlowApp {
                     .min_h_0()
                     .justify_center()
                     .items_center()
+                    .overflow_y_scroll()
                     .p(px(24.))
                     .child(
                         div()
@@ -1726,8 +2575,18 @@ impl FlowApp {
                             .text_color(theme::text_dim())
                             .child(
                                 "Pick a file or repository document to preview it here. A typed \
-                                 prompt alone is enough to create a run.",
+                                prompt alone is enough to create a run.",
                             ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .pt(px(12.))
+                            .when_some(checklist, |column, checklist| column.child(checklist))
+                            .child(run_help::how_runs_work()),
                     ),
             );
         } else {
@@ -1789,9 +2648,9 @@ impl FlowApp {
                                 .aria_label(format!("Remove source {name}"))
                                 .cursor_pointer()
                                 .p(px(2.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.remove_new_run_source(&remove_name, cx);
+                                    this.remove_new_run_source(&remove_name, window, cx);
                                 }))
                                 .child(icon(
                                     "icons/icon-close.svg",
@@ -1884,9 +2743,11 @@ impl FlowApp {
             .min_w_0()
             .min_h_0()
             .bg(theme::panel())
-            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
-                this.attach_new_run_paths(paths.paths().to_vec(), cx)
-            }))
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.attach_new_run_paths(paths.paths().to_vec(), window, cx)
+                }),
+            )
             .drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.border_color(theme::accent()))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
@@ -1969,6 +2830,61 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn new_run_repo_for_probe(&self) -> Option<PathBuf> {
         self.new_run.as_ref().map(|form| form.repo.clone())
+    }
+
+    /// The raw text in the optional title field, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_title_for_probe(&self, cx: &gpui::App) -> Option<String> {
+        self.new_run
+            .as_ref()
+            .map(|form| form.title_field.read(cx).value().to_string())
+    }
+
+    /// The raw text in the optional slug field, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_slug_field_for_probe(&self, cx: &gpui::App) -> Option<String> {
+        self.new_run
+            .as_ref()
+            .map(|form| form.slug_field.read(cx).value().to_string())
+    }
+
+    /// The title the page would write into `spec.md` right now, for the
+    /// headless probe: the typed title, else the derived one.
+    #[doc(hidden)]
+    pub fn new_run_resolved_title_for_probe(&self, cx: &gpui::App) -> Option<String> {
+        let form = self.new_run.as_ref()?;
+        let request = form.request.read(cx).value().to_string();
+        let sources = form.path_sources();
+        if !ready(&request, &sources) {
+            return None;
+        }
+        let title_text = form.title_field.read(cx).value().to_string();
+        Some(
+            resolve_identity(
+                &form.scratch,
+                &request,
+                &sources,
+                RunNaming {
+                    title: form.title_edited.then_some(title_text.as_str()),
+                    slug: None,
+                },
+            )
+            .title,
+        )
+    }
+
+    /// Whether the Flow + Run Setting disclosure is open, for the headless
+    /// probe.
+    #[doc(hidden)]
+    pub fn new_run_settings_open_for_probe(&self) -> bool {
+        self.new_run.as_ref().is_some_and(|form| form.settings_open)
+    }
+
+    /// The compact Flow + Run Setting summary text, for the headless probe.
+    #[doc(hidden)]
+    pub fn new_run_settings_summary_for_probe(&self) -> Option<String> {
+        let form = self.new_run.as_ref()?;
+        Some(self.new_run_settings_summary(form))
     }
 
     /// The usable flow ids the Flow choice lists for the page's repository,
@@ -2229,7 +3145,8 @@ fn build_document_picker(
             spec,
             PickerTarget::Callback(Box::new(move |value, window, cx| {
                 let value = value.to_owned();
-                let _ = pick_owner.update(cx, |app, cx| app.add_new_run_document(&value, cx));
+                let _ =
+                    pick_owner.update(cx, |app, cx| app.add_new_run_document(&value, window, cx));
                 window.focus(&request_focus, cx);
             })),
             Box::new(move |filter, window, _cx| {
@@ -2523,34 +3440,67 @@ pub(crate) fn button(app: &FlowApp, cx: &mut Context<FlowApp>) -> AnyElement {
     } else {
         (false, "Add a repository first.")
     };
+    let click_target = target.clone();
+    let key_target = target.clone();
+    let click = cx.listener(move |this, _, window, cx| {
+        if let Some(target) = click_target.clone() {
+            this.open_new_run(target, window, cx);
+        }
+    });
+    let key = cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+            if let Some(target) = key_target.clone() {
+                this.open_new_run(target, window, cx);
+            }
+            cx.stop_propagation();
+        }
+    });
     div()
         .id("flow-runs-new")
         .debug_selector(|| "flow-runs-new".into())
         .tooltip(tooltip_text(tip))
-        .child(controls::button_with_icon(
-            "flow-runs-new-button",
-            "New run",
-            controls::BtnKind::Primary(theme::on_accent()),
-            theme::accent(),
-            theme::font_control(),
-            enabled,
-            controls::ButtonIcon(
-                div()
-                    .id("flow-runs-new-icon")
-                    .debug_selector(|| "flow-runs-new-icon".into())
-                    .test_support()
-                    .child(icon(
-                        "icons/icon-plus.svg",
-                        px(theme::icon_small()),
-                        theme::on_accent(),
-                    ))
-                    .into_any_element(),
-            ),
-            cx.listener(move |this, _, window, cx| {
-                if let Some(target) = target.clone() {
-                    this.open_new_run(target, window, cx);
-                }
-            }),
-        ))
+        .child(
+            div()
+                .id("flow-runs-new-button")
+                .debug_selector(|| "flow-runs-new-button".into())
+                .role(gpui::Role::Button)
+                .aria_label("New run")
+                .test_support()
+                .track_focus(&app.runs_new_focus)
+                .when(enabled, |button| button.tab_index(0))
+                .when(enabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.9))
+                        .focus_visible(|style| style.opacity(0.88))
+                })
+                .when(!enabled, |button| button.opacity(0.5))
+                .flex_shrink_0()
+                .h(shell::control_height())
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded(px(6.))
+                .text_size(px(theme::font_control()))
+                .font_weight(FontWeight::MEDIUM)
+                .bg(theme::accent())
+                .text_color(theme::on_accent())
+                .on_click(click)
+                .on_key_down(key)
+                .child(
+                    div()
+                        .id("flow-runs-new-icon")
+                        .debug_selector(|| "flow-runs-new-icon".into())
+                        .test_support()
+                        .flex_shrink_0()
+                        .child(icon(
+                            "icons/icon-plus.svg",
+                            px(theme::icon_small()),
+                            theme::on_accent(),
+                        )),
+                )
+                .child("New run"),
+        )
         .into_any_element()
 }

@@ -29,10 +29,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, Role, SharedString, Window, div, px, relative,
+    AnyElement, ClipboardItem, Context, FontWeight, MouseButton, Role, SharedString, Window, div,
+    px, relative,
 };
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::artifact::Document as ArtifactDocument;
@@ -40,11 +43,14 @@ use warp_flow_core::graph::StepKind;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, icon, motion};
 
+use crate::host::RerunFromStepEligibility;
 use crate::store::{
     self, Repair, Run, RunKey, RunRow, StepEvidence, StepState, StepView, TaskRow, outcome_state,
 };
 use crate::theme;
 use crate::ui::document::{self, DocumentKind, FolderRead};
+use crate::ui::review_modal::review_button_action;
+use crate::ui::run_timing::LiveProgress;
 use crate::ui::task_read::{self, ReadGeneration, TaskRead};
 use crate::ui::view_state::ViewState;
 use crate::ui::window::{DocSlot, FlowApp, ensure_document};
@@ -97,6 +103,19 @@ pub(crate) struct RecordState {
     /// artifacts. They are created in `prepare_run_record`, before the frame
     /// borrows the run, so rendering only reads them.
     slots: BTreeMap<PathBuf, Option<DocSlot>>,
+    /// The Run overflow menu trigger's focus stop, allocated once for the open
+    /// run so the trigger is a real keyboard and pointer focus target.
+    pub(crate) menu_trigger: Option<gpui::FocusHandle>,
+    /// The Run overflow menu's row focus stops and how many rows it rendered
+    /// last frame. The menu lives in the run head, outside the run record, but
+    /// these handles belong to the open run's screen state and reset with it,
+    /// so ArrowUp/ArrowDown can move focus between rows exactly as they were
+    /// drawn.
+    pub(crate) menu_rows: Vec<gpui::FocusHandle>,
+    /// How many focusable rows the menu rendered last frame.
+    pub(crate) menu_row_count: std::cell::Cell<usize>,
+    /// The row Arrow keys last focused, when the menu is open.
+    pub(crate) menu_cursor: Option<usize>,
 }
 
 /// A primary document rendered inline: the real body and its front-matter
@@ -137,6 +156,18 @@ struct RecordRunArtifact {
     note: Option<String>,
 }
 
+/// A gate attempt's full log artifact, read on the background executor.
+///
+/// `text` is the file's content when it was readable; a missing file is a
+/// `note` beside the recorded twenty-line tail, never a blank panel.
+struct GateLog {
+    path: PathBuf,
+    relative: String,
+    text: Option<String>,
+    note: Option<String>,
+    truncated: bool,
+}
+
 /// The result of one record read for one scope.
 struct RecordData {
     scope: RecordScope,
@@ -146,6 +177,9 @@ struct RecordData {
     artifacts: Vec<RecordArtifact>,
     run_artifacts: Vec<RecordRunArtifact>,
     task: Option<Result<TaskRead, String>>,
+    gate_log: Option<GateLog>,
+    /// The host's read-only Rerun from step verdict for this selected step.
+    rerun_eligibility: Result<RerunFromStepEligibility, String>,
 }
 
 /// One attempt entry: the log row and/or the repair record for that attempt.
@@ -240,6 +274,9 @@ impl FlowApp {
         let token = self.run_ui.record.reads.begin();
         self.run_ui.record.pending = Some(scope.clone());
         let read_scope = scope.clone();
+        let host = Arc::clone(&self.host);
+        let rerun_issue = run.dir.clone();
+        let rerun_step = scope.step.clone();
         cx.spawn(async move |this, cx| {
             let data = cx
                 .background_executor()
@@ -252,7 +289,10 @@ impl FlowApp {
                     } else {
                         None
                     };
-                    build_record_data(&read_scope, &run, folder, task_read)
+                    let rerun_eligibility = host
+                        .rerun_from_step_eligibility(&rerun_issue, &rerun_step)
+                        .map_err(|error| error.to_string());
+                    build_record_data(&read_scope, &run, folder, task_read, rerun_eligibility)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -301,7 +341,7 @@ impl FlowApp {
             .child(self.render_record_header(run, step, &selection, state, data, cx));
 
         if step.kind == Some(StepKind::Gate) {
-            if let Some(gate) = self.render_record_gate(run, step, &selection, &outcome, data) {
+            if let Some(gate) = self.render_record_gate(run, step, &selection, &outcome, data, cx) {
                 root = root.child(gate);
             }
         } else {
@@ -351,6 +391,11 @@ impl FlowApp {
         let flag = step.per_task.then_some("per task");
         let tone = state_color(state);
         let outcome = outcome_line(run, step, selection.task, state);
+        let running = evidence_for(run, &step.id, selection.task)
+            .filter(|evidence| evidence.outcome == "running")
+            .and_then(|evidence| {
+                LiveProgress::read(run, evidence, self.run_active(run), SystemTime::now())
+            });
 
         let mut meta = div()
             .id("flow-selected-step-facts")
@@ -378,6 +423,13 @@ impl FlowApp {
                 "flow-record-revision",
                 format!("pinned revision {revision}"),
                 format!("revision {revision}"),
+            ));
+        }
+        if let Some(budget) = run.attempt_budget {
+            meta = meta.child(meta_dot()).child(record_meta(
+                "flow-record-budget-meta",
+                format!("attempt budget {budget}"),
+                format!("attempt budget {budget}"),
             ));
         }
         if let Some(evidence) = evidence_for(run, &step.id, selection.task) {
@@ -498,9 +550,107 @@ impl FlowApp {
                                     .text_color(theme::text_dim())
                                     .child(outcome),
                             )
-                            .child(meta),
+                            .child(meta)
+                            .children(running.as_ref().map(|progress| {
+                                let words = progress.words();
+                                div()
+                                    .id("flow-record-live")
+                                    .debug_selector(|| "flow-record-live".into())
+                                    .role(Role::Status)
+                                    .aria_label(words.clone())
+                                    .test_support()
+                                    .text_size(px(theme::font_micro()))
+                                    .line_height(relative(1.45))
+                                    .text_color(if progress.live {
+                                        theme::BEHIND
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(words)
+                                    .into_any_element()
+                            })),
                     ),
             );
+
+        let (rerun_enabled, rerun_reason, rerun_modal_eligibility) =
+            match data.map(|data| &data.rerun_eligibility) {
+                Some(Ok(RerunFromStepEligibility::Eligible { .. })) => (
+                    true,
+                    None,
+                    data.and_then(|data| data.rerun_eligibility.clone().ok()),
+                ),
+                Some(Ok(RerunFromStepEligibility::Refused { reason })) => (
+                    false,
+                    Some(reason.clone()),
+                    Some(RerunFromStepEligibility::Refused {
+                        reason: reason.clone(),
+                    }),
+                ),
+                Some(Err(error)) => (
+                    false,
+                    Some(format!(
+                        "Could not check whether this step can be rerun: {error}"
+                    )),
+                    None,
+                ),
+                None => (
+                    false,
+                    Some("Checking whether this step can be rerun…".to_owned()),
+                    None,
+                ),
+            };
+        let rerun_key = run.key.clone();
+        let rerun_step = step.id.clone();
+        let activate = cx.listener(move |this, _: &(), window, cx| {
+            if !rerun_enabled {
+                return;
+            }
+            this.open_rerun_modal(
+                rerun_key.clone(),
+                rerun_step.clone(),
+                rerun_modal_eligibility.clone(),
+                window,
+                cx,
+            );
+        });
+        let mut rerun_row = div()
+            .id("flow-selected-step-actions")
+            .debug_selector(|| "flow-selected-step-actions".into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .px(px(theme::scaled(20.)))
+            .py(px(8.))
+            .bg(theme::surface())
+            .border_b_1()
+            .border_color(theme::border_light())
+            .child(review_button_action(
+                "flow-selected-step-rerun",
+                "Rerun from this step…",
+                None,
+                rerun_enabled,
+                move |window, cx| {
+                    activate(&(), window, cx);
+                },
+            ));
+        if let Some(reason) = rerun_reason {
+            rerun_row = rerun_row.child(
+                div()
+                    .id("flow-selected-step-rerun-reason")
+                    .debug_selector(|| "flow-selected-step-rerun-reason".into())
+                    .role(Role::Status)
+                    .aria_label(reason.clone())
+                    .test_support()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.45))
+                    .text_color(theme::text_dim())
+                    .child(reason),
+            );
+        }
+        header = header.child(rerun_row);
 
         if step.per_task {
             let tasks: Vec<&TaskRow> = run.task_rows.iter().collect();
@@ -900,6 +1050,7 @@ impl FlowApp {
         selection: &Selection,
         outcome: &str,
         data: Option<&RecordData>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if step.kind != Some(StepKind::Gate) {
             return None;
@@ -1023,6 +1174,7 @@ impl FlowApp {
             ));
         }
         if let Some(evidence) = evidence_for(run, &step.id, selection.task) {
+            let gate_log = data.and_then(|data| data.gate_log.as_ref());
             if let Some(output) = evidence.output.as_deref() {
                 let heading = match evidence.exit_code {
                     Some(code) => format!("OUTPUT · last 20 lines · exit code {code}"),
@@ -1083,6 +1235,19 @@ impl FlowApp {
                     "No gate output was recorded for this attempt.".to_owned(),
                 ));
             }
+            if let Some(log) = gate_log {
+                section = section.child(self.render_record_gate_log(run, log, cx));
+            } else if evidence.outcome != "running"
+                && evidence.full_log.is_none()
+                && evidence.output.is_some()
+            {
+                section = section.child(status_text(
+                    "flow-record-gate-no-full-log".to_owned(),
+                    "Full gate log was not recorded for this attempt; showing the recorded last \
+                     20 lines."
+                        .to_owned(),
+                ));
+            }
         } else if !matches!(step.state, StepState::Idle | StepState::Skipped) {
             let message = if step.state == StepState::Running {
                 "Gate output is recorded when this step finishes."
@@ -1115,6 +1280,169 @@ impl FlowApp {
             )
             .child(self.record_what_happened_body(run, step, selection, outcome));
         Some(section.into_any_element())
+    }
+
+    /// The full gate log artifact: its path, its bound, Open/Hide and Copy.
+    ///
+    /// The text was read on the background executor with the record; opening
+    /// expands it inline (the path key is the shared artifact expansion
+    /// state), and copying puts the recorded log on the clipboard. Nothing
+    /// here reads a file or invents a line.
+    fn render_record_gate_log(
+        &self,
+        run: &Run,
+        log: &GateLog,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.view_state.artifact_expanded(&run.key, &log.path);
+        let lines = log
+            .text
+            .as_deref()
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        let heading = match lines {
+            0 => format!("FULL LOG · {}", log.relative),
+            count => format!("FULL LOG · {} · {} lines", log.relative, count),
+        };
+        let mut card = div()
+            .id("flow-record-gate-full")
+            .debug_selector(|| "flow-record-gate-full".into())
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .mb(px(theme::scaled(8.)))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::window_chrome())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::scaled(8.)))
+                    .w_full()
+                    .px(px(theme::scaled(10.)))
+                    .pt(px(theme::scaled(8.)))
+                    .pb(px(theme::scaled(4.)))
+                    .child(
+                        div()
+                            .id("flow-record-gate-full-heading")
+                            .debug_selector(|| "flow-record-gate-full-heading".into())
+                            .role(Role::Status)
+                            .aria_label(heading.clone())
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_micro()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_muted())
+                            .child(heading),
+                    )
+                    .child({
+                        let key = run.key.clone();
+                        let path = log.path.clone();
+                        let label = if expanded { "Hide log" } else { "Open log" };
+                        div()
+                            .id("flow-record-gate-open-log")
+                            .debug_selector(|| "flow-record-gate-open-log".into())
+                            .role(Role::Button)
+                            .a11y_button(format!("{label}: {}", log.relative))
+                            .test_support()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|style| style.bg(theme::raised()))
+                            .rounded(px(5.))
+                            .px(px(theme::scaled(6.)))
+                            .py(px(theme::scaled(2.)))
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::accent_ink())
+                            .hover(|style| style.text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.view_state.toggle_artifact(&key, path.clone());
+                                cx.notify();
+                            }))
+                            .child(label)
+                    })
+                    .child({
+                        let text = log.text.clone();
+                        let relative = log.relative.clone();
+                        let enabled = text.is_some();
+                        div()
+                            .id("flow-record-gate-copy-log")
+                            .debug_selector(|| "flow-record-gate-copy-log".into())
+                            .role(Role::Button)
+                            .a11y_button(format!("Copy full gate log {relative}"))
+                            .test_support()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|style| style.bg(theme::raised()))
+                            .rounded(px(5.))
+                            .px(px(theme::scaled(6.)))
+                            .py(px(theme::scaled(2.)))
+                            .text_size(px(theme::font_micro()))
+                            .text_color(if enabled {
+                                theme::accent_ink()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .hover(|style| style.text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(text) = &text {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                    cx.notify();
+                                }
+                                let _ = this;
+                            }))
+                            .child("Copy log")
+                    }),
+            );
+        if log.truncated {
+            card = card.child(
+                div()
+                    .id("flow-record-gate-truncated")
+                    .debug_selector(|| "flow-record-gate-truncated".into())
+                    .role(Role::Status)
+                    .aria_label("The gate output exceeded 2 MB; the full log keeps the last 2 MB.")
+                    .test_support()
+                    .px(px(theme::scaled(10.)))
+                    .pb(px(theme::scaled(6.)))
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::WARN)
+                    .child("The gate output exceeded 2 MB; the full log keeps the last 2 MB."),
+            );
+        }
+        if let Some(note) = &log.note {
+            card = card.child(status_text(
+                "flow-record-gate-full-note".to_owned(),
+                note.clone(),
+            ));
+        }
+        if expanded && let Some(text) = &log.text {
+            card = card.child(
+                div()
+                    .id("flow-record-gate-full-text")
+                    .debug_selector(|| "flow-record-gate-full-text".into())
+                    .role(Role::Status)
+                    .aria_label(format!("Full gate log: {text}"))
+                    .test_support()
+                    .px(px(theme::scaled(10.)))
+                    .pb(px(theme::scaled(8.)))
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .line_height(relative(1.6))
+                    .text_color(theme::text_dim())
+                    .child(if text.trim().is_empty() {
+                        "The gate log is empty.".to_owned()
+                    } else {
+                        text.clone()
+                    }),
+            );
+        }
+        card.into_any_element()
     }
 
     fn render_record_changed_files(
@@ -1940,6 +2268,7 @@ pub(crate) fn task_tab_word(state: StepState) -> &'static str {
         StepState::Failed => "failed",
         StepState::Idle => "not run yet",
         StepState::Skipped => "skipped",
+        StepState::Held => "held",
     }
 }
 
@@ -2060,6 +2389,7 @@ fn build_record_data(
     run: &Run,
     folder: FolderRead,
     task: Option<Result<TaskRead, String>>,
+    rerun_eligibility: Result<RerunFromStepEligibility, String>,
 ) -> RecordData {
     let folder_error = folder.error.clone();
     let step = run.steps.iter().find(|step| step.id == scope.step);
@@ -2329,6 +2659,53 @@ fn build_record_data(
         }
     }
 
+    // A gate attempt's full log is read here, on the background executor that
+    // built the record, so the screen never touches the filesystem in a frame.
+    let gate_log = step
+        .filter(|step| step.kind == Some(StepKind::Gate))
+        .and_then(|_| {
+            run.evidence
+                .iter()
+                .rev()
+                .find(|evidence| {
+                    evidence.step == scope.step
+                        && evidence.task == scope.task
+                        && evidence.kind == "gate"
+                })
+                .or_else(|| {
+                    run.evidence
+                        .iter()
+                        .rev()
+                        .find(|evidence| evidence.step == scope.step && evidence.kind == "gate")
+                })
+        })
+        .and_then(|evidence| {
+            evidence
+                .full_log
+                .as_deref()
+                .map(|relative| (evidence, relative))
+        })
+        .map(|(evidence, relative)| {
+            let relative = relative.trim().to_owned();
+            let path = run.dir.join(&relative);
+            let (text, note) = match std::fs::read_to_string(&path) {
+                Ok(text) => (Some(text), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "The full gate log {relative} could not be read: {error}"
+                    )),
+                ),
+            };
+            GateLog {
+                path,
+                relative,
+                text,
+                note,
+                truncated: evidence.output_truncated,
+            }
+        });
+
     RecordData {
         scope: scope.clone(),
         folder_error,
@@ -2337,6 +2714,8 @@ fn build_record_data(
         artifacts,
         run_artifacts,
         task,
+        gate_log,
+        rerun_eligibility,
     }
 }
 

@@ -139,9 +139,19 @@ fn open_app(
     height: f32,
 ) -> WindowHandle<FlowApp> {
     let host = Arc::new(Host::new());
-    cx.open_window(size(px(width), px(height)), |window, cx| {
-        FlowApp::with_host(Launch { repos }, host, window, cx)
-    })
+    let mut page = None;
+    let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
+        let app = FlowApp::with_host(Launch { repos }, host, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 fn settle(cx: &mut VisualTestContext) {

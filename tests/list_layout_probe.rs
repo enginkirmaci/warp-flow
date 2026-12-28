@@ -13,7 +13,7 @@ use gpui::{
 };
 use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
-use warp_flow::store::{Column, Settings};
+use warp_flow::store::{Column, RunFilter, Settings};
 use warp_flow::theme;
 use warp_flow::ui::window::{FlowApp, Section};
 
@@ -141,6 +141,21 @@ fn seed_repo_with_every_lane(home: &Path, name: &str) -> PathBuf {
 }
 
 fn open_app_at(
+    cx: &mut TestAppContext,
+    repos: Vec<PathBuf>,
+    width: f32,
+    height: f32,
+) -> (WindowHandle<FlowApp>, gpui::Entity<FlowApp>) {
+    let (handle, page) = open_app_raw_at(cx, repos, width, height);
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(RunFilter::All, cx);
+        });
+    });
+    (handle, page)
+}
+
+fn open_app_raw_at(
     cx: &mut TestAppContext,
     repos: Vec<PathBuf>,
     width: f32,
@@ -687,6 +702,153 @@ fn below_1180_the_board_keeps_seven_226px_lanes_and_horizontal_scroll(cx: &mut T
     cleanup(home);
 }
 
+/// L-01/L-02: at 940×520 — the narrowest laptop the review walked — the
+/// title bar keeps New run and Refresh reachable without overlapping, folds
+/// the search box to an icon, drops the family row, compacts the status group
+/// and lets the list toggle (Ctrl+\\) override the auto-fold.
+#[gpui_kit::gpui::test]
+fn at_940_the_title_bar_keeps_new_run_and_refresh_without_overlap(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("narrow-titlebar");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    // The probe builds the window itself, so it binds the app's key table
+    // (`Ctrl+\`) the way the bootstrap does.
+    cx.update(warp_flow::app::bind_keys);
+
+    let repo = seed_repo_with_ends(&home, "repo-a");
+    let (handle, _page) = open_app_at(cx, vec![repo], 940., 520.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    // The list auto-folds at 940, and the primary actions move to the bar.
+    assert!(list_bounds(cx).is_none(), "the Runs list auto-folds at 940");
+    assert!(
+        cx.debug_bounds("flow-runs-new").is_some(),
+        "New run stays reachable in the title bar when the list folds"
+    );
+    assert!(
+        cx.debug_bounds("flow-runs-refresh").is_some(),
+        "Refresh stays reachable in the title bar when the list folds"
+    );
+
+    // Search collapses to a magnifier; the wide field is not drawn, and the
+    // family row gives its room up before the controls do.
+    assert!(
+        cx.debug_bounds("flow-search").is_none(),
+        "the 360 px search field is not drawn at 940"
+    );
+    assert!(
+        cx.debug_bounds("flow-search-toggle").is_some(),
+        "the search icon stands in and still opens search"
+    );
+    for family in [
+        "flow-launch-station",
+        "flow-launch-agent",
+        "flow-launch-notes",
+    ] {
+        assert!(
+            cx.debug_bounds(selector(family)).is_none(),
+            "the family row folds away at 940 ({family})"
+        );
+    }
+    assert!(
+        cx.debug_bounds("flow-status-group").is_some(),
+        "the status group keeps a compact place in the bar"
+    );
+    assert!(
+        cx.debug_bounds("flow-status-total").is_some(),
+        "with no attention the compact group is the quiet run total"
+    );
+    for column in Column::ALL {
+        assert!(
+            cx.debug_bounds(selector(&format!("flow-status-item-{}", column.key())))
+                .is_none(),
+            "the compact title bar drops the {} lane icon; the popover keeps it",
+            column.key()
+        );
+    }
+    click(cx, "flow-status-group");
+    assert!(
+        cx.debug_bounds("flow-status-popover").is_some(),
+        "the compact status control still opens the full popover"
+    );
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+
+    // No two title-bar controls overlap, left to right.
+    let control = |cx: &mut VisualTestContext, name: &str| -> Bounds<Pixels> {
+        cx.debug_bounds(selector(name))
+            .unwrap_or_else(|| panic!("{name} is missing from the 940 px title bar"))
+    };
+    let bar = control(cx, "flow-titlebar");
+    let mut controls: Vec<(&str, Bounds<Pixels>)> = vec![
+        ("Back", control(cx, "flow-back")),
+        ("search", control(cx, "flow-search-toggle")),
+        ("status", control(cx, "flow-status-group")),
+        ("Refresh", control(cx, "flow-runs-refresh")),
+        ("New run", control(cx, "flow-runs-new")),
+        ("list toggle", control(cx, "flow-list-toggle")),
+        ("window controls", control(cx, "close-window")),
+    ];
+    controls.sort_by(|left, right| {
+        f32::from(left.1.origin.x)
+            .partial_cmp(&f32::from(right.1.origin.x))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (name, item) in &controls {
+        assert!(
+            item.origin.x >= bar.origin.x
+                && item.origin.x + item.size.width <= bar.origin.x + bar.size.width,
+            "{name} is inside the title bar: {item:?} bar {bar:?}"
+        );
+    }
+    for pair in controls.windows(2) {
+        let (left_name, left) = &pair[0];
+        let (right_name, right) = &pair[1];
+        assert!(
+            left.origin.x + left.size.width <= right.origin.x,
+            "{left_name} overlaps {right_name} at 940: {left:?} vs {right:?}"
+        );
+    }
+
+    // Ctrl+\ overrides the auto-fold, and the toggle cuts both ways; while
+    // the list is drawn its own New run/Refresh are the controls.
+    cx.simulate_keystrokes("ctrl-\\");
+    settle(cx);
+    assert!(
+        list_bounds(cx).is_some(),
+        "Ctrl+\\ shows the list at 940 instead of staying folded"
+    );
+    assert!(
+        has_label(cx, "Hide the list (Ctrl+\\)"),
+        "the toggle follows the overridden visibility"
+    );
+    assert!(
+        cx.debug_bounds("flow-runs-new").is_some(),
+        "New run remains on screen inside the shown list"
+    );
+    click(cx, "flow-list-toggle");
+    assert!(
+        list_bounds(cx).is_none(),
+        "the toggle folds the list back away at 940"
+    );
+    assert!(
+        cx.debug_bounds("flow-runs-new").is_some(),
+        "New run moves back to the title bar when the list folds"
+    );
+
+    // New run opens the form from the title bar.
+    click(cx, "flow-runs-new");
+    assert!(
+        cx.debug_bounds("flow-new-run").is_some(),
+        "the title-bar New run opens the New run page"
+    );
+
+    cleanup(home);
+}
+
 #[gpui_kit::gpui::test]
 fn a_wrapped_state_line_grows_the_all_repos_row_instead_of_clipping_it(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -738,7 +900,7 @@ fn the_runs_scope_chips_and_the_board_filter_are_different_controls(cx: &mut Tes
     cx.update(|window, _| window.activate_window());
     settle(cx);
 
-    // Grammar: the scope row mirrors Warp Station — All, Needs attention,
+    // Grammar: the scope row mirrors Warp Station — All, Repos with work,
     // Favorites, Archive, each count outside the word — and the board filter
     // names itself and says "Show:".
     assert!(
@@ -746,8 +908,8 @@ fn the_runs_scope_chips_and_the_board_filter_are_different_controls(cx: &mut Tes
         "the All chip keeps its count as a separate badge"
     );
     assert!(
-        has_label(cx, "Needs attention, 3"),
-        "the Needs attention chip is the repository scope, not the run filter"
+        has_label(cx, "Repos with work, 3"),
+        "the Repos with work chip is the repository scope, not the run filter"
     );
     assert!(
         !has_label(cx, "Repositories:"),
@@ -759,7 +921,7 @@ fn the_runs_scope_chips_and_the_board_filter_are_different_controls(cx: &mut Tes
     );
     for stray in [
         "All 3",
-        "Needs attention 3",
+        "Repos with work 3",
         "All repositories, 3",
         "Show: All runs",
     ] {

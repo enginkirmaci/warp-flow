@@ -146,6 +146,13 @@ pub fn prepare_with_flow(issue: &Path, flow: Option<&str>) -> Result<Prepared> {
     // Everything a run needs is validated before the harness is contacted, so
     // a bad workflow cannot leave a session behind.
     let repo = Repo::open(issue)?;
+    // A run commits its record and merges only on `main`; refusing any other
+    // checkout here, before a flow is resolved or a host is contacted, keeps
+    // sessions from being spent on work whose commit points would be skipped.
+    require_main_checkout(&repo.root)?;
+    // A tampered pin is refused before its bytes are read as a graph: the
+    // record and the pin stay untouched for a person (ADR-0031).
+    verify_recorded_pin(issue)?;
     let ResolvedSource {
         workflow,
         flow_id,
@@ -175,6 +182,185 @@ pub fn prepare_with_flow(issue: &Path, flow: Option<&str>) -> Result<Prepared> {
         workflow_path,
         state,
     })
+}
+
+/// The `run.md` field recording the SHA-256 of the pinned `workflow.toml`.
+pub(crate) const PIN_HASH_KEY: &str = "pin_hash";
+
+/// The `run.md` field recording the pinned policy's content hash.
+pub(crate) const POLICY_HASH_KEY: &str = "policy_hash";
+
+/// Verify the pin digests a run's `run.md` records against the files currently
+/// pinned in the issue folder (ADR-0031).
+///
+/// A legacy record without either digest is accepted; its next engine write
+/// records them. A digest that does not match is a refusal naming the file,
+/// and nothing is written: the record and the pin are left for a person.
+pub(crate) fn verify_pin_hashes(issue: &Path, document: &Document) -> Result<()> {
+    let recorded_pin = document
+        .front
+        .get(PIN_HASH_KEY)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let recorded_policy = document
+        .front
+        .get(POLICY_HASH_KEY)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if recorded_pin.is_none() && recorded_policy.is_none() {
+        return Ok(());
+    }
+    let run_path = issue.join("run.md");
+    if let Some(recorded) = recorded_pin {
+        let pin = layout::pinned_workflow(issue);
+        let bytes = fs::read(&pin).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::Run(format!(
+                    "the pinned workflow `{}` recorded by `{}` is missing, so its `pin_hash` \
+                     cannot be verified; restore the pin or start a new run",
+                    pin.display(),
+                    run_path.display()
+                ))
+            } else {
+                Error::io(&pin, error)
+            }
+        })?;
+        let actual = crate::hash::sha256_hex(&bytes);
+        if actual != recorded.to_ascii_lowercase() {
+            return Err(Error::Run(format!(
+                "the pinned workflow `{}` does not match the `pin_hash` recorded in `{}` \
+                 (recorded `{recorded}`, now `{actual}`); the pin was changed after the run \
+                 started — restore it or start a new run",
+                pin.display(),
+                run_path.display()
+            )));
+        }
+    }
+    if let Some(recorded) = recorded_policy {
+        let expected_agent = document
+            .front
+            .get("policy")
+            .and_then(|value| value.split('@').next())
+            .map(str::trim)
+            .filter(|agent| !agent.is_empty());
+        let pinned = pinned_policy_state(issue, expected_agent)?;
+        let Some((path, actual)) = pinned else {
+            return Err(Error::Run(format!(
+                "`{}` records `policy_hash: {recorded}` but no agent policy is pinned under \
+                 `{}`; restore the pinned policy or start a new run",
+                run_path.display(),
+                layout::pinned_agents_dir(issue).display()
+            )));
+        };
+        if actual != recorded.to_ascii_lowercase() {
+            return Err(Error::Run(format!(
+                "the pinned agent policy `{}` does not match the `policy_hash` recorded in `{}` \
+                 (recorded `{recorded}`, now `{actual}`); the pin was changed after the run \
+                 started — restore it or start a new run",
+                path.display(),
+                run_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify the hashes a `run.md` at `issue` records, when the file exists.
+fn verify_recorded_pin(issue: &Path) -> Result<()> {
+    let run_path = issue.join("run.md");
+    let text = match fs::read_to_string(&run_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::io(&run_path, error)),
+    };
+    let document = Document::parse(&text).map_err(|error| error.at_path(&run_path))?;
+    verify_pin_hashes(issue, &document)
+}
+
+/// The SHA-256 hex digest of the pinned `workflow.toml`, when it exists.
+pub(crate) fn pinned_workflow_hash(issue: &Path) -> Result<Option<String>> {
+    let pin = layout::pinned_workflow(issue);
+    match fs::read(&pin) {
+        Ok(bytes) => Ok(Some(crate::hash::sha256_hex(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::io(&pin, error)),
+    }
+}
+
+/// The pinned policy's content hash when the expected policy file exists.
+///
+/// Used when writing `run.md`; a runner without a pinned policy file (a
+/// synthetic unit-test runner) simply records none.
+pub(crate) fn pinned_policy_hash_for_write(
+    issue: &Path,
+    agent: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(agent) = agent else {
+        return Ok(None);
+    };
+    let path = layout::pinned_policy(issue, agent);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let policy = Policy::read(&path)?;
+    Ok(Some(policy.content_hash()))
+}
+
+/// The pinned policy for `expected_agent` (or the single pinned policy when no
+/// agent is named), with its content hash and path.
+fn pinned_policy_state(
+    issue: &Path,
+    expected_agent: Option<&str>,
+) -> Result<Option<(PathBuf, String)>> {
+    if let Some(agent) = expected_agent {
+        let path = layout::pinned_policy(issue, agent);
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                let policy = Policy::read(&path)?;
+                return Ok(Some((path, policy.content_hash())));
+            }
+            Ok(_) => {
+                return Err(Error::Run(format!(
+                    "the pinned agent policy `{}` is not a file",
+                    path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Run(format!(
+                    "the pinned agent policy `{}` is missing; restore it or start a new run",
+                    path.display()
+                )));
+            }
+            Err(error) => return Err(Error::io(&path, error)),
+        }
+    }
+    let folder = layout::pinned_agents_dir(issue);
+    let read = match fs::read_dir(&folder) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::io(&folder, error)),
+    };
+    let mut found: Vec<(PathBuf, String)> = Vec::new();
+    for item in read {
+        let item = item.map_err(|error| Error::io(&folder, error))?;
+        let path = item.path();
+        if path.is_dir()
+            || path.extension().and_then(|extension| extension.to_str()) != Some("toml")
+        {
+            continue;
+        }
+        let policy = Policy::read(&path)?;
+        found.push((path, policy.content_hash()));
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        _ => Err(Error::Run(format!(
+            "more than one agent policy is pinned under `{}`; there is no single `policy_hash` \
+             to verify",
+            folder.display()
+        ))),
+    }
 }
 
 /// A workflow and where preparation read it from.
@@ -445,6 +631,16 @@ impl Prepared {
     pub fn require_clean(&self) -> Result<()> {
         require_clean_tree(&self.repo.root)
     }
+
+    /// Early warnings about the repository setup, before any session starts.
+    ///
+    /// The run's record lives under `.scratch/`; the engine commits that
+    /// folder to `main`, so a repository that does not ignore `.scratch/`
+    /// publishes its run records. This is a warning, not a refusal: the engine
+    /// needs the folder committable to keep its two commit points.
+    pub fn warnings(&self) -> Vec<String> {
+        preflight_warnings(&self.repo.root)
+    }
 }
 
 /// Refuse a working tree that is dirty outside the engine's issue folders.
@@ -458,6 +654,7 @@ impl Prepared {
 /// Returns [`Error::Run`] naming the first dirty path outside `.scratch/`, or a
 /// git failure when the status cannot be read.
 pub(crate) fn require_clean_tree(repo_root: &Path) -> Result<()> {
+    require_main_checkout(repo_root)?;
     let root = canonical_or_self(repo_root);
     let status = git(&root, &["status", "--porcelain", "-z"])?;
     if let Some(path) = dirty_entries(&status)
@@ -471,6 +668,71 @@ pub(crate) fn require_clean_tree(repo_root: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Refuse a checkout that is not on `main`, naming the branch or detached HEAD
+/// and how to fix it.
+///
+/// Warp-flow commits its issue folders and merges task branches only on
+/// `main`; starting on another branch or a detached HEAD would spend sessions
+/// and then skip both commit points. Only `main` is supported (no alternative
+/// main-branch configuration).
+///
+/// # Errors
+///
+/// Returns [`Error::Run`] naming the checked-out branch (or detached HEAD), or
+/// a git failure when the branch cannot be read.
+pub(crate) fn require_main_checkout(repo_root: &Path) -> Result<()> {
+    let root = canonical_or_self(repo_root);
+    let branch = checked_out_branch(&root)?;
+    match branch.as_deref() {
+        Some("main") => Ok(()),
+        Some(branch) => Err(Error::Run(format!(
+            "the repository checkout {} is on branch `{branch}`, not `main`; warp-flow starts \
+             only on `main` — check out `main` and start again",
+            root.display()
+        ))),
+        None => Err(Error::Run(format!(
+            "the repository checkout {} is on a detached HEAD, not `main`; warp-flow starts \
+             only on `main` — check out `main` and start again",
+            root.display()
+        ))),
+    }
+}
+
+/// The branch checked out in `dir`, or `None` for a detached HEAD.
+fn checked_out_branch(dir: &Path) -> Result<Option<String>> {
+    let run = git_output(dir, &["symbolic-ref", "--short", "-q", "HEAD"])?;
+    if !run.status.success() {
+        return Ok(None);
+    }
+    let branch = String::from_utf8_lossy(&run.stdout).trim().to_owned();
+    Ok((!branch.is_empty()).then_some(branch))
+}
+
+/// Whether `.scratch/` is ignored by the repository's ignore rules.
+fn scratch_ignored(repo_root: &Path) -> bool {
+    git_output(repo_root, &["check-ignore", "-q", "--", ".scratch"])
+        .map(|run| run.status.success())
+        .unwrap_or(false)
+}
+
+/// Early non-fatal setup warnings for a repository, before any session starts.
+///
+/// The engine commits the issue folder to `main`, so a repository that does
+/// not ignore `.scratch/` will publish run records; the warning names that
+/// once instead of refusing a valid (and, in this suite, standard) setup.
+pub(crate) fn preflight_warnings(repo_root: &Path) -> Vec<String> {
+    let root = canonical_or_self(repo_root);
+    if scratch_ignored(&root) {
+        Vec::new()
+    } else {
+        vec![format!(
+            "`.scratch/` is not ignored in {}; run records under `.scratch/` will be committed \
+             to `main`",
+            root.display()
+        )]
+    }
 }
 
 /// Reject a harness step whose skill this build does not ship, before any run.
@@ -502,39 +764,11 @@ fn check_skills(workflow: &Workflow) -> Result<()> {
 /// The issue's title: `spec.md`'s front-matter `title:`, else its first
 /// `# ` heading, else the folder name.
 ///
-/// The title is the run's identity and it is data, so it has one schema rather
-/// than "whatever heading the body opens with": a brief that starts
-/// `# Implementation plan` must not rename its run. A malformed front matter
-/// has no keys to read, so the body's heading is all that is left; a blank
-/// `title:` is no title, not an empty one.
+/// One resolver for the run screen (`prepare`) and the closing report
+/// (`summary`): [`crate::summary::spec_title`] owns the rule, so the two cannot
+/// disagree about what the issue is called (EN-06).
 fn title_of(issue: &Path) -> String {
-    let spec = fs::read_to_string(issue.join("spec.md")).unwrap_or_default();
-    let document = Document::parse(&spec).ok();
-    let titled = document
-        .as_ref()
-        .and_then(|document| document.front.get("title"))
-        .map(str::trim)
-        .filter(|title| !title.is_empty());
-    if let Some(title) = titled {
-        return title.to_owned();
-    }
-    let body = document.map_or(spec, |document| document.body);
-    body.lines()
-        .find_map(|line| {
-            line.strip_prefix("# ")
-                .map(str::trim)
-                .filter(|heading| !heading.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| folder_name(issue))
-}
-
-/// The last path segment, or the whole path when there is none.
-fn folder_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| path.display().to_string())
+    crate::summary::spec_title(issue)
 }
 
 /// A path with its symlinks resolved when possible, so a prefix means what it
@@ -584,16 +818,21 @@ pub(crate) fn dirty_entries(status: &str) -> Vec<PathBuf> {
     paths
 }
 
-/// Run one git command in `dir` and return its standard output.
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+/// Run one git command in `dir`, returning its output whatever the exit code.
+fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+    Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|error| Error::Run(format!("could not run git in {}: {error}", dir.display())))?;
+        .map_err(|error| Error::Run(format!("could not run git in {}: {error}", dir.display())))
+}
+
+/// Run one git command in `dir` and return its standard output.
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = git_output(dir, args)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let reason = stderr
@@ -1452,5 +1691,42 @@ agent = "{agent}"
         // The valid legacy default still prepares when the selection is absent:
         // the checks refuse the chosen flow, they do not poison the set.
         prepare(&issue).expect("the legacy default is valid");
+    }
+
+    #[test]
+    fn preparation_refuses_a_feature_branch_checkout() {
+        let dir = TempDir::new();
+        let (root, issue) = fixture(&dir);
+        run_git(&root, &["checkout", "--quiet", "-b", "feature"]);
+        let error = prepare(&issue).expect_err("a feature branch is refused");
+        let text = error.to_string();
+        assert!(text.contains("main"), "{text}");
+        assert!(text.contains("feature"), "{text}");
+        assert!(text.contains("check out `main`"), "{text}");
+    }
+
+    #[test]
+    fn preparation_refuses_a_detached_head() {
+        let dir = TempDir::new();
+        let (root, issue) = fixture(&dir);
+        run_git(&root, &["checkout", "--quiet", "--detach", "HEAD"]);
+        let error = prepare(&issue).expect_err("a detached HEAD is refused");
+        let text = error.to_string();
+        assert!(text.contains("detached HEAD"), "{text}");
+        assert!(text.contains("main"), "{text}");
+    }
+
+    #[test]
+    fn warnings_name_a_non_ignored_scratch_folder() {
+        let dir = TempDir::new();
+        let (_root, issue) = fixture(&dir);
+        let prepared = prepare(&issue).expect("prepares");
+        let warnings = prepared.warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(".scratch/") && warning.contains("not ignored")),
+            "a repository without .gitignore yields the early warning: {warnings:?}"
+        );
     }
 }

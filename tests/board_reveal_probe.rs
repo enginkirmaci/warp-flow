@@ -99,9 +99,19 @@ fn commit(repo: &Path) {
 /// A window deliberately smaller than the board, so both axes can scroll.
 fn open_app(cx: &mut TestAppContext, repos: Vec<PathBuf>) -> WindowHandle<FlowApp> {
     let host = Arc::new(Host::new());
-    cx.open_window(size(px(900.), px(700.)), |window, cx| {
-        FlowApp::with_host(Launch { repos }, host, window, cx)
-    })
+    let mut page = None;
+    let handle = cx.open_window(size(px(900.), px(700.)), |window, cx| {
+        let app = FlowApp::with_host(Launch { repos }, host, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(warp_flow::store::RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 fn settle(cx: &mut VisualTestContext) {

@@ -1,8 +1,8 @@
 # Implementation Plan: Repositories — Add, flows and flow detail (Benim)
 
-Source specs: [`SPEC-repositories.md`](../SPEC-repositories.md) and the module
-specs under [`spec/`](../spec/). Capability map:
-[`spec/capability-map-repositories.md`](../spec/capability-map-repositories.md).
+Source specs: [`SPEC-repositories.md`](../../SPEC-repositories.md) and the module
+specs under [`spec/`](../../spec/). Capability map:
+[`spec/capability-map-repositories.md`](../../spec/capability-map-repositories.md).
 
 ## Overview
 

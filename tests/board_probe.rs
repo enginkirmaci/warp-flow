@@ -11,7 +11,7 @@ use gpui::{Modifiers, Point, Role, TestAppContext, VisualTestContext, WindowHand
 use gpui_kit::test::TestQueryExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use warp_flow::app::Launch;
-use warp_flow::store::Column;
+use warp_flow::store::{Column, RunFilter};
 use warp_flow::theme;
 use warp_flow::ui::screens::Screen;
 use warp_flow::ui::window::{FlowApp, Section};
@@ -117,6 +117,21 @@ fn open_app(
     cx: &mut TestAppContext,
     repos: Vec<PathBuf>,
 ) -> (WindowHandle<FlowApp>, gpui::Entity<FlowApp>) {
+    let (handle, page) = open_app_raw(cx, repos);
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(RunFilter::All, cx);
+        });
+    });
+    (handle, page)
+}
+
+/// Open the board on its real default lens (Attention First) without
+/// switching to All runs: the default-board probes use this.
+fn open_app_raw(
+    cx: &mut TestAppContext,
+    repos: Vec<PathBuf>,
+) -> (WindowHandle<FlowApp>, gpui::Entity<FlowApp>) {
     let mut page = None;
     let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
         let app = FlowApp::new(Launch { repos }, window, cx);
@@ -127,6 +142,21 @@ fn open_app(
 }
 
 fn open_app_wide(
+    cx: &mut TestAppContext,
+    repos: Vec<PathBuf>,
+    width: f32,
+    height: f32,
+) -> (WindowHandle<FlowApp>, gpui::Entity<FlowApp>) {
+    let (handle, page) = open_app_raw_at(cx, repos, width, height);
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(RunFilter::All, cx);
+        });
+    });
+    (handle, page)
+}
+
+fn open_app_raw_at(
     cx: &mut TestAppContext,
     repos: Vec<PathBuf>,
     width: f32,
@@ -325,7 +355,7 @@ fn the_board_draws_seven_ordered_lanes_and_repository_rows_with_cards(cx: &mut T
         );
         assert_eq!(
             window
-                .find_by_label("0 of 4 need attention · 4 runs · 2 dirty")
+                .find_by_label("0 of 4 needs you · 4 runs · 2 dirty")
                 .role(),
             Some(Role::Status)
         );
@@ -453,7 +483,7 @@ fn the_runs_list_shows_real_repositories_favorites_ages_states_and_notes(cx: &mu
 
     // The real header line counts the whole scan, unfiltered.
     cx.update(|window, _| {
-        let summary = window.find_by_label("1 of 3 need attention · 3 runs · 1 dirty");
+        let summary = window.find_by_label("1 of 3 needs you · 3 runs · 1 dirty");
         assert_eq!(summary.role(), Some(Role::Status));
     });
 

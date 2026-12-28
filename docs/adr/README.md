@@ -4,8 +4,8 @@ Architecture decisions for warp-flow. The numbers are inherited from
 warp-suite: the family's contract decisions stay there (warp-flow's own door is
 ADR-0012 there), so the series starts at 0008 and a new decision takes the next
 free number in the family series — the two repositories share one numbering
-sequence, and numbers are never reused. This repository's highest is 0029, so
-its next decision takes 0030.
+sequence, and numbers are never reused. This repository's highest is 0035, so
+its next decision takes 0036.
 
 Write one when a choice is hard to reverse and someone later will ask why. One
 record per decision. An accepted ADR is amended in place when the contract it
@@ -42,3 +42,8 @@ enforced.
 | [0028](0028-multiple-flows-per-repository.md) | A repository may hold more than one flow | accepted |
 | [0029](0029-warp-agent-flow-authoring.md) | Warp Agent authors a flow in an isolated draft workspace | accepted |
 | [0030](0030-flow-agent-isolation.md) | A flow may own its harness agent through a policy in the repository | accepted |
+| [0031](0031-verified-merges-and-trusted-answers.md) | A task resolves only through a verified merge, and an answer only from the recorded question | accepted |
+| [0032](0032-recoverable-commit-points-and-bounded-timeouts.md) | Commit points are durable obligations; timeouts end the whole process tree | accepted |
+| [0033](0033-skip-and-rerun-are-recorded-dispositions.md) | Skipping a task and rerunning from a step are recorded dispositions, never success | accepted |
+| [0034](0034-question-steps-may-ask-select-multi-or-text.md) | A question step may ask select, multi or text, and only a person answers | accepted |
+| [0035](0035-pr-merge-mode-is-opt-in-and-never-auto-merges.md) | PR merge mode is opt-in, opens a pull request, and never auto-merges | accepted |

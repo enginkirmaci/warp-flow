@@ -9,7 +9,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::store::{Run, StepEvidence};
+use crate::store::{Run, RunState, StepEvidence, parse_stamp};
 use crate::ui::run::duration_ms_words;
 use crate::ui::run::run_rail;
 
@@ -82,6 +82,156 @@ impl RunTiming {
             )
         }
     }
+}
+
+/// The live state of a step whose attempt is still running, read from its
+/// running evidence and never invented.
+///
+/// A record can be stale after a crash or a restart: `live` is true only when
+/// the caller proved a driver (this window's host or another warp-flow
+/// process holding the run lock) and the record still says running. Without a
+/// driver the same last known start, session id and state are shown as
+/// history, with no moving elapsed and no spinner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveProgress {
+    /// When the attempt started, local clock `HH:MM:SS`.
+    pub(crate) started_clock: String,
+    /// Elapsed milliseconds since the start, only when `live`.
+    pub(crate) elapsed_ms: Option<u64>,
+    /// Elapsed words, only when `live`.
+    pub(crate) elapsed_words: Option<String>,
+    /// The open harness session id, when the harness named one.
+    pub(crate) session: Option<String>,
+    /// The last observed state word (`starting`, `busy`, `working`, ...).
+    pub(crate) status: Option<String>,
+    /// When the last state was observed, local clock `HH:MM:SS`.
+    pub(crate) observed_clock: Option<String>,
+    /// The run's recorded state at this reading.
+    pub(crate) run_state: RunState,
+    /// Whether a live driver still backs this attempt.
+    pub(crate) live: bool,
+}
+
+impl LiveProgress {
+    /// Read the running evidence of an attempt.
+    ///
+    /// `driven` is the caller's proof that a worker is behind the record (see
+    /// `FlowApp::run_active`); combined with the run's own `Running` status and
+    /// the evidence's empty `finished:`, it decides whether the start and
+    /// elapsed are live. An attempt that finished, or a record that is not
+    /// running, has no live progress.
+    pub(crate) fn read(
+        run: &Run,
+        evidence: &StepEvidence,
+        driven: bool,
+        now: SystemTime,
+    ) -> Option<Self> {
+        if evidence.outcome != "running" {
+            return None;
+        }
+        let started = parse_stamp(&evidence.started)?;
+        let live = driven && run.status == RunState::Running && evidence.finished.trim().is_empty();
+        let elapsed = live
+            .then(|| now.duration_since(started).ok())
+            .flatten()
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        let observed = evidence
+            .progress_at
+            .as_deref()
+            .and_then(parse_stamp)
+            .map(local_clock);
+        Some(Self {
+            started_clock: local_clock(started),
+            elapsed_ms: elapsed,
+            elapsed_words: elapsed.map(duration_ms_words),
+            session: evidence
+                .session
+                .as_deref()
+                .map(str::trim)
+                .filter(|session| !session.is_empty())
+                .map(str::to_owned),
+            status: evidence
+                .progress_status
+                .as_deref()
+                .map(str::trim)
+                .filter(|status| !status.is_empty())
+                .map(str::to_owned),
+            observed_clock: observed,
+            run_state: run.status,
+            live,
+        })
+    }
+
+    /// The one line a Run head or a step record shows for a running attempt.
+    ///
+    /// Every part follows the evidence: a missing session id is named as not
+    /// named, a missing last state as not observed, and a stale attempt says
+    /// no worker drives it instead of showing an elapsed time.
+    pub(crate) fn words(&self) -> String {
+        if self.live {
+            let mut line = format!(
+                "Started {} · elapsed {}",
+                self.started_clock,
+                self.elapsed_words.as_deref().unwrap_or("—")
+            );
+            match &self.session {
+                Some(session) => {
+                    line.push_str(&format!(" · session {session}"));
+                    if let Some(status) = &self.status {
+                        line.push_str(&format!(" · {status}"));
+                    }
+                }
+                None => line.push_str(" · no session named yet"),
+            }
+            if let Some(observed) = &self.observed_clock {
+                line.push_str(&format!(" · last seen {observed}"));
+            }
+            line
+        } else {
+            let mut line = format!("Last known state: started {}", self.started_clock);
+            match &self.session {
+                Some(session) => line.push_str(&format!(" · session {session}")),
+                None => line.push_str(" · no session named"),
+            }
+            if let Some(status) = &self.status {
+                line.push_str(&format!(" · {status}"));
+            }
+            if let Some(observed) = &self.observed_clock {
+                line.push_str(&format!(" at {observed}"));
+            }
+            line.push_str(&format!(
+                " · run is {} · no live worker drives it",
+                self.run_state.as_str()
+            ));
+            line
+        }
+    }
+}
+
+/// The newest running evidence for one step and task, when an attempt is in
+/// progress.
+pub(crate) fn running_evidence<'a>(
+    run: &'a Run,
+    step: &str,
+    task: Option<u32>,
+) -> Option<&'a StepEvidence> {
+    run.evidence
+        .iter()
+        .rev()
+        .find(|evidence| {
+            evidence.step == step
+                && evidence.outcome == "running"
+                && match task {
+                    Some(task) => evidence.task == Some(task),
+                    None => evidence.task.is_none(),
+                }
+        })
+        .or_else(|| {
+            run.evidence
+                .iter()
+                .rev()
+                .find(|evidence| evidence.step == step && evidence.outcome == "running")
+        })
 }
 
 /// The phase groups the rail already derives, each carrying the durations
@@ -196,6 +346,97 @@ mod tests {
         );
         let utc = utc_clock(1_798_154_691);
         assert!(utc.ends_with("T23:24:51Z"), "UTC fallback was {utc}");
+    }
+
+    fn running_evidence(
+        started: &str,
+        session: Option<&str>,
+        status: Option<&str>,
+    ) -> StepEvidence {
+        StepEvidence {
+            step: "code".to_owned(),
+            kind: "harness".to_owned(),
+            attempt: 1,
+            round: Some(1),
+            outcome: "running".to_owned(),
+            started: started.to_owned(),
+            finished: String::new(),
+            session: session.map(str::to_owned),
+            progress_status: status.map(str::to_owned),
+            progress_at: Some("2026-12-24T23:25:30Z".to_owned()),
+            ..StepEvidence::default()
+        }
+    }
+
+    #[test]
+    fn a_live_attempt_shows_its_real_start_elapsed_session_and_state() {
+        let run = Run {
+            status: RunState::Running,
+            ..crate::ui::run::run_rail::bare_run()
+        };
+        let evidence = running_evidence("2026-12-24T23:24:51Z", Some("ses_live"), Some("busy"));
+        let now = parse_stamp("2026-12-24T23:27:06Z").expect("stamp");
+        let live = LiveProgress::read(&run, &evidence, true, now).expect("running");
+        assert!(live.live);
+        assert_eq!(live.elapsed_ms, Some(135_000));
+        assert_eq!(
+            live.started_clock,
+            local_clock(parse_stamp("2026-12-24T23:24:51Z").unwrap())
+        );
+        let words = live.words();
+        assert!(words.contains("Started "), "{words}");
+        assert!(words.contains("elapsed 2m 15s"), "{words}");
+        assert!(words.contains("session ses_live"), "{words}");
+        assert!(words.contains("busy"), "{words}");
+        assert!(words.contains("last seen "), "{words}");
+
+        let unnamed = LiveProgress::read(
+            &run,
+            &running_evidence("2026-12-24T23:24:51Z", None, Some("starting")),
+            true,
+            now,
+        )
+        .expect("running");
+        assert!(
+            unnamed.words().contains("no session named yet"),
+            "{}",
+            unnamed.words()
+        );
+    }
+
+    #[test]
+    fn a_stale_attempt_with_no_driver_never_claims_elapsed_or_live() {
+        let run = Run {
+            status: RunState::Running,
+            ..crate::ui::run::run_rail::bare_run()
+        };
+        let evidence = running_evidence("2026-12-24T23:24:51Z", Some("ses_gone"), Some("working"));
+        let now = parse_stamp("2026-12-24T23:40:00Z").expect("stamp");
+        let stale = LiveProgress::read(&run, &evidence, false, now).expect("history");
+        assert!(!stale.live);
+        assert_eq!(stale.elapsed_ms, None);
+        let words = stale.words();
+        assert!(words.starts_with("Last known state:"), "{words}");
+        assert!(words.contains("no live worker drives it"), "{words}");
+        assert!(!words.contains("elapsed"), "{words}");
+        assert!(words.contains("session ses_gone"), "{words}");
+        assert!(words.contains("working"), "{words}");
+        assert!(words.contains("run is running"), "{words}");
+
+        // A paused/blocked record with running evidence is history too: it is
+        // never live even when a worker happens to be around.
+        let paused = Run {
+            status: RunState::Paused,
+            ..crate::ui::run::run_rail::bare_run()
+        };
+        let history = LiveProgress::read(&paused, &evidence, true, now).expect("history");
+        assert!(!history.live);
+        assert_eq!(history.elapsed_ms, None);
+        assert!(
+            history.words().contains("run is paused"),
+            "{}",
+            history.words()
+        );
     }
 
     #[test]

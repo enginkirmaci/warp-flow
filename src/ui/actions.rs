@@ -100,13 +100,18 @@ impl Flag {
 }
 
 /// The verbs a run's state offers, and why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Plan {
     /// The one filled verb, or `None` for a run that is driving, waiting on a
     /// question (its card owns Answer) or finished.
     pub primary: Option<Primary>,
     /// The tooltip that explains the primary, when it needs one.
     pub primary_reason: Option<&'static str>,
+    /// Another run is driving this run's repository right now, named in the
+    /// reason the primary is disabled with. One run per repository at a time:
+    /// the Start/Resume/Retry press would be refused by the host, so the plan
+    /// says why before the click instead of offering a verb that cannot run.
+    pub repo_busy: Option<String>,
     /// Pause, only while this window's worker is driving.
     pub pause: Option<Flag>,
     /// Abandon, when there is a record or a worker to stop.
@@ -121,12 +126,53 @@ impl Plan {
     fn finished() -> Self {
         Self::default()
     }
+
+    /// Whether the primary is offered but cannot be pressed because another
+    /// run drives this repository. Surfaces disable the button with the
+    /// reason instead of hiding the verb the run's state earns.
+    pub fn primary_blocked(&self) -> bool {
+        self.primary.is_some() && self.repo_busy.is_some()
+    }
+}
+
+/// The run that holds a repository's run lock while this window wants to
+/// start or continue another run there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepoBusy {
+    /// Another run this window's host is driving, by issue id.
+    Run(String),
+    /// Another warp-flow process holds the repository's run lock. `run` is
+    /// the record that names itself running there, when the scan has one.
+    Process { owner: String, run: Option<String> },
+}
+
+impl RepoBusy {
+    /// The sentence a disabled Start/Resume/Retry carries, naming the active
+    /// run (or the process that drives this repository) before the click.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Run(id) => {
+                format!("Waiting for run `{id}` to finish; one run per repository at a time.")
+            }
+            Self::Process {
+                owner,
+                run: Some(id),
+            } => format!(
+                "Waiting for run `{id}` to stop; another warp-flow process is driving this \
+                 repository ({owner})."
+            ),
+            Self::Process { owner, run: None } => format!(
+                "Waiting for another warp-flow process to stop driving this repository \
+                 ({owner}); one run per repository at a time."
+            ),
+        }
+    }
 }
 
 /// The plan for `run`, reading the host's phase first because a driven run is
 /// the host's to describe and its record second.
 pub fn plan(run: &Run, phase: Option<Phase>) -> Plan {
-    plan_with(run, phase, None)
+    plan_with_busy(run, phase, None, None)
 }
 
 /// [`plan`] with the repository's live run-lock holder, when another
@@ -138,6 +184,19 @@ pub fn plan(run: &Run, phase: Option<Phase>) -> Plan {
 /// Abandon (it cannot stop that process). Only when nobody holds the lock is
 /// the running record a takeover for this window to resume.
 pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Plan {
+    plan_with_busy(run, phase, elsewhere, None)
+}
+
+/// [`plan_with`] with the other run currently driving this run's repository,
+/// when there is one. A Start/Resume/Retry that would drive this run is
+/// offered disabled with a reason naming that run; a held result still has
+/// no primary and its Abandon waits for the repository to be free.
+pub fn plan_with_busy(
+    run: &Run,
+    phase: Option<Phase>,
+    elsewhere: Option<&str>,
+    repo_busy: Option<&RepoBusy>,
+) -> Plan {
     let driving = phase.is_some_and(Phase::is_driving);
     let starting = phase == Some(Phase::Starting);
     // The host's status is the engine's last word; the record is the folder's
@@ -148,6 +207,8 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
         return Plan::finished();
     }
 
+    let busy_reason = repo_busy.map(RepoBusy::reason);
+
     // A driven run has a record even when this frame's scan has not seen
     // `run.md` yet: the worker may have just written it. Either fact is enough
     // to stop it.
@@ -155,6 +216,8 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
     let abandon = has_record.then(|| {
         if starting {
             Flag::parked("The engine is starting.")
+        } else if repo_busy.is_some() {
+            Flag::parked("Another run is driving this repository; wait for it to finish.")
         } else {
             Flag::live()
         }
@@ -169,9 +232,25 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
         return Plan {
             primary: None,
             primary_reason: None,
+            repo_busy: None,
             pause: Some(pause),
             abandon,
             driving: true,
+        };
+    }
+
+    // A held result is its own state: the engine recorded `held_result: true`
+    // and awaits a fresh Approve result, not a resume. The held card owns that
+    // one verb; offering Resume would loop into the same refusal, and the
+    // result gate is not done.
+    if run.is_held() {
+        return Plan {
+            primary: None,
+            primary_reason: None,
+            repo_busy: busy_reason,
+            pause: None,
+            abandon,
+            driving: false,
         };
     }
 
@@ -184,6 +263,7 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
     // with its Answer. Abandon is still the person's.
     if run.question.is_some() && !paused {
         return Plan {
+            repo_busy: busy_reason,
             abandon,
             ..Plan::default()
         };
@@ -200,6 +280,7 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
                 } else {
                     "Run the blocked step again from its record."
                 }),
+                repo_busy: busy_reason,
                 abandon,
                 ..Plan::default()
             };
@@ -209,6 +290,7 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
         return Plan {
             primary: Some(Primary::Resume),
             primary_reason: Some("Continue the blocked run from its record."),
+            repo_busy: busy_reason,
             abandon,
             ..Plan::default()
         };
@@ -218,6 +300,7 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
         return Plan {
             primary: Some(Primary::Resume),
             primary_reason: Some("Continue the paused run from its record."),
+            repo_busy: busy_reason,
             abandon,
             ..Plan::default()
         };
@@ -227,6 +310,7 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
         return Plan {
             primary: Some(Primary::Resume),
             primary_reason: Some("The engine stopped; resume to try again."),
+            repo_busy: busy_reason,
             abandon,
             ..Plan::default()
         };
@@ -240,6 +324,7 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
                  `warp-agent-cli` on demand; if the runtime is stopped, run `warp-agent-cli \
                  start`, or update/reinstall Warp Agent if the companion is missing or old.",
             ),
+            repo_busy: busy_reason,
             abandon,
             ..Plan::default()
         };
@@ -249,19 +334,21 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
         return Plan {
             primary: Some(Primary::Resume),
             primary_reason: Some("The question is answered; continue the run."),
+            repo_busy: busy_reason,
             abandon,
             ..Plan::default()
         };
     }
 
     if run.status.is_running() {
-        if elsewhere.is_some() {
+        if elsewhere.is_some() || repo_busy.is_some() {
             // Another process holds the repository's run lock: the run is
             // being driven there and nothing here may offer to resume or
             // abandon work this window does not own.
             return Plan {
                 primary: None,
                 primary_reason: None,
+                repo_busy: busy_reason,
                 abandon: None,
                 driving: false,
                 ..Plan::default()
@@ -273,6 +360,7 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
         return Plan {
             primary: Some(Primary::Resume),
             primary_reason: Some("Not driven by this window; Resume takes it over."),
+            repo_busy: busy_reason,
             abandon,
             ..Plan::default()
         };
@@ -281,6 +369,7 @@ pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Pl
     Plan {
         primary: Some(Primary::Start),
         primary_reason: None,
+        repo_busy: busy_reason,
         abandon,
         ..Plan::default()
     }
@@ -551,5 +640,139 @@ mod tests {
         let mut run = run(RunState::Done);
         run.column = Column::Merged;
         assert!(plan(&run, Some(Phase::Done)).primary.is_none());
+    }
+
+    #[test]
+    fn a_held_result_offers_no_resume_and_keeps_abandon() {
+        let mut run = run(RunState::Blocked);
+        run.held_result = true;
+        for phase in [None, Some(Phase::Blocked)] {
+            let plan = plan(&run, phase);
+            assert_eq!(
+                plan.primary, None,
+                "a held result has no Resume or Retry verb: {phase:?}"
+            );
+            assert_eq!(
+                plan.primary_reason, None,
+                "there is no primary to explain: {phase:?}"
+            );
+            assert!(
+                plan.abandon.is_some_and(|flag| flag.enabled),
+                "Abandon remains eligible on a held result: {phase:?}"
+            );
+            assert!(!plan.driving, "a held result is not driven");
+        }
+    }
+
+    #[test]
+    fn a_held_result_with_an_open_question_keeps_the_question_primary() {
+        let mut run = run(RunState::Blocked);
+        run.held_result = true;
+        run.question = Some(open_question());
+        let plan = plan(&run, Some(Phase::Blocked));
+        assert_eq!(plan.primary, None);
+        assert!(plan.abandon.is_some_and(|flag| flag.enabled));
+    }
+
+    #[test]
+    fn a_held_result_is_not_a_failed_step_to_retry() {
+        let mut run = run(RunState::Blocked);
+        run.held_result = true;
+        run.steps = vec![failed(StepKind::Question)];
+        let plan = plan(&run, None);
+        assert_eq!(plan.primary, None, "a held result never offers Retry");
+    }
+
+    #[test]
+    fn another_run_in_the_repository_disables_start_with_its_name() {
+        let busy = RepoBusy::Run("run-a".to_owned());
+        let plan = plan_with_busy(&run(RunState::ReadyForAgent), None, None, Some(&busy));
+        assert_eq!(plan.primary, Some(Primary::Start));
+        assert!(plan.primary_blocked());
+        let reason = plan.repo_busy.expect("the busy reason is passed through");
+        assert!(
+            reason.contains("run-a"),
+            "the reason names the active run: {reason}"
+        );
+        assert!(
+            reason.contains("one run per repository"),
+            "the reason states the limit: {reason}"
+        );
+        assert!(!reason.contains("Resume"), "the reason is about Start");
+        assert!(plan.abandon.is_some_and(|flag| !flag.enabled));
+    }
+
+    #[test]
+    fn a_busy_repository_disables_resume_and_retry_too() {
+        let busy = RepoBusy::Run("run-b".to_owned());
+        for (state, phase, expected) in [
+            (RunState::Paused, Some(Phase::Paused), Primary::Resume),
+            (RunState::Blocked, Some(Phase::Blocked), Primary::Resume),
+            (
+                RunState::Blocked,
+                Some(Phase::Blocked),
+                Primary::Retry { gate: false },
+            ),
+        ] {
+            let mut run = run(state);
+            if matches!(expected, Primary::Retry { .. }) {
+                run.steps = vec![failed(StepKind::Harness)];
+            }
+            let plan = plan_with_busy(&run, phase, None, Some(&busy));
+            assert_eq!(plan.primary, Some(expected), "{state}/{phase:?}");
+            assert!(
+                plan.primary_blocked(),
+                "{state}/{phase:?} is offered disabled while the repo is busy"
+            );
+            assert!(
+                plan.repo_busy
+                    .as_deref()
+                    .is_some_and(|r| r.contains("run-b"))
+            );
+        }
+    }
+
+    #[test]
+    fn another_process_holding_the_run_lock_names_the_run_or_the_owner() {
+        let named = RepoBusy::Process {
+            owner: "pid 42 · warp-flow 0.1.0".to_owned(),
+            run: Some("run-a".to_owned()),
+        };
+        let reason = named.reason();
+        assert!(reason.contains("run-a"), "{reason}");
+        assert!(reason.contains("another warp-flow process"), "{reason}");
+        let unnamed = RepoBusy::Process {
+            owner: "pid 42 · warp-flow 0.1.0".to_owned(),
+            run: None,
+        };
+        let reason = unnamed.reason();
+        assert!(reason.contains("pid 42"), "{reason}");
+        assert!(reason.contains("one run per repository"), "{reason}");
+    }
+
+    #[test]
+    fn a_running_record_while_another_run_drives_the_repo_offers_no_takeover() {
+        let busy = RepoBusy::Run("run-a".to_owned());
+        let plan = plan_with_busy(&run(RunState::Running), None, None, Some(&busy));
+        assert_eq!(plan.primary, None, "no Resume over another run's lock");
+        assert!(plan.abandon.is_none());
+        assert!(plan.repo_busy.is_some());
+        assert!(!plan.driving);
+    }
+
+    #[test]
+    fn a_held_result_parks_abandon_while_another_run_drives_the_repo() {
+        let mut run = run(RunState::Blocked);
+        run.held_result = true;
+        let busy = RepoBusy::Run("run-a".to_owned());
+        let plan = plan_with_busy(&run, None, None, Some(&busy));
+        assert_eq!(plan.primary, None);
+        assert!(plan.abandon.is_some_and(|flag| !flag.enabled));
+        assert!(
+            plan.repo_busy
+                .as_deref()
+                .is_some_and(|r| r.contains("run-a")),
+            "the held screen can name what the repository waits for"
+        );
     }
 }

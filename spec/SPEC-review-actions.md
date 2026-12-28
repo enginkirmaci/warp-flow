@@ -1,6 +1,6 @@
 # Spec: Review actions — V1
 
-Status: proposed  
+Status: implemented  
 Depends on: none (core + host; UI consumers are `changes` and `run-workspace`)  
 Umbrella: [`../SPEC.md`](../SPEC.md) · Map: [`capability-map.md`](capability-map.md)
 
@@ -41,7 +41,7 @@ cleanup ordering remain intact.
   only writer of the issue folder. Views never write review records, `run.md`,
   task files, questions or branches, and never run `git reset`, `checkout`,
   `branch`, `worktree` or `commit`.
-- The engine decides eligibility from the run record and pinned workflow. A
+- The engine decides eligibility from the run record and pinned flow. A
   refused action writes nothing and returns a sentence saying why and what to
   do next. The UI displays it; no optimistic transition is shown.
 - The action's decision and effect are recorded durably in markdown under the

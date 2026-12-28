@@ -93,3 +93,23 @@ fn a_fresh_window_reads_as_focused_so_a_launch_is_quiet() {
         "a fresh window must start un-polled (`None`), not `Some(false)`"
     );
 }
+
+#[test]
+fn in_app_notices_are_alert_regions_and_never_expire_on_a_timer() {
+    assert!(
+        WINDOW.contains(".role(gpui::Role::Alert)"),
+        "an in-app notice must be an alert region so assistive tech announces it"
+    );
+    assert!(
+        WINDOW.contains(".tab_index(0)"),
+        "the notice and its Dismiss control must be keyboard reachable"
+    );
+    assert!(
+        WINDOW.contains("Dismiss notification"),
+        "the notice keeps its named dismiss control"
+    );
+    assert!(
+        !WINDOW.contains("from_secs(8)"),
+        "a notice must not vanish after eight seconds; it stays until opened or dismissed"
+    );
+}

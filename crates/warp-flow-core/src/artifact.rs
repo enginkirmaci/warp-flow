@@ -34,6 +34,51 @@ const BASE_KEY: &str = "Base";
 /// The field the merge commit that landed a task is recorded on.
 const MERGED_KEY: &str = "Merged";
 
+/// The field a PR-mode task's pull request is recorded on (ADR-0035).
+const PR_KEY: &str = "PR";
+
+/// The field the engine's skip disposition is recorded on.
+const SKIPPED_KEY: &str = "Skipped";
+
+/// The longest skip reason kept in a task file or record, in characters.
+pub const MAX_SKIP_REASON_CHARS: usize = 280;
+
+/// Sanitize a person's skip reason for the task file and the run record.
+///
+/// Control characters and line breaks become spaces, whitespace runs collapse
+/// to one space, table pipes become slashes so the reason cannot break a
+/// markdown table, and the result is bounded to [`MAX_SKIP_REASON_CHARS`]
+/// characters. A blank reason is `None`.
+pub fn sanitize_skip_reason(raw: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut last_space = true;
+    for character in raw.chars() {
+        let character = if character.is_control() || character.is_whitespace() {
+            ' '
+        } else if character == '|' {
+            '/'
+        } else {
+            character
+        };
+        if character == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        cleaned.push(character);
+    }
+    let mut cleaned = cleaned.trim().to_owned();
+    if cleaned.chars().count() > MAX_SKIP_REASON_CHARS {
+        let mut bounded: String = cleaned.chars().take(MAX_SKIP_REASON_CHARS - 1).collect();
+        bounded.push('…');
+        cleaned = bounded;
+    }
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
 /// The names a `Status:` line may carry, for error messages.
 const STATUS_NAMES: &str =
     "needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix, resolved";
@@ -103,6 +148,98 @@ impl FromStr for Status {
     }
 }
 
+/// The pull request a PR-mode merge opened for a task (ADR-0035).
+///
+/// The line is `**PR:** #N <url>` followed by ` head <sha>` when the head
+/// commit is known. The number and URL are the PR the engine opened or reused;
+/// the head is the branch tip the PR was opened from, which is what a later
+/// merge verification compares against the PR's merge commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPr {
+    /// The pull request number.
+    pub number: u32,
+    /// The pull request URL, as `gh` reported it.
+    pub url: String,
+    /// The PR's head commit, when it was recorded.
+    pub head: Option<String>,
+}
+
+impl TaskPr {
+    /// Read a `**PR:**` value: `#N <url>` with an optional ` head <sha>`.
+    fn parse(value: &str, path: &Path) -> Result<Self> {
+        let bad = |reason: String| malformed_task(path, reason);
+        let Some(rest) = value.trim().strip_prefix('#') else {
+            return Err(bad(format!(
+                "the `**PR:**` line `{value}` must start with `#<number>`"
+            )));
+        };
+        let mut words = rest.split_whitespace();
+        let Some(number_text) = words.next() else {
+            return Err(bad(format!(
+                "the `**PR:**` line `{value}` has no pull request number"
+            )));
+        };
+        let number: u32 = number_text.parse().map_err(|_| {
+            bad(format!(
+                "the `**PR:**` line `{value}` has a non-numeric number `{number_text}`"
+            ))
+        })?;
+        if number == 0 {
+            return Err(bad(format!("the `**PR:**` line `{value}` has number 0")));
+        }
+        let Some(url) = words.next() else {
+            return Err(bad(format!("the `**PR:**` line `{value}` has no URL")));
+        };
+        let head = match words.next() {
+            None => None,
+            Some("head") => {
+                let Some(sha) = words.next() else {
+                    return Err(bad(format!(
+                        "the `**PR:**` line `{value}` names `head` without a commit"
+                    )));
+                };
+                if !valid_sha(sha) {
+                    return Err(bad(format!(
+                        "the `**PR:**` line `{value}` has an invalid head `{sha}`; expected a \
+                         commit SHA"
+                    )));
+                }
+                Some(sha.to_owned())
+            }
+            Some(other) => {
+                return Err(bad(format!(
+                    "the `**PR:**` line `{value}` has unexpected text `{other}`"
+                )));
+            }
+        };
+        if words.next().is_some() {
+            return Err(bad(format!(
+                "the `**PR:**` line `{value}` has unexpected trailing text"
+            )));
+        }
+        Ok(Self {
+            number,
+            url: url.to_owned(),
+            head,
+        })
+    }
+
+    /// The value written after `**PR:**` on the task's line.
+    pub fn field_value(&self) -> String {
+        match self.head.as_deref() {
+            Some(head) => format!("#{} {} head {head}", self.number, self.url),
+            None => format!("#{} {}", self.number, self.url),
+        }
+    }
+
+    /// Whether the URL names this PR number (`.../pull/<number>`).
+    pub fn url_matches_number(&self) -> bool {
+        let url = self.url.trim_end_matches('/');
+        let number = self.number.to_string();
+        url.rsplit('/').next() == Some(number.as_str()) && url.contains("/pull/")
+    }
+}
+
 /// One numbered ticket under `issues/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
@@ -135,6 +272,15 @@ pub struct Task {
     /// the `**Merged:**` line. `None` until a merge lands (or for runs from
     /// before this field).
     pub merged: Option<String>,
+    /// The pull request recorded for a PR-mode merge, from the `**PR:**` line
+    /// (ADR-0035). `None` for a local merge or before the PR is opened.
+    pub pr: Option<TaskPr>,
+    /// The engine's skip disposition, from the `**Skipped:**` line: the
+    /// sanitized reason and the timestamp the action recorded.
+    ///
+    /// Only a `wontfix` task with this marker is a skipped task (ADR-0033). A
+    /// bare `wontfix` is a person's request the engine has not recorded yet.
+    pub skipped: Option<String>,
     /// The repository files this task changes, from its `Files:` field,
     /// normalized relative to the repository root, sorted and deduplicated.
     ///
@@ -250,6 +396,15 @@ impl Task {
         };
         let base = reference(BASE_KEY)?;
         let merged = reference(MERGED_KEY)?;
+        let pr = field(PR_KEY)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| TaskPr::parse(value, path))
+            .transpose()?;
+        let skipped = field("Skipped")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let files = parse_files(text);
 
         Ok(Self {
@@ -262,8 +417,22 @@ impl Task {
             branch,
             base,
             merged,
+            pr,
+            skipped,
             files,
         })
+    }
+
+    /// Whether the engine recorded this task as skipped: `wontfix` with the
+    /// engine-owned `**Skipped:**` marker. A bare `wontfix` is a request, not a
+    /// completed disposition.
+    pub fn is_skipped(&self) -> bool {
+        self.status == Status::Wontfix && self.skipped.is_some()
+    }
+
+    /// Whether the task is `wontfix` without the engine's skip marker.
+    pub fn is_bare_wontfix(&self) -> bool {
+        self.status == Status::Wontfix && self.skipped.is_none()
     }
 }
 
@@ -596,6 +765,15 @@ impl FrontMatter {
                 value,
             });
         }
+    }
+
+    /// Remove the pair for `key`, if it exists.
+    ///
+    /// A record's pending-commit marker is cleared by removing the field rather
+    /// than rewriting the whole document, so a load-time retry preserves the
+    /// record's body byte for byte.
+    pub fn remove(&mut self, key: &str) {
+        self.entries.retain(|entry| entry.key != key);
     }
 
     /// Every pair, in file order.
@@ -1014,6 +1192,104 @@ impl Issue {
             task.merged = Some(merged.trim().to_owned());
         }
         Ok(())
+    }
+
+    /// Record the pull request a PR-mode merge opened or reused for a task.
+    ///
+    /// The first `**PR:**` line is rewritten; when the task has none, one is
+    /// inserted after the last `**…:**` field of the header block. Every other
+    /// byte of the task file is preserved, as at [`Issue::set_status`].
+    pub fn set_pr(&mut self, number: u32, pr: &TaskPr) -> Result<()> {
+        if pr.number == 0 {
+            return Err(Error::malformed(
+                "task",
+                format!(
+                    "a task's `**PR:**` line needs a pull request number, not 0 (task {number:02})"
+                ),
+            ));
+        }
+        if pr.url.trim().is_empty() || pr.url.chars().any(char::is_whitespace) {
+            return Err(Error::malformed(
+                "task",
+                format!(
+                    "`{}` is not a pull request URL for task {number:02}",
+                    pr.url
+                ),
+            ));
+        }
+        if let Some(head) = pr.head.as_deref()
+            && !valid_sha(head.trim())
+        {
+            return Err(Error::malformed(
+                "task",
+                format!(
+                    "`{head}` is not a commit SHA for task {number:02}'s PR head; expected 7 to \
+                     64 hex digits"
+                ),
+            ));
+        }
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|task| task.number == number)
+            .ok_or_else(|| {
+                Error::malformed("issue folder", format!("task {number:02} does not exist"))
+            })?;
+        let path = task.path.clone();
+        let value = pr.field_value();
+        let text = fs::read_to_string(&path).map_err(|error| Error::io(&path, error))?;
+        let updated = match replace_field(&text, PR_KEY, &value) {
+            Some(updated) => updated,
+            None => insert_field(&text, PR_KEY, &value).ok_or_else(|| {
+                Error::malformed_file(
+                    "task",
+                    &path,
+                    "no `**…:**` field block to add a `**PR:**` line to",
+                )
+            })?,
+        };
+        write_atomic(&path, &updated)?;
+        task.pr = Some(pr.clone());
+        Ok(())
+    }
+
+    /// Record the engine's skip disposition on a task: `**Status:** wontfix`
+    /// and `**Skipped:** <reason> · <at>` in one atomic task-file write.
+    ///
+    /// Every other byte of the task file is preserved, as at
+    /// [`Issue::set_status`]. The sanitized reason and timestamp are returned
+    /// as written. A task that already carries a `**Skipped:**` line has it
+    /// replaced; the reason is required and bounded by
+    /// [`sanitize_skip_reason`].
+    pub fn set_skipped(&mut self, number: u32, reason: &str, at: &str) -> Result<String> {
+        let reason = sanitize_skip_reason(reason).ok_or_else(|| {
+            Error::malformed("task", "the skip reason is empty after sanitization")
+        })?;
+        let value = format!("{reason} · {at}");
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|task| task.number == number)
+            .ok_or_else(|| {
+                Error::malformed("issue folder", format!("task {number:02} does not exist"))
+            })?;
+        let path = task.path.clone();
+        let text = fs::read_to_string(&path).map_err(|error| Error::io(&path, error))?;
+        let updated = replace_status(&text, Status::Wontfix)?;
+        let updated = match replace_field(&updated, SKIPPED_KEY, &value) {
+            Some(updated) => updated,
+            None => insert_field(&updated, SKIPPED_KEY, &value).ok_or_else(|| {
+                Error::malformed_file(
+                    "task",
+                    &path,
+                    "no `**…:**` field block to add a `**Skipped:**` line to",
+                )
+            })?,
+        };
+        write_atomic(&path, &updated)?;
+        task.status = Status::Wontfix;
+        task.skipped = Some(value.clone());
+        Ok(value)
     }
 
     /// Rewrite or insert one engine-owned commit reference on a task file.
@@ -1765,5 +2041,92 @@ mod tests {
         fs::write(issue.join("issues/01-task.md"), text).expect("write");
         let issue = Issue::open(&issue).expect("opens");
         assert_eq!(issue.tasks()[0].files, vec!["src/a.rs"]);
+    }
+
+    #[test]
+    fn the_pr_field_round_trips_and_refuses_malformed_shapes() {
+        let dir = TempDir::new();
+        let issue_dir = dir.path().join("demo");
+        fs::create_dir_all(issue_dir.join("issues")).expect("issues");
+        fs::write(
+            issue_dir.join("issues/01-task.md"),
+            task_text(1, "ready-for-agent", "None"),
+        )
+        .expect("write");
+        let mut issue = Issue::open(&issue_dir).expect("opens");
+        let url = "https://github.com/example/repo/pull/17";
+        issue
+            .set_pr(
+                1,
+                &TaskPr {
+                    number: 17,
+                    url: url.to_owned(),
+                    head: Some("deadbeef".to_owned()),
+                },
+            )
+            .expect("pr recorded");
+        let text = fs::read_to_string(issue_dir.join("issues/01-task.md")).expect("task");
+        assert!(
+            text.contains(&format!("**PR:** #17 {url} head deadbeef")),
+            "{text}"
+        );
+        let reopened = Issue::open(&issue_dir).expect("reopens");
+        assert_eq!(
+            reopened.task(1).expect("task").pr,
+            issue.task(1).expect("task").pr
+        );
+        let pr = reopened.task(1).expect("task").pr.clone().expect("pr");
+        assert_eq!(pr.number, 17);
+        assert_eq!(pr.head.as_deref(), Some("deadbeef"));
+        assert!(pr.url_matches_number());
+
+        // Rewriting replaces the line; the head is optional.
+        let mut issue = Issue::open(&issue_dir).expect("opens");
+        issue
+            .set_pr(
+                1,
+                &TaskPr {
+                    number: 21,
+                    url: "https://github.com/example/repo/pull/21".to_owned(),
+                    head: None,
+                },
+            )
+            .expect("pr replaced");
+        let text = fs::read_to_string(issue_dir.join("issues/01-task.md")).expect("task");
+        assert!(
+            text.contains("**PR:** #21 https://github.com/example/repo/pull/21\n"),
+            "{text}"
+        );
+        assert!(!text.contains("deadbeef"), "{text}");
+
+        // A malformed PR line is refused on load.
+        let broken = text.replace(
+            "**PR:** #21 https://github.com/example/repo/pull/21",
+            "**PR:** 21 https://github.com/example/repo/pull/21",
+        );
+        fs::write(issue_dir.join("issues/01-task.md"), broken).expect("broken task");
+        assert!(
+            Issue::open(&issue_dir).is_err(),
+            "malformed PR line is refused"
+        );
+        let wrong_url_number = text.replace(
+            "#21 https://github.com/example/repo/pull/21",
+            "#21 https://github.com/example/repo/pull/99",
+        );
+        fs::write(issue_dir.join("issues/01-task.md"), wrong_url_number).expect("task");
+        let wrong = Issue::open(&issue_dir)
+            .expect("parses")
+            .task(1)
+            .unwrap()
+            .pr
+            .clone()
+            .unwrap();
+        assert!(!wrong.url_matches_number());
+        let bad_head = text.replace(
+            "**PR:** #21 https://github.com/example/repo/pull/21",
+            "**PR:** #21 https://github.com/example/repo/pull/21 head zzz",
+        );
+        fs::write(issue_dir.join("issues/01-task.md"), bad_head).expect("task");
+        assert!(Issue::open(&issue_dir).is_err(), "bad PR head is refused");
     }
 }

@@ -205,9 +205,19 @@ fn seed_run(repo: &Path, id: &str, status: &str, step: &str) {
 }
 
 fn open_app(cx: &mut TestAppContext, repos: Vec<PathBuf>) -> WindowHandle<FlowApp> {
-    cx.open_window(size(px(1500.), px(960.)), |window, cx| {
-        FlowApp::new(Launch { repos }, window, cx)
-    })
+    let mut page = None;
+    let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        let app = FlowApp::new(Launch { repos }, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 /// Let the background scan and the render land, then paint the frame.
@@ -253,6 +263,18 @@ fn state<T>(
         .expect("the window is open")
 }
 
+/// Read form state through the app context, for probe methods that need
+/// `&App` to read an input entity's value.
+fn state_cx<T>(
+    handle: WindowHandle<FlowApp>,
+    cx: &mut VisualTestContext,
+    read: impl FnOnce(&FlowApp, &gpui::App) -> T,
+) -> T {
+    handle
+        .read_with(cx, |app, cx| read(app, cx))
+        .expect("the window is open")
+}
+
 fn history_len(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext) -> usize {
     state(handle, cx, |app| app.history_len_for_probe())
 }
@@ -267,6 +289,17 @@ fn open_new_run(cx: &mut VisualTestContext) {
     assert!(
         cx.debug_bounds("flow-new-run").is_some(),
         "the New run page opens"
+    );
+}
+
+/// Expand the compact Flow + Run Setting summary row so its controls render.
+fn expand_settings(cx: &mut VisualTestContext) {
+    if cx.debug_bounds("flow-new-run-flow-label").is_none() {
+        click(cx, "flow-new-run-settings-change");
+    }
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-label").is_some(),
+        "the Flow and Run Setting controls are shown"
     );
 }
 
@@ -295,6 +328,17 @@ fn attach_paths(cx: &mut VisualTestContext, paths: Vec<PathBuf>) {
     );
     cx.simulate_path_prompt_response(move |_| Some(paths));
     settle(cx);
+    settle(cx);
+}
+
+/// Focus a single-line field, replace its whole value and settle the form.
+fn replace_field(cx: &mut VisualTestContext, selector: &str, text: &str) {
+    click(cx, selector);
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes("backspace");
+    if !text.is_empty() {
+        cx.simulate_input(text);
+    }
     settle(cx);
 }
 
@@ -348,16 +392,21 @@ fn new_run_is_a_page_in_the_detail_pane_beside_the_runs_list(cx: &mut TestAppCon
         "flow-new-run-cancel",
         "flow-new-run-create",
         "flow-new-run-request",
+        "flow-new-run-title-field",
+        "flow-new-run-slug-field",
+        "flow-new-run-settings-summary",
+        "flow-new-run-settings-summary-text",
+        "flow-new-run-settings-change",
         "flow-new-run-context",
         "flow-new-run-attach",
         "flow-new-run-document",
         "flow-new-run-triage-note",
         "flow-new-run-branch",
         "flow-new-run-folder",
-        "flow-new-run-flow",
-        "flow-new-run-flow-label",
-        "flow-new-run-flow-options",
-        "flow-new-run-flow-implement",
+        "flow-new-run-help",
+        "flow-new-run-help-title",
+        "flow-new-run-checklist",
+        "flow-new-run-checklist-request",
         "flow-new-run-sources",
         "flow-new-run-source-count",
         "flow-new-run-sources-empty",
@@ -370,6 +419,87 @@ fn new_run_is_a_page_in_the_detail_pane_beside_the_runs_list(cx: &mut TestAppCon
     assert!(
         cx.debug_bounds("flow-new-run-jira").is_none(),
         "no Jira control appears beside Attach file and Document"
+    );
+    // Request is the first field and the Flow/Run Setting controls start
+    // collapsed behind the compact summary row.
+    let request_bounds = bounds(cx, "flow-new-run-request");
+    let title_bounds = bounds(cx, "flow-new-run-title-field");
+    let summary_bounds = bounds(cx, "flow-new-run-settings-summary");
+    assert!(
+        request_bounds.origin.y < title_bounds.origin.y,
+        "Request sits above the optional title/slug fields"
+    );
+    assert!(
+        request_bounds.origin.y < summary_bounds.origin.y,
+        "Request sits above the Flow and Run Setting summary"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-implement").is_none(),
+        "the Flow choice is not expanded by default"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-effort-max").is_none(),
+        "the Run Setting is not expanded by default"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_settings_summary_for_probe()).as_deref(),
+        Some("Flow: implement · Max effort: no harness steps"),
+        "the compact summary names the default flow and effort"
+    );
+    assert!(
+        !state(handle, cx, |app| app.new_run_settings_open_for_probe()),
+        "the settings start collapsed"
+    );
+    assert!(
+        has_label(cx, "Flow: implement · Max effort: no harness steps. Change"),
+        "the summary names the defaults for assistive tech"
+    );
+    assert!(
+        has_label(cx, "How runs work"),
+        "the help panel explains the run path"
+    );
+    for step in [
+        "1 · Request",
+        "2 · Plan & approve",
+        "3 · Code, gates & review",
+        "4 · Merge, summary & approve",
+    ] {
+        assert!(has_label(cx, step), "the help panel names {step}");
+    }
+    assert!(
+        has_label(cx, "First run checklist"),
+        "the empty-state checklist is shown"
+    );
+    // The page opens on the request field: typing reaches it without a click.
+    cx.simulate_input("Typed without clicking");
+    assert_eq!(
+        handle
+            .read_with(cx, |app, cx| app.new_run_request_for_probe(cx))
+            .expect("the page is open"),
+        Some("Typed without clicking".to_owned())
+    );
+    assert!(
+        handle
+            .read_with(cx, |app, cx| app.new_run_ready_for_probe(cx))
+            .expect("the page is open"),
+        "a prompt alone arms Create"
+    );
+    click(cx, "flow-new-run-settings-change");
+    for selector in [
+        "flow-new-run-flow",
+        "flow-new-run-flow-label",
+        "flow-new-run-flow-options",
+        "flow-new-run-flow-implement",
+        "flow-new-run-run-setting",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "Change expands {selector}"
+        );
+    }
+    assert!(
+        state(handle, cx, |app| app.new_run_settings_open_for_probe()),
+        "Change opens the disclosure"
     );
     assert_eq!(
         state(handle, cx, |app| app.new_run_repo_for_probe()),
@@ -390,25 +520,15 @@ fn new_run_is_a_page_in_the_detail_pane_beside_the_runs_list(cx: &mut TestAppCon
         has_label(cx, "Flow implement"),
         "the flow choice has an accessible label"
     );
+    click(cx, "flow-new-run-settings-change");
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-implement").is_none(),
+        "a second Change collapses the controls again"
+    );
     assert_eq!(
         history_len(handle, cx),
         1,
         "opening the page pushes the view it replaced"
-    );
-
-    // The page opens on the request field: typing reaches it without a click.
-    cx.simulate_input("Typed without clicking");
-    assert_eq!(
-        handle
-            .read_with(cx, |app, cx| app.new_run_request_for_probe(cx))
-            .expect("the page is open"),
-        Some("Typed without clicking".to_owned())
-    );
-    assert!(
-        handle
-            .read_with(cx, |app, cx| app.new_run_ready_for_probe(cx))
-            .expect("the page is open"),
-        "a prompt alone arms Create"
     );
 
     // Esc leaves the page and restores the board through history.
@@ -979,6 +1099,21 @@ fn source_only_create_writes_title_slug_brief_and_copies_the_document(cx: &mut T
         Some(".scratch/user-guide".to_owned()),
         "the folder follows the document's first H1"
     );
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app.new_run_title_for_probe(cx)),
+        Some("User guide".to_owned()),
+        "the title field is seeded from the first source's H1"
+    );
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app.new_run_slug_field_for_probe(cx)),
+        Some("user-guide".to_owned()),
+        "the slug field is seeded from the source-derived title"
+    );
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app
+            .new_run_resolved_title_for_probe(cx)),
+        Some("User guide".to_owned())
+    );
 
     click(cx, "flow-new-run-create");
     settle(cx);
@@ -1313,6 +1448,12 @@ fn new_run_repository_defaults_to_the_scope_and_picks_another(cx: &mut TestAppCo
     cx.simulate_keystrokes("enter");
     cx.simulate_input("Create it in repo-b.");
     settle(cx);
+    assert!(
+        handle
+            .read_with(cx, |app, cx| app.new_run_ready_for_probe(cx))
+            .expect("the page is open"),
+        "the switched repository's request and default flow arm Create"
+    );
     click(cx, "flow-new-run-create");
     settle(cx);
 
@@ -1490,6 +1631,7 @@ fn new_run_flow_choice_lists_the_repository_flows_and_pins_the_chosen_one(cx: &m
     settle(cx);
 
     open_new_run(cx);
+    expand_settings(cx);
     for selector in [
         "flow-new-run-flow",
         "flow-new-run-flow-label",
@@ -1596,6 +1738,7 @@ fn changing_the_repository_resets_the_flow_choice_to_its_default(cx: &mut TestAp
     settle(cx);
 
     open_new_run(cx);
+    expand_settings(cx);
     assert_eq!(
         state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
         Some("implement".to_owned())
@@ -1650,7 +1793,7 @@ fn changing_the_repository_resets_the_flow_choice_to_its_default(cx: &mut TestAp
 }
 
 #[gpui_kit::gpui::test]
-fn a_repository_without_flows_shows_the_empty_state_and_creates_unpinned(cx: &mut TestAppContext) {
+fn a_repository_without_flows_refuses_create_and_guides_to_flow_creation(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("flow-empty");
     cx.update(gpui_kit::init);
@@ -1667,6 +1810,19 @@ fn a_repository_without_flows_shows_the_empty_state_and_creates_unpinned(cx: &mu
     assert!(
         cx.debug_bounds("flow-new-run-flow-empty").is_some(),
         "the no-flow state is shown honestly"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-callout").is_some(),
+        "the collapsed page keeps the flow fix in reach"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-example-flow").is_some(),
+        "the empty-flow state offers the one-click example flow"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_settings_summary_for_probe()).as_deref(),
+        Some("Flow: no flow · Max effort: —"),
+        "the summary says no flow is resolved"
     );
     assert!(
         cx.debug_bounds("flow-new-run-flow-implement").is_none(),
@@ -1686,35 +1842,74 @@ fn a_repository_without_flows_shows_the_empty_state_and_creates_unpinned(cx: &mu
         "Run Setting explains that an unpinned run has no flow to preview"
     );
     assert!(
-        cx.debug_bounds("flow-new-run-run-setting-note").is_some(),
-        "the Run Setting note is shown"
+        cx.debug_bounds("flow-new-run-run-setting-note").is_none(),
+        "the Run Setting controls stay collapsed"
     );
     assert!(
         cx.debug_bounds("flow-new-run-effort-high").is_none(),
         "no Max effort option is offered without a flow"
     );
+    click(cx, "flow-new-run-settings-change");
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-label").is_some(),
+        "Change opens the Flow and Run Setting controls"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-run-setting-note").is_some(),
+        "the Run Setting note is shown once expanded"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-example-flow").is_some(),
+        "the expanded empty-flow state keeps the example flow action"
+    );
     let note = state(handle, cx, |app| app.new_run_flow_note_for_probe())
         .expect("the empty state message");
     assert!(note.contains("No flows"), "{note}");
-    assert!(note.contains("unpinned"), "{note}");
+    assert!(!note.contains("unpinned"), "{note}");
 
+    click(cx, "flow-new-run-request");
     cx.simulate_input("No flow run");
     cx.simulate_keystrokes("enter");
     cx.simulate_input("Created without a flow.");
     settle(cx);
+    assert!(
+        !handle
+            .read_with(cx, |app, cx| app.new_run_ready_for_probe(cx))
+            .expect("the page is open"),
+        "a prompt without a resolvable flow does not arm Create"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-refusal").is_some(),
+        "the page says why Create is off"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-create-flow").is_some(),
+        "the page offers the primary Create a flow first action"
+    );
     click(cx, "flow-new-run-create");
     settle(cx);
     for _ in 0..6 {
         settle(cx);
     }
     let issue = repo.join(".scratch/no-flow-run");
-    assert_eq!(
-        fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
-        "---\ntitle: No flow run\n---\n# No flow run\n\nCreated without a flow.\n"
+    assert!(
+        !issue.exists(),
+        "a disabled Create writes no issue folder and no unpinned run"
     );
     assert!(
-        !issue.join("workflow.toml").exists(),
-        "no flow selected keeps the unpinned creation path"
+        cx.debug_bounds("flow-new-run").is_some(),
+        "the page stays open while Create is off"
+    );
+
+    // The primary action leaves the page for the repository's flow view,
+    // where the manual default-menu route is one click away.
+    click(cx, "flow-new-run-create-flow");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-new-run").is_none());
+    assert!(cx.debug_bounds("flow-repo-flows").is_some());
+    assert!(
+        cx.debug_bounds("flow-repo-create-default").is_some(),
+        "the flow view offers Create from default menu without Warp Agent"
     );
     cleanup(&home);
 }
@@ -1738,6 +1933,7 @@ fn broken_flows_are_not_offered_as_usable(cx: &mut TestAppContext) {
     settle(cx);
 
     open_new_run(cx);
+    expand_settings(cx);
     assert_eq!(
         state(handle, cx, |app| app.new_run_flow_options_for_probe()),
         vec!["review".to_owned()],
@@ -1781,7 +1977,7 @@ fn broken_flows_are_not_offered_as_usable(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
-fn an_unreadable_flow_set_shows_unavailable_and_creates_unpinned(cx: &mut TestAppContext) {
+fn an_unreadable_flow_set_shows_unavailable_and_refuses_create(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("flow-unavailable");
     cx.update(gpui_kit::init);
@@ -1815,21 +2011,140 @@ fn an_unreadable_flow_set_shows_unavailable_and_creates_unpinned(cx: &mut TestAp
         note.contains("duplicate flow name `implement`"),
         "the engine's problem is shown: {note}"
     );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-refusal").is_some(),
+        "the page says why Create is off"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-open-flows").is_some(),
+        "the page offers the Open flows action"
+    );
 
     cx.simulate_input("Unavailable flow run");
     cx.simulate_keystrokes("enter");
     cx.simulate_input("Created without a selectable flow.");
     settle(cx);
+    assert!(
+        !handle
+            .read_with(cx, |app, cx| app.new_run_ready_for_probe(cx))
+            .expect("the page is open"),
+        "an unreadable flow set does not arm Create"
+    );
     click(cx, "flow-new-run-create");
     settle(cx);
     for _ in 0..6 {
         settle(cx);
     }
     let issue = repo.join(".scratch/unavailable-flow-run");
-    assert!(issue.join("spec.md").is_file());
     assert!(
-        !issue.join("workflow.toml").exists(),
-        "an unavailable flow set leaves the creation unpinned"
+        !issue.exists(),
+        "an unreadable flow set creates no unpinned run"
+    );
+    click(cx, "flow-new-run-open-flows");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-repo-flows").is_some(),
+        "Open flows lands on the repository's flow view"
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn multiple_named_flows_without_a_default_require_a_pick_before_create(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("flow-ambiguous");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    fs::remove_file(warp_flow_core::layout::workflow_file(&repo)).expect("remove the legacy flow");
+    seed_named_flow(&repo, "review", 2);
+    seed_named_flow(&repo, "run", 2);
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
+        None,
+        "multiple named flows without a legacy default preselect nothing"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-required").is_some(),
+        "the page says why Create is off until one flow is picked"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-flow-choose").is_some(),
+        "the collapsed callout offers to open the Flow choice"
+    );
+    let note =
+        state(handle, cx, |app| app.new_run_flow_note_for_probe()).expect("the ambiguous note");
+    assert!(note.contains("No default flow"), "{note}");
+    assert!(!note.contains("unpinned"), "{note}");
+
+    click(cx, "flow-new-run-request");
+    cx.simulate_input("Ambiguous flow run");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Pick a flow.");
+    settle(cx);
+    assert!(
+        !handle
+            .read_with(cx, |app, cx| app.new_run_ready_for_probe(cx))
+            .expect("the page is open"),
+        "no default and no pick means Create stays off"
+    );
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    let issue = repo.join(".scratch/ambiguous-flow-run");
+    assert!(
+        !issue.exists(),
+        "no unpinned issue folder is created without a resolved flow"
+    );
+
+    click(cx, "flow-new-run-flow-choose");
+    click(cx, "flow-new-run-flow-review");
+    assert!(
+        handle
+            .read_with(cx, |app, cx| app.new_run_ready_for_probe(cx))
+            .expect("the page is open"),
+        "picking a flow arms Create"
+    );
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    let pinned = read_workflow(&warp_flow_core::layout::pinned_workflow(&issue));
+    assert_eq!((pinned.name.as_str(), pinned.revision), ("review", 2));
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_dirty_checkout_is_shown_on_the_new_run_page(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("new-run-dirty");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    fs::write(repo.join("uncommitted.txt"), "not committed\n").expect("dirty the checkout");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert!(
+        cx.debug_bounds("flow-new-run-dirty").is_some(),
+        "the page shows the uncommitted checkout state"
+    );
+    assert!(
+        has_label(
+            cx,
+            "Uncommitted changes in this checkout: Start and Resume refuse a dirty tree outside \
+             .scratch/ until they are committed or stashed."
+        ),
+        "the warning states the clean-tree rule"
     );
     cleanup(&home);
 }
@@ -1848,6 +2163,7 @@ fn a_flow_that_disappears_before_create_reports_inline_and_leaves_nothing(cx: &m
     settle(cx);
 
     open_new_run(cx);
+    expand_settings(cx);
     click(cx, "flow-new-run-flow-review");
     assert_eq!(
         state(handle, cx, |app| app.new_run_selected_flow_for_probe()),
@@ -1916,6 +2232,16 @@ fn run_setting_shows_the_flow_max_shifts_and_breakdown(cx: &mut TestAppContext) 
     settle(cx);
 
     open_new_run(cx);
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_settings_summary_for_probe()).as_deref(),
+        Some("Flow: implement · Max effort: flow max"),
+        "the collapsed summary names the flow max default"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-run-setting").is_none(),
+        "the effort ladder is collapsed by default"
+    );
+    expand_settings(cx);
     for selector in [
         "flow-new-run-run-setting",
         "flow-new-run-run-setting-label",
@@ -1984,6 +2310,11 @@ fn run_setting_shows_the_flow_max_shifts_and_breakdown(cx: &mut TestAppContext) 
     assert_eq!(
         state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
         Some("high".to_owned())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_settings_summary_for_probe()).as_deref(),
+        Some("Flow: implement · Max effort: high"),
+        "the summary follows the picked tier"
     );
     assert_eq!(
         state(handle, cx, |app| app.new_run_effort_summary_for_probe()).as_deref(),
@@ -2067,6 +2398,11 @@ fn run_setting_shows_the_flow_max_shifts_and_breakdown(cx: &mut TestAppContext) 
         "picking the flow's own max returns to following the flow"
     );
     assert_eq!(
+        state(handle, cx, |app| app.new_run_settings_summary_for_probe()).as_deref(),
+        Some("Flow: implement · Max effort: flow max"),
+        "the summary returns to the flow max"
+    );
+    assert_eq!(
         state(handle, cx, |app| app.new_run_effort_summary_for_probe()).as_deref(),
         Some("At the flow max · no step effort changes")
     );
@@ -2091,6 +2427,7 @@ fn run_setting_choice_is_pinned_and_the_repository_flow_stays_as_declared(cx: &m
     settle(cx);
 
     open_new_run(cx);
+    expand_settings(cx);
     click(cx, "flow-new-run-effort-high");
     click(cx, "flow-new-run-request");
     cx.simulate_input("Shift the run effort");
@@ -2173,6 +2510,7 @@ fn changing_the_flow_or_repository_resets_the_run_effort(cx: &mut TestAppContext
     settle(cx);
 
     open_new_run(cx);
+    expand_settings(cx);
     assert_eq!(
         state(handle, cx, |app| app.new_run_effort_selected_for_probe()),
         Some("max".to_owned())
@@ -2256,6 +2594,12 @@ fn run_setting_explains_a_flow_with_no_explicit_effort(cx: &mut TestAppContext) 
 
     open_new_run(cx);
     assert_eq!(
+        state(handle, cx, |app| app.new_run_settings_summary_for_probe()).as_deref(),
+        Some("Flow: implement · Max effort: model default"),
+        "the summary names the model default"
+    );
+    expand_settings(cx);
+    assert_eq!(
         state(handle, cx, |app| app.new_run_effort_note_for_probe()),
         Some("This flow leaves every effort to the model default.".to_owned()),
         "Run Setting says there is nothing to adjust"
@@ -2263,6 +2607,365 @@ fn run_setting_explains_a_flow_with_no_explicit_effort(cx: &mut TestAppContext) 
     assert!(cx.debug_bounds("flow-new-run-run-setting-note").is_some());
     assert!(cx.debug_bounds("flow-new-run-effort-low").is_none());
     assert!(state(handle, cx, |app| { app.new_run_effort_plan_for_probe() }).is_none());
+    cleanup(&home);
+}
+
+// ---- onboarding: request first, title/slug, example flow and help ----------
+
+#[gpui_kit::gpui::test]
+fn new_run_help_and_the_first_run_checklist_track_the_real_form(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("onboarding-help");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert!(cx.debug_bounds("flow-new-run-help").is_some());
+    assert!(cx.debug_bounds("flow-new-run-help-step-request").is_some());
+    assert!(cx.debug_bounds("flow-new-run-help-step-plan").is_some());
+    assert!(cx.debug_bounds("flow-new-run-help-step-code").is_some());
+    assert!(cx.debug_bounds("flow-new-run-help-step-merge").is_some());
+    assert!(has_label(cx, "How runs work"));
+    for step in [
+        "1 · Request",
+        "2 · Plan & approve",
+        "3 · Code, gates & review",
+        "4 · Merge, summary & approve",
+    ] {
+        assert!(has_label(cx, step), "the help panel names {step}");
+    }
+    assert!(has_label(
+        cx,
+        "How runs work steps: request, plan and approve, code and gates and review, merge and \
+         summary and approve."
+    ));
+
+    // The checklist is live form state, not a fixture: the repository is
+    // configured and the default flow resolves, the request is still missing.
+    assert!(cx.debug_bounds("flow-new-run-checklist").is_some());
+    assert!(has_label(cx, "First run checklist"));
+    assert!(has_label(cx, "✓ Repository chosen"));
+    assert!(has_label(cx, "○ Describe the request or attach a file"));
+    assert!(has_label(cx, "✓ A flow is ready to pin"));
+    assert!(has_label(cx, "○ Press Create run, then Start in Triage"));
+
+    // Typing the request completes the checklist, so the empty-state card
+    // leaves while the explainer stays.
+    cx.simulate_input("First run from the checklist");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-new-run-checklist").is_none(),
+        "the checklist leaves once the form is ready to create"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-help").is_some(),
+        "the help panel stays beside the form"
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn new_run_title_and_slug_are_seeded_editable_and_honoured(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("title-slug");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app.new_run_title_for_probe(cx)),
+        Some(String::new()),
+        "the title field starts unseeded with no request or source"
+    );
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app.new_run_slug_field_for_probe(cx)),
+        Some(String::new()),
+        "the slug field starts unseeded with no request or source"
+    );
+
+    // The optional title alone is not a request: Create stays off.
+    replace_field(cx, "flow-new-run-title-field", "Typed before the request");
+    assert!(
+        !handle
+            .read_with(cx, |app, cx| app.new_run_ready_for_probe(cx))
+            .expect("the page is open"),
+        "a title without a request or source does not arm Create"
+    );
+    replace_field(cx, "flow-new-run-title-field", "");
+    assert!(
+        handle
+            .read_with(cx, |app, cx| app.new_run_title_for_probe(cx))
+            .expect("the page is open")
+            .is_some_and(|value| value.is_empty()),
+        "the title field is cleared before the request is typed"
+    );
+    // The title field was edited, so it no longer re-seeds from the request.
+    // Reopen the page for the untouched seeding test below.
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-new-run").is_none());
+    open_new_run(cx);
+
+    // A request seeds both fields from its first line.
+    cx.simulate_input("Ship the onboarding flow");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Explain the first run.");
+    settle(cx);
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app.new_run_title_for_probe(cx)),
+        Some("Ship the onboarding flow".to_owned()),
+        "the title field is seeded from the request's first line"
+    );
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app.new_run_slug_field_for_probe(cx)),
+        Some("ship-the-onboarding-flow".to_owned()),
+        "the slug field is seeded from the derived title"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_folder_for_probe()),
+        Some(".scratch/ship-the-onboarding-flow".to_owned())
+    );
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app
+            .new_run_resolved_title_for_probe(cx)),
+        Some("Ship the onboarding flow".to_owned())
+    );
+
+    // Editing the title re-seeds the untouched slug from the new title.
+    replace_field(cx, "flow-new-run-title-field", "Custom onboarding title");
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app.new_run_title_for_probe(cx)),
+        Some("Custom onboarding title".to_owned())
+    );
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app.new_run_slug_field_for_probe(cx)),
+        Some("custom-onboarding-title".to_owned()),
+        "an untouched slug follows the title"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_folder_for_probe()),
+        Some(".scratch/custom-onboarding-title".to_owned())
+    );
+
+    // Editing the slug keeps it even though it has spaces/capitals; the
+    // preview shows the sanitized folder Create will use.
+    replace_field(cx, "flow-new-run-slug-field", "My Special Slug");
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app.new_run_slug_field_for_probe(cx)),
+        Some("My Special Slug".to_owned())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_folder_for_probe()),
+        Some(".scratch/my-special-slug".to_owned())
+    );
+
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    assert!(cx.debug_bounds("flow-new-run").is_none());
+    let issue = repo.join(".scratch/my-special-slug");
+    assert_eq!(
+        fs::read_to_string(issue.join("spec.md")).expect("spec.md"),
+        "---\ntitle: Custom onboarding title\n---\n# Custom onboarding title\n\n\
+         Ship the onboarding flow\nExplain the first run.\n"
+    );
+    assert_eq!(
+        read_workflow(&warp_flow_core::layout::pinned_workflow(&issue)).name,
+        "implement",
+        "the default flow is still pinned with a custom name"
+    );
+
+    // The same typed slug twice lands beside the first, never over it.
+    open_new_run(cx);
+    cx.simulate_input("Second run with the same slug");
+    settle(cx);
+    replace_field(cx, "flow-new-run-title-field", "Custom onboarding title");
+    replace_field(cx, "flow-new-run-slug-field", "My Special Slug");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_folder_for_probe()),
+        Some(".scratch/my-special-slug-2".to_owned()),
+        "a taken slug gets the next unique folder before Create"
+    );
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    assert!(
+        repo.join(".scratch/my-special-slug-2/spec.md").is_file(),
+        "the second run is unique under .scratch/"
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn new_run_title_and_slug_fall_back_when_blank_or_unsafe(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("title-slug-fallback");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    cx.simulate_input("Fallback naming run");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("Keep the derived folder and title.");
+    settle(cx);
+    replace_field(cx, "flow-new-run-title-field", "");
+    replace_field(cx, "flow-new-run-slug-field", "");
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app
+            .new_run_resolved_title_for_probe(cx)),
+        Some("Fallback naming run".to_owned()),
+        "a blank title falls back to the request"
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_folder_for_probe()),
+        Some(".scratch/fallback-naming-run".to_owned()),
+        "a blank slug falls back to the derived slug"
+    );
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    assert_eq!(
+        fs::read_to_string(repo.join(".scratch/fallback-naming-run/spec.md")).expect("spec.md"),
+        "---\ntitle: Fallback naming run\n---\n# Fallback naming run\n\n\
+         Keep the derived folder and title.\n"
+    );
+
+    // A path-like slug cannot escape `.scratch/`; it falls back to the title's
+    // slug and writes only the safe folder.
+    open_new_run(cx);
+    cx.simulate_input("Escape attempt");
+    settle(cx);
+    replace_field(cx, "flow-new-run-title-field", "Only the title");
+    replace_field(cx, "flow-new-run-slug-field", "../../outside");
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_folder_for_probe()),
+        Some(".scratch/only-the-title".to_owned()),
+        "an unsafe slug falls back to the effective title's slug"
+    );
+    click(cx, "flow-new-run-create");
+    settle(cx);
+    for _ in 0..6 {
+        settle(cx);
+    }
+    assert!(repo.join(".scratch/only-the-title/spec.md").is_file());
+    assert!(
+        !repo.join("outside").exists(),
+        "nothing is written outside .scratch/"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join(".scratch/only-the-title/spec.md")).expect("spec.md"),
+        "---\ntitle: Only the title\n---\n# Only the title\n\nEscape attempt\n"
+    );
+
+    // A title with only punctuation also falls back, as does a punctuation
+    // slug beside a blank title.
+    open_new_run(cx);
+    cx.simulate_input("Punctuation fallback");
+    settle(cx);
+    replace_field(cx, "flow-new-run-title-field", "!!!");
+    replace_field(cx, "flow-new-run-slug-field", "!!!");
+    assert_eq!(
+        state_cx(handle, cx, |app, cx| app
+            .new_run_resolved_title_for_probe(cx)),
+        Some("Punctuation fallback".to_owned())
+    );
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_folder_for_probe()),
+        Some(".scratch/punctuation-fallback".to_owned())
+    );
+    cleanup(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn flowless_new_run_opens_the_example_flow_editor_in_one_click(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let scratch = scratch_home("empty-example");
+    let home = scratch.clone();
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary holds HOME_LOCK for its scenario; first-save
+    // materialization (not exercised here) would stay in the scratch home.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        std::env::set_var("DSH_HOME", home.join(".dsh"));
+    }
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = seed_repo(&home, "repo-empty");
+    fs::remove_file(warp_flow_core::layout::workflow_file(&repo)).expect("remove the only flow");
+    let handle = open_app(cx, vec![repo.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_new_run(cx);
+    assert!(
+        cx.debug_bounds("flow-new-run-example-flow").is_some(),
+        "a flowless repository offers the one-click example flow"
+    );
+    assert!(
+        cx.debug_bounds("flow-new-run-create-flow").is_some(),
+        "the existing Create a flow first path stays"
+    );
+    assert!(
+        !state_cx(handle, cx, |app, cx| app.new_run_ready_for_probe(cx)),
+        "the no-flow guard still keeps Create off"
+    );
+
+    click(cx, "flow-new-run-example-flow");
+    for _ in 0..6 {
+        settle(cx);
+    }
+    assert!(
+        cx.debug_bounds("flow-new-run").is_none(),
+        "the example flow action leaves the New run page"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow").is_some(),
+        "it lands on the flow-scoped editor"
+    );
+    assert!(cx.debug_bounds("flow-workflow-page-bar").is_some());
+    assert!(cx.debug_bounds("flow-workflow-page-save").is_some());
+    let graph = handle
+        .read_with(cx, |app, cx| {
+            app.screens_for_probe()
+                .workflow_for_probe()
+                .read(cx)
+                .graph_for_probe()
+                .cloned()
+        })
+        .expect("the window is open")
+        .expect("the default menu is loaded");
+    assert_eq!(
+        graph.steps.len(),
+        15,
+        "the manual first-flow editor carries the shipped example menu"
+    );
+    assert!(
+        graph.steps.iter().all(|step| !step.enabled),
+        "the shipped menu starts with its steps disabled until edited"
+    );
     cleanup(&home);
 }
 
@@ -2280,6 +2983,12 @@ fn run_setting_names_a_model_missing_from_the_catalog(cx: &mut TestAppContext) {
     settle(cx);
 
     open_new_run(cx);
+    assert_eq!(
+        state(handle, cx, |app| app.new_run_settings_summary_for_probe()).as_deref(),
+        Some("Flow: implement · Max effort: unavailable"),
+        "the summary names an unavailable effort"
+    );
+    expand_settings(cx);
     let note = state(handle, cx, |app| app.new_run_effort_note_for_probe())
         .expect("the unavailable message");
     assert!(note.contains("no model `m/a`"), "{note}");

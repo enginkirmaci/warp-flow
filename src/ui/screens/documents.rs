@@ -37,7 +37,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, Entity, FocusHandle, FontWeight, IntoElement,
-    Pixels, Point, Render, ScrollHandle, SharedString, WeakEntity, Window, div, px,
+    KeyDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, WeakEntity, Window, div, px,
 };
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::artifact::Document as ArtifactDocument;
@@ -110,6 +110,10 @@ pub struct DocumentsScreen {
     restore_scroll: Option<Point<Pixels>>,
     /// The file list's own scroll position, kept across a poll.
     rail_scroll: ScrollHandle,
+    /// The document list's roving cursor: the one tab stop is the list, its
+    /// arrows move the cursor and Enter/Space opens the document under it.
+    cursor: usize,
+    rows_focus: FocusHandle,
     focus: FocusHandle,
     /// The window this screen belongs to, for selection history. Direct screen
     /// probes build the screen without one.
@@ -156,6 +160,8 @@ impl DocumentsScreen {
             scroll,
             restore_scroll: None,
             rail_scroll: ScrollHandle::new(),
+            cursor: 0,
+            rows_focus: cx.focus_handle().tab_stop(true),
             focus: cx.focus_handle(),
             flow,
         }
@@ -198,6 +204,7 @@ impl DocumentsScreen {
             self.status = None;
             self.error = None;
             self.active = 0;
+            self.cursor = 0;
             self.rail_scroll = ScrollHandle::new();
             // A history restore may already have queued the restored reader
             // offset for this run; only a plain run change starts at the top.
@@ -285,6 +292,7 @@ impl DocumentsScreen {
                 }
             });
         self.active = target.unwrap_or(0);
+        self.cursor = self.active.min(self.tabs.len().saturating_sub(1));
         let engine = self.run.as_ref().is_some_and(engine_owns);
         let active_path = self.tabs.get(self.active).map(|tab| tab.path.clone());
         let can_edit = self
@@ -347,6 +355,7 @@ impl DocumentsScreen {
         self.editor = None;
         self.shown = None;
         self.active = index;
+        self.cursor = index;
         self.status = None;
         self.error = None;
         let engine = self.run.as_ref().is_some_and(engine_owns);
@@ -462,6 +471,9 @@ impl DocumentsScreen {
     /// step (after capturing the outgoing scroll offset).
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         if index == self.active || index >= self.tabs.len() {
+            if index < self.tabs.len() {
+                self.cursor = index;
+            }
             return;
         }
         self.switch_to(index, true, cx);
@@ -632,10 +644,41 @@ impl DocumentsScreen {
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = crate::ui::plural(self.tabs.len(), "document");
         let mut rows = div()
+            .id("flow-documents-list")
             .debug_selector(|| "flow-documents-rows".into())
             .flex()
             .flex_col()
-            .w_full();
+            .w_full()
+            .track_focus(&self.rows_focus)
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::panel()))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let len = this.tabs.len();
+                if len == 0 {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let cursor = this.cursor.min(len - 1);
+                let next = match key {
+                    "down" | "right" => Some((cursor + 1).min(len - 1)),
+                    "up" | "left" => Some(cursor.saturating_sub(1)),
+                    "home" => Some(0),
+                    "end" => Some(len - 1),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    if next != this.cursor {
+                        this.cursor = next;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if matches!(key, "enter" | "space" | " ") {
+                    this.select(cursor, cx);
+                    cx.stop_propagation();
+                }
+            }));
         for (index, tab) in self.tabs.iter().enumerate() {
             rows = rows.child(self.render_row(index, tab, cx));
         }
@@ -703,6 +746,7 @@ impl DocumentsScreen {
     /// one-line meaning and a draft mark while unsaved text is kept.
     fn render_row(&self, index: usize, tab: &Document, cx: &mut Context<Self>) -> AnyElement {
         let selected = index == self.active;
+        let is_cursor = index == self.cursor;
         let drafted = self.drafted(tab);
         let state = question_state(tab);
         let description = format!("{} · {}", tab.label, tab.description);
@@ -739,9 +783,12 @@ impl DocumentsScreen {
                 theme::surface()
             })
             .when(selected, |row| row.bg(theme::raised()))
+            .when(is_cursor && !selected, |row| row.bg(theme::panel()))
             .when(!selected, |row| row.hover(|style| style.bg(theme::panel())))
+            .focus_visible(|style| style.bg(theme::raised()))
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.focus, cx);
+                this.cursor = index;
+                window.focus(&this.rows_focus, cx);
                 this.select(index, cx);
             }))
             .child(icon("icons/icon-file.svg", px(theme::icon_tiny()), ink))
@@ -1240,6 +1287,18 @@ impl DocumentsScreen {
     #[doc(hidden)]
     pub fn scroll_for_probe(&self) -> (Point<Pixels>, Bounds<Pixels>) {
         (self.scroll.offset(), self.scroll.bounds())
+    }
+
+    /// The document list's roving focus handle, for the keyboard probe.
+    #[doc(hidden)]
+    pub fn rows_focus_handle(&self) -> FocusHandle {
+        self.rows_focus.clone()
+    }
+
+    /// The document under the list's roving cursor, for the keyboard probe.
+    #[doc(hidden)]
+    pub fn cursor_document_for_probe(&self) -> Option<String> {
+        self.tabs.get(self.cursor).map(|tab| tab.relative.clone())
     }
 }
 

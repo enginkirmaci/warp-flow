@@ -22,15 +22,15 @@ fn count_word_keeps_the_singular_and_plural_forms() {
 fn runs_summary_lives_at_zero_and_keeps_its_words() {
     assert_eq!(
         copy::runs_summary(0, 0, 0),
-        "0 of 0 need attention · 0 runs · 0 dirty"
+        "0 of 0 needs you · 0 runs · 0 dirty"
     );
     assert_eq!(
         copy::runs_summary(2, 7, 2),
-        "2 of 7 need attention · 7 runs · 2 dirty"
+        "2 of 7 needs you · 7 runs · 2 dirty"
     );
     assert_eq!(
         copy::runs_summary(1, 1, 0),
-        "1 of 1 need attention · 1 run · 0 dirty"
+        "1 of 1 needs you · 1 run · 0 dirty"
     );
 }
 
@@ -44,5 +44,47 @@ fn every_lane_label_and_word_comes_from_the_store_column() {
 
 #[test]
 fn attention_phrase_is_the_approved_term() {
-    assert_eq!(copy::NEED_ATTENTION, "need attention");
+    assert_eq!(copy::NEEDS_YOU, "needs you");
+    assert_eq!(copy::needs_you(1), "1 needs you");
+    assert_eq!(copy::needs_you(2), "2 needs you");
+}
+
+#[test]
+fn the_entity_is_called_a_flow_in_visible_copy() {
+    // The term table says the app says `flow`, never `workflow` or `Template`,
+    // for the entity a person edits. These are the screen strings that drifted
+    // before the Wave 0 copy sweep; a source scan catches the next one without
+    // depending on how a probe renders a label.
+    let sources = [
+        ("flow_compose.rs", include_str!("../src/ui/flow_compose.rs")),
+        ("run_rail.rs", include_str!("../src/ui/run_rail.rs")),
+        (
+            "changes_model.rs",
+            include_str!("../src/ui/changes_model.rs"),
+        ),
+        ("run.rs", include_str!("../src/ui/run.rs")),
+        (
+            "screens/workflow.rs",
+            include_str!("../src/ui/screens/workflow.rs"),
+        ),
+        ("run_question.rs", include_str!("../src/ui/run_question.rs")),
+    ];
+    let stale = [
+        "Example workflow",
+        "Choose an existing workflow…",
+        "No existing workflows are available as examples.",
+        "A workflow needs at least one step.",
+        "Show workflow",
+        "workflow editor in Repos",
+        "Workflow: {}",
+        "The pinned workflow has no cleanup step.",
+    ];
+    for (name, source) in sources {
+        for old in stale {
+            assert!(
+                !source.contains(old),
+                "{name} still says `{old}`; the app calls the entity a flow"
+            );
+        }
+    }
 }

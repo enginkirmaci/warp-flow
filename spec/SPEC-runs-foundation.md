@@ -1,6 +1,6 @@
 # Spec: Runs foundation — V1
 
-Status: proposed  
+Status: implemented  
 Depends on: none  
 Umbrella: [`../SPEC.md`](../SPEC.md) · Map: [`capability-map.md`](capability-map.md)
 
@@ -29,7 +29,7 @@ Workflow. `src/door.rs` serialises the six-column value.
 
 ### Seven lanes and one vocabulary
 
-- `Column` has seven values. **Board/workflow order** is Triage, Ready, Running,
+- `Column` has seven values. **Board/flow order** is Triage, Ready, Running,
   Waiting on you, Blocked, Paused, Landed. **Summary order** is Waiting on you,
   Blocked, Running, Paused, Ready, Triage, Landed. Keep `Column::ALL` in board
   order and `Column::BOARD` as the attention-first summary order (or rename the
@@ -64,7 +64,7 @@ Workflow. `src/door.rs` serialises the six-column value.
 ### View state
 
 - A pure `ViewState` owned by the app holds per-run selections: selected step,
-  selected task per step/run, selected file, selected document, Steps/Workflow
+  selected task per step/run, selected file, selected document, Steps/Flow
   rail view, expanded step groups, expanded files/artifacts. Missing or removed
   selections fall back deterministically (current step, first task, first file
   or document); an invalid selection never panics.
@@ -104,7 +104,7 @@ Workflow. `src/door.rs` serialises the six-column value.
   markdown documents by kind, read their text, expose editable/lock state and
   preserve the engine-ownership permission guard. Documents and the Run brief
   read through it. Keep attachments and `workflow.toml` out of the document
-  payload (the workflow is shown in the rail; attachments are inputs).
+  payload (the pinned flow is shown in the Flow rail; attachments are inputs).
 - Both loaders run off the UI thread with stale-result protection, like the
   existing screens.
 

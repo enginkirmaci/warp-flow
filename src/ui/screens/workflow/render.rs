@@ -10,11 +10,14 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, Render, SharedString, Window, div, px,
     relative,
 };
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::InputState;
-use warp_flow_core::graph::{StepKind, Workflow};
+use warp_flow_core::graph::{DEFAULT_QUESTION_ASK, StepKind, Workflow};
+use warpui_kit_core::controls::{self, BtnKind};
+use warpui_kit_core::field;
 use warpui_kit_core::settings as kit;
 use warpui_kit_core::shell;
-use warpui_kit_core::{icon, tooltip::tooltip_text};
+use warpui_kit_core::{A11y as _, icon, tooltip::tooltip_text};
 
 use crate::store;
 use crate::theme;
@@ -22,8 +25,9 @@ use crate::ui::screens::placeholder;
 
 use super::helpers::{
     action_link, empty_state, icon_action, kind_glyph, kind_word, mono_or_dash, primary_button,
-    quiet_word, state_pill, value_word,
+    quiet_word, state_pill, step_chip, value_word,
 };
+use super::validate;
 use super::{
     CARD_HEAD_HEIGHT, CATALOG_FIELDS, DIAGRAM_MAX_SHARE, DIAGRAM_MIN_WIDTH, INSPECTOR_MIN_WIDTH,
     LABEL_WIDTH, LIST_HEAD_HEIGHT, Place, REVISION_ROW_HEIGHT, StepFacts, VALUE_ROW_HEIGHT,
@@ -165,6 +169,22 @@ impl WorkflowScreen {
                                 .text_size(px(theme::font_meta()))
                                 .text_color(theme::text_muted())
                                 .child("Arrows read downwards; accent arrows loop back"),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-workflow-legend".into())
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(theme::font_micro()))
+                                .text_color(theme::text_muted())
+                                .child(div().w(px(12.)).h(px(2.)).bg(theme::line_strong()))
+                                .child("depends on")
+                                .child(div().w(px(12.)).h(px(2.)).bg(theme::accent()))
+                                .child("loop back")
+                                .child(div().w(px(12.)).h(px(2.)).bg(theme::text()))
+                                .child("selected step's links"),
                         ),
                 )
             })
@@ -207,57 +227,218 @@ impl WorkflowScreen {
             .as_ref()
             .and_then(|graph| graph.steps.get(self.selected))
             .map(|step| step.id.as_str());
-        crate::ui::graph::Diagram {
-            layout,
-            selected,
-            debug_selector: "flow-workflow-diagram",
-            node_selector: &|node| format!("flow-workflow-step-{}", node.index),
-            mark_selector: &|node| format!("flow-workflow-selected-{}", node.index),
-            node_label: &|node| {
-                format!(
-                    "Step {}, {}{}",
-                    node.id,
-                    kind_word(node.kind),
-                    if node.enabled { "" } else { ", disabled" }
-                )
-            },
-            node_state: &|id| {
-                run.and_then(|run| run.run.steps.iter().find(|step| step.id == id))
-                    .map(|step| step.state)
-            },
+        let selected_edge = self.step().and_then(|step| {
+            self.focused_edge
+                .and_then(|index| step.edges.get(index))
+                .map(|edge| (step.id.as_str(), edge.to.as_str(), edge.when))
+        });
+        let metrics = layout.metrics();
+        let node_ids: Vec<String> = layout.nodes.iter().map(|node| node.id.clone()).collect();
+        let selected_owned = selected.map(str::to_owned);
+        let focused_edge =
+            selected_edge.map(|(from, to, when)| (from.to_owned(), to.to_owned(), when));
+        let mut stage = div()
+            .debug_selector(|| "flow-workflow-diagram".into())
+            .relative()
+            .w(px(layout.width))
+            .h(px(layout.height))
+            .child(crate::ui::graph::paint(
+                layout.clone(),
+                (0., 0.),
+                move |link| {
+                    let from = node_ids
+                        .get(link.from)
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    let to = node_ids
+                        .get(link.to)
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    if let Some((wanted_from, wanted_to, when)) = &focused_edge
+                        && wanted_from == from
+                        && wanted_to == to
+                        && link.trigger == Some(*when)
+                    {
+                        return theme::accent_ink().into();
+                    }
+                    let incident = selected_owned
+                        .as_deref()
+                        .is_some_and(|selected| selected == from || selected == to);
+                    if link.trigger.is_some() {
+                        // A declared loop: the accent lane is the shape a
+                        // dependency never draws.
+                        if incident {
+                            theme::accent_ink().into()
+                        } else {
+                            theme::accent().into()
+                        }
+                    } else if link.back {
+                        // A dependency on a step that is not above is a cycle
+                        // drawn mid-edit; it is never a declared loop.
+                        theme::WARN.into()
+                    } else if incident {
+                        // Dependencies touching the selected step read brighter
+                        // than the rest of the downward flow.
+                        theme::text().into()
+                    } else {
+                        theme::line_strong().into()
+                    }
+                },
+            ));
+        for node in &layout.nodes {
+            let selector = format!("flow-workflow-step-{}", node.index);
+            let is_selected = selected == Some(node.id.as_str());
+            let mark = format!("flow-workflow-selected-{}", node.index);
+            let state = run
+                .and_then(|run| run.run.steps.iter().find(|step| step.id == node.id))
+                .map(|step| step.state);
+            let label = format!(
+                "Step {}, {}{}",
+                node.id,
+                kind_word(node.kind),
+                if node.enabled { "" } else { ", disabled" }
+            );
+            let enabled = node.enabled;
+            let step_id = node.id.clone();
+            let mut card =
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .a11y_option(label.clone(), is_selected)
+                    .test_support()
+                    .absolute()
+                    .left(px(node.x))
+                    .top(px(node.y))
+                    .w(px(metrics.node_w))
+                    .h(px(metrics.node_h))
+                    .px(px(metrics.node_padding))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if is_selected {
+                        theme::accent()
+                    } else {
+                        theme::hairline()
+                    })
+                    .bg(if is_selected {
+                        theme::raised()
+                    } else {
+                        theme::surface()
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(2.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(index) = this.graph.as_ref().and_then(|graph| {
+                            graph.steps.iter().position(|step| step.id == step_id)
+                        }) else {
+                            return;
+                        };
+                        this.selected = index;
+                        this.focused_edge = None;
+                        this.error = None;
+                        this.refill_fields(window, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(
+                                crate::ui::run::kind_icon(Some(node.kind)),
+                                px(theme::icon_tiny()),
+                                theme::text_muted(),
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme::font_label()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if enabled {
+                                        theme::text()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(node.id.clone()),
+                            ),
+                    );
+            if let Some(state) = state {
+                let state_selector = format!("{selector}-state");
+                card = card.child(
+                    div()
+                        .id(SharedString::from(state_selector.clone()))
+                        .debug_selector(move || state_selector.clone())
+                        .role(gpui::Role::Status)
+                        .aria_label(format!("{}: {}", node.id, state.label()))
+                        .test_support()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(crate::ui::run::state_color_public(state))
+                        .child(state.label()),
+                );
+            } else {
+                card = card.child(
+                    div()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(node.meta()),
+                );
+            }
+            if is_selected {
+                card = card.child(
+                    div()
+                        .debug_selector(move || mark.clone())
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(theme::ROW_MARK))
+                        .rounded_l(px(8.))
+                        .bg(theme::accent()),
+                );
+            }
+            stage = stage.child(card);
         }
-        .render(
-            |this, id, window, cx| {
-                let Some(index) = this
-                    .graph
-                    .as_ref()
-                    .and_then(|graph| graph.steps.iter().position(|step| step.id == id))
-                else {
-                    return;
-                };
-                this.selected = index;
-                this.error = None;
-                this.refill_fields(window, cx);
-                cx.notify();
-            },
-            cx,
-        )
+        stage.into_any_element()
     }
 
-    /// The editable editor: the selected step's fields and the Revisions card.
+    /// The editable editor: a page-level bar above the graph column and the
+    /// selected step's fields.
     fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.read_only {
             return self.render_read_only(cx);
         }
+        let page_bar = self.render_page_bar(cx);
+        let pin_banner = self.render_pin_banner(cx);
+        div()
+            .id("flow-workflow")
+            .debug_selector(|| "flow-workflow".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .bg(theme::surface())
+            .child(page_bar)
+            .when_some(pin_banner, |frame, banner| frame.child(banner))
+            .child(self.render_editor_frame(window, cx))
+            .into_any_element()
+    }
+
+    /// The editor's two-column body, without the page-level save bar.
+    fn render_editor_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(step) = self.step().cloned() else {
             return div()
-                .id("flow-workflow")
-                .debug_selector(|| "flow-workflow".into())
                 .flex()
                 .flex_row()
                 .flex_1()
                 .min_w_0()
-                .h_full()
                 .min_h_0()
                 .bg(theme::surface())
                 .child(self.render_list(&self.facts(), cx))
@@ -270,62 +451,67 @@ impl WorkflowScreen {
                         .flex_1()
                         .min_w(px(theme::scaled(INSPECTOR_MIN_WIDTH)))
                         .bg(theme::panel())
-                        .child(match &self.error {
-                            // A file that would not parse: say so, and never
-                            // the "add a step" invitation — that one leads to a
-                            // save that would overwrite the file.
-                            Some(error) if self.graph.is_none() => {
-                                // A broken file keeps the editor's unreadable
-                                // state; a repository with no single flow to
-                                // open gets its own honest state. Neither
-                                // offers a working graph to save over.
-                                let selector = if self.flow.is_some() {
-                                    "flow-workflow-unreadable"
-                                } else {
-                                    "flow-workflow-unavailable"
-                                };
-                                let title = match self.flow_identity() {
-                                    Some(identity) => {
-                                        format!("flow `{identity}` could not be opened")
-                                    }
-                                    None if self.flow.is_some() => {
-                                        "The flow file could not be opened".to_owned()
-                                    }
-                                    None => "No flow selected".to_owned(),
-                                };
-                                div()
-                                    .debug_selector(move || selector.into())
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.))
-                                    .px(px(theme::scaled(shell::DETAIL_PADDING)))
-                                    .py(px(24.))
-                                    .child(
-                                        div()
-                                            .text_size(px(theme::font_screen_title()))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text())
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(theme::code_font())
-                                            .text_size(px(theme::font_mono_meta()))
-                                            .text_color(theme::DANGER)
-                                            .child(error.clone()),
-                                    )
-                                    .into_any_element()
+                        .child(if self.repair.is_some() {
+                            self.render_repair(window, cx)
+                        } else {
+                            match self.error.clone() {
+                                // A file that would not parse: say so, and never
+                                // the "add a step" invitation — that one leads to a
+                                // save that would overwrite the file.
+                                Some(error) if self.graph.is_none() => {
+                                    // A broken file keeps the editor's unreadable
+                                    // state; a repository with no single flow to
+                                    // open gets its own honest state. Neither
+                                    // offers a working graph to save over.
+                                    let selector = if self.flow.is_some() {
+                                        "flow-workflow-unreadable"
+                                    } else {
+                                        "flow-workflow-unavailable"
+                                    };
+                                    let title = match self.flow_identity() {
+                                        Some(identity) => {
+                                            format!("flow `{identity}` could not be opened")
+                                        }
+                                        None if self.flow.is_some() => {
+                                            "The flow file could not be opened".to_owned()
+                                        }
+                                        None => "No flow selected".to_owned(),
+                                    };
+                                    div()
+                                        .debug_selector(move || selector.into())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(10.))
+                                        .px(px(theme::scaled(shell::DETAIL_PADDING)))
+                                        .py(px(24.))
+                                        .child(
+                                            div()
+                                                .text_size(px(theme::font_screen_title()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text())
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme::code_font())
+                                                .text_size(px(theme::font_mono_meta()))
+                                                .text_color(theme::DANGER)
+                                                .child(error.clone()),
+                                        )
+                                        .into_any_element()
+                                }
+                                _ => empty_state(
+                                    "icons/icon-flow.svg",
+                                    "No steps",
+                                    "Add a step to give the repository's runs something to do.",
+                                ),
                             }
-                            _ => empty_state(
-                                "icons/icon-flow.svg",
-                                "No steps",
-                                "Add a step to give the repository's runs something to do.",
-                            ),
                         }),
                 )
                 .into_any_element();
         };
         let fields = self.ensure_fields(window, cx);
+        self.ensure_graph_fields(window, cx);
         let path = self
             .path()
             .map(|path| store::display_path(&path))
@@ -481,16 +667,30 @@ impl WorkflowScreen {
 
         let mut body = div().flex().flex_col().gap(px(12.));
         if self.loaded.is_none() {
+            let missing = if self.broken_repair.is_some() {
+                "This repository flow was unreadable when it was opened. The repaired graph \
+                 below is unsaved work; Save writes it over the broken file as the next revision."
+                    .to_owned()
+            } else {
+                "This run has no workflow.toml yet: Save writes the shape below as the first \
+                 revision."
+                    .to_owned()
+            };
             body = body.child(
                 div()
                     .debug_selector(|| "flow-workflow-missing".into())
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::text_muted())
-                    .child(
-                        "This run has no workflow.toml yet: Save writes the shape below as the \
-                         first revision.",
-                    ),
+                    .child(missing),
             );
+        }
+        let issues = self.validation_issues();
+        if !issues.is_empty() {
+            body = body.child(self.validation_panel(&issues, cx));
+        }
+        let step_issues = validate::for_step(&issues, &step.id);
+        if !step_issues.is_empty() {
+            body = body.child(self.step_issues_panel(&step.id, &step_issues, cx));
         }
         // How many steps a run may have in flight at once. It belongs to the
         // graph, not to the selected step, so it sits above the fields rather
@@ -512,8 +712,7 @@ impl WorkflowScreen {
                     move |checked: &bool, _window, cx| {
                         let checked = *checked;
                         sheet.update(cx, |this, cx| {
-                            this.edit_step(cx, |step| step.enabled = checked);
-                            cx.notify();
+                            this.set_step_enabled(checked, cx);
                         });
                     }
                 },
@@ -531,6 +730,12 @@ impl WorkflowScreen {
         }
         for (label, key, input) in rows {
             body = body.child(self.field_row(label, key, input, window, cx));
+        }
+        // A question step declares what it asks (ADR-0034): its shape and, for
+        // select/multi, the options a person may choose between.
+        if step.kind == StepKind::Question {
+            body = body.child(self.ask_row(&step, window, cx));
+            body = body.child(self.options_section(&step, window, cx));
         }
         // What the step runs on is picked from the door's catalog rather than
         // typed, and the three cascade: an effort belongs to a model, and a
@@ -572,6 +777,8 @@ impl WorkflowScreen {
         // What a conflicted merge hands the branch to (ADR-0020): the named
         // step is declared after the merge and runs inside its turn.
         if step.kind == StepKind::Merge {
+            body = body.child(self.merge_mode_row(&step, cx));
+            body = body.child(self.merge_push_row(&step, cx));
             rows.push((
                 "On conflict",
                 "on-conflict",
@@ -595,6 +802,7 @@ impl WorkflowScreen {
         // Its target is a step this one waits for, and the budget says how many
         // times the run may walk back before the step fails.
         body = body.child(self.edges_row(&step, cx));
+        body = body.child(self.graph_settings_section(window, cx));
         body = body.child(self.isolation_section(window, cx));
         if let Some(error) = &self.error {
             body = body.child(
@@ -604,6 +812,34 @@ impl WorkflowScreen {
                     .text_size(px(theme::font_mono_meta()))
                     .text_color(theme::DANGER)
                     .child(error.clone()),
+            );
+        }
+        if let Some(notice) = &self.notice {
+            body = body.child(
+                div()
+                    .id("flow-workflow-notice")
+                    .debug_selector(|| "flow-workflow-notice".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(notice.clone())
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.45))
+                    .text_color(theme::text_dim())
+                    .whitespace_normal()
+                    .child(notice.clone()),
+            );
+        }
+        if let Some(warning) = &self.save_warning {
+            body = body.child(
+                div()
+                    .id("flow-workflow-warning")
+                    .debug_selector(|| "flow-workflow-warning".into())
+                    .role(gpui::Role::Alert)
+                    .aria_label(warning.clone())
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.45))
+                    .text_color(theme::WARN)
+                    .whitespace_normal()
+                    .child(warning.clone()),
             );
         }
         if let Some(status) = &self.status {
@@ -616,20 +852,17 @@ impl WorkflowScreen {
                     .child(status.clone()),
             );
         }
-        body = body.child(self.render_revisions());
+        body = body.child(self.render_revisions(cx));
 
         // the open catalog list is a child of the pane, not of the form: it has
         // to paint over the scroller and be able to reach past the pane's edge
         let panel = self.select_panel(cx);
 
         div()
-            .id("flow-workflow")
-            .debug_selector(|| "flow-workflow".into())
             .flex()
             .flex_row()
             .flex_1()
             .min_w_0()
-            .h_full()
             .min_h_0()
             .bg(theme::surface())
             .child(self.render_list(&self.facts(), cx))
@@ -670,6 +903,97 @@ impl WorkflowScreen {
                     )
                     .children(panel),
             )
+            .into_any_element()
+    }
+
+    /// The page-level save row: a persistent unsaved indicator, the `Ctrl+S`
+    /// hint, Discard (back to the last saved graph) and Save.
+    fn render_page_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let saving = self.save_in_flight();
+        let unsaved = self.has_unsaved_edits();
+        let status = if saving {
+            "Saving…"
+        } else if self.dirty {
+            "Unsaved changes"
+        } else {
+            "All changes saved"
+        };
+        let can_save = self.can_save() && !saving;
+        let can_discard = unsaved && !saving;
+        let can_undo = !self.undo_stack.is_empty() && !saving && !self.read_only;
+        let undo = div()
+            .id("flow-workflow-page-undo")
+            .debug_selector(|| "flow-workflow-page-undo".into())
+            .child(controls::button(
+                "flow-workflow-page-undo-button",
+                "Undo",
+                BtnKind::Chip,
+                theme::accent(),
+                theme::font_control(),
+                can_undo,
+                cx.listener(|this, _, _, cx| this.undo(cx)),
+            ))
+            .into_any_element();
+        let discard = div()
+            .id("flow-workflow-page-discard")
+            .debug_selector(|| "flow-workflow-page-discard".into())
+            .child(controls::button(
+                "flow-workflow-page-discard-button",
+                "Discard",
+                BtnKind::Chip,
+                theme::accent(),
+                theme::font_control(),
+                can_discard,
+                cx.listener(|this, _, _, cx| {
+                    this.discard_changes(cx);
+                }),
+            ))
+            .into_any_element();
+        div()
+            .id("flow-workflow-page-bar")
+            .debug_selector(|| "flow-workflow-page-bar".into())
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_w_0()
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .bg(theme::panel())
+            .child(
+                div()
+                    .id("flow-workflow-page-status")
+                    .debug_selector(|| "flow-workflow-page-status".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(status)
+                    .text_size(px(theme::font_sub()))
+                    .text_color(if self.dirty {
+                        theme::WARN
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(status),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "flow-workflow-page-hint".into())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child("Ctrl+S"),
+            )
+            .child(div().flex_1())
+            .child(undo)
+            .child(discard)
+            .child(primary_button(
+                "flow-workflow-page-save",
+                "Save",
+                can_save,
+                cx.listener(|this, _, _, cx| this.save_from_shortcut(cx)),
+            ))
             .into_any_element()
     }
 
@@ -941,6 +1265,18 @@ impl WorkflowScreen {
                 rows.insert(3, ("Timeout", mono_or_dash(timeout.as_deref())));
             }
         }
+        if step.kind == StepKind::Question
+            && let Some(real) = graph.step(&step.id)
+        {
+            let ask = real
+                .ask
+                .clone()
+                .unwrap_or_else(|| DEFAULT_QUESTION_ASK.to_owned());
+            rows.insert(1, ("Ask", value_word(&ask)));
+            if let Some(options) = &real.options {
+                rows.insert(2, ("Options", mono_or_dash(Some(&options.join(", ")))));
+            }
+        }
         for (label, value) in rows {
             card = card.child(
                 div()
@@ -1000,8 +1336,9 @@ impl WorkflowScreen {
     }
 
     /// The Revisions card: the loaded revision, then every one a save appended.
-    /// Nothing rewrites a row.
-    fn render_revisions(&self) -> AnyElement {
+    /// Each row can be diffed against the working copy or restored into it as
+    /// unsaved work; nothing rewrites a row or rewrites history.
+    fn render_revisions(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut card = div()
             .id("flow-workflow-revisions")
             .debug_selector(|| "flow-workflow-revisions".into())
@@ -1033,12 +1370,15 @@ impl WorkflowScreen {
                         div()
                             .text_size(px(theme::font_sub()))
                             .text_color(theme::text_dim())
-                            .child("appended, never rewritten"),
+                            .child("appended, never rewritten · this session"),
                     ),
             );
         let newest = self.revisions.len().saturating_sub(1);
+        let diff_selected = self.diff_revision;
         for (index, revision) in self.revisions.iter().enumerate() {
             let selector = format!("flow-workflow-revision-{}", revision.number);
+            let diff_selector = format!("flow-workflow-revision-diff-{}", revision.number);
+            let restore_selector = format!("flow-workflow-revision-restore-{}", revision.number);
             card = card.child(
                 div()
                     .id(SharedString::from(selector.clone()))
@@ -1050,7 +1390,9 @@ impl WorkflowScreen {
                     .px(px(16.))
                     .border_t_1()
                     .border_color(theme::border_light())
-                    .when(index == newest, |row| row.bg(theme::raised()))
+                    .when(index == newest || diff_selected == Some(index), |row| {
+                        row.bg(theme::raised())
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1081,11 +1423,486 @@ impl WorkflowScreen {
                             .text_size(px(theme::font_mono_meta()))
                             .text_color(theme::text_muted())
                             .child(revision.at.clone()),
-                    ),
+                    )
+                    .child(step_chip(
+                        diff_selector,
+                        if diff_selected == Some(index) {
+                            "Hide diff".to_owned()
+                        } else {
+                            "Diff".to_owned()
+                        },
+                        format!(
+                            "Compare revision {} with the working copy; {}",
+                            revision.number,
+                            if diff_selected == Some(index) {
+                                "already showing the diff"
+                            } else {
+                                "press to show it"
+                            }
+                        ),
+                        diff_selected == Some(index),
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_revision_diff(index, cx);
+                        }),
+                    ))
+                    .child(step_chip(
+                        restore_selector,
+                        "Restore".to_owned(),
+                        format!(
+                            "Restore revision {} into the editor as unsaved changes; Save appends \
+                             the next revision",
+                            revision.number
+                        ),
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.restore_revision(index, cx);
+                        }),
+                    )),
             );
+        }
+        if let (Some(index), Some((number, diff))) = (self.diff_revision, self.revision_diff()) {
+            card = card.child(self.render_revision_diff(index, number, &diff, cx));
         }
         card.into_any_element()
     }
+
+    /// The diff panel under the selected revision row: execution-affecting
+    /// changes first, metadata-only ones after, against the working copy.
+    fn render_revision_diff(
+        &self,
+        index: usize,
+        number: u32,
+        diff: &super::diff::WorkflowDiff,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut panel = div()
+            .id("flow-workflow-revision-diff-panel")
+            .debug_selector(|| "flow-workflow-revision-diff".into())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(12.))
+            .border_t_1()
+            .border_color(theme::border_light())
+            .bg(theme::well())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_mono_meta()))
+                            .text_color(theme::text())
+                            .child(format!("revision {number} → working copy")),
+                    )
+                    .child(step_chip(
+                        format!("flow-workflow-revision-diff-restore-{number}"),
+                        "Restore this revision".to_owned(),
+                        format!("Restore revision {number} into the editor as unsaved changes"),
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.restore_revision(index, cx);
+                        }),
+                    )),
+            );
+        if diff.is_empty() {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "flow-workflow-revision-diff-empty".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(
+                        "No differences: the working copy matches this revision in every field.",
+                    ),
+            );
+        } else {
+            panel = panel.child(diff_section(
+                "flow-workflow-revision-diff-execution",
+                "Execution-affecting",
+                &diff.execution,
+                "No execution-affecting differences.",
+                "flow-workflow-revision-diff-exec",
+                theme::text(),
+            ));
+            panel = panel.child(diff_section(
+                "flow-workflow-revision-diff-metadata",
+                "Metadata only",
+                &diff.metadata,
+                "No metadata-only differences.",
+                "flow-workflow-revision-diff-meta",
+                theme::text_dim(),
+            ));
+        }
+        panel.into_any_element()
+    }
+
+    /// The live validation panel: every finding with its step, field, reason
+    /// and fix hint. Blocking findings read in danger, warnings in warn.
+    fn validation_panel(
+        &self,
+        issues: &[super::validate::Issue],
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut panel = div()
+            .id("flow-workflow-validation")
+            .debug_selector(|| "flow-workflow-validation".into())
+            .role(gpui::Role::Alert)
+            .aria_label(format!("{} validation findings", issues.len()))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::well())
+            .p(px(10.));
+        let blocking = issues.iter().filter(|issue| issue.blocking).count();
+        panel = panel.child(
+            div()
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if blocking > 0 {
+                    theme::DANGER
+                } else {
+                    theme::WARN
+                })
+                .child(format!(
+                    "{} {} before saving{}",
+                    issues.len(),
+                    if issues.len() == 1 {
+                        "finding"
+                    } else {
+                        "findings"
+                    },
+                    if blocking > 0 {
+                        format!(" · {blocking} blocking")
+                    } else {
+                        String::new()
+                    }
+                )),
+        );
+        for (index, issue) in issues.iter().enumerate() {
+            let selector = format!("flow-workflow-issue-{index}");
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.4))
+                    .text_color(if issue.blocking {
+                        theme::DANGER
+                    } else {
+                        theme::WARN
+                    })
+                    .whitespace_normal()
+                    .child(issue.line()),
+            );
+        }
+        panel.into_any_element()
+    }
+
+    /// The selected step's own findings, at the step level in the inspector.
+    fn step_issues_panel(
+        &self,
+        step: &str,
+        issues: &[&super::validate::Issue],
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut panel = div()
+            .id("flow-workflow-step-issues")
+            .debug_selector(|| "flow-workflow-step-issues".into())
+            .role(gpui::Role::Alert)
+            .aria_label(format!("Findings on step {step}"))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::hairline())
+            .bg(theme::well())
+            .p(px(8.))
+            .child(
+                div()
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::DANGER)
+                    .child(format!("Step `{step}` needs attention")),
+            );
+        for (index, issue) in issues.iter().enumerate() {
+            let selector = format!("flow-workflow-step-issue-{index}");
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(if issue.blocking {
+                        theme::DANGER
+                    } else {
+                        theme::WARN
+                    })
+                    .whitespace_normal()
+                    .child(issue.line()),
+            );
+        }
+        panel.into_any_element()
+    }
+
+    /// The pinned-run banner: what the run pinned, what the repository flow is
+    /// now, and the diff split by execution consequence. The pinned copy stays
+    /// untouched; Save writes the repository flow.
+    fn render_pin_banner(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (title, execution, metadata) = self.pin_banner()?;
+        let mut banner = div()
+            .id("flow-workflow-pin-banner")
+            .debug_selector(|| "flow-workflow-pin-banner".into())
+            .role(gpui::Role::Alert)
+            .aria_label(title.clone())
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w_full()
+            .min_w_0()
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .bg(theme::well())
+            .child(
+                div()
+                    .debug_selector(|| "flow-workflow-pin-title".into())
+                    .text_size(px(theme::font_sub()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::WARN)
+                    .whitespace_normal()
+                    .child(title),
+            );
+        if !execution.is_empty() || !metadata.is_empty() {
+            let mut diffs = div()
+                .id("flow-workflow-pin-diff")
+                .debug_selector(|| "flow-workflow-pin-diff".into())
+                .flex()
+                .flex_col()
+                .gap(px(6.));
+            if !execution.is_empty() {
+                diffs = diffs.child(diff_section(
+                    "flow-workflow-pin-diff-execution",
+                    "Execution-affecting",
+                    &execution,
+                    "Execution-affecting fields match.",
+                    "flow-workflow-pin-exec",
+                    theme::text(),
+                ));
+            }
+            if !metadata.is_empty() {
+                diffs = diffs.child(diff_section(
+                    "flow-workflow-pin-diff-metadata",
+                    "Metadata only",
+                    &metadata,
+                    "No metadata-only differences.",
+                    "flow-workflow-pin-meta",
+                    theme::text_dim(),
+                ));
+            }
+            banner = banner.child(diffs);
+        }
+        Some(banner.into_any_element())
+    }
+
+    /// The raw TOML repair editor for a file that exists but does not parse.
+    /// It shows the parse error with its location, keeps the textarea's text
+    /// unsaved, and only **Parse & continue** takes a parsing graph into the
+    /// normal editor; nothing here writes the file.
+    fn render_repair(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let input = self.ensure_repair_input(window, cx);
+        let live_error = self
+            .repair
+            .as_ref()
+            .and_then(|repair| repair.live_error.clone())
+            .or_else(|| self.repair.as_ref().and_then(|repair| repair.error.clone()));
+        let live_summary = self
+            .repair
+            .as_ref()
+            .and_then(|repair| repair.live_summary.clone());
+        let original_error = self.repair.as_ref().and_then(|repair| repair.error.clone());
+        let identity = self.flow_identity();
+        let title = match identity {
+            Some(identity) => format!("Repair flow `{identity}`"),
+            None => "Repair the workflow file".to_owned(),
+        };
+        let mut panel = div()
+            .id("flow-workflow-unreadable")
+            .debug_selector(|| "flow-workflow-unreadable".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(10.))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(20.))
+            .child(
+                div()
+                    .text_size(px(theme::font_screen_title()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .whitespace_normal()
+                    .child(
+                        "The file exists but does not parse. Fix the TOML below; nothing is \
+                         written to disk until the text parses and you Save the resulting graph. \
+                         The default menu is never offered over a broken file.",
+                    ),
+            );
+        if let Some(error) = &original_error {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "flow-workflow-repair-error".into())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::DANGER)
+                    .whitespace_normal()
+                    .child(format!("Parse error (with line and column):\n{error}")),
+            );
+        }
+        if let Some(error) = live_error.as_ref().filter(|live| {
+            original_error
+                .as_ref()
+                .is_none_or(|original| original != *live)
+        }) {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "flow-workflow-repair-live-error".into())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::DANGER)
+                    .whitespace_normal()
+                    .child(format!("Current text:\n{error}")),
+            );
+        }
+        if let Some(summary) = &live_summary {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "flow-workflow-repair-parses".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::ADD)
+                    .whitespace_normal()
+                    .child(summary.clone()),
+            );
+        }
+        if let Some(input) = &input {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "flow-workflow-repair-input".into())
+                    .flex()
+                    .flex_col()
+                    .min_h(px(theme::scaled(320.)))
+                    .child(field::mono_area(
+                        "flow-workflow-repair-textarea",
+                        input,
+                        window,
+                        cx,
+                    )),
+            );
+        }
+        panel = panel
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(action_link(
+                        "flow-workflow-repair-parse",
+                        "Parse & continue",
+                        Some(
+                            "Parse the TOML above; a graph that parses opens in the editor as \
+                             unsaved work, and nothing is written yet.",
+                        ),
+                        cx.listener(|this, _, _, cx| this.parse_repair(cx)),
+                    ))
+                    .child(action_link(
+                        "flow-workflow-repair-reload",
+                        "Reload from disk",
+                        Some("Read the file's current bytes again; edits above are replaced."),
+                        cx.listener(|this, _, _, cx| this.reload_repair(cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_muted())
+                    .child(format!(
+                        "file: {}",
+                        self.path()
+                            .map(|path| store::display_path(&path))
+                            .unwrap_or_else(|| "workflow.toml".to_owned())
+                    )),
+            );
+        panel.into_any_element()
+    }
+}
+
+/// One side of a diff panel: a heading and its lines (or the line that says
+/// there are none). Shared by the pin banner and the revision diff.
+fn diff_section(
+    selector: &'static str,
+    heading: &'static str,
+    lines: &[String],
+    empty: &'static str,
+    line_prefix: &'static str,
+    color: gpui::Rgba,
+) -> AnyElement {
+    let mut section = div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(px(theme::font_micro()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child(heading),
+        );
+    if lines.is_empty() {
+        section = section.child(
+            div()
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_mono_meta()))
+                .text_color(theme::text_muted())
+                .child(empty),
+        );
+    } else {
+        for (index, line) in lines.iter().enumerate() {
+            let selector = format!("{line_prefix}-{index}");
+            section = section.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(color)
+                    .whitespace_normal()
+                    .child(format!("• {line}")),
+            );
+        }
+    }
+    section.into_any_element()
 }
 
 impl Render for WorkflowScreen {

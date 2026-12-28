@@ -18,15 +18,21 @@
 //! loaded patch: one file's slice and its numbered added/removed/context
 //! lines.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use warp_flow_core::artifact::{Document, Issue};
 use warp_flow_core::diff::{FileStatus, TaskDiff, task_diff};
-use warp_flow_core::graph::StepKind;
+use warp_flow_core::evidence::StepEvidence;
+use warp_flow_core::graph::{Step, StepKind, Trigger, Workflow};
 use warp_flow_core::worktree::Repo;
 
 use crate::store::{self, StepState};
+use crate::ui::changes_model::{
+    AttemptCompare, AttemptRecord, AttemptSide, AttemptStep, Finding, FindingOrigin, ReviewDelta,
+};
 
 /// A token stamped on one background read. A screen adopts a result only while
 /// its token is still the newest: starting the next read makes every older
@@ -420,6 +426,841 @@ fn gate_outcome(run: &store::Run, gate: &str) -> (StepState, String) {
     }
 }
 
+/// The review desk's read-only reading for one selected task: the delta since
+/// the last archived review, the findings rail and each per-task step's
+/// attempt evidence.
+pub(crate) struct ReviewDeskRead {
+    pub(crate) delta: ReviewDelta,
+    pub(crate) findings: Vec<Finding>,
+    pub(crate) attempts: BTreeMap<String, AttemptCompare>,
+    pub(crate) attempt_steps: Vec<AttemptStep>,
+}
+
+/// Read the review delta, findings rail and attempt comparisons for `task`.
+///
+/// Everything is read from the issue folder and read-only git queries; no file
+/// is written and no session starts. The review delta comes from the newest
+/// `attempts/<review artifact>-a<round>.md` (the same archive the engine's
+/// review prompt reads) and counts commits only after proving the recorded
+/// `HEAD:` is an ancestor of the task's recorded branch. Findings come from
+/// `findings/NN.md` and review artifacts; attempt comparison reads archived
+/// step evidence under `attempts/` with a canonical `steps/` fallback.
+pub(crate) fn read_review_desk(
+    repo: &Path,
+    issue: &Path,
+    task: u32,
+    run: &store::Run,
+) -> ReviewDeskRead {
+    let workflow = pinned_graph(issue, run);
+    let delta = match &workflow {
+        Ok(workflow) => read_review_delta(repo, issue, task, run, workflow),
+        Err(reason) => ReviewDelta::NoWorkflow {
+            reason: reason.clone(),
+        },
+    };
+    let findings = match &workflow {
+        Ok(workflow) => read_findings(issue, task, run, workflow),
+        Err(_) => read_engine_findings(issue),
+    };
+    let (attempts, attempt_steps) = match &workflow {
+        Ok(workflow) => read_attempt_compares(issue, task, workflow),
+        Err(_) => (BTreeMap::new(), Vec::new()),
+    };
+    ReviewDeskRead {
+        delta,
+        findings,
+        attempts,
+        attempt_steps,
+    }
+}
+
+fn pinned_graph(issue: &Path, run: &store::Run) -> Result<Workflow, String> {
+    if let Some(graph) = &run.graph {
+        return Ok(graph.clone());
+    }
+    let path = {
+        let pinned = warp_flow_core::layout::pinned_workflow(issue);
+        if pinned.is_file() {
+            pinned
+        } else if let Some(path) = &run.workflow_path {
+            path.clone()
+        } else {
+            return Err("there is no pinned flow for this run".to_owned());
+        }
+    };
+    Workflow::read(&path).map_err(|error| error.to_string())
+}
+
+/// The enabled per-task harness steps that count as review steps: a step
+/// named or skilled `review`, or any per-task harness step declaring a
+/// `verdict_changes` edge.
+fn review_steps(workflow: &Workflow) -> Vec<&Step> {
+    workflow
+        .steps
+        .iter()
+        .filter(|step| {
+            step.enabled
+                && step.per_task
+                && step.kind == StepKind::Harness
+                && (step.id == "review"
+                    || step.skill.as_deref() == Some("review")
+                    || step
+                        .edges
+                        .iter()
+                        .any(|edge| edge.when == Trigger::VerdictChanges))
+        })
+        .collect()
+}
+
+/// The artifact a review step writes for `task`, using the engine's own
+/// naming: `review.md` becomes `review-01.md` for a per-task step.
+fn review_artifact(step: &Step, task: u32) -> Option<String> {
+    let produces = step.produces.as_deref()?;
+    if step.per_task {
+        Some(with_task_number(produces, task))
+    } else {
+        Some(produces.to_owned())
+    }
+}
+
+/// `review.md` → `review-01.md`, keeping any folder the path names.
+fn with_task_number(produces: &str, number: u32) -> String {
+    let path = Path::new(produces);
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return produces.to_owned();
+    };
+    let named = match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) => format!("{stem}-{number:02}.{extension}"),
+        None => format!("{stem}-{number:02}"),
+    };
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => parent.join(named).to_string_lossy().into_owned(),
+        None => named,
+    }
+}
+
+/// The round-numbered copies under `attempts/` for one artifact, low to high.
+fn archive_entries(issue: &Path, artifact: &str) -> Vec<(u32, PathBuf)> {
+    let artifact = Path::new(artifact);
+    let Some(stem) = artifact.file_stem().and_then(|stem| stem.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{stem}-a");
+    let suffix = artifact
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default();
+    let dir = match artifact
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => issue.join("attempts").join(parent),
+        None => issue.join("attempts"),
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut rounds: Vec<(u32, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let rest = name.strip_prefix(&prefix)?;
+            let number = rest.strip_suffix(&suffix)?;
+            if number.is_empty() || !number.chars().all(|ch| ch.is_ascii_digit()) {
+                return None;
+            }
+            number.parse::<u32>().ok().map(|round| (round, path))
+        })
+        .collect();
+    rounds.sort_by_key(|(round, _)| *round);
+    rounds
+}
+
+/// The `HEAD:` line of a review artifact body, exactly as the engine's review
+/// prompt reads it.
+fn head_line(body: &str) -> Option<String> {
+    body.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("HEAD:")
+            .map(|rest| rest.trim().trim_matches('`').trim().to_owned())
+            .filter(|head| !head.is_empty())
+    })
+}
+
+fn relative_path(issue: &Path, path: &Path) -> String {
+    path.strip_prefix(issue)
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> std::result::Result<std::process::Output, String> {
+    Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|error| format!("git could not start: {error}"))
+}
+
+/// Resolve `rev` to a full commit id, if it names a commit in this repository.
+fn git_commit(repo: &Path, rev: &str) -> Option<String> {
+    if rev.is_empty() || rev.starts_with('-') || rev.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let expression = format!("{rev}^{{commit}}");
+    let output = git_output(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &expression,
+        ],
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!commit.is_empty()).then_some(commit)
+}
+
+fn read_review_delta(
+    repo: &Path,
+    issue: &Path,
+    task: u32,
+    run: &store::Run,
+    workflow: &Workflow,
+) -> ReviewDelta {
+    let steps = review_steps(workflow);
+    if steps.is_empty() {
+        return ReviewDelta::NoReviewStep;
+    }
+    // Prefer a review step that actually has an archived round; otherwise the
+    // first step with an artifact explains the empty archive honestly, and a
+    // step without any artifact explains that instead.
+    let step = steps
+        .iter()
+        .find(|step| {
+            review_artifact(step, task)
+                .is_some_and(|artifact| !archive_entries(issue, &artifact).is_empty())
+        })
+        .copied()
+        .or_else(|| {
+            steps
+                .iter()
+                .find(|step| review_artifact(step, task).is_some())
+                .copied()
+        })
+        .unwrap_or(steps[0]);
+    let Some(artifact) = review_artifact(step, task) else {
+        return ReviewDelta::NoArtifact {
+            step: step.id.clone(),
+        };
+    };
+    let archives = archive_entries(issue, &artifact);
+    let Some((round, archive_path)) = archives.last() else {
+        return ReviewDelta::NoArchive {
+            step: step.id.clone(),
+        };
+    };
+    let archive = relative_path(issue, archive_path);
+    let document = match Document::read(archive_path) {
+        Ok(document) => document,
+        Err(error) => {
+            return ReviewDelta::Unreadable {
+                step: step.id.clone(),
+                round: *round,
+                archive,
+                reason: error.to_string(),
+            };
+        }
+    };
+    let Some(head) = head_line(&document.body) else {
+        return ReviewDelta::MissingHead {
+            step: step.id.clone(),
+            round: *round,
+            archive,
+        };
+    };
+    let branch = run
+        .task_rows
+        .iter()
+        .find(|row| row.number == task)
+        .and_then(|row| row.branch.clone());
+    let Some(branch) = branch else {
+        return ReviewDelta::NoBranch {
+            step: step.id.clone(),
+            round: *round,
+            archive,
+            head,
+        };
+    };
+    let Some(head_commit) = git_commit(repo, &head) else {
+        return ReviewDelta::MissingCommit {
+            step: step.id.clone(),
+            round: *round,
+            archive,
+            head,
+        };
+    };
+    let Some(tip) = git_commit(repo, &format!("refs/heads/{branch}")) else {
+        return ReviewDelta::BranchGone {
+            step: step.id.clone(),
+            round: *round,
+            archive,
+            head,
+            branch,
+        };
+    };
+    let ancestor = git_output(repo, &["merge-base", "--is-ancestor", &head_commit, &tip]);
+    match ancestor {
+        Ok(output) if output.status.success() => {}
+        Ok(output) if output.status.code() == Some(1) => {
+            return ReviewDelta::NotAncestor {
+                step: step.id.clone(),
+                round: *round,
+                archive,
+                head,
+                branch,
+            };
+        }
+        Ok(output) => {
+            return ReviewDelta::CannotCount {
+                step: step.id.clone(),
+                round: *round,
+                archive,
+                head,
+                branch,
+                reason: format!(
+                    "git merge-base exited {}",
+                    output
+                        .status
+                        .code()
+                        .map_or_else(|| "without a code".to_owned(), |code| code.to_string())
+                ),
+            };
+        }
+        Err(reason) => {
+            return ReviewDelta::CannotCount {
+                step: step.id.clone(),
+                round: *round,
+                archive,
+                head,
+                branch,
+                reason,
+            };
+        }
+    }
+    let range = format!("{head_commit}..{tip}");
+    match git_output(repo, &["rev-list", "--count", &range]) {
+        Ok(output) if output.status.success() => {
+            let count = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok();
+            match count {
+                Some(commits) => ReviewDelta::CommitsSince {
+                    step: step.id.clone(),
+                    round: *round,
+                    archive,
+                    head,
+                    branch,
+                    commits,
+                },
+                None => ReviewDelta::CannotCount {
+                    step: step.id.clone(),
+                    round: *round,
+                    archive,
+                    head,
+                    branch,
+                    reason: "git rev-list did not return a number".to_owned(),
+                },
+            }
+        }
+        Ok(output) => ReviewDelta::CannotCount {
+            step: step.id.clone(),
+            round: *round,
+            archive,
+            head,
+            branch,
+            reason: format!(
+                "git rev-list exited {}",
+                output
+                    .status
+                    .code()
+                    .map_or_else(|| "without a code".to_owned(), |code| code.to_string())
+            ),
+        },
+        Err(reason) => ReviewDelta::CannotCount {
+            step: step.id.clone(),
+            round: *round,
+            archive,
+            head,
+            branch,
+            reason,
+        },
+    }
+}
+
+fn read_findings(issue: &Path, task: u32, run: &store::Run, workflow: &Workflow) -> Vec<Finding> {
+    let mut findings = read_engine_findings(issue);
+    for step in review_steps(workflow) {
+        let Some(artifact) = review_artifact(step, task) else {
+            continue;
+        };
+        let archives = archive_entries(issue, &artifact);
+        let latest = archives.last().and_then(|(_, path)| fs::read(path).ok());
+        for (round, path) in &archives {
+            let relative = relative_path(issue, path);
+            let id = format!(
+                "review-{}-a{round}",
+                Path::new(&artifact)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("review")
+            );
+            findings.extend(read_artifact_findings(
+                path,
+                &relative,
+                step,
+                task,
+                Some(*round),
+                &id,
+            ));
+        }
+        let canonical = issue.join(&artifact);
+        if canonical.is_file() {
+            let bytes = fs::read(&canonical).ok();
+            if latest.is_some() && bytes == latest {
+                continue;
+            }
+            let round = archives
+                .last()
+                .map(|(round, _)| *round)
+                .or_else(|| review_round_hint(run, &step.id, task));
+            let relative = relative_path(issue, &canonical);
+            let id = format!(
+                "review-{}",
+                Path::new(&artifact)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("review")
+            );
+            findings.extend(read_artifact_findings(
+                &canonical, &relative, step, task, round, &id,
+            ));
+        }
+    }
+    findings
+}
+
+fn review_round_hint(run: &store::Run, step: &str, task: u32) -> Option<u32> {
+    let count = run
+        .rows
+        .iter()
+        .filter(|row| row.step == step && row.task.trim().parse::<u32>().ok() == Some(task))
+        .count();
+    u32::try_from(count).ok().filter(|count| *count > 0)
+}
+
+fn read_engine_findings(issue: &Path) -> Vec<Finding> {
+    let dir = issue.join("findings");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+        .collect();
+    paths.sort();
+    let mut findings = Vec::new();
+    for path in paths {
+        let Ok(document) = Document::read(&path) else {
+            continue;
+        };
+        let front = &document.front;
+        let note = finding_note(&document.body);
+        let mut file = front
+            .get("file")
+            .or_else(|| front.get("path"))
+            .map(|value| value.trim().trim_start_matches("./"))
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let mut line = front
+            .get("line")
+            .and_then(|value| value.trim().parse::<u32>().ok());
+        if file.is_none()
+            && let Some((parsed_file, parsed_line)) = parse_file_line(&note)
+        {
+            file = Some(parsed_file);
+            line = line.or(parsed_line);
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("finding");
+        findings.push(Finding {
+            id: format!("finding-{stem}"),
+            origin: FindingOrigin::EngineRecorded {
+                file: relative_path(issue, &path),
+            },
+            step: front
+                .get("step")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            task: front
+                .get("task")
+                .and_then(|value| value.trim().parse::<u32>().ok()),
+            round: front
+                .get("round")
+                .and_then(|value| value.trim().parse::<u32>().ok()),
+            budget: front
+                .get("budget")
+                .and_then(|value| value.trim().parse::<u32>().ok()),
+            edge: front
+                .get("edge")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            source: front
+                .get("source")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            at: front
+                .get("at")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            file,
+            line,
+            note,
+            disposition: front
+                .get("disposition")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+        });
+    }
+    findings
+}
+
+/// The person's note from an engine-recorded finding body; the body itself
+/// when it does not carry the engine's preamble.
+fn finding_note(body: &str) -> String {
+    let trimmed = body.trim();
+    if let Some((_, note)) = trimmed.split_once("and wrote:") {
+        note.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn read_artifact_findings(
+    path: &Path,
+    relative: &str,
+    step: &Step,
+    task: u32,
+    round: Option<u32>,
+    id_base: &str,
+) -> Vec<Finding> {
+    let Ok(document) = Document::read(path) else {
+        return Vec::new();
+    };
+    let verdict = document
+        .front
+        .get("verdict")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    review_body_items(&document.body)
+        .into_iter()
+        .enumerate()
+        .map(|(index, note)| {
+            let (file, line) = match parse_file_line(&note) {
+                Some((file, line)) => (Some(file), line),
+                None => (None, None),
+            };
+            Finding {
+                id: format!("{id_base}-{}", index + 1),
+                origin: FindingOrigin::ReviewArtifact {
+                    artifact: relative.to_owned(),
+                    verdict: verdict.clone(),
+                },
+                step: Some(step.id.clone()),
+                task: Some(task),
+                round,
+                budget: None,
+                edge: None,
+                source: None,
+                at: None,
+                file,
+                line,
+                note,
+                disposition: None,
+            }
+        })
+        .collect()
+}
+
+/// The body lines of a review artifact that read as findings: list items when
+/// the body has any, else each paragraph after the heading and metadata.
+fn review_body_items(body: &str) -> Vec<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut items = Vec::new();
+    let mut has_list = false;
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("Branch:")
+            || trimmed.starts_with("HEAD:")
+        {
+            continue;
+        }
+        if let Some(item) = list_item_text(trimmed) {
+            has_list = true;
+            items.push(item.to_owned());
+        }
+    }
+    if has_list {
+        return items;
+    }
+    let mut paragraph = String::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !paragraph.is_empty() {
+                items.push(std::mem::take(&mut paragraph));
+            }
+            continue;
+        }
+        if trimmed.starts_with('#')
+            || trimmed.starts_with("Branch:")
+            || trimmed.starts_with("HEAD:")
+        {
+            if !paragraph.is_empty() {
+                items.push(std::mem::take(&mut paragraph));
+            }
+            continue;
+        }
+        if !paragraph.is_empty() {
+            paragraph.push(' ');
+        }
+        paragraph.push_str(trimmed);
+    }
+    if !paragraph.is_empty() {
+        items.push(paragraph);
+    }
+    items
+}
+
+fn list_item_text(line: &str) -> Option<&str> {
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            let rest = rest.trim();
+            return (!rest.is_empty()).then_some(rest);
+        }
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = &line[digits..];
+        for marker in [". ", ") "] {
+            if let Some(rest) = rest.strip_prefix(marker) {
+                let rest = rest.trim();
+                return (!rest.is_empty()).then_some(rest);
+            }
+        }
+    }
+    None
+}
+
+/// The first `path:line` (or `path`) reference in text, if one is present.
+fn parse_file_line(text: &str) -> Option<(String, Option<u32>)> {
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '`' | '"' | '\'' | '*' | '_' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.'
+            )
+        });
+        let Some((file, line_text)) = token.rsplit_once(':') else {
+            continue;
+        };
+        if file.is_empty()
+            || !(file.contains('/') || file.contains('\\') || file.contains('.'))
+            || file.contains("://")
+            || file.starts_with('-')
+        {
+            continue;
+        }
+        let line = if line_text.chars().all(|ch| ch.is_ascii_digit()) && !line_text.is_empty() {
+            line_text.parse::<u32>().ok()
+        } else {
+            None
+        };
+        let file = file.trim_start_matches("./");
+        return Some((file.to_owned(), line));
+    }
+    None
+}
+
+fn read_attempt_compares(
+    issue: &Path,
+    task: u32,
+    workflow: &Workflow,
+) -> (BTreeMap<String, AttemptCompare>, Vec<AttemptStep>) {
+    let mut compares = BTreeMap::new();
+    let mut steps_out = Vec::new();
+    for step in workflow
+        .steps
+        .iter()
+        .filter(|step| step.enabled && step.per_task)
+    {
+        let archives = step_archives(issue, &step.id, task);
+        let canonical_path = StepEvidence::path(issue, &step.id, Some(task));
+        let canonical = if canonical_path.is_file() {
+            read_attempt_record(issue, &canonical_path, step, task, true, None).ok()
+        } else {
+            None
+        };
+        let mut archive_sides: Vec<Result<AttemptRecord, String>> = archives
+            .iter()
+            .map(|(round, path)| read_attempt_record(issue, path, step, task, false, Some(*round)))
+            .collect();
+        let earlier_missing = || AttemptSide::Missing {
+            reason: format!(
+                "No earlier attempt archive for `{}` task {task:02} under `attempts/`.",
+                step.id
+            ),
+        };
+        let (previous, current) = if archive_sides.is_empty() {
+            let current = match canonical {
+                Some(record) => AttemptSide::Record(record),
+                None => AttemptSide::Missing {
+                    reason: format!(
+                        "No attempt archive or step record for `{}` task {task:02} yet.",
+                        step.id
+                    ),
+                },
+            };
+            (earlier_missing(), current)
+        } else {
+            let latest = archive_sides
+                .pop()
+                .expect("the non-empty archive list has a latest record");
+            let latest_side = match &latest {
+                Ok(record) => AttemptSide::Record(record.clone()),
+                Err(reason) => AttemptSide::Missing {
+                    reason: reason.clone(),
+                },
+            };
+            let previous = match archive_sides.last() {
+                Some(Ok(record)) => AttemptSide::Record(record.clone()),
+                Some(Err(reason)) => AttemptSide::Missing {
+                    reason: reason.clone(),
+                },
+                None => earlier_missing(),
+            };
+            if let Some(canonical_record) = canonical
+                && let Ok(latest_record) = &latest
+                && canonical_record.round.unwrap_or(0) > latest_record.round.unwrap_or(0)
+            {
+                (
+                    AttemptSide::Record(latest_record.clone()),
+                    AttemptSide::Record(canonical_record),
+                )
+            } else {
+                (previous, latest_side)
+            }
+        };
+        let has_record = !archives.is_empty() || canonical_path.is_file();
+        steps_out.push(AttemptStep {
+            id: step.id.clone(),
+            archives: archives.len(),
+            has_record,
+        });
+        compares.insert(
+            step.id.clone(),
+            AttemptCompare {
+                step: step.id.clone(),
+                task,
+                previous,
+                current,
+            },
+        );
+    }
+    (compares, steps_out)
+}
+
+/// The archive copies for a per-task step and task, low to high.
+fn step_archives(issue: &Path, step: &str, task: u32) -> Vec<(u32, PathBuf)> {
+    let dir = issue.join("attempts");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let prefix = format!("{step}-task-{task:02}-a");
+    let mut archives: Vec<(u32, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let rest = name.strip_prefix(&prefix)?;
+            let number = rest.strip_suffix(".md")?;
+            if number.is_empty() || !number.chars().all(|ch| ch.is_ascii_digit()) {
+                return None;
+            }
+            number
+                .parse::<u32>()
+                .ok()
+                .map(|round| (round, entry.path()))
+        })
+        .collect();
+    archives.sort_by_key(|(round, _)| *round);
+    archives
+}
+
+fn read_attempt_record(
+    issue: &Path,
+    path: &Path,
+    step: &Step,
+    task: u32,
+    canonical: bool,
+    round_hint: Option<u32>,
+) -> std::result::Result<AttemptRecord, String> {
+    let evidence = StepEvidence::read(path).map_err(|error| {
+        format!(
+            "`{}` could not be read as step evidence: {error}",
+            relative_path(issue, path)
+        )
+    })?;
+    Ok(AttemptRecord {
+        step: step.id.clone(),
+        task,
+        source: relative_path(issue, path),
+        canonical,
+        round: evidence.round.or(round_hint),
+        attempt: evidence.attempt,
+        outcome: evidence.outcome,
+        started: evidence.started,
+        finished: evidence.finished,
+        duration_ms: evidence.duration_ms,
+        command: evidence.command,
+        exit_code: evidence.exit_code,
+        output: evidence.output,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -769,5 +1610,354 @@ per_task = true
             "a slow answer for an older read is stale"
         );
         assert!(generation.is_current(second), "the newest read is current");
+    }
+
+    const DESK_WORKFLOW: &str = r#"schema = 3
+name = "implement"
+revision = 1
+max_parallel = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "lint"
+kind = "harness"
+skill = "code"
+per_task = true
+depends_on = ["code"]
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "review.md"
+depends_on = ["lint"]
+
+[[step.edges]]
+to = "code"
+when = "verdict_changes"
+max = 2
+"#;
+
+    /// A review-desk fixture: the pinned flow, run.md with one review row and
+    /// a real branch for task 01. The caller adds archives/findings.
+    fn desk_fixture(name: &str) -> (Scratch, PathBuf, PathBuf, store::Run) {
+        let (scratch, root) = scratch(name);
+        let (repo, issue) = seed_repo(&root);
+        fs::write(
+            warp_flow_core::layout::pinned_workflow(&issue),
+            DESK_WORKFLOW,
+        )
+        .expect("the pinned workflow");
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+             step: review\nmax_attempts: 5\nstarted: 2026-12-19T10:00:00Z\n\
+             updated: 2026-12-19T10:05:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | code | 01 | 1 | done | 2026-12-19T10:01:00Z |\n\
+             | lint | 01 | 1 | done | 2026-12-19T10:02:00Z |\n\
+             | review | 01 | 1 | done | 2026-12-19T10:03:00Z |\n",
+        )
+        .expect("run.md");
+        let run = scanned_run(&repo);
+        (scratch, repo, issue, run)
+    }
+
+    fn evidence_text(step: &str, attempt: u32, round: u32, outcome: &str, output: &str) -> String {
+        format!(
+            "---\nstep: {step}\ntask: 01\nkind: harness\nattempt: {attempt}\nround: {round}\n\
+             outcome: {outcome}\nstarted: 2026-12-19T10:0{round}:00Z\n\
+             finished: 2026-12-19T10:0{round}:01Z\nduration_ms: {}\n---\n\n\
+             # Step evidence: {step} · task 01\n\nAttempt {attempt} · round {round} · {outcome}\n\n\
+             ## Output (last 20 lines)\n\n{output}\n",
+            round * 100
+        )
+    }
+
+    #[test]
+    fn review_delta_counts_commits_since_the_archived_head_and_explains_fallbacks() {
+        let (scratch, repo, issue, _run) = desk_fixture("delta");
+        let reviewed = git(&repo, &["rev-parse", "agent/01-demo"])
+            .trim()
+            .to_owned();
+        fs::create_dir_all(issue.join("attempts")).expect("attempts folder");
+        fs::write(
+            issue.join("attempts/review-01-a1.md"),
+            format!(
+                "---\nverdict: ready\n---\n\n# Review\n\nBranch: agent/01-demo\nHEAD: {reviewed}\n\nReviewed.\n"
+            ),
+        )
+        .expect("review archive");
+
+        // One new commit on the task branch after the archived review.
+        git(&repo, &["checkout", "agent/01-demo"]);
+        fs::write(repo.join("src/lib.rs"), "alpha\nbeta\ngamma\n").expect("new branch file");
+        git(&repo, &["add", "src/lib.rs"]);
+        git(&repo, &["commit", "--quiet", "-m", "new work after review"]);
+        let tip = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        git(&repo, &["checkout", "main"]);
+        let run = scanned_run(&repo);
+        let read = read_review_desk(&repo, &issue, 1, &run);
+        assert_eq!(
+            read.delta,
+            ReviewDelta::CommitsSince {
+                step: "review".to_owned(),
+                round: 1,
+                archive: "attempts/review-01-a1.md".to_owned(),
+                head: reviewed.clone(),
+                branch: "agent/01-demo".to_owned(),
+                commits: 1,
+            },
+            "the banner is the archive's HEAD and the real new commit count"
+        );
+        assert!(
+            read.delta.banner().contains("1 commit since"),
+            "{}",
+            read.delta.banner()
+        );
+        assert_ne!(reviewed, tip);
+        // Read-only: the checkout and branch are untouched.
+        assert_eq!(
+            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+            "main"
+        );
+        assert_eq!(git(&repo, &["rev-parse", "agent/01-demo"]).trim(), tip);
+
+        // Missing HEAD: line: a sentence, not an invented commit or count.
+        fs::write(
+            issue.join("attempts/review-01-a1.md"),
+            "---\nverdict: ready\n---\n\n# Review\n\nBranch: agent/01-demo\n\nNo head line.\n",
+        )
+        .expect("archive without HEAD");
+        let missing_head = read_review_desk(&repo, &issue, 1, &run);
+        assert!(matches!(
+            missing_head.delta,
+            ReviewDelta::MissingHead { round: 1, .. }
+        ));
+        assert!(missing_head.delta.banner().contains("no `HEAD:` line"));
+
+        // A HEAD commit on main after the branch forked is not an ancestor.
+        fs::write(repo.join("src/main-only.rs"), "main only\n").expect("main file");
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &["commit", "--quiet", "-m", "main moved after the branch"],
+        );
+        let main_tip = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        fs::write(
+            issue.join("attempts/review-01-a1.md"),
+            format!("---\nverdict: ready\n---\n\n# Review\n\nHEAD: {main_tip}\n\nReviewed main.\n"),
+        )
+        .expect("archive with a non-ancestor HEAD");
+        let not_ancestor = read_review_desk(&repo, &issue, 1, &run);
+        assert!(
+            matches!(not_ancestor.delta, ReviewDelta::NotAncestor { .. }),
+            "{:?}",
+            not_ancestor.delta
+        );
+        let banner = not_ancestor.delta.banner();
+        assert!(banner.contains("not an ancestor"), "{banner}");
+        assert!(banner.contains("agent/01-demo"), "{banner}");
+
+        // No archive at all: say so, never show zero commits as a real count.
+        fs::remove_dir_all(issue.join("attempts")).expect("remove archives");
+        let no_archive = read_review_desk(&repo, &issue, 1, &run);
+        assert_eq!(
+            no_archive.delta,
+            ReviewDelta::NoArchive {
+                step: "review".to_owned()
+            }
+        );
+        drop(scratch);
+    }
+
+    #[test]
+    fn findings_rail_reads_engine_findings_and_review_artifacts_with_real_locations() {
+        let (_scratch, _repo, issue, run) = desk_fixture("findings");
+        fs::create_dir_all(issue.join("findings")).expect("findings folder");
+        fs::write(
+            issue.join("findings/01.md"),
+            "---\nkind: finding\nstep: review\ntask: 01\nround: 1\nbudget: 2\n\
+             edge: verdict_changes:code\nsource: request-changes\nat: 2026-12-20T10:00:00Z\n\
+             file: src/lib.rs\nline: 2\n---\n\n\
+             # Finding 01: review sent task 01 back to `code` (round 1 of 2)\n\n\
+             A person requested changes on task 01 `Demo` and wrote:\n\n\
+             Return the spawn error.\n",
+        )
+        .expect("engine finding");
+        fs::write(
+            issue.join("findings/02.md"),
+            "---\nkind: finding\nstep: review\ntask: 01\nround: 2\n\
+             source: request-changes\nat: 2026-12-20T11:00:00Z\ndisposition: invalid\n---\n\n\
+             # Finding 02\n\nA person requested changes on task 01 `Demo` and wrote:\n\n\
+             `src/lib.rs:7` fix the edge case.\n",
+        )
+        .expect("second finding");
+        fs::create_dir_all(issue.join("attempts")).expect("attempts folder");
+        let head = git(&_repo, &["rev-parse", "agent/01-demo"])
+            .trim()
+            .to_owned();
+        fs::write(
+            issue.join("attempts/review-01-a1.md"),
+            format!(
+                "---\nverdict: changes\n---\n\n# Review\n\nBranch: agent/01-demo\nHEAD: {head}\n\n\
+                 - `src/extra.rs:9` cover the error path\n- `src/lib.rs:12` keep the return value\n"
+            ),
+        )
+        .expect("review archive");
+        fs::write(
+            issue.join("review-01.md"),
+            "---\nverdict: changes\n---\n\n# Review\n\nBranch: agent/01-demo\nHEAD: same\n\n\
+             - `src/lib.rs:14` tighten the check\n",
+        )
+        .expect("canonical review artifact");
+
+        let read = read_review_desk(&_repo, &issue, 1, &run);
+        let engine: Vec<_> = read
+            .findings
+            .iter()
+            .filter(|finding| matches!(finding.origin, FindingOrigin::EngineRecorded { .. }))
+            .collect();
+        assert_eq!(engine.len(), 2);
+        let first = engine[0];
+        assert_eq!(first.id, "finding-01");
+        assert_eq!(first.step.as_deref(), Some("review"));
+        assert_eq!(first.task, Some(1));
+        assert_eq!(first.round, Some(1));
+        assert_eq!(first.budget, Some(2));
+        assert_eq!(first.edge.as_deref(), Some("verdict_changes:code"));
+        assert_eq!(first.source.as_deref(), Some("request-changes"));
+        assert_eq!(first.at.as_deref(), Some("2026-12-20T10:00:00Z"));
+        assert_eq!(first.file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(first.line, Some(2));
+        assert_eq!(first.note, "Return the spawn error.");
+        assert!(
+            first.disposition.is_none(),
+            "no state is invented in the rail"
+        );
+        assert_eq!(
+            first.origin.file(),
+            "findings/01.md",
+            "the row names its real source file"
+        );
+
+        let second = engine[1];
+        assert_eq!(second.file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(second.line, Some(7), "a location in the note is parsed");
+        assert_eq!(
+            second.disposition.as_deref(),
+            Some("invalid"),
+            "a recorded disposition is read as recorded, never inferred"
+        );
+        assert!(second.label().contains("recorded disposition invalid"));
+
+        let reviews: Vec<_> = read
+            .findings
+            .iter()
+            .filter(|finding| matches!(finding.origin, FindingOrigin::ReviewArtifact { .. }))
+            .collect();
+        assert_eq!(reviews.len(), 3, "two archive items and one canonical item");
+        assert!(
+            reviews.iter().any(|finding| {
+                finding.file.as_deref() == Some("src/extra.rs")
+                    && finding.line == Some(9)
+                    && finding.round == Some(1)
+                    && finding.note.contains("cover the error path")
+            }),
+            "the archive's item carries file, line and round"
+        );
+        assert!(
+            reviews.iter().any(|finding| {
+                finding.file.as_deref() == Some("src/lib.rs")
+                    && finding.line == Some(14)
+                    && finding.note.contains("tighten the check")
+            }),
+            "the canonical artifact is read too when it differs from the archive"
+        );
+        for finding in &reviews {
+            assert!(finding.disposition.is_none());
+            assert_eq!(finding.task, Some(1));
+            assert_eq!(finding.step.as_deref(), Some("review"));
+        }
+    }
+
+    #[test]
+    fn attempt_compare_reads_previous_and_current_archives_with_missing_fallback() {
+        let (_scratch, _repo, issue, run) = desk_fixture("compare");
+        fs::create_dir_all(issue.join("attempts")).expect("attempts folder");
+        fs::create_dir_all(issue.join("steps")).expect("steps folder");
+        fs::write(
+            issue.join("attempts/code-task-01-a1.md"),
+            evidence_text("code", 1, 1, "done", "old output"),
+        )
+        .expect("first code archive");
+        fs::write(
+            issue.join("attempts/code-task-01-a2.md"),
+            evidence_text("code", 2, 2, "done", "new output"),
+        )
+        .expect("second code archive");
+        fs::write(
+            issue.join("steps/review-task-01.md"),
+            evidence_text("review", 1, 2, "done", "review output"),
+        )
+        .expect("canonical review record");
+
+        let read = read_review_desk(&_repo, &issue, 1, &run);
+        let code = read.attempts.get("code").expect("code comparison");
+        let previous = code.previous.record().expect("previous code archive");
+        assert_eq!(previous.source, "attempts/code-task-01-a1.md");
+        assert!(!previous.canonical);
+        assert_eq!(previous.round, Some(1));
+        assert_eq!(previous.attempt, 1);
+        assert_eq!(previous.outcome, "done");
+        assert_eq!(previous.output.as_deref(), Some("old output"));
+        assert_eq!(previous.duration_ms, 100);
+        let current = code.current.record().expect("current code archive");
+        assert_eq!(current.source, "attempts/code-task-01-a2.md");
+        assert_eq!(current.round, Some(2));
+        assert_eq!(current.output.as_deref(), Some("new output"));
+        assert_eq!(current.duration_ms, 200);
+
+        let review = read.attempts.get("review").expect("review comparison");
+        assert!(
+            review.previous.missing_reason().is_some(),
+            "one canonical record has no earlier archive: {:?}",
+            review.previous
+        );
+        let current = review.current.record().expect("canonical fallback record");
+        assert!(
+            current.canonical,
+            "the current side names the canonical fallback"
+        );
+        assert_eq!(current.source, "steps/review-task-01.md");
+        assert!(current.source_label().contains("no archive copy"));
+        assert_eq!(current.output.as_deref(), Some("review output"));
+
+        let lint = read.attempts.get("lint").expect("lint comparison");
+        assert_eq!(lint.previous.record(), None);
+        assert_eq!(lint.current.record(), None);
+        let reason = lint.current.missing_reason().unwrap_or_default();
+        assert!(
+            reason.contains("No attempt archive or step record"),
+            "{reason}"
+        );
+        assert_eq!(
+            read.attempt_steps
+                .iter()
+                .map(|step| (step.id.as_str(), step.archives, step.has_record))
+                .collect::<Vec<_>>(),
+            vec![("code", 2, true), ("lint", 0, false), ("review", 0, true)]
+        );
+        assert_eq!(
+            crate::ui::changes_model::default_attempt_step(&read.attempt_steps).as_deref(),
+            Some("code")
+        );
     }
 }

@@ -55,6 +55,11 @@ impl RunState {
             "waiting" => Self::Waiting,
             "paused" => Self::Paused,
             "blocked" => Self::Blocked,
+            // The engine writes `closing` while a record's closing commit is
+            // still owed (ADR-0032). It is not a finished run: show it in the
+            // block lane until the retry lands the commit and the record says
+            // `done`.
+            "closing" => Self::Blocked,
             "done" => Self::Done,
             "merged" => Self::Merged,
             "abandoned" => Self::Abandoned,
@@ -367,7 +372,11 @@ impl RepoFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Attention => "Needs attention",
+            // A repository count, not a run count: the run-attention
+            // vocabulary is "needs you", so the repository scope names its
+            // own population and unit (repos) instead of borrowing the run
+            // word.
+            Self::Attention => "Repos with work",
             Self::Favorites => "Favorites",
             Self::Archive => "Archive",
         }
@@ -448,6 +457,8 @@ pub struct TaskRow {
     /// The task's `**What to build:**` paragraph, when the file has one.
     pub intent: Option<String>,
     pub status: Status,
+    /// The engine's `**Skipped:**` value when the task is a recorded skip.
+    pub skipped: Option<String>,
     /// The numbers this task waits on before it may start.
     pub blocked_by: Vec<u32>,
     /// The branch the task file records (`**Branch:**`), when it has one.
@@ -471,6 +482,9 @@ pub enum TaskProgress {
     Failed,
     Paused,
     Done,
+    /// The engine recorded the task as skipped (wontfix with the engine's
+    /// `**Skipped:**` marker): no work for per-task steps and never landed.
+    Skipped,
 }
 
 impl TaskProgress {
@@ -484,6 +498,7 @@ impl TaskProgress {
             Self::Failed => "failed",
             Self::Paused => "paused",
             Self::Done => "done",
+            Self::Skipped => "skipped",
         }
     }
 
@@ -497,6 +512,7 @@ impl TaskProgress {
             Self::Failed => "failed",
             Self::Paused => "paused",
             Self::Done => "done",
+            Self::Skipped => "skipped",
         }
     }
 }
@@ -515,6 +531,11 @@ pub enum StepState {
     /// or a step the workflow has switched off. Not `Done` — nothing ran — and
     /// not `Idle` — nothing is going to.
     Skipped,
+    /// The result gate was answered `no` and the engine durably held the
+    /// result for a fresh approval. Neither `Done` (the gate is not approved)
+    /// nor `Waiting` (no open question exists): a held state of its own, so
+    /// the rail never counts it as done and the step's word says what it is.
+    Held,
 }
 
 impl StepState {
@@ -527,6 +548,7 @@ impl StepState {
             Self::Waiting => "waiting",
             Self::Idle => "idle",
             Self::Skipped => "skipped",
+            Self::Held => "held",
         }
     }
 
@@ -539,6 +561,7 @@ impl StepState {
             Self::Waiting => "waiting on you",
             Self::Idle => "idle",
             Self::Skipped => "skipped",
+            Self::Held => "result held",
         }
     }
 }
@@ -694,6 +717,14 @@ impl Run {
         self.column.is_attention()
     }
 
+    /// Whether this record is the engine's durable held-result state: a
+    /// blocked, still-open run carrying `held_result: true` and no open
+    /// question. The marker separates it from an ordinary block or a failed
+    /// gate; a closed record and an open question keep their own states.
+    pub fn is_held(&self) -> bool {
+        self.held_result && self.status.is_blocked() && self.question.is_none()
+    }
+
     /// The step and task a card's meta line names. `running:` may hold one or
     /// several `step@NN` entries; the first pair wins, then the newest log
     /// row, then the raw step with no task. Raw `step` stays untouched.
@@ -733,6 +764,9 @@ impl Run {
     /// done/skipped with at least one done.
     pub fn task_progress(&self, number: u32) -> Option<TaskProgress> {
         let task = self.task_rows.iter().find(|task| task.number == number)?;
+        if task.skipped.is_some() {
+            return Some(TaskProgress::Skipped);
+        }
         let lanes: Vec<&LaneView> = self
             .steps
             .iter()

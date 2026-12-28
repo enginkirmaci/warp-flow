@@ -336,6 +336,8 @@ fn new_step(id: &str, kind: StepKind, depends_on: Option<&[&str]>) -> Step {
         produces: None,
         edges: Vec::new(),
         per_task: false,
+        ask: None,
+        options: None,
         mode: None,
         push: false,
         on_conflict: None,
@@ -527,6 +529,7 @@ pub(super) fn state_pill(state: StepState, step: &str) -> AnyElement {
         StepState::Waiting => (theme::CHANGES, "icons/icon-shield.svg"),
         StepState::Idle => (theme::text_muted(), "icons/icon-play.svg"),
         StepState::Skipped => (theme::text_muted(), "icons/icon-minus.svg"),
+        StepState::Held => (theme::CHANGES, "icons/icon-shield.svg"),
     };
     let mut pill = div()
         .flex()
@@ -715,4 +718,30 @@ pub(super) fn time_of_day() -> String {
         Some((_, time)) => time.chars().take(5).collect(),
         None => stamp,
     }
+}
+
+/// Write a repaired graph over a file that did not parse when it was opened.
+///
+/// This is only reached after an explicit Save in the repair flow, and only
+/// after the editor parsed and validated the repaired text. The raw bytes are
+/// compared with what the screen opened: if anything changed the file outside
+/// the editor, the repair is refused instead of silently overwriting a newer
+/// hand-edit. The repaired graph is appended as the next revision through the
+/// same atomic, validating write the engine uses.
+pub(super) fn save_repaired_workflow(
+    graph: &Workflow,
+    path: &std::path::Path,
+    original: &str,
+) -> warp_flow_core::Result<Workflow> {
+    let current = std::fs::read_to_string(path)
+        .map_err(|error| warp_flow_core::Error::Workflow(format!("{}: {error}", path.display())))?;
+    if current != original {
+        return Err(warp_flow_core::Error::Workflow(format!(
+            "{}: the file changed on disk; reload before saving",
+            path.display()
+        )));
+    }
+    let next = graph.next_revision();
+    next.write(path)?;
+    Ok(next)
 }

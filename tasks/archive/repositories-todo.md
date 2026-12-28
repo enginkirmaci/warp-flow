@@ -1,7 +1,7 @@
 # Repositories — Add, flows and flow detail — task list
 
-Plan: [`plan.md`](plan.md) · Spec: [`../SPEC-repositories.md`](../SPEC-repositories.md)
-· Map: [`../spec/capability-map-repositories.md`](../spec/capability-map-repositories.md)
+Plan: [`repositories-plan.md`](repositories-plan.md) · Spec: [`../../SPEC-repositories.md`](../../SPEC-repositories.md)
+· Map: [`../../spec/capability-map-repositories.md`](../../spec/capability-map-repositories.md)
 
 ## Phase 1 — Foundations
 

@@ -31,15 +31,18 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::artifact::{Document, FrontMatter, Issue, Task, valid_task_branch};
+use crate::artifact::{
+    Document, FrontMatter, Issue, Task, sanitize_skip_reason, valid_task_branch,
+};
 use crate::graph::{Edge, Step, StepKind, Trigger, Workflow};
 use crate::harness::{Harness, SharedHarness, StepOutcome, StepRequest};
 use crate::layout;
 use crate::run::graph::{
-    EdgeOutcome, EdgeSource, RunReplay, TaskWindow, edge_rounds_in, replay_run, task_edge_floor,
+    EdgeOutcome, EdgeSource, RunReplay, StepWindow, TaskWindow, edge_rounds_in, has_merge_row,
+    replay_run, step_downstream_closure, step_window_floor, task_edge_floor,
 };
 use crate::run::session::{next_number, timestamp};
-use crate::run::state::{LogRow, is_closed_status};
+use crate::run::state::{Failure, FailureOutcome, LogRow, is_closed_record, is_closed_status};
 use crate::run::steps::{artifact_name_for, running_label};
 use crate::run::{HELD_RESULT_KEY, NullLog, RunStatus, Runner, RunnerConfig};
 use crate::worktree::{Repo, TaskBranchRestore};
@@ -60,6 +63,8 @@ pub struct ReviewEligibility {
     ///
     /// Run-scoped: the same verdict is reported for every task of the run.
     pub approve_held_result: ApproveHeldResultEligibility,
+    /// Whether Skip task is available for that task, and if not why.
+    pub skip_task: SkipTaskEligibility,
 }
 
 /// Whether Request changes applies to a task, with the engine's reason.
@@ -257,6 +262,94 @@ pub struct ApproveHeldResultApplied {
     pub record: String,
 }
 
+/// Whether Skip task applies to a task, with the engine's reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipTaskEligibility {
+    /// The task can be skipped now.
+    Eligible {
+        /// The task the action would skip.
+        task: u32,
+    },
+    /// The action cannot be applied; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What the engine did with a Skip task action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipTaskOutcome {
+    /// The task file records the skip disposition and the run record notes it.
+    Applied(SkipTaskApplied),
+    /// Nothing was written; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What an applied Skip task action recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkipTaskApplied {
+    /// The task that was skipped.
+    pub task: u32,
+    /// The sanitized reason written to the task file and record.
+    pub reason: String,
+    /// The full `**Skipped:**` value as written (`<reason> · <timestamp>`).
+    pub skipped: String,
+    /// The durable `**Record:**` note appended to `run.md`.
+    pub record: String,
+}
+
+/// Whether Rerun from step applies to one step, with the engine's reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RerunFromStepEligibility {
+    /// The step can be rerun from now.
+    Eligible {
+        /// The step the person chose.
+        step: String,
+        /// The target and every enabled step downstream of it, in declaration
+        /// order: the set the action un-completes.
+        reopened: Vec<String>,
+    },
+    /// The action cannot be applied; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What the engine did with a Rerun from step action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RerunFromStepOutcome {
+    /// The step window was recorded and the closure un-completed; the run may
+    /// continue from the target step.
+    Applied(RerunFromStepApplied),
+    /// Nothing was written; the sentence says why and what to do next.
+    Refused {
+        /// One actionable sentence naming the missing condition.
+        reason: String,
+    },
+}
+
+/// What an applied Rerun from step action recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RerunFromStepApplied {
+    /// The step the person chose.
+    pub step: String,
+    /// The target and every enabled step downstream of it, in declaration
+    /// order.
+    pub reopened: Vec<String>,
+    /// The log-row boundary the fresh attempt window starts at: the number of
+    /// rows already in `run.md` before the action.
+    pub attempt_window: usize,
+    /// The `step_windows:` entry written to `run.md` (`<step>@<row index>`).
+    pub window: String,
+    /// The durable `**Record:**` note appended to `run.md`.
+    pub record: String,
+}
+
 /// A harness that is never run: the review action only replays and updates the
 /// run record, so it constructs a [`Runner`] to reuse the scheduler's edge and
 /// record writers under the same run lock.
@@ -334,6 +427,12 @@ struct RunView {
     document: Document,
     replay: RunReplay,
     edge_floor: usize,
+    /// Whether a live engine process holds the run lock for this issue.
+    ///
+    /// `run.md`'s `running:` field is what a crashed engine leaves behind. RSK-06:
+    /// a stale `running:` must not block a review action, so the field is
+    /// trusted only while [`crate::lock::run_driver`] reports a live holder.
+    running_live: bool,
 }
 
 /// Read the pinned workflow, validating the graph the run pinned.
@@ -359,6 +458,21 @@ fn load_workflow(issue: &Path, action: &str) -> Result<Workflow> {
 /// reader a resumed runner uses, so eligibility sees the completion sets,
 /// attempt windows and `sent-back` rows exactly as the scheduler does.
 fn load_view(issue: &Path, action: &str) -> Result<Option<RunView>> {
+    load_view_with_liveness(issue, action, None)
+}
+
+/// [`load_view`] with an explicit liveness answer.
+///
+/// A review action re-reads the record while it holds the run lock itself. A
+/// `run_driver` probe under that lock would see our own action runner and call
+/// a stale `running:` live, so the actions pass the liveness they read before
+/// taking the lock: no other process can start driving between that check and
+/// the decision, because we hold the lock.
+fn load_view_with_liveness(
+    issue: &Path,
+    action: &str,
+    running_live: Option<bool>,
+) -> Result<Option<RunView>> {
     let run_path = issue.join("run.md");
     let text = match fs::read_to_string(&run_path) {
         Ok(text) => text,
@@ -375,6 +489,7 @@ fn load_view(issue: &Path, action: &str) -> Result<Option<RunView>> {
         .unwrap_or(0);
     let replay = replay_run(&workflow, &document, raw_edge_floor);
     let edge_floor = raw_edge_floor.min(replay.rows.len());
+    let running_live = running_live.unwrap_or_else(|| crate::run::state::live_run_holder(issue));
     Ok(Some(RunView {
         issue: issue.to_path_buf(),
         workflow,
@@ -382,6 +497,7 @@ fn load_view(issue: &Path, action: &str) -> Result<Option<RunView>> {
         document,
         replay,
         edge_floor,
+        running_live,
     }))
 }
 
@@ -460,7 +576,9 @@ fn merge_refusal(view: &RunView, action: &str) -> Option<String> {
     {
         return Some(format!(
             "task {:02} is resolved, so a merge has already landed for this run; code on `main` \
-             cannot be sent back.",
+             cannot be sent back — the merged work is not un-merged, and Request changes, \
+             Restart from code and Restore last good are refused for the rest of this run. \
+             Start a new run for more work.",
             task.number
         ));
     }
@@ -475,7 +593,9 @@ fn merge_refusal(view: &RunView, action: &str) -> Option<String> {
                 |number| format!("task {number:02}"),
             );
             return Some(format!(
-                "step `{}` landed a merge for {task}; code on `main` cannot be sent back.",
+                "step `{}` landed a merge for {task}; code on `main` cannot be sent back — the \
+                 merged work is not un-merged, and review actions that reset code are refused \
+                 for the rest of this run. Start a new run for more work.",
                 row.step
             ));
         }
@@ -494,7 +614,8 @@ fn merge_refusal(view: &RunView, action: &str) -> Option<String> {
         );
         return Some(format!(
             "merge step `{step}` has already started for {task} (`{outcome}`); review actions \
-             that reset code are refused once a merge has started."
+             that reset code are refused once a merge has started, for the rest of this run. \
+             Start a new run for more work."
         ));
     }
     None
@@ -506,6 +627,9 @@ fn merge_refusal(view: &RunView, action: &str) -> Option<String> {
 /// flight. A merge that already landed is not in flight: a result gate after
 /// merges still offers result approval.
 fn in_flight_merge(view: &RunView) -> Option<String> {
+    if !view.running_live {
+        return None;
+    }
     let running = view.document.front.get("running")?;
     for entry in running.split(',') {
         let label = entry.trim();
@@ -532,7 +656,9 @@ fn in_flight_merge(view: &RunView) -> Option<String> {
 /// has. A skipped cleanup never ran; a running one or any recorded row for the
 /// cleanup step has started it.
 fn cleanup_started(view: &RunView) -> Option<(String, String)> {
-    if let Some(running) = view.document.front.get("running") {
+    if view.running_live
+        && let Some(running) = view.document.front.get("running")
+    {
         for entry in running.split(',') {
             let label = entry.trim();
             if label.is_empty() {
@@ -564,6 +690,223 @@ fn cleanup_started(view: &RunView) -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// How a task has landed, when its record or git says it has.
+fn task_landed(view: &RunView, task: &Task) -> Option<String> {
+    if let Some(merged) = task
+        .merged
+        .as_deref()
+        .map(str::trim)
+        .filter(|merged| !merged.is_empty())
+    {
+        return Some(format!("recorded merged commit {merged}"));
+    }
+    if has_merge_row(&view.workflow, &view.replay.rows, task.number) {
+        return Some("a successful merge row is recorded".to_owned());
+    }
+    let repo = Repo::open(&view.issue).ok();
+    match crate::merge::verify_task_merge(repo.as_ref(), "main", task, true) {
+        crate::merge::MergeVerification::Verified { commit } => {
+            Some(format!("merge commit {commit} verified"))
+        }
+        crate::merge::MergeVerification::Unverified { .. } if task.status.is_resolved() => {
+            Some(format!("marked `{}`", task.status))
+        }
+        _ => None,
+    }
+}
+
+/// The engine's Skip task decision for one task of a loaded run view.
+///
+/// The conditions are ordered: open record (a closed record, or one still
+/// owing its closing commit, is closed per ADR-0032), existing task, no live
+/// driver (or merge turn) holding the run, not already landed, and not already
+/// skipped. A hand-written `wontfix` without the engine's marker is allowed:
+/// this action is what records the disposition.
+fn skip_task_plan(view: &RunView, task: u32) -> Result<SkipTaskEligibility> {
+    if is_closed_record(&view.document) {
+        let status = view
+            .document
+            .front
+            .get("status")
+            .map(str::trim)
+            .unwrap_or("closed");
+        return Ok(SkipTaskEligibility::Refused {
+            reason: format!(
+                "`{}` is closed (`{status}`); skipping a task is refused on a closed record — \
+                 start a new run for more work.",
+                issue_id(&view.issue)
+            ),
+        });
+    }
+    let Some(task_record) = view.tasks.task(task) else {
+        return Ok(SkipTaskEligibility::Refused {
+            reason: format!(
+                "task {task:02} is not in `{}`; choose a task this run has.",
+                view.issue.display()
+            ),
+        });
+    };
+    if view.running_live {
+        if let Some(label) = in_flight_merge(view) {
+            return Ok(SkipTaskEligibility::Refused {
+                reason: format!(
+                    "a merge is in flight (`{label}`); wait for it to finish before skipping \
+                     task {task:02}."
+                ),
+            });
+        }
+        return Ok(SkipTaskEligibility::Refused {
+            reason: format!(
+                "a live driver holds the run lock for `{}`; wait for it to stop before skipping \
+                 task {task:02}.",
+                issue_id(&view.issue)
+            ),
+        });
+    }
+    if let Some(what) = task_landed(view, task_record) {
+        return Ok(SkipTaskEligibility::Refused {
+            reason: format!("task {task:02} has already landed ({what}), so it cannot be skipped."),
+        });
+    }
+    if task_record.is_skipped() {
+        return Ok(SkipTaskEligibility::Refused {
+            reason: format!(
+                "task {task:02} is already skipped ({}).",
+                task_record.skipped.as_deref().unwrap_or("recorded")
+            ),
+        });
+    }
+    Ok(SkipTaskEligibility::Eligible { task })
+}
+
+/// The merge state that refuses a Rerun from step, if one is recorded.
+fn rerun_merge_refusal(view: &RunView) -> Option<String> {
+    if let Some(label) = in_flight_merge(view) {
+        return Some(format!(
+            "a merge is in flight (`{label}`); wait for it to finish before rerunning a step."
+        ));
+    }
+    if view
+        .replay
+        .record
+        .iter()
+        .any(|note| note.starts_with("push pending:"))
+    {
+        return Some(
+            "a merge push is pending in the run record; resume the run to settle it before \
+             rerunning a step."
+                .to_owned(),
+        );
+    }
+    if let Some(running) = view.document.front.get("running") {
+        for entry in running.split(',') {
+            let label = entry.trim();
+            if label.is_empty() {
+                continue;
+            }
+            let step_id = label.split('@').next().unwrap_or(label);
+            let merge_turn = view.workflow.step(step_id).is_some_and(|step| {
+                step.kind == StepKind::Merge
+                    || view.workflow.steps.iter().any(|merge| {
+                        merge.kind == StepKind::Merge
+                            && (merge.on_conflict.as_deref() == Some(step_id)
+                                || merge.on_gate_failed.as_deref() == Some(step_id))
+                    })
+            });
+            if merge_turn {
+                return Some(format!(
+                    "the run record names an unfinished merge (`{label}`); resume the run to \
+                     settle it before rerunning a step."
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The engine's Rerun from step decision for a loaded run view.
+///
+/// Only a non-driving, non-closed run with no merge in flight is offered the
+/// action. The target must be an enabled step of the pinned graph, and its
+/// un-completed closure is the target plus every enabled step downstream of
+/// it. When any task has landed, the closure may contain neither a per-task
+/// step nor the merge step: merged work is not un-merged, while rerunning a
+/// step strictly downstream of the merge (summary, approve-result, cleanup)
+/// is allowed.
+fn rerun_from_step_plan(view: &RunView, step: &str) -> Result<RerunFromStepEligibility> {
+    if is_closed_record(&view.document) {
+        let status = view
+            .document
+            .front
+            .get("status")
+            .map(str::trim)
+            .unwrap_or("closed");
+        return Ok(RerunFromStepEligibility::Refused {
+            reason: format!(
+                "`{}` is closed (`{status}`); rerunning a step is refused on a closed record — \
+                 start a new run for more work.",
+                issue_id(&view.issue)
+            ),
+        });
+    }
+    if view.running_live {
+        return Ok(RerunFromStepEligibility::Refused {
+            reason: format!(
+                "`{}` is being driven (a live driver holds the run lock); wait for it to stop \
+                 before rerunning a step.",
+                issue_id(&view.issue)
+            ),
+        });
+    }
+    if let Some(reason) = rerun_merge_refusal(view) {
+        return Ok(RerunFromStepEligibility::Refused { reason });
+    }
+    let Some(target) = view.workflow.step(step) else {
+        return Ok(RerunFromStepEligibility::Refused {
+            reason: format!(
+                "the pinned flow has no step `{step}`; choose a step of the pinned workflow."
+            ),
+        });
+    };
+    if !target.enabled {
+        return Ok(RerunFromStepEligibility::Refused {
+            reason: format!("step `{step}` is disabled in the pinned flow, so it cannot be rerun."),
+        });
+    }
+    let reopened = step_downstream_closure(&view.workflow, step);
+    if reopened.is_empty() {
+        return Ok(RerunFromStepEligibility::Refused {
+            reason: format!("step `{step}` has no enabled step to rerun."),
+        });
+    }
+    let touches_merge_or_task = reopened.iter().any(|id| {
+        view.workflow
+            .step(id)
+            .is_some_and(|step| step.per_task || step.kind == StepKind::Merge)
+    });
+    if touches_merge_or_task
+        && let Some((number, what)) = view
+            .tasks
+            .tasks()
+            .iter()
+            .find_map(|task| task_landed(view, task).map(|what| (task.number, what)))
+    {
+        return Ok(RerunFromStepEligibility::Refused {
+            reason: format!(
+                "task {number:02} has already landed ({what}); rerunning `{step}` would \
+                 un-complete {} — a per-task step or the merge step — and merged work cannot be \
+                 un-merged. Rerun a step strictly downstream of the merge (summary, \
+                 approve-result, cleanup) instead.",
+                reopened.join(", ")
+            ),
+        });
+    }
+    Ok(RerunFromStepEligibility::Eligible {
+        step: step.to_owned(),
+        reopened,
+    })
 }
 
 /// The engine's Approve held result decision for a loaded run view.
@@ -623,8 +966,8 @@ fn approve_held_result_plan(view: &RunView) -> Result<ApproveHeldResultEligibili
             reason: format!(
                 "`{}` records a held result, but its pinned workflow has no result gate; a \
                  result gate is the question a cleanup waits for, or the canonical \
-                 `approve-result` question — restore the pinned workflow before approving the \
-                 held result.",
+                 `approve-result` question. The pinned flow is fixed for this run — start a new \
+                 run with a flow that has a result gate for more work.",
                 issue_id(&view.issue)
             ),
         });
@@ -676,8 +1019,9 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
         .collect();
     if candidates.is_empty() {
         return Ok(RequestChangesEligibility::Refused {
-            reason: "the pinned workflow has no per-task review step; add a harness step with a \
-                     `verdict_changes` edge before requesting changes."
+            reason: "the pinned flow has no per-task review step, so Request changes cannot \
+                     apply to this run; the pinned flow is fixed for this run — start a new run \
+                     with a flow that has a review step and a `verdict_changes` edge."
                 .to_owned(),
         });
     }
@@ -699,7 +1043,8 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
         return Ok(RequestChangesEligibility::Refused {
             reason: format!(
                 "review step {names} declares no `verdict_changes` edge saying where the work \
-                 goes; add one to the pinned workflow before requesting changes."
+                 goes, so Request changes cannot apply to this run; the pinned flow is fixed for \
+                 this run — start a new run with a flow whose review step declares that edge."
             ),
         });
     }
@@ -754,7 +1099,8 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
                 view.edge_floor,
                 &step.id,
                 Some(task),
-            ),
+            )
+            .max(step_window_floor(&view.replay.step_windows, &step.id)),
             &step.id,
             edge,
             Some(task),
@@ -764,8 +1110,8 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
             refusal.get_or_insert_with(|| {
                 format!(
                     "`{}`'s `verdict_changes` edge to `{}` has spent its budget of {budget} for \
-                     task {task:02}; raise the edge's budget in the pinned workflow before \
-                     requesting changes.",
+                     task {task:02}; the pinned flow is fixed for this run — start a new run \
+                     with a larger edge budget.",
                     step.id, edge.to
                 )
             });
@@ -782,7 +1128,8 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
         reason: refusal.unwrap_or_else(|| {
             format!(
                 "task {task:02} has no review step that can send its work back; check the \
-                 pinned workflow's review step and edge budget."
+                 pinned flow's review step and edge budget — the pinned flow is fixed for this \
+                 run, so a new run with a review edge is needed."
             )
         }),
     })
@@ -823,8 +1170,9 @@ fn restart_from_code_plan(view: &RunView, task: u32) -> Result<RestartFromCodeEl
     };
     let Some(code_step) = view.workflow.steps.iter().find(|step| is_code_step(step)) else {
         return Ok(RestartFromCodeEligibility::Refused {
-            reason: "the pinned workflow has no enabled per-task code step; add a `code` harness \
-                     step to the pinned workflow before restarting from code."
+            reason: "the pinned flow has no enabled per-task code step, so Restart from code \
+                     cannot apply to this run; the pinned flow is fixed for this run — start a \
+                     new run with a flow that has a per-task `code` harness step."
                 .to_owned(),
         });
     };
@@ -909,8 +1257,9 @@ fn restore_last_good_plan(view: &RunView, task: u32) -> Result<RestoreLastGoodEl
     };
     let Some(code_step) = view.workflow.steps.iter().find(|step| is_code_step(step)) else {
         return Ok(RestoreLastGoodEligibility::Refused {
-            reason: "the pinned workflow has no enabled per-task code step; add a `code` harness \
-                     step to the pinned workflow before restoring the last good state."
+            reason: "the pinned flow has no enabled per-task code step, so Restore last good \
+                     cannot apply to this run; the pinned flow is fixed for this run — start a \
+                     new run with a flow that has a per-task `code` harness step."
                 .to_owned(),
         });
     };
@@ -1002,6 +1351,7 @@ pub fn eligibility(issue: &Path, task: u32) -> Result<ReviewEligibility> {
             restart_from_code: restart_from_code_plan(&view, task)?,
             restore_last_good: restore_last_good_plan(&view, task)?,
             approve_held_result: approve_held_result_plan(&view)?,
+            skip_task: skip_task_plan(&view, task)?,
         }),
         None => Ok(ReviewEligibility {
             task,
@@ -1016,6 +1366,9 @@ pub fn eligibility(issue: &Path, task: u32) -> Result<ReviewEligibility> {
             },
             approve_held_result: ApproveHeldResultEligibility::Refused {
                 reason: no_run_record_for(issue, "approving the held result"),
+            },
+            skip_task: SkipTaskEligibility::Refused {
+                reason: no_run_record_for(issue, "skipping a task"),
             },
         }),
     }
@@ -1032,6 +1385,33 @@ pub fn held_result_eligibility(issue: &Path) -> Result<ApproveHeldResultEligibil
         Some(view) => approve_held_result_plan(&view),
         None => Ok(ApproveHeldResultEligibility::Refused {
             reason: no_run_record_for(issue, "approving the held result"),
+        }),
+    }
+}
+
+/// The read-only eligibility query for Skip task, task-scoped.
+///
+/// The same verdict the task-scoped [`eligibility`] query carries in its
+/// `skip_task` field; it takes no lock and writes nothing.
+pub fn skip_task_eligibility(issue: &Path, task: u32) -> Result<SkipTaskEligibility> {
+    match load_view(issue, "skipping a task")? {
+        Some(view) => skip_task_plan(&view, task),
+        None => Ok(SkipTaskEligibility::Refused {
+            reason: no_run_record_for(issue, "skipping a task"),
+        }),
+    }
+}
+
+/// The read-only eligibility query for Rerun from step.
+///
+/// It reads the pinned workflow, `run.md` and the task files without taking
+/// the run lock or writing a file, and returns the same decision the action's
+/// pre-check uses.
+pub fn rerun_from_step_eligibility(issue: &Path, step: &str) -> Result<RerunFromStepEligibility> {
+    match load_view(issue, "rerunning a step")? {
+        Some(view) => rerun_from_step_plan(&view, step),
+        None => Ok(RerunFromStepEligibility::Refused {
+            reason: no_run_record_for(issue, "rerunning a step"),
         }),
     }
 }
@@ -1068,6 +1448,7 @@ pub fn request_changes(issue: &Path, task: u32, note: &str) -> Result<RequestCha
     if let RequestChangesEligibility::Refused { reason } = request_changes_plan(&view, task)? {
         return Ok(RequestChangesOutcome::Refused { reason });
     }
+    let running_live = view.running_live;
     let workflow = view.workflow.clone();
 
     // Reuse the scheduler's own record writers and edge helpers under the
@@ -1077,7 +1458,8 @@ pub fn request_changes(issue: &Path, task: u32, note: &str) -> Result<RequestCha
 
     // Re-read under the lock: the state that will be mutated is the state the
     // record holds now, not the state the pre-check saw.
-    let Some(view) = load_view(issue, "requesting changes")? else {
+    let Some(view) = load_view_with_liveness(issue, "requesting changes", Some(running_live))?
+    else {
         return Ok(RequestChangesOutcome::Refused {
             reason: no_run_record(issue),
         });
@@ -1146,12 +1528,14 @@ pub fn restart_from_code(issue: &Path, task: u32) -> Result<RestartFromCodeOutco
     if let RestartFromCodeEligibility::Refused { reason } = restart_from_code_plan(&view, task)? {
         return Ok(RestartFromCodeOutcome::Refused { reason });
     }
+    let running_live = view.running_live;
     let workflow = view.workflow.clone();
     let mut runner = action_runner(issue, workflow)?;
 
     // Re-read under the lock: the state that will be mutated is the state the
     // record holds now, not the state the pre-check saw.
-    let Some(view) = load_view(issue, "restarting from code")? else {
+    let Some(view) = load_view_with_liveness(issue, "restarting from code", Some(running_live))?
+    else {
         return Ok(RestartFromCodeOutcome::Refused {
             reason: no_run_record_for(issue, "restarting from code"),
         });
@@ -1184,10 +1568,14 @@ pub fn restart_from_code(issue: &Path, task: u32) -> Result<RestartFromCodeOutco
 /// The action checks eligibility before taking the run lock and re-checks under
 /// it, so a refusal writes nothing at all (not even the run lock's file) and a
 /// concurrent writer cannot slip between the check and the reset. An accepted
-/// action records its decision in `run.md`'s `restored:` list, opens a fresh
-/// attempt window for the task's lane, un-completes that lane and leaves the
-/// run Paused at the task's code step; it starts no session. A later resume
-/// reattaches the recorded branch at its base and runs code freshly.
+/// action first writes the Paused record (with a `**Record:**` note that the
+/// restore is being applied) and then resets the branch and removes the
+/// worktree; only after the reset succeeds does it record its decision in
+/// `run.md`'s `restored:` list, open a fresh attempt window for the task's
+/// lane, un-complete that lane and leave the run Paused at the task's code
+/// step; it starts no session. If the reset fails, the Paused record stays
+/// and a repair names the failure. A later resume reattaches the recorded
+/// branch at its base and runs code freshly.
 ///
 /// The returned [`RestoreLastGoodApplied`] names the branch, its base, the
 /// removed worktree, the reopened lane and the window boundary. The caller must
@@ -1203,18 +1591,23 @@ pub fn restore_last_good(issue: &Path, task: u32) -> Result<RestoreLastGoodOutco
     if let RestoreLastGoodEligibility::Refused { reason } = restore_last_good_plan(&view, task)? {
         return Ok(RestoreLastGoodOutcome::Refused { reason });
     }
+    let running_live = view.running_live;
     let workflow = view.workflow.clone();
     let mut runner = action_runner(issue, workflow)?;
 
     // Re-read under the lock: the state that will be mutated is the state the
     // record holds now, not the state the pre-check saw.
-    let Some(view) = load_view(issue, "restoring the last good state")? else {
+    let Some(view) =
+        load_view_with_liveness(issue, "restoring the last good state", Some(running_live))?
+    else {
         return Ok(RestoreLastGoodOutcome::Refused {
             reason: no_run_record_for(issue, "restoring the last good state"),
         });
     };
-    let code_step = match restore_last_good_plan(&view, task)? {
-        RestoreLastGoodEligibility::Eligible { code_step, .. } => code_step,
+    let (branch, code_step) = match restore_last_good_plan(&view, task)? {
+        RestoreLastGoodEligibility::Eligible {
+            branch, code_step, ..
+        } => (branch, code_step),
         RestoreLastGoodEligibility::Refused { reason } => {
             return Ok(RestoreLastGoodOutcome::Refused { reason });
         }
@@ -1226,7 +1619,19 @@ pub fn restore_last_good(issue: &Path, task: u32) -> Result<RestoreLastGoodOutco
         ))
     })?;
     let repo = Repo::open(issue)?;
-    let restored = crate::worktree::restore_task_branch(&repo, &task_record)?;
+    // Record the Paused state and the decision before anything destructive.
+    // A crash or write failure from here on leaves a durable record that the
+    // restore was requested instead of discarding the work silently.
+    runner.begin_restore_last_good(&task_record, &code_step, &branch)?;
+    let restored = match crate::worktree::restore_task_branch(&repo, &task_record) {
+        Ok(restored) => restored,
+        Err(error) => {
+            // The record is already written; keep it Paused, name the failure
+            // in a repair and surface the error to the caller.
+            runner.record_restore_failure(&task_record, &code_step, &error);
+            return Err(error);
+        }
+    };
     let applied = runner.apply_restore_last_good(&task_record, &code_step, &restored)?;
     Ok(RestoreLastGoodOutcome::Applied(applied))
 }
@@ -1255,12 +1660,15 @@ pub fn approve_held_result(issue: &Path) -> Result<ApproveHeldResultOutcome> {
     if let ApproveHeldResultEligibility::Refused { reason } = approve_held_result_plan(&view)? {
         return Ok(ApproveHeldResultOutcome::Refused { reason });
     }
+    let running_live = view.running_live;
     let workflow = view.workflow.clone();
     let mut runner = action_runner(issue, workflow)?;
 
     // Re-read under the lock: the held state that will be approved is the
     // state the record holds now, not the state the pre-check saw.
-    let Some(view) = load_view(issue, "approving the held result")? else {
+    let Some(view) =
+        load_view_with_liveness(issue, "approving the held result", Some(running_live))?
+    else {
         return Ok(ApproveHeldResultOutcome::Refused {
             reason: no_record(),
         });
@@ -1273,6 +1681,94 @@ pub fn approve_held_result(issue: &Path) -> Result<ApproveHeldResultOutcome> {
     };
     let applied = runner.apply_approve_held_result(&gate)?;
     Ok(ApproveHeldResultOutcome::Applied(applied))
+}
+
+/// Record a durable skip disposition on one task and note it in `run.md`.
+///
+/// The reason is required, sanitized and bounded. The action is refused on a
+/// closed record (including one still owing its closing commit), while a live
+/// driver holds the run lock or drives a merge, when the task has landed
+/// (`**Merged:**`, a merge row, a verified merge or `resolved`), and when the
+/// task does not exist. It writes `**Status:** wontfix` and the engine-owned
+/// `**Skipped:** <reason> · <timestamp>` line to the task file in one atomic
+/// write, then appends `**Record:** task NN skipped: <reason>` to `run.md`; no
+/// fake success row is written. The checks run before the run lock and again
+/// under it, so a refusal writes nothing at all. A skipped task is no work for
+/// per-task steps and the merge queue; the caller continues the run.
+pub fn skip_task(issue: &Path, task: u32, reason: &str) -> Result<SkipTaskOutcome> {
+    let Some(reason) = sanitize_skip_reason(reason) else {
+        return Ok(SkipTaskOutcome::Refused {
+            reason: "Write why the task is being skipped before skipping it.".to_owned(),
+        });
+    };
+    // Check before acquiring the run lock: a refusal must write no file at all,
+    // including the lock file a runner keeps in its folder.
+    let Some(view) = load_view(issue, "skipping a task")? else {
+        return Ok(SkipTaskOutcome::Refused {
+            reason: no_run_record_for(issue, "skipping a task"),
+        });
+    };
+    if let SkipTaskEligibility::Refused { reason } = skip_task_plan(&view, task)? {
+        return Ok(SkipTaskOutcome::Refused { reason });
+    }
+    let running_live = view.running_live;
+    let workflow = view.workflow.clone();
+    let mut runner = action_runner(issue, workflow)?;
+
+    // Re-read under the lock: the state mutated is the state the record holds
+    // now, not the state the pre-check saw.
+    let Some(view) = load_view_with_liveness(issue, "skipping a task", Some(running_live))? else {
+        return Ok(SkipTaskOutcome::Refused {
+            reason: no_run_record_for(issue, "skipping a task"),
+        });
+    };
+    if let SkipTaskEligibility::Refused { reason } = skip_task_plan(&view, task)? {
+        return Ok(SkipTaskOutcome::Refused { reason });
+    }
+    let task_record = view.tasks.task(task).cloned().ok_or_else(|| {
+        Error::Run(format!(
+            "task {task:02} is not in `{}`",
+            view.issue.display()
+        ))
+    })?;
+    let applied = runner.apply_skip_task(&task_record, &reason)?;
+    Ok(SkipTaskOutcome::Applied(applied))
+}
+
+/// Record a fresh attempt window from one step and un-complete its downstream
+/// closure.
+///
+/// Eligibility is checked before the run lock and again under it: the run must
+/// be non-driving and non-closed, no merge may be in flight, the step must be
+/// enabled, and when any task has landed the closure may contain neither a
+/// per-task step nor the merge step. The action writes `step_windows:
+/// <step>@<row index>` to `run.md`'s front matter, un-completes the target and
+/// every enabled downstream step for all tasks, resets those steps' in-memory
+/// attempt counters, and records a `**Record:**` note; earlier rows, durable
+/// rounds and archives stay. The caller drives the continuation.
+pub fn rerun_from_step(issue: &Path, step: &str) -> Result<RerunFromStepOutcome> {
+    let Some(view) = load_view(issue, "rerunning a step")? else {
+        return Ok(RerunFromStepOutcome::Refused {
+            reason: no_run_record_for(issue, "rerunning a step"),
+        });
+    };
+    if let RerunFromStepEligibility::Refused { reason } = rerun_from_step_plan(&view, step)? {
+        return Ok(RerunFromStepOutcome::Refused { reason });
+    }
+    let running_live = view.running_live;
+    let workflow = view.workflow.clone();
+    let mut runner = action_runner(issue, workflow)?;
+
+    let Some(view) = load_view_with_liveness(issue, "rerunning a step", Some(running_live))? else {
+        return Ok(RerunFromStepOutcome::Refused {
+            reason: no_run_record_for(issue, "rerunning a step"),
+        });
+    };
+    if let RerunFromStepEligibility::Refused { reason } = rerun_from_step_plan(&view, step)? {
+        return Ok(RerunFromStepOutcome::Refused { reason });
+    }
+    let applied = runner.apply_rerun_from_step(step)?;
+    Ok(RerunFromStepOutcome::Applied(applied))
 }
 
 impl<H: Harness + Send + 'static> Runner<H> {
@@ -1454,6 +1950,77 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
     }
 
+    /// Record one task's skip disposition and the record note that names it.
+    ///
+    /// The task file is the durable source and is written first; the `run.md`
+    /// note is appended and the record written once, with no fake success row.
+    fn apply_skip_task(&mut self, task: &Task, reason: &str) -> Result<SkipTaskApplied> {
+        let mut issue = Issue::open(&self.issue)?;
+        let at = timestamp(SystemTime::now());
+        let skipped = issue.set_skipped(task.number, reason, &at)?;
+        let record = format!("task {:02} skipped: {reason}", task.number);
+        if !self.record.iter().any(|note| note == &record) {
+            self.record.push(record.clone());
+        }
+        self.write_run()?;
+        Ok(SkipTaskApplied {
+            task: task.number,
+            reason: reason.to_owned(),
+            skipped,
+            record,
+        })
+    }
+
+    /// Record a fresh attempt window from `step` and un-complete its closure.
+    ///
+    /// The target and every enabled step downstream of it are cleared for all
+    /// tasks, their in-memory attempt counters start again, and the window
+    /// boundary is written into `run.md`'s `step_windows` field in the same
+    /// write. The journal rows, durable rounds and archives stay.
+    fn apply_rerun_from_step(&mut self, step: &str) -> Result<RerunFromStepApplied> {
+        let target = self.workflow.step(step).cloned().ok_or_else(|| {
+            Error::Run(format!("the pinned workflow no longer has step `{step}`"))
+        })?;
+        if !target.enabled {
+            return Err(Error::Run(format!(
+                "the pinned workflow's `{step}` step is disabled and cannot be rerun"
+            )));
+        }
+        let reopened = step_downstream_closure(&self.workflow, step);
+        if reopened.is_empty() || !reopened.iter().any(|id| id == step) {
+            return Err(Error::Run(format!(
+                "the pinned workflow's `{step}` step has no enabled closure to rerun"
+            )));
+        }
+        let attempt_window = self.rows.len();
+        for id in &reopened {
+            self.done.remove(id);
+            self.completed.remove(id);
+        }
+        let closure: BTreeSet<String> = reopened.iter().cloned().collect();
+        self.attempts.retain(|(id, _), _| !closure.contains(id));
+        let window = StepWindow {
+            step: step.to_owned(),
+            floor: attempt_window,
+            steps: closure,
+        };
+        self.step_windows.push(window);
+        let record = format!(
+            "rerun from `{step}` @ {} (reopened: {})",
+            timestamp(SystemTime::now()),
+            reopened.join(", ")
+        );
+        self.record.push(record.clone());
+        self.write_run()?;
+        Ok(RerunFromStepApplied {
+            step: step.to_owned(),
+            reopened,
+            attempt_window,
+            window: format!("{step}@{attempt_window}"),
+            record,
+        })
+    }
+
     /// Reopen one task's code lane and record its fresh attempt window.
     ///
     /// The pinned workflow's dependency resolver names the lane; only that
@@ -1505,14 +2072,74 @@ impl<H: Harness + Send + 'static> Runner<H> {
         })
     }
 
+    /// Record a Restore last good request before the destructive reset.
+    ///
+    /// The record names the task, the branch and the paused position at its
+    /// code step, plus a `**Record:**` note that the restore is being applied.
+    /// Writing this before the branch reset and worktree removal is what makes
+    /// a crash or a failed reset leave a durable Paused record instead of
+    /// discarding the work silently. Nothing in the lane is un-completed yet.
+    fn begin_restore_last_good(
+        &mut self,
+        task: &Task,
+        code_step: &str,
+        branch: &str,
+    ) -> Result<()> {
+        if !self.workflow.step(code_step).is_some_and(is_code_step) {
+            return Err(Error::Run(format!(
+                "the pinned workflow no longer has enabled per-task code step `{code_step}`"
+            )));
+        }
+        let reopened = self.workflow.per_task_downstream_of(code_step);
+        if reopened.is_empty() || !reopened.iter().any(|id| id == code_step) {
+            return Err(Error::Run(format!(
+                "the pinned workflow's `{code_step}` step is not a per-task step"
+            )));
+        }
+        let label = running_label(code_step, Some(task.number));
+        self.status = RunStatus::Paused;
+        // The record names where the paused run will continue: the selected
+        // task's code step.
+        self.current_step = Some(label);
+        self.record.push(format!(
+            "restore of task {:02} requested: resetting the branch `{branch}` to its base",
+            task.number
+        ));
+        self.note = Some(format!(
+            "task {:02} restore requested; resetting branch `{branch}` to its last good state",
+            task.number
+        ));
+        self.write_run()
+    }
+
+    /// Name a failed restore in a repair while the Paused record stays.
+    ///
+    /// Best effort: the caller still returns the original reset error, and a
+    /// failure to write this repair must not hide it.
+    fn record_restore_failure(&self, task: &Task, code_step: &str, error: &Error) {
+        let Some(step) = self.workflow.step(code_step) else {
+            return;
+        };
+        let failure = Failure {
+            outcome: FailureOutcome::Failed,
+            summary: format!(
+                "restore of task {:02} requested, but resetting its branch failed: {error}",
+                task.number
+            ),
+            detail: Some(error.to_string()),
+        };
+        let _ = self.write_repair(step, Some(task), 1, &failure);
+    }
+
     /// Reset one task's lane to its base and leave the run paused at code.
     ///
     /// The branch and worktree were already reset by the caller under this
-    /// runner's lock. Only the selected task's code step and the per-task
-    /// steps downstream of it are un-completed, its reopened lane's attempt
-    /// counters start again, and the window boundary, the durable `restored:`
-    /// decision, Paused status and the paused position at the code step are
-    /// written in one `run.md` write. No session is dispatched.
+    /// runner's lock, after [`Self::begin_restore_last_good`] wrote the Paused
+    /// record. Only the selected task's code step and the per-task steps
+    /// downstream of it are un-completed, its reopened lane's attempt counters
+    /// start again, and the window boundary, the durable `restored:` decision,
+    /// Paused status and the paused position at the code step are written in
+    /// one `run.md` write. No session is dispatched.
     fn apply_restore_last_good(
         &mut self,
         task: &Task,
@@ -1625,5 +2252,83 @@ impl<H: Harness + Send + 'static> Runner<H> {
             gate: gate.to_owned(),
             record,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    const WORKFLOW: &str = r#"
+schema = 3
+name = "review"
+revision = 1
+
+[[step]]
+id = "merge"
+kind = "merge"
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+"#;
+
+    /// One synthetic run view with `running:` recorded as `running` and an
+    /// explicit liveness answer.
+    fn view(running: &str, running_live: bool) -> RunView {
+        let dir = TempDir::new();
+        let issue = dir.path().join("demo");
+        std::fs::create_dir_all(issue.join("issues")).expect("issue folder");
+        let workflow = Workflow::parse(WORKFLOW).expect("workflow parses");
+        let tasks = Issue::open(&issue).expect("issue opens");
+        let text = format!(
+            "---\nissue: demo\nworkflow: review\nrevision: 1\nstatus: blocked\n\
+             running: {running}\n---\n\n# Run: review\n"
+        );
+        let document = Document::parse(&text).expect("run.md parses");
+        RunView {
+            issue,
+            workflow,
+            tasks,
+            document,
+            replay: RunReplay {
+                rows: Vec::new(),
+                done: BTreeSet::new(),
+                completed: std::collections::BTreeMap::new(),
+                attempts: std::collections::BTreeMap::new(),
+                record: Vec::new(),
+                task_windows: std::collections::BTreeMap::new(),
+                step_windows: Vec::new(),
+            },
+            edge_floor: 0,
+            running_live,
+        }
+    }
+
+    /// RSK-06: a `running:` field left by a crashed engine is not trusted when
+    /// no live process holds the run lock, so it cannot block the actions.
+    #[test]
+    fn stale_running_is_ignored_without_a_live_holder() {
+        let stale_merge = view("merge@01", false);
+        assert_eq!(in_flight_merge(&stale_merge), None);
+        let stale_cleanup = view("cleanup", false);
+        assert_eq!(cleanup_started(&stale_cleanup), None);
+    }
+
+    #[test]
+    fn a_live_holder_still_makes_running_trustworthy() {
+        let live_merge = view("merge@01", true);
+        assert_eq!(
+            in_flight_merge(&live_merge),
+            Some("merge@01".to_owned()),
+            "a live merge holder is still an in-flight merge"
+        );
+        let live_cleanup = view("cleanup", true);
+        assert_eq!(
+            cleanup_started(&live_cleanup),
+            Some(("cleanup".to_owned(), "running".to_owned())),
+            "a live cleanup holder has still started cleanup"
+        );
     }
 }

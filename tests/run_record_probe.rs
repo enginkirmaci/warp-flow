@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -252,7 +253,13 @@ fn open_app(
         page = Some(cx.entity());
         app
     });
-    (handle, page.expect("the window entity exists"))
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    (handle, page)
 }
 
 fn open_app_with_host(
@@ -266,7 +273,13 @@ fn open_app_with_host(
         page = Some(cx.entity());
         app
     });
-    (handle, page.expect("the window entity exists"))
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    (handle, page)
 }
 
 fn settle(cx: &mut VisualTestContext) {
@@ -507,6 +520,7 @@ fn seed_two_task_repo(home: &Path) -> PathBuf {
             task: Some(1),
             kind: "harness".to_owned(),
             attempt: 1,
+            round: None,
             outcome: "done".to_owned(),
             started: "2026-11-21T12:02:00Z".to_owned(),
             finished: "2026-11-21T12:04:00Z".to_owned(),
@@ -520,12 +534,17 @@ fn seed_two_task_repo(home: &Path) -> PathBuf {
             agent_fallback: None,
             commit: None,
             output: None,
+            full_log: None,
+            output_truncated: false,
+            progress_status: None,
+            progress_at: None,
         },
         StepEvidence {
             step: "code".to_owned(),
             task: Some(2),
             kind: "harness".to_owned(),
             attempt: 1,
+            round: None,
             outcome: "done".to_owned(),
             started: "2026-11-21T12:05:00Z".to_owned(),
             finished: "2026-11-21T12:08:00Z".to_owned(),
@@ -539,6 +558,10 @@ fn seed_two_task_repo(home: &Path) -> PathBuf {
             agent_fallback: None,
             commit: None,
             output: None,
+            full_log: None,
+            output_truncated: false,
+            progress_status: None,
+            progress_at: None,
         },
     ] {
         evidence.write(&issue).expect("step evidence");
@@ -1350,6 +1373,7 @@ fn gate_attempts_and_log_show_only_the_selected_task_and_the_real_budget(cx: &mu
         task: Some(2),
         kind: "gate".to_owned(),
         attempt: 2,
+        round: None,
         outcome: "failed".to_owned(),
         started: "2026-11-21T12:04:00Z".to_owned(),
         finished: "2026-11-21T12:06:00Z".to_owned(),
@@ -1363,6 +1387,10 @@ fn gate_attempts_and_log_show_only_the_selected_task_and_the_real_budget(cx: &mu
         agent_fallback: None,
         commit: None,
         output: Some("test failed on task two\nsecond line".to_owned()),
+        full_log: None,
+        output_truncated: false,
+        progress_status: None,
+        progress_at: None,
     }
     .write(&issue_dir(&repo, "run-gate"))
     .expect("gate evidence");
@@ -1924,6 +1952,7 @@ fn a_merged_run_shows_gate_output_evidence_and_opens_the_diff_in_changes(cx: &mu
             task: Some(1),
             kind: "harness".to_owned(),
             attempt: 1,
+            round: None,
             outcome: "done".to_owned(),
             started: "2026-11-21T12:02:00Z".to_owned(),
             finished: "2026-11-21T12:04:10Z".to_owned(),
@@ -1937,12 +1966,17 @@ fn a_merged_run_shows_gate_output_evidence_and_opens_the_diff_in_changes(cx: &mu
             agent_fallback: None,
             commit: None,
             output: None,
+            full_log: None,
+            output_truncated: false,
+            progress_status: None,
+            progress_at: None,
         },
         StepEvidence {
             step: "test".to_owned(),
             task: Some(1),
             kind: "gate".to_owned(),
             attempt: 1,
+            round: None,
             outcome: "passed".to_owned(),
             started: "2026-11-21T12:04:10Z".to_owned(),
             finished: "2026-11-21T12:04:40Z".to_owned(),
@@ -1956,6 +1990,10 @@ fn a_merged_run_shows_gate_output_evidence_and_opens_the_diff_in_changes(cx: &mu
             agent_fallback: None,
             commit: None,
             output: Some("all tests passed".to_owned()),
+            full_log: None,
+            output_truncated: false,
+            progress_status: None,
+            progress_at: None,
         },
     ] {
         evidence.write(&issue).expect("step evidence");
@@ -2054,6 +2092,7 @@ fn a_fallback_agent_attempt_keeps_a_warning_on_the_run(cx: &mut TestAppContext) 
         task: Some(1),
         kind: "harness".to_owned(),
         attempt: 1,
+        round: None,
         outcome: "done".to_owned(),
         started: "2026-11-21T12:02:00Z".to_owned(),
         finished: "2026-11-21T12:04:00Z".to_owned(),
@@ -2067,6 +2106,10 @@ fn a_fallback_agent_attempt_keeps_a_warning_on_the_run(cx: &mut TestAppContext) 
         agent_fallback: Some("not-installed".to_owned()),
         commit: None,
         output: None,
+        full_log: None,
+        output_truncated: false,
+        progress_status: None,
+        progress_at: None,
     }
     .write(&issue)
     .expect("fallback evidence");
@@ -2079,4 +2122,330 @@ fn a_fallback_agent_attempt_keeps_a_warning_on_the_run(cx: &mut TestAppContext) 
     wait_for_bounds(cx, "flow-run-agent-fallback");
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A driver that records a running run and blocks until the probe releases it,
+/// so the live progress line can be read while a worker really drives.
+struct LiveProgressDriver {
+    context: DriverContext,
+    release: Arc<AtomicBool>,
+}
+
+impl Driver for LiveProgressDriver {
+    fn run(&mut self) -> warp_flow_core::Result<RunStatus> {
+        let issue = self.context.issue.clone();
+        let _ = fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: implement\nrevision: 7\nmax_attempts: 5\n\
+             running: code@01\nstatus: running\nstarted: 2026-11-21T11:00:00Z\n\
+             updated: 2026-11-21T12:10:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n| --- | --- | --- | --- | --- |\n",
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+            match self.context.control.check() {
+                Signal::Pause => return Ok(RunStatus::Paused),
+                Signal::Abandon => return Ok(RunStatus::Abandoned),
+                Signal::Continue => {}
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(RunStatus::Paused)
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn live_progress_shows_start_elapsed_session_state_and_the_budget(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("live-progress");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = init_repo(&home, "repo-a");
+    seed_spec(&repo, "demo", "Live progress run", "Body.");
+    seed_workflow(
+        &repo,
+        "demo",
+        "[[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n",
+    );
+    seed_task(
+        &repo,
+        "demo",
+        1,
+        "First task",
+        "Build it.",
+        "ready-for-agent",
+        None,
+    );
+    let started =
+        warp_flow_core::run::timestamp(std::time::SystemTime::now() - Duration::from_secs(65));
+    let observed =
+        warp_flow_core::run::timestamp(std::time::SystemTime::now() - Duration::from_secs(5));
+    StepEvidence {
+        step: "code".to_owned(),
+        task: Some(1),
+        kind: "harness".to_owned(),
+        attempt: 1,
+        round: Some(1),
+        outcome: "running".to_owned(),
+        started,
+        finished: String::new(),
+        session: Some("ses_live".to_owned()),
+        progress_status: Some("busy".to_owned()),
+        progress_at: Some(observed),
+        ..StepEvidence::default()
+    }
+    .write_running(&issue_dir(&repo, "demo"))
+    .expect("running evidence");
+    commit_all(&repo, "seed live progress");
+
+    let release = Arc::new(AtomicBool::new(false));
+    let factory_release = Arc::clone(&release);
+    let host = Arc::new(Host::with_factory(move |context| {
+        Ok(Box::new(LiveProgressDriver {
+            context,
+            release: Arc::clone(&factory_release),
+        }) as Box<dyn Driver + Send>)
+    }));
+    let (handle, page) = open_app_with_host(cx, vec![repo], host);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-demo");
+    click(cx, "flow-run-start");
+    pump_until_phase(
+        cx,
+        &page,
+        &issue_dir(&home.join("repo-a"), "demo"),
+        "the run to drive",
+        Phase::is_driving,
+    );
+
+    // Let the file scan pick up the run.md the driver wrote.
+    for _ in 0..15 {
+        cx.executor()
+            .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
+        cx.executor()
+            .advance_clock(host::POLL_INTERVAL + Duration::from_millis(1));
+        settle(cx);
+        if any_label_contains(cx, "Started ") && any_label_contains(cx, "elapsed ") {
+            break;
+        }
+    }
+    wait_for_bounds(cx, "flow-run-live");
+    assert!(cx.debug_bounds("flow-run-focus-spinner").is_some());
+    for needle in [
+        "Started ",
+        "elapsed ",
+        "session ses_live",
+        "busy",
+        "last seen ",
+    ] {
+        assert!(
+            any_label_contains(cx, needle),
+            "live progress names {needle:?}: {:?}",
+            labels(cx)
+        );
+    }
+    assert!(
+        !labels(cx)
+            .iter()
+            .any(|label| label.contains("no live worker drives it")),
+        "a driven attempt is never called stale: {:?}",
+        labels(cx)
+    );
+    assert!(cx.debug_bounds("flow-run-budget").is_some());
+    assert!(any_label_contains(cx, "Attempt budget: 5"));
+
+    release.store(true, Ordering::SeqCst);
+    stop_host(cx, &page);
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_gate_section_opens_and_copies_the_full_log_with_the_tail_fallback(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("gate-full-log");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = init_repo(&home, "repo-a");
+    seed_spec(&repo, "run-gate", "Gate run", "Body.");
+    seed_workflow(
+        &repo,
+        "run-gate",
+        "[[step]]\nid = \"test\"\nkind = \"gate\"\ncommand = \"cargo test --locked\"\n\
+         per_task = true\n",
+    );
+    seed_task(
+        &repo,
+        "run-gate",
+        2,
+        "Second task",
+        "Build the second thing.",
+        "ready-for-agent",
+        None,
+    );
+    seed_run(
+        &repo,
+        "run-gate",
+        "blocked",
+        "test@02",
+        Some(3),
+        &[("test", "02", 1, "failed", "2026-11-21T12:04:00Z")],
+    );
+    seed_repair(
+        &repo,
+        "run-gate",
+        1,
+        "test",
+        Some(2),
+        1,
+        3,
+        "failed",
+        "2026-11-21T12:04:00Z",
+        "the gate exited 101: test failed on task two",
+    );
+    let dir = issue_dir(&repo, "run-gate");
+    let full: String = (1..=40)
+        .map(|line| format!("full log line {line}\n"))
+        .collect();
+    write(&dir.join("attempts/test-task-02-a1-gate.log"), &full);
+    StepEvidence {
+        step: "test".to_owned(),
+        task: Some(2),
+        kind: "gate".to_owned(),
+        attempt: 1,
+        round: Some(1),
+        outcome: "failed".to_owned(),
+        started: "2026-11-21T12:02:00Z".to_owned(),
+        finished: "2026-11-21T12:04:00Z".to_owned(),
+        duration_ms: 120_000,
+        command: Some("cargo test --locked".to_owned()),
+        exit_code: Some(101),
+        output: Some("full log line 21\nfull log line 22".to_owned()),
+        full_log: Some("attempts/test-task-02-a1-gate.log".to_owned()),
+        ..StepEvidence::default()
+    }
+    .write_attempt(&dir, 1)
+    .expect("gate evidence");
+    commit_all(&repo, "seed the gate run with a full log");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 0);
+    click(cx, "flow-rail-step-test");
+    wait_for_bounds(cx, "flow-record-gate-full");
+
+    // The 20-line tail stays the body's preview and the old fallback.
+    assert!(cx.debug_bounds("flow-record-gate-output").is_some());
+    assert!(any_label_contains(
+        cx,
+        "OUTPUT · last 20 lines · exit code 101"
+    ));
+    assert!(
+        any_label_contains(
+            cx,
+            "FULL LOG · attempts/test-task-02-a1-gate.log · 40 lines"
+        ),
+        "the Gate section names the full log artifact and its size: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-record-gate-full-text").is_none(),
+        "the full log is collapsed until opened"
+    );
+
+    // Open log shows the full bounded, redacted artifact, not the 20-line tail.
+    click(cx, "flow-record-gate-open-log");
+    wait_for_bounds(cx, "flow-record-gate-full-text");
+    assert!(
+        any_label_contains(cx, "Full gate log: full log line 1"),
+        "opening the log shows the beginning the tail dropped: {:?}",
+        labels(cx)
+    );
+    assert!(any_label_contains(cx, "full log line 40"));
+
+    // Copy log puts the whole recorded artifact on the clipboard.
+    click(cx, "flow-record-gate-copy-log");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(full.clone()),
+        "Copy log copies the full artifact text"
+    );
+
+    // Hide log collapses it again; the tail preview stays.
+    click(cx, "flow-record-gate-open-log");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-record-gate-full-text").is_none());
+    assert!(cx.debug_bounds("flow-record-gate-output").is_some());
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn an_old_gate_record_keeps_the_twenty_line_tail_and_says_no_full_log_exists(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("gate-old-record");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = init_repo(&home, "repo-a");
+    seed_spec(&repo, "run-old-gate", "Old gate run", "Body.");
+    seed_workflow(
+        &repo,
+        "run-old-gate",
+        "[[step]]\nid = \"docs\"\nkind = \"gate\"\ncommand = \"cargo doc\"\n",
+    );
+    seed_run(
+        &repo,
+        "run-old-gate",
+        "blocked",
+        "docs",
+        None,
+        &[("docs", "-", 1, "failed", "2026-11-21T12:04:00Z")],
+    );
+    StepEvidence {
+        step: "docs".to_owned(),
+        kind: "gate".to_owned(),
+        attempt: 1,
+        round: Some(1),
+        outcome: "failed".to_owned(),
+        started: "2026-11-21T12:02:00Z".to_owned(),
+        finished: "2026-11-21T12:04:00Z".to_owned(),
+        duration_ms: 120_000,
+        command: Some("cargo doc".to_owned()),
+        exit_code: Some(1),
+        output: Some("old tail line 1\nold tail line 2".to_owned()),
+        ..StepEvidence::default()
+    }
+    .write_attempt(&issue_dir(&repo, "run-old-gate"), 1)
+    .expect("old evidence");
+    commit_all(&repo, "seed the old gate record");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 0);
+    click(cx, "flow-rail-step-docs");
+    wait_for_bounds(cx, "flow-record-gate-output");
+
+    assert!(any_label_contains(
+        cx,
+        "OUTPUT · last 20 lines · exit code 1"
+    ));
+    assert!(any_label_contains(cx, "Gate output: old tail line 1"));
+    assert!(
+        cx.debug_bounds("flow-record-gate-full").is_none(),
+        "an old record has no full log to open"
+    );
+    assert!(
+        cx.debug_bounds("flow-record-gate-no-full-log").is_some(),
+        "the old record says why it shows the tail instead"
+    );
+    assert!(any_label_contains(
+        cx,
+        "Full gate log was not recorded for this attempt; showing the recorded last 20 lines."
+    ));
+
+    cleanup(home);
 }

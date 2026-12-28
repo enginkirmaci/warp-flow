@@ -833,6 +833,399 @@ fn the_editor_loads_saves_a_new_revision_and_refuses_a_cycle(cx: &mut TestAppCon
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A question step's shape and options are edited in the inspector: the Ask
+/// select switches the shape, Options rows add/edit/remove values, the engine's
+/// diagnostics appear live before Save, and the saved file carries both fields.
+#[gpui_kit::gpui::test]
+fn a_question_step_edits_ask_options_validation_and_saves(cx: &mut TestAppContext) {
+    const QUESTIONS: &str = r#"
+schema = 3
+name = "questions"
+revision = 2
+
+[[step]]
+id = "pick"
+kind = "question"
+ask = "select"
+options = ["A", "B"]
+"#;
+    let _guard = hold_home();
+    let home = scratch_home("question-editor");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(QUESTIONS));
+    let handle = open_template(cx, &repo, QUESTIONS);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // The inspector shows the Ask shape and the option rows of the selected
+    // question step.
+    assert!(cx.debug_bounds("flow-step-ask-row").is_some());
+    assert!(cx.debug_bounds("flow-step-ask-select").is_some());
+    assert!(cx.debug_bounds("flow-step-options").is_some());
+    assert!(cx.debug_bounds("flow-field-option-0").is_some());
+    assert!(cx.debug_bounds("flow-field-option-1").is_some());
+    assert_eq!(
+        graph_of(&handle, cx).steps[0].ask.as_deref(),
+        Some("select")
+    );
+
+    // Switching to text clears the options a text question may not carry.
+    click(cx, "flow-step-ask-text");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps[0].ask.as_deref(), Some("text"));
+    assert_eq!(graph.steps[0].options, None);
+    assert!(
+        cx.debug_bounds("flow-step-options").is_none(),
+        "a valid text question shows no option rows"
+    );
+    assert!(
+        validation_of(&handle, cx).is_empty(),
+        "a text question with no options is valid"
+    );
+
+    // Switching to multi makes options required; the live validation names
+    // the step and the options field before any Save.
+    click(cx, "flow-step-ask-multi");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps[0].ask.as_deref(), Some("multi"));
+    assert_eq!(graph.steps[0].options, None);
+    assert!(cx.debug_bounds("flow-step-options").is_some());
+    let issues = validation_of(&handle, cx);
+    let missing = issues
+        .iter()
+        .find(|(step, field, ..)| step.as_deref() == Some("pick") && *field == Some("options"))
+        .unwrap_or_else(|| panic!("missing options finding: {issues:?}"));
+    assert!(missing.2, "missing options blocks Save");
+    assert!(
+        missing.3.contains("declares no `options`"),
+        "the message names the missing options: {missing:?}"
+    );
+    assert!(
+        missing.4.contains("options = [\"A\", \"B\"]"),
+        "the hint gives a concrete fix: {missing:?}"
+    );
+
+    // Add two empty rows: the engine's diagnostics name the empty entries.
+    click(cx, "flow-step-option-add");
+    click(cx, "flow-step-option-add");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(
+        graph.steps[0].options,
+        Some(vec![String::new(), String::new()])
+    );
+    assert!(cx.debug_bounds("flow-field-option-0").is_some());
+    assert!(cx.debug_bounds("flow-field-option-1").is_some());
+    let issues = validation_of(&handle, cx);
+    assert!(
+        issues.iter().any(|(step, field, _, message, _)| {
+            step.as_deref() == Some("pick")
+                && *field == Some("options")
+                && message.contains("empty option at index 0")
+        }),
+        "empty options are named live: {issues:?}"
+    );
+
+    // Typing the option values clears the findings and writes both fields.
+    type_field(cx, "flow-field-option-0", "Alpha");
+    type_field(cx, "flow-field-option-1", "Beta");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(
+        graph.steps[0].options,
+        Some(vec!["Alpha".to_owned(), "Beta".to_owned()])
+    );
+    assert!(
+        validation_of(&handle, cx).is_empty(),
+        "valid options leave no finding"
+    );
+
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the question step to save", |_cx| {
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo))
+            .is_ok_and(|graph| graph.revision == 3)
+    });
+    let on_disk =
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo)).expect("the saved file");
+    assert_eq!(on_disk.steps[0].ask.as_deref(), Some("multi"));
+    assert_eq!(
+        on_disk.steps[0].options,
+        Some(vec!["Alpha".to_owned(), "Beta".to_owned()])
+    );
+
+    // Removing every option leaves the shape requiring options again.
+    click(cx, "flow-step-option-remove-0");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps[0].options, Some(vec!["Beta".to_owned()]));
+    assert!(cx.debug_bounds("flow-field-option-1").is_none());
+    click(cx, "flow-step-option-remove-0");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps[0].options, None);
+    assert!(
+        validation_of(&handle, cx)
+            .iter()
+            .any(|(step, field, blocking, ..)| {
+                step.as_deref() == Some("pick") && *field == Some("options") && *blocking
+            }),
+        "removing the last option brings the validation finding back"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `ask` and `options` are execution-affecting: changing the shape or the
+/// offered options shows on the diff's execution side, while writing the
+/// default `approve` explicitly is not an execution change.
+#[gpui_kit::gpui::test]
+fn ask_and_options_differ_on_the_execution_side(cx: &mut TestAppContext) {
+    const QUESTIONS: &str = r#"
+schema = 3
+name = "questions"
+revision = 2
+
+[[step]]
+id = "pick"
+kind = "question"
+ask = "select"
+options = ["A", "B"]
+
+[[step]]
+id = "confirm"
+kind = "question"
+"#;
+    let _guard = hold_home();
+    let home = scratch_home("question-diff");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(QUESTIONS));
+    let handle = open_template(cx, &repo, QUESTIONS);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let mut working = graph_of(&handle, cx);
+    working.steps[0].ask = Some("multi".to_owned());
+    working.steps[0].options = Some(vec!["A".to_owned(), "B".to_owned(), "C".to_owned()]);
+    // Writing the default `approve` explicitly changes no execution.
+    working.steps[1].ask = Some("approve".to_owned());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(working.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    let (execution, metadata) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).revision_diff_for_probe(2))
+        .expect("the window is open")
+        .expect("revision 2 is in the card");
+    let ask_line = execution
+        .iter()
+        .find(|line| line.contains("`pick`") && line.contains("`ask`"))
+        .unwrap_or_else(|| panic!("ask is execution-affecting: {execution:?}"));
+    assert!(
+        ask_line.contains("`select`") && ask_line.contains("`multi`"),
+        "{ask_line}"
+    );
+    let options_line = execution
+        .iter()
+        .find(|line| line.contains("`pick`") && line.contains("`options`"))
+        .unwrap_or_else(|| panic!("options are execution-affecting: {execution:?}"));
+    assert!(
+        options_line.contains("`A`, `B`") && options_line.contains("`A`, `B`, `C`"),
+        "{options_line}"
+    );
+    assert!(
+        !execution
+            .iter()
+            .any(|line| line.contains("`confirm`") && line.contains("`ask`")),
+        "explicit default approve is not an execution change: {execution:?}"
+    );
+    assert!(
+        metadata.is_empty(),
+        "ask/options never land on the metadata side: {metadata:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn removing_a_step_rewires_explicit_dependents_and_discard_restores(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("remove-inherit");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // Removing `code` must not leave `check` as a root: it inherits `analyze`.
+    select(&handle, cx, 1);
+    click(cx, "flow-workflow-remove");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(
+        graph
+            .steps
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["analyze", "check"]
+    );
+    assert_eq!(
+        graph.steps[1].depends_on,
+        Some(vec!["analyze".to_owned()]),
+        "an explicit dependent inherits the removed step's resolved dependencies"
+    );
+    let notice = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).notice_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the removal notice");
+    assert!(
+        notice.contains("check") && notice.contains("analyze"),
+        "the notice names the rewired edge: {notice}"
+    );
+    assert!(cx.debug_bounds("flow-workflow-notice").is_some());
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_some());
+
+    // Discard puts the last saved graph back.
+    assert!(cx.debug_bounds("flow-workflow-page-bar").is_some());
+    click(cx, "flow-workflow-page-discard");
+    let restored = graph_of(&handle, cx);
+    assert_eq!(restored.steps.len(), 3);
+    assert_eq!(restored.steps[2].depends_on, Some(vec!["code".to_owned()]));
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_none());
+
+    // Remove again and save from the page-level button: the file keeps the
+    // rewired edge.
+    select(&handle, cx, 1);
+    click(cx, "flow-workflow-remove");
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the page-level save to land", |_cx| {
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo))
+            .is_ok_and(|graph| graph.steps.len() == 2)
+    });
+    let saved =
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo)).expect("the saved flow");
+    assert_eq!(saved.steps[1].id, "check");
+    assert_eq!(saved.steps[1].depends_on, Some(vec!["analyze".to_owned()]));
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn an_unfilled_replace_gate_is_refused_by_save(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("replace-refusal");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let mut graph = graph_of(&handle, cx);
+    graph.steps[2].command = Some("REPLACE: the repository's test command".to_owned());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(graph, cx);
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    click(cx, "flow-workflow-save");
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the save is refused");
+    assert!(
+        error.contains("REPLACE:") && error.contains("check"),
+        "the refusal names the gate and the placeholder: {error}"
+    );
+    assert!(cx.debug_bounds("flow-workflow-error").is_some());
+    let on_disk = Workflow::read(warp_flow_core::layout::workflow_file(&repo)).expect("the file");
+    assert_eq!(
+        on_disk.steps[2].command.as_deref(),
+        Some("cargo test"),
+        "the refused save left the file untouched"
+    );
+    assert_eq!(on_disk.revision, 4);
+
+    // The page-level Save takes the same validation path.
+    click(cx, "flow-workflow-page-save");
+    let on_disk = Workflow::read(warp_flow_core::layout::workflow_file(&repo)).expect("the file");
+    assert_eq!(on_disk.revision, 4);
+    assert_eq!(on_disk.steps[2].command.as_deref(), Some("cargo test"));
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_save_warns_which_live_runs_the_dirty_checkout_blocks(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("save-warning");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let mut graph = graph_of(&handle, cx);
+    graph.steps[0].produces = Some("plan.md".to_owned());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(graph, cx);
+                screen.set_live_runs_for_probe(
+                    vec![
+                        "Fix login (Paused)".to_owned(),
+                        "Ship docs (Waiting on you)".to_owned(),
+                    ],
+                    cx,
+                );
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the save warning to name the live runs", |cx| {
+        handle
+            .read_with(cx, |host, cx| {
+                host.0.read(cx).save_warning_for_probe().map(str::to_owned)
+            })
+            .expect("the window is open")
+            .is_some()
+    });
+    let warning = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).save_warning_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the clean-tree warning");
+    assert!(
+        warning.contains("Fix login (Paused)") && warning.contains("Ship docs (Waiting on you)"),
+        "the warning names the live runs: {warning}"
+    );
+    assert!(
+        warning.contains("Start and Resume"),
+        "the warning states the clean-tree consequence: {warning}"
+    );
+    assert!(cx.debug_bounds("flow-workflow-warning").is_some());
+    assert!(
+        cx.debug_bounds("flow-workflow-status").is_some(),
+        "the save still reports the revision it appended"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A save refuses when another writer has moved the file to a newer revision,
 /// surfaces the refusal, and leaves the external edit untouched.
 #[gpui_kit::gpui::test]
@@ -1724,6 +2117,152 @@ fn a_merge_names_its_conflict_step_and_a_cleanup_carries_nothing(cx: &mut TestAp
     assert!(
         cx.debug_bounds("flow-field-on-conflict").is_none(),
         "the form stops offering the merge's field"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A merge step picks `local` or `pr` mode in the form, and `mode = "pr"`
+/// beside `push = true` is refused live, naming both fields (ADR-0035).
+#[gpui_kit::gpui::test]
+fn a_merge_mode_is_local_or_pr_and_pr_refuses_push(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("merge-mode");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(CONFLICT));
+
+    let handle = open_template(cx, &repo, CONFLICT);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    select(&handle, cx, 0);
+    assert!(cx.debug_bounds("flow-step-mode").is_some());
+    assert!(cx.debug_bounds("flow-step-mode-local").is_some());
+    assert!(cx.debug_bounds("flow-step-mode-pr").is_some());
+    assert!(cx.debug_bounds("flow-step-push").is_some());
+    assert_eq!(
+        graph_of(&handle, cx).steps[0].mode.as_deref(),
+        Some("local")
+    );
+
+    // Pull request mode is selectable.
+    click(cx, "flow-step-mode-pr");
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.steps[0].mode.as_deref(), Some("pr"));
+    assert!(
+        validation_of(&handle, cx)
+            .iter()
+            .all(|(step, field, ..)| !(step.as_deref() == Some("merge") && *field == Some("mode"))),
+        "pr without push is valid"
+    );
+
+    // Turning push on beside pr mode is a live finding naming both fields.
+    click(cx, "switch-Push");
+    let graph = graph_of(&handle, cx);
+    assert!(graph.steps[0].push);
+    let issues = validation_of(&handle, cx);
+    let conflict = issues
+        .iter()
+        .find(|(step, field, ..)| step.as_deref() == Some("merge") && *field == Some("mode"))
+        .unwrap_or_else(|| panic!("the pr + push conflict is a finding: {issues:?}"));
+    assert!(conflict.2, "the conflict blocks Save");
+    assert!(
+        conflict.3.contains("mode") && conflict.3.contains("push"),
+        "the finding names both fields: {}",
+        conflict.3
+    );
+    assert!(
+        conflict.4.contains("push") && conflict.4.contains("mode"),
+        "the fix hint names both fields: {}",
+        conflict.4
+    );
+
+    // Save refuses the combination.
+    click(cx, "flow-workflow-page-save");
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("Save is refused");
+    assert!(
+        error.contains("mode") && error.contains("push"),
+        "the Save refusal names both fields: {error}"
+    );
+
+    // Turning push off saves `mode = "pr"` to the file.
+    click(cx, "switch-Push");
+    assert!(!graph_of(&handle, cx).steps[0].push);
+    click(cx, "flow-workflow-save");
+    let saved = template_of(&repo);
+    assert_eq!(saved.steps[0].mode.as_deref(), Some("pr"));
+    assert!(!saved.steps[0].push);
+    saved.validate().expect("the saved pr merge validates");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A merge's mode is execution-affecting when it changes to or from `pr`;
+/// writing the default `local` explicitly is not an execution change.
+#[gpui_kit::gpui::test]
+fn merge_mode_diffs_on_the_execution_side(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("merge-diff");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(CONFLICT));
+    let handle = open_template(cx, &repo, CONFLICT);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // Omitted mode means local, so clearing the explicit `local` is no change.
+    let mut working = graph_of(&handle, cx);
+    working.steps[0].mode = None;
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(working.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    let (execution, _metadata) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).revision_diff_for_probe(2))
+        .expect("the window is open")
+        .expect("revision 2 is in the card");
+    assert!(
+        !execution
+            .iter()
+            .any(|line| line.contains("`merge`") && line.contains("`mode`")),
+        "omitted mode equals local: {execution:?}"
+    );
+
+    // Switching to pr mode is execution-affecting.
+    working.steps[0].mode = Some("pr".to_owned());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(working.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    let (execution, metadata) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).revision_diff_for_probe(2))
+        .expect("the window is open")
+        .expect("revision 2 is in the card");
+    let mode_line = execution
+        .iter()
+        .find(|line| line.contains("`merge`") && line.contains("`mode`"))
+        .unwrap_or_else(|| panic!("mode is execution-affecting: {execution:?}"));
+    assert!(
+        mode_line.contains("`local`") && mode_line.contains("`pr`"),
+        "{mode_line}"
+    );
+    assert!(
+        metadata.is_empty(),
+        "mode never lands on the metadata side: {metadata:?}"
     );
 
     let _ = std::fs::remove_dir_all(&home);
@@ -3203,6 +3742,45 @@ skill = "code"
 agent = "warp-flow-demo-probe-7f3a01"
 "#;
 
+const ISOLATED_TWO_STEP_FLOW: &str = r#"
+schema = 3
+name = "isolated"
+revision = 3
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "warp-flow-demo-probe-7f3a01"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+agent = "warp-flow-demo-probe-7f3a01"
+"#;
+
+/// Commit an isolated flow's policy at revision 3 beside its flow file.
+fn seed_isolated_policy(
+    repo: &Path,
+    steps: &[&str],
+    skills: &[&str],
+    web: bool,
+) -> warp_flow_core::isolation::Policy {
+    let mut policy = warp_flow_core::isolation::Policy::base(
+        "isolated",
+        ISOLATION_AGENT,
+        steps.iter().map(|step| (*step).to_owned()).collect(),
+    );
+    policy.revision = 3;
+    policy.skills = skills.iter().map(|skill| (*skill).to_owned()).collect();
+    policy.capabilities.web = web;
+    let path = warp_flow_core::layout::agent_policy_file(repo, ISOLATION_AGENT);
+    std::fs::create_dir_all(path.parent().expect("agents folder")).expect("agents folder");
+    std::fs::write(&path, policy.to_toml().expect("policy toml")).expect("policy file");
+    policy
+}
+
 #[gpui_kit::gpui::test]
 fn a_new_repository_flow_save_adds_its_agent_and_policy(cx: &mut TestAppContext) {
     let _guard = hold_home();
@@ -3512,6 +4090,1430 @@ fn the_isolation_chat_proposes_and_applies_a_policy_change(cx: &mut TestAppConte
         .expect("the window is open")
         .expect("the policy is shown");
     assert!(approved && !declined && current);
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn an_added_harness_step_shows_the_policy_delta_and_saves_after_explicit_sync(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("isolation-delta-add");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    seed_isolated_policy(&repo, &["code", "review"], &["*"], true);
+    let handle = open_template(cx, &repo, ISOLATED_TWO_STEP_FLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    select(&handle, cx, 0);
+
+    assert!(
+        cx.debug_bounds("flow-isolation-capabilities").is_some(),
+        "the inspector shows the six capabilities"
+    );
+    let policy = handle
+        .read_with(cx, |host, cx| host.0.read(cx).isolation_policy_for_probe())
+        .expect("the window is open")
+        .expect("the committed policy is shown");
+    assert_eq!(policy.skills, vec!["*".to_owned()]);
+    assert!(policy.capabilities.web);
+    assert_eq!(policy.steps, vec!["code".to_owned(), "review".to_owned()]);
+
+    // Edit an unrelated graph-level setting and add a harness step: the delta
+    // must show the new step joining the flow agent and running outside it
+    // until the person chooses the explicit resolution.
+    let mut graph = graph_of(&handle, cx);
+    graph.env.insert("PROBE_ENV".to_owned(), "kept".to_owned());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(graph.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    handle
+        .update(cx, |host, _, cx| {
+            host.0
+                .update(cx, |screen, cx| screen.add_step_for_probe("end", cx));
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    let delta = handle
+        .read_with(cx, |host, cx| host.0.read(cx).isolation_delta_for_probe())
+        .expect("the window is open")
+        .expect("a policy delta");
+    assert_eq!(delta.add, vec!["step-3".to_owned()]);
+    assert!(
+        delta.outside.iter().any(|entry| {
+            entry.step == "step-3"
+                && matches!(
+                    entry.reason,
+                    warp_flow_core::isolation::OutsideReason::Unassigned
+                )
+        }),
+        "{delta:?}"
+    );
+    assert!(cx.debug_bounds("flow-isolation-delta").is_some());
+    assert!(cx.debug_bounds("flow-isolation-sync").is_some());
+    let issues = validation_of(&handle, cx);
+    assert!(
+        issues.iter().any(|(step, _, blocking, message, _)| {
+            step.as_deref() == Some("step-3") && *blocking && message.contains("default agent")
+        }),
+        "the new step is a blocking finding before Save: {issues:?}"
+    );
+
+    // Save without the explicit resolution refuses, names the step and the
+    // fix, and writes neither file.
+    click(cx, "flow-workflow-page-save");
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the save is refused");
+    assert!(
+        error.contains("step-3") && error.contains("Update policy to match flow"),
+        "{error}"
+    );
+    assert_eq!(template_of(&repo).revision, 3);
+    let policy_path = warp_flow_core::layout::agent_policy_file(&repo, ISOLATION_AGENT);
+    assert_eq!(
+        warp_flow_core::isolation::Policy::read(&policy_path)
+            .expect("policy file")
+            .revision,
+        3
+    );
+
+    // The explicit choice previews the synced step and arms the save.
+    click(cx, "flow-isolation-sync");
+    assert!(
+        handle
+            .read_with(cx, |host, cx| host
+                .0
+                .read(cx)
+                .isolation_sync_active_for_probe())
+            .expect("the window is open")
+    );
+    assert!(cx.debug_bounds("flow-isolation-sync-confirmed").is_some());
+    let synced = graph_of(&handle, cx);
+    assert_eq!(
+        synced.step("step-3").and_then(|step| step.agent.as_deref()),
+        Some(ISOLATION_AGENT)
+    );
+    assert!(
+        validation_of(&handle, cx)
+            .iter()
+            .all(|(_, _, blocking, ..)| !*blocking),
+        "the chosen resolution clears the blocking policy findings"
+    );
+
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the synced flow and policy to save", |_cx| {
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo))
+            .is_ok_and(|flow| flow.revision == 4)
+            && warp_flow_core::isolation::Policy::read(&policy_path)
+                .is_ok_and(|policy| policy.revision == 4)
+    });
+    let saved = template_of(&repo);
+    assert_eq!(saved.revision, 4);
+    assert_eq!(
+        saved.env.get("PROBE_ENV").map(String::as_str),
+        Some("kept"),
+        "the env edit travelled with the synced save"
+    );
+    assert_eq!(
+        saved.step("step-3").and_then(|step| step.agent.as_deref()),
+        Some(ISOLATION_AGENT)
+    );
+    let saved_policy = warp_flow_core::isolation::Policy::read(&policy_path).expect("saved policy");
+    assert_eq!(saved_policy.revision, 4);
+    assert_eq!(
+        saved_policy.steps,
+        vec!["code".to_owned(), "review".to_owned(), "step-3".to_owned()]
+    );
+    assert_eq!(saved_policy.skills, vec!["*".to_owned()]);
+    assert!(saved_policy.capabilities.web);
+    saved_policy
+        .validate(&saved, "isolated")
+        .expect("the saved pair agrees");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_removed_policy_step_is_resolved_by_an_explicit_policy_sync(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("isolation-delta-remove");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    seed_isolated_policy(&repo, &["code", "review"], &["*"], false);
+    let policy_path = warp_flow_core::layout::agent_policy_file(&repo, ISOLATION_AGENT);
+    let handle = open_template(cx, &repo, ISOLATED_TWO_STEP_FLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    select(&handle, cx, 1);
+    click(cx, "flow-workflow-remove");
+    let delta = handle
+        .read_with(cx, |host, cx| host.0.read(cx).isolation_delta_for_probe())
+        .expect("the window is open")
+        .expect("a policy delta");
+    assert_eq!(delta.remove, vec!["review".to_owned()]);
+    assert_eq!(delta.add, Vec::<String>::new());
+    assert!(cx.debug_bounds("flow-isolation-delta").is_some());
+    assert!(cx.debug_bounds("flow-isolation-sync").is_some());
+
+    click(cx, "flow-workflow-page-save");
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the save is refused");
+    assert!(
+        error.contains("review") && error.contains("Update policy to match flow"),
+        "{error}"
+    );
+    assert_eq!(template_of(&repo).revision, 3);
+
+    click(cx, "flow-isolation-sync");
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the shrunk policy to save", |_cx| {
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo))
+            .is_ok_and(|flow| flow.revision == 4)
+            && warp_flow_core::isolation::Policy::read(&policy_path)
+                .is_ok_and(|policy| policy.revision == 4)
+    });
+    let saved = template_of(&repo);
+    assert_eq!(
+        saved
+            .steps
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["code"]
+    );
+    let saved_policy = warp_flow_core::isolation::Policy::read(&policy_path).expect("saved policy");
+    assert_eq!(saved_policy.steps, vec!["code".to_owned()]);
+    saved_policy
+        .validate(&saved, "isolated")
+        .expect("the saved pair agrees");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_rekinded_policy_step_is_resolved_by_an_explicit_policy_sync(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("isolation-delta-rekind");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    seed_isolated_policy(&repo, &["code", "review"], &["*"], false);
+    let policy_path = warp_flow_core::layout::agent_policy_file(&repo, ISOLATION_AGENT);
+    let handle = open_template(cx, &repo, ISOLATED_TWO_STEP_FLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    select(&handle, cx, 1);
+    click(cx, "flow-step-kind-gate");
+    type_field(cx, "flow-field-command", "true");
+    let delta = handle
+        .read_with(cx, |host, cx| host.0.read(cx).isolation_delta_for_probe())
+        .expect("the window is open")
+        .expect("a policy delta");
+    assert_eq!(delta.remove, vec!["review".to_owned()]);
+    assert!(
+        delta.outside.is_empty(),
+        "a re-kinded step is not a harness step: {delta:?}"
+    );
+
+    click(cx, "flow-workflow-page-save");
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the save is refused");
+    assert!(
+        error.contains("review") && error.contains("Update policy to match flow"),
+        "{error}"
+    );
+    click(cx, "flow-isolation-sync");
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the re-kinded flow and policy to save", |_cx| {
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo))
+            .is_ok_and(|flow| flow.revision == 4)
+            && warp_flow_core::isolation::Policy::read(&policy_path)
+                .is_ok_and(|policy| policy.revision == 4)
+    });
+    let saved = template_of(&repo);
+    assert_eq!(
+        saved.step("review").map(|step| step.kind),
+        Some(StepKind::Gate)
+    );
+    assert_eq!(
+        saved
+            .step("review")
+            .and_then(|step| step.command.as_deref()),
+        Some("true")
+    );
+    let saved_policy = warp_flow_core::isolation::Policy::read(&policy_path).expect("saved policy");
+    assert_eq!(saved_policy.steps, vec!["code".to_owned()]);
+    saved_policy
+        .validate(&saved, "isolated")
+        .expect("the saved pair agrees");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_manually_named_other_agent_is_explained_before_save_and_can_be_kept_outside(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("isolation-delta-manual");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    seed_isolated_policy(&repo, &["code", "review"], &["*"], false);
+    let policy_path = warp_flow_core::layout::agent_policy_file(&repo, ISOLATION_AGENT);
+    let handle = open_template(cx, &repo, ISOLATED_TWO_STEP_FLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    let mut graph = graph_of(&handle, cx);
+    graph.steps[0].agent = Some("other-agent".to_owned());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(graph.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    let delta = handle
+        .read_with(cx, |host, cx| host.0.read(cx).isolation_delta_for_probe())
+        .expect("the window is open")
+        .expect("a policy delta");
+    assert_eq!(delta.remove, vec!["code".to_owned()]);
+    assert!(delta.outside.iter().any(|entry| {
+        entry.step == "code"
+            && matches!(
+                &entry.reason,
+                warp_flow_core::isolation::OutsideReason::ManualAgent(other) if other == "other-agent"
+            )
+    }));
+    assert!(cx.debug_bounds("flow-isolation-delta").is_some());
+    let issues = validation_of(&handle, cx);
+    assert!(
+        issues.iter().any(|(step, field, blocking, message, hint)| {
+            step.as_deref() == Some("code")
+                && *field == Some("agent")
+                && *blocking
+                && message.contains("other-agent")
+                && message.contains(ISOLATION_AGENT)
+                && hint.contains("Remove isolation")
+        }),
+        "the manual other agent is explained before Save: {issues:?}"
+    );
+    click(cx, "flow-workflow-page-save");
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the save is refused");
+    assert!(error.contains("other-agent"), "{error}");
+    assert_eq!(template_of(&repo).revision, 3);
+
+    // The explicit resolution keeps the manual agent outside the flow agent
+    // and removes the step from the policy.
+    click(cx, "flow-isolation-sync");
+    let synced = graph_of(&handle, cx);
+    assert_eq!(
+        synced.steps[0].agent.as_deref(),
+        Some("other-agent"),
+        "the manual agent choice is not overwritten"
+    );
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the manual-agent flow and policy to save", |_cx| {
+        Workflow::read(warp_flow_core::layout::workflow_file(&repo))
+            .is_ok_and(|flow| flow.revision == 4)
+            && warp_flow_core::isolation::Policy::read(&policy_path)
+                .is_ok_and(|policy| policy.revision == 4)
+    });
+    let saved = template_of(&repo);
+    assert_eq!(saved.steps[0].agent.as_deref(), Some("other-agent"));
+    assert_eq!(saved.steps[1].agent.as_deref(), Some(ISOLATION_AGENT));
+    let saved_policy = warp_flow_core::isolation::Policy::read(&policy_path).expect("saved policy");
+    assert_eq!(saved_policy.steps, vec!["review".to_owned()]);
+    saved_policy
+        .validate(&saved, "isolated")
+        .expect("a manual other agent outside the policy is allowed");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[gpui_kit::gpui::test]
+fn concurrent_app_installs_for_one_agent_leave_a_consistent_machine_state(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Barrier};
+
+    let _guard = hold_home();
+    let home = scratch_home("app-install-race");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, None);
+    std::fs::create_dir_all(home.join(".config/opencode")).expect("OpenCode config folder");
+    for skill in ["alpha", "beta"] {
+        let folder = repo.join(".agents/skills").join(skill);
+        std::fs::create_dir_all(&folder).expect("skill folder");
+        std::fs::write(
+            folder.join("SKILL.md"),
+            format!("---\nname: {skill}\ndescription: test\n---\n# {skill}\n"),
+        )
+        .expect("skill file");
+    }
+    let mut first = warp_flow_core::isolation::Policy::base(
+        "isolated",
+        ISOLATION_AGENT,
+        vec!["code".to_owned()],
+    );
+    first.revision = 3;
+    first.skills = vec!["alpha".to_owned()];
+    first.capabilities.web = true;
+    let mut second = first.clone();
+    second.skills = vec!["beta".to_owned()];
+    second.capabilities.web = false;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut threads = Vec::new();
+    for policy in [first.clone(), second.clone()] {
+        let barrier = Arc::clone(&barrier);
+        let repo = repo.clone();
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            warp_flow::isolation_install::install(&policy, &repo)
+        }));
+    }
+    for thread in threads {
+        let outcome = thread.join().expect("the install thread finishes");
+        assert!(
+            outcome.installed,
+            "the concurrent install succeeded: {:?}",
+            outcome.warning
+        );
+    }
+
+    let state = warp_flow::isolation_install::state(&first).expect("the machine state");
+    let materialized = state.materialized.expect("a materialized record");
+    let winner = if materialized.policy_hash == first.content_hash() {
+        &first
+    } else {
+        assert_eq!(materialized.policy_hash, second.content_hash());
+        &second
+    };
+    assert_eq!(
+        state.policy.as_ref().map(|stamp| stamp.hash.as_str()),
+        Some(materialized.policy_hash.as_str())
+    );
+    let env = warp_flow_core::isolation::materialize::MachineEnv::local();
+    let expected = warp_flow_core::isolation::materialize::plan(winner, &repo, &env)
+        .expect("the winning plan");
+    let opencode_path =
+        warp_flow_core::isolation::materialize::opencode_agent_path(&env, ISOLATION_AGENT);
+    assert_eq!(
+        std::fs::read_to_string(&opencode_path).expect("the OpenCode agent file"),
+        expected.opencode.expect("an OpenCode plan").contents,
+        "the installed definition matches the state's last policy"
+    );
+    let mut linked: Vec<String> = std::fs::read_dir(
+        warp_flow_core::isolation::materialize::skill_root(&env, ISOLATION_AGENT),
+    )
+    .expect("the skill root")
+    .flatten()
+    .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+    .collect();
+    linked.sort();
+    assert_eq!(linked, winner.skills, "no skill link is lost");
+    let leftovers: Vec<String> = std::fs::read_dir(
+        warp_flow_core::isolation::materialize::agent_dir(&env, ISOLATION_AGENT),
+    )
+    .expect("the agent folder")
+    .flatten()
+    .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+    .filter(|name| name.starts_with('.'))
+    .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no temporary skill root is left: {leftovers:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Scroll a field into view and type into it.
+fn type_field(cx: &mut VisualTestContext, name: &str, value: &str) {
+    reveal(cx, name);
+    set_field(cx, name, value);
+}
+
+type ValidationRow = (Option<String>, Option<&'static str>, bool, String, String);
+
+fn validation_of(
+    handle: &gpui::WindowHandle<ScreenHost>,
+    cx: &mut VisualTestContext,
+) -> Vec<ValidationRow> {
+    handle
+        .read_with(cx, |host, cx| host.0.read(cx).validation_for_probe())
+        .expect("the window is open")
+}
+
+/// The current file's template and revision for an editor opened on `repo`.
+fn template_of(repo: &Path) -> Workflow {
+    Workflow::read(warp_flow_core::layout::workflow_file(repo)).expect("the repository template")
+}
+
+/// Live validation: every offending step and field is named with a fix hint,
+/// blocking findings are drawn before Save, the Save band lists all of them
+/// rather than the first generic refusal, and disabled steps keep their
+/// content unasked-for while read-down and disabled inheritance stay intact.
+#[gpui_kit::gpui::test]
+fn live_validation_names_every_step_field_and_save_lists_all_findings(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("live-validation");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let mut graph = graph_of(&handle, cx);
+    graph.steps[0].produces = Some("../outside.md".to_owned());
+    graph.steps[1].depends_on = Some(vec!["ghost".to_owned()]);
+    graph.steps[2].command = Some("REPLACE: the test command".to_owned());
+    // A disabled gate without a command is parked, not broken: content checks
+    // apply to enabled steps only.
+    let mut parked = graph.steps[2].clone();
+    parked.id = "parked".to_owned();
+    parked.enabled = false;
+    parked.command = None;
+    parked.depends_on = Some(vec!["check".to_owned()]);
+    graph.steps.push(parked);
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(graph.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    let issues = validation_of(&handle, cx);
+    let find = |step: &str, field: &str| {
+        issues
+            .iter()
+            .find(|(issue_step, issue_field, ..)| {
+                issue_step.as_deref() == Some(step) && *issue_field == Some(field)
+            })
+            .unwrap_or_else(|| panic!("no issue for step `{step}` field `{field}`: {issues:?}"))
+    };
+    let produces = find("analyze", "produces");
+    assert!(produces.2, "a bad produces path blocks Save");
+    assert!(produces.3.contains("outside.md"), "{}", produces.3);
+    assert!(
+        produces.4.contains("relative") || produces.4.contains("inside"),
+        "the fix hint says what to do: {}",
+        produces.4
+    );
+    let dependency = find("code", "depends_on");
+    assert!(dependency.2);
+    assert!(dependency.3.contains("ghost"), "{}", dependency.3);
+    assert!(!dependency.4.is_empty());
+    let placeholder = find("check", "command");
+    assert!(placeholder.2);
+    assert!(placeholder.3.contains("REPLACE:"), "{}", placeholder.3);
+    assert!(
+        placeholder.4.contains("command") || placeholder.4.contains("enabled = false"),
+        "the fix hint says to replace or disable: {}",
+        placeholder.4
+    );
+    assert!(
+        issues
+            .iter()
+            .all(|(step, ..)| step.as_deref() != Some("parked")),
+        "a disabled gate without a command is not a finding: {issues:?}"
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-validation").is_some(),
+        "the live validation panel is drawn before any Save"
+    );
+    assert!(cx.debug_bounds("flow-workflow-issue-0").is_some());
+
+    // The selected step's own findings sit at the step level as well.
+    select(&handle, cx, 0);
+    assert!(
+        cx.debug_bounds("flow-workflow-step-issues").is_some(),
+        "the selected offending step carries its own callout"
+    );
+    assert!(cx.debug_bounds("flow-workflow-step-issue-0").is_some());
+
+    // Save refuses and lists every finding with location and fix hint, not
+    // only the first generic refusal.
+    click(cx, "flow-workflow-page-save");
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the Save is refused");
+    assert!(error.contains("produces"), "{error}");
+    assert!(error.contains("ghost"), "{error}");
+    assert!(error.contains("REPLACE:"), "{error}");
+    assert!(error.contains("fix:"), "{error}");
+    assert!(cx.debug_bounds("flow-workflow-error").is_some());
+    let on_disk = template_of(&repo);
+    assert_eq!(on_disk.revision, 4, "the refused Save wrote nothing");
+    assert!(on_disk.steps[2].command.as_deref() == Some("cargo test"));
+
+    // Fixing the graph clears the live findings and the drawn panel.
+    let clean = Workflow::parse(WORKFLOW).expect("the clean fixture");
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(clean.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    assert!(
+        validation_of(&handle, cx).is_empty(),
+        "the clean graph has no findings"
+    );
+    assert!(cx.debug_bounds("flow-workflow-validation").is_none());
+    assert!(cx.debug_bounds("flow-workflow-error").is_none());
+
+    // Read-down semantics and disabled-step inheritance are the engine's own
+    // resolver, unchanged by the editor's findings.
+    let mut inherited = clean;
+    inherited.steps[1].enabled = false;
+    assert_eq!(
+        inherited.dependencies(&inherited.steps[2]),
+        vec!["code".to_owned()],
+        "an explicit depends_on still names the step declared in the file"
+    );
+    assert_eq!(
+        inherited.resolve(&inherited.steps[2]),
+        vec!["analyze".to_owned()],
+        "a disabled dependency is transparent and the dependent inherits its parent"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Broken TOML: the editor opens a raw repair surface with the parse error and
+/// its location, never the default menu; a parse that fails keeps the file
+/// untouched, and only an explicit Parse & continue plus Save writes the
+/// repaired graph as the next revision.
+#[gpui_kit::gpui::test]
+fn a_broken_template_is_repaired_in_place_without_silent_overwrite(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("repair-broken");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let path = warp_flow_core::layout::workflow_file(&repo);
+    let broken = "schema = 3\nname = \"implement\"\nrevision = 2\n\n[[step]]\nid = \"a\"\n\
+                  kind = \"nonsense\"\n";
+    std::fs::write(&path, broken).expect("a broken template");
+    let broken_before = std::fs::read(&path).expect("broken bytes");
+
+    let handle = open_repository(cx, &repo);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    let graph = handle
+        .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
+        .expect("the window is open");
+    assert!(graph.is_none(), "a broken file has no working graph");
+    let (text, error, summary) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).repair_for_probe())
+        .expect("the window is open")
+        .expect("the repair editor is open");
+    assert_eq!(text, broken, "the raw bytes are shown in the repair editor");
+    let error = error.expect("the parse error is shown");
+    assert!(
+        error.contains("line") && error.contains("column"),
+        "the parse error carries its line and column: {error}"
+    );
+    assert!(summary.is_none());
+    assert!(cx.debug_bounds("flow-workflow-unreadable").is_some());
+    assert!(cx.debug_bounds("flow-workflow-repair-input").is_some());
+    assert!(cx.debug_bounds("flow-workflow-repair-parse").is_some());
+    assert!(
+        cx.debug_bounds("flow-workflow-repair-reload").is_some(),
+        "reload from disk is offered beside parse"
+    );
+    for link in [
+        "flow-workflow-add-front",
+        "flow-workflow-add",
+        "flow-workflow-add-end",
+    ] {
+        assert!(
+            cx.debug_bounds(link).is_none(),
+            "a broken file still offers no `{link}` over the all-off menu"
+        );
+    }
+
+    // A still-broken edit keeps the file alone and shows the current error.
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_repair_text_for_probe("schema = 3\n[[step]\n", cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    let (_, live_error, summary) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).repair_for_probe())
+        .expect("the window is open")
+        .expect("still repairing");
+    let live_error = live_error.expect("the edited text still fails to parse");
+    assert!(
+        live_error.contains("line") || live_error.contains("TOML"),
+        "{live_error}"
+    );
+    assert!(summary.is_none());
+    click(cx, "flow-workflow-repair-parse");
+    let graph = handle
+        .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
+        .expect("the window is open");
+    assert!(
+        graph.is_none(),
+        "a failed parse leaves the repair editor open"
+    );
+    let error = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).error_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the failed parse is reported");
+    assert!(error.contains("not changed"), "{error}");
+    assert_eq!(std::fs::read(&path).expect("bytes"), broken_before);
+
+    // Paste a valid repair: live parsing says so, but the file is still the
+    // broken bytes until the person continues and saves.
+    let repaired = WORKFLOW.replace("revision = 4", "revision = 2");
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_repair_text_for_probe(&repaired, cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    let (_, live_error, summary) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).repair_for_probe())
+        .expect("the window is open")
+        .expect("still repairing");
+    assert!(live_error.is_none());
+    let summary = summary.expect("the live parse summary");
+    assert!(
+        summary.contains("parses") && summary.contains("3 steps"),
+        "{summary}"
+    );
+    assert!(cx.debug_bounds("flow-workflow-repair-parses").is_some());
+    assert_eq!(
+        std::fs::read(&path).expect("bytes"),
+        broken_before,
+        "typing in the repair editor never writes the file"
+    );
+
+    click(cx, "flow-workflow-repair-parse");
+    settle(cx);
+    let graph = handle
+        .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
+        .expect("the window is open")
+        .expect("the repaired graph opened in the editor");
+    assert_eq!(graph.steps.len(), 3);
+    assert!(
+        handle
+            .read_with(cx, |host, cx| host.0.read(cx).broken_repair_for_probe())
+            .expect("the window is open")
+    );
+    assert!(cx.debug_bounds("flow-workflow-missing").is_some());
+    assert_eq!(
+        std::fs::read(&path).expect("bytes"),
+        broken_before,
+        "Parse & continue only opens the graph; Save is still the one writer"
+    );
+    assert!(cx.debug_bounds("flow-workflow-page-save").is_some());
+
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the repaired graph to land", |_cx| {
+        Workflow::read(&path).is_ok_and(|graph| graph.revision == 3)
+    });
+    let saved = Workflow::read(&path).expect("the repaired file parses");
+    assert_eq!(saved.revision, 3, "a repair appends the next revision");
+    assert_eq!(saved.steps.len(), 3);
+    assert!(
+        !handle
+            .read_with(cx, |host, cx| host.0.read(cx).broken_repair_for_probe())
+            .expect("the window is open")
+    );
+    let status = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).status_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the save status");
+    assert!(status.contains("repaired"), "{status}");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Revisions keep their graphs: a row can be diffed against the working copy
+/// (execution-affecting fields separated from metadata) and an earlier saved
+/// revision can be restored into the editor as unsaved work, with Save
+/// appending the next revision rather than rewriting history. Undo returns to
+/// the pre-edit graph and the last-saved state stays explicit.
+#[gpui_kit::gpui::test]
+fn revisions_diff_and_restore_return_to_an_earlier_saved_graph(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("revision-restore");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let path = warp_flow_core::layout::workflow_file(&repo);
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // Undo an edit and return to the loaded graph.
+    click(cx, "flow-workflow-add");
+    assert_eq!(graph_of(&handle, cx).steps.len(), 4);
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_some());
+    assert!(
+        handle
+            .read_with(cx, |host, cx| host.0.read(cx).undo_depth_for_probe())
+            .expect("the window is open")
+            >= 1
+    );
+    click(cx, "flow-workflow-page-undo");
+    let undone = graph_of(&handle, cx);
+    assert_eq!(undone.steps.len(), 3, "Undo returns to the pre-edit graph");
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_none());
+    let notice = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).notice_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the undo notice");
+    assert!(notice.contains("Undid"), "{notice}");
+
+    // First saved revision: 4 -> 5.
+    let mut first = graph_of(&handle, cx);
+    first.steps[0].produces = Some("plan.md".to_owned());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(first.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "revision 5 to land", |_cx| {
+        Workflow::read(&path).is_ok_and(|graph| graph.revision == 5)
+    });
+    let revisions = handle
+        .read_with(cx, |host, cx| host.0.read(cx).revisions_for_probe())
+        .expect("the window is open");
+    assert_eq!(
+        revisions,
+        vec![(4, 3, "the file"), (5, 3, "you")],
+        "the card lists the loaded revision and the appended one"
+    );
+
+    // Unsaved execution-affecting changes against the saved revision 5.
+    let mut working = graph_of(&handle, cx);
+    working.steps[0].harness = Some("dsh".to_owned());
+    working.steps[0].model = Some("deepseek/v4".to_owned());
+    working.steps[0].effort = Some("high".to_owned());
+    working.steps[2].command = Some("cargo test --all".to_owned());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(working.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    let (execution, metadata) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).revision_diff_for_probe(4))
+        .expect("the window is open")
+        .expect("revision 4 is in the card");
+    for needle in ["produces", "harness", "model", "effort", "command"] {
+        assert!(
+            execution.iter().any(|line| line.contains(needle)),
+            "the execution side names `{needle}`: {execution:?}"
+        );
+    }
+    assert!(
+        metadata.iter().any(|line| line.contains("revision: 4 → 5")),
+        "the revision number is metadata only: {metadata:?}"
+    );
+    assert!(
+        !execution.iter().any(|line| line.starts_with("revision:")),
+        "a revision number never reads as execution-affecting: {execution:?}"
+    );
+    assert!(
+        !metadata
+            .iter()
+            .any(|line| line.contains("harness") || line.contains("command")),
+        "execution fields are not metadata: {metadata:?}"
+    );
+
+    // The diff panel draws both sides from the card row.
+    click(cx, "flow-workflow-revision-diff-4");
+    assert!(cx.debug_bounds("flow-workflow-revision-diff").is_some());
+    assert!(
+        cx.debug_bounds("flow-workflow-revision-diff-execution")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-revision-diff-metadata")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-revision-diff-exec-0")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("flow-workflow-revision-diff-meta-0")
+            .is_some()
+    );
+
+    // Restore revision 4 into the editor: the graph comes back, Save is still
+    // unsaved work and writes revision 6 over the file.
+    click(cx, "flow-workflow-revision-restore-4");
+    let restored = graph_of(&handle, cx);
+    assert_eq!(restored.steps.len(), 3);
+    assert_eq!(
+        restored.steps[0].produces.as_deref(),
+        Some("spec.md"),
+        "revision 4 kept its own spec.md artifact"
+    );
+    assert_eq!(restored.steps[0].harness, None);
+    assert_eq!(restored.steps[2].command.as_deref(), Some("cargo test"));
+    assert_eq!(
+        restored.revision, 5,
+        "the working copy carries the file's current revision so the next Save appends"
+    );
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_some());
+    let notice = handle
+        .read_with(cx, |host, cx| {
+            host.0.read(cx).notice_for_probe().map(str::to_owned)
+        })
+        .expect("the window is open")
+        .expect("the restore notice");
+    assert!(notice.contains("Restored revision 4"), "{notice}");
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the restored revision to save as revision 6", |_cx| {
+        Workflow::read(&path).is_ok_and(|graph| graph.revision == 6)
+    });
+    let saved = Workflow::read(&path).expect("the saved file");
+    assert_eq!(saved.revision, 6);
+    assert_eq!(saved.steps[0].produces.as_deref(), Some("spec.md"));
+    assert_eq!(saved.steps[0].harness, None);
+    assert_eq!(saved.steps[2].command.as_deref(), Some("cargo test"));
+    let revisions = handle
+        .read_with(cx, |host, cx| host.0.read(cx).revisions_for_probe())
+        .expect("the window is open");
+    assert_eq!(
+        revisions,
+        vec![(4, 3, "the file"), (5, 3, "you"), (6, 3, "you")],
+        "restoring appends a new revision and keeps the earlier rows"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The Template hand-off compares what a run pinned with the repository flow
+/// now: the banner says both revisions, the diff separates execution-affecting
+/// fields from metadata-only ones, a missing run flow names the default shown,
+/// and no edit ever touches the pinned copy.
+#[gpui_kit::gpui::test]
+fn the_pin_banner_splits_execution_affecting_fields_from_metadata_and_keeps_the_pin(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("pin-banner");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, issue) = seed_repo(&home, None);
+    let pin_path = warp_flow_core::layout::pinned_workflow(&issue);
+    let pinned_text = r#"
+schema = 3
+name = "implement-prev"
+revision = 2
+max_parallel = 2
+
+[env]
+PATH = "/old/bin"
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+harness = "opencode"
+model = "old-model"
+effort = "low"
+produces = "spec.md"
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+depends_on = []
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "cargo test"
+depends_on = ["code"]
+edges = [{ to = "code", when = "gate_failed", max = 1 }]
+
+[[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+mode = "local"
+depends_on = ["check"]
+
+[[step]]
+id = "resolver"
+kind = "harness"
+skill = "merge-conflict"
+per_task = true
+depends_on = ["merge"]
+
+[[step]]
+id = "fix-gates"
+kind = "harness"
+skill = "fix-gates"
+per_task = true
+depends_on = ["merge"]
+"#;
+    let current_text = r#"
+schema = 3
+name = "implement"
+revision = 6
+max_parallel = 4
+
+[env]
+PATH = "/flow/bin"
+
+[repo_map]
+enabled = true
+mode = "auto"
+command = "ctags -R"
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+harness = "dsh"
+model = "deepseek/v4"
+effort = "high"
+produces = "spec.md"
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+depends_on = ["analyze"]
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "cargo test --all"
+depends_on = ["code"]
+edges = [{ to = "code", when = "gate_failed", max = 3 }]
+
+[[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+mode = "local"
+depends_on = ["check"]
+on_conflict = "resolver"
+on_gate_failed = "fix-gates"
+
+[[step]]
+id = "resolver"
+kind = "harness"
+skill = "merge-conflict"
+per_task = true
+depends_on = ["merge"]
+
+[[step]]
+id = "fix-gates"
+kind = "harness"
+skill = "fix-gates"
+per_task = true
+depends_on = ["merge"]
+"#;
+    std::fs::create_dir_all(pin_path.parent().expect("issue folder")).expect("issue folder");
+    std::fs::write(&pin_path, pinned_text).expect("pinned workflow");
+    let pin_before = std::fs::read(&pin_path).expect("pin bytes");
+    let pinned = Workflow::parse(pinned_text).expect("the pinned graph parses");
+
+    let handle = open_template(cx, &repo, current_text);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_template_pin_for_probe(
+                    Some(warp_flow::ui::screens::workflow::TemplatePin {
+                        run_workflow: "implement-prev@2".to_owned(),
+                        run_flow_name: Some("implement-prev".to_owned()),
+                        pinned_revision: Some(2),
+                        pinned: Some(pinned.clone()),
+                        pinned_note: None,
+                        matched_flow: true,
+                        shown_identity: Some("implement".to_owned()),
+                    }),
+                    cx,
+                );
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+
+    let (title, execution, metadata) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).pin_banner_for_probe())
+        .expect("the window is open")
+        .expect("the pin banner");
+    assert!(
+        title.contains("this run pinned rev 2") && title.contains("repository flow now rev 6"),
+        "the banner names both revisions: {title}"
+    );
+    for needle in [
+        "max_parallel",
+        "env.PATH",
+        "repo_map.",
+        "step `analyze` · `harness`",
+        "step `analyze` · `model`",
+        "step `analyze` · `effort`",
+        "step `code` · `depends_on`",
+        "step `check` · `command`",
+        "step `check` · `edges`",
+        "step `merge` · `on_conflict`",
+        "step `merge` · `on_gate_failed`",
+    ] {
+        assert!(
+            execution.iter().any(|line| line.contains(needle)),
+            "the execution side names `{needle}`: {execution:#?}"
+        );
+    }
+    for needle in ["revision: 2 → 6", "name: `implement-prev` → `implement`"] {
+        assert!(
+            metadata.iter().any(|line| line.contains(needle)),
+            "the metadata side names `{needle}`: {metadata:#?}"
+        );
+    }
+    assert!(
+        !execution
+            .iter()
+            .any(|line| line.starts_with("revision:") || line.starts_with("name:")),
+        "metadata-only fields never read as execution-affecting: {execution:#?}"
+    );
+    assert!(
+        !metadata.iter().any(|line| {
+            line.contains("harness")
+                || line.contains("model")
+                || line.contains("command")
+                || line.contains("depends_on")
+                || line.contains("edges")
+                || line.contains("on_conflict")
+                || line.contains("env.")
+                || line.contains("repo_map.")
+        }),
+        "execution fields never read as metadata-only: {metadata:#?}"
+    );
+    assert!(cx.debug_bounds("flow-workflow-pin-banner").is_some());
+    assert!(cx.debug_bounds("flow-workflow-pin-title").is_some());
+    assert!(
+        cx.debug_bounds("flow-workflow-pin-diff-execution")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("flow-workflow-pin-diff-metadata").is_some());
+    assert!(cx.debug_bounds("flow-workflow-pin-exec-0").is_some());
+    assert!(cx.debug_bounds("flow-workflow-pin-meta-0").is_some());
+
+    // Editing and saving the repository flow never writes the pinned copy.
+    let mut edited = graph_of(&handle, cx);
+    edited.steps[0].produces = Some("plan.md".to_owned());
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_graph_for_probe(edited.clone(), cx)
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the repository flow save to land", |_cx| {
+        template_of(&repo).revision == 7
+    });
+    assert_eq!(
+        std::fs::read(&pin_path).expect("pin bytes"),
+        pin_before,
+        "the run's pinned copy stays byte-for-byte unchanged"
+    );
+    assert_eq!(
+        template_of(&repo).steps[0].produces.as_deref(),
+        Some("plan.md")
+    );
+
+    // When the run's flow is gone, the banner names the missing flow and the
+    // repository default that is shown instead (FL-16).
+    handle
+        .update(cx, |host, _, cx| {
+            host.0.update(cx, |screen, cx| {
+                screen.set_template_pin_for_probe(
+                    Some(warp_flow::ui::screens::workflow::TemplatePin {
+                        run_workflow: "gone@1".to_owned(),
+                        run_flow_name: Some("gone".to_owned()),
+                        pinned_revision: Some(1),
+                        pinned: Some(pinned),
+                        pinned_note: None,
+                        matched_flow: false,
+                        shown_identity: Some("implement".to_owned()),
+                    }),
+                    cx,
+                );
+            });
+        })
+        .expect("the window is open");
+    settle(cx);
+    let (title, ..) = handle
+        .read_with(cx, |host, cx| host.0.read(cx).pin_banner_for_probe())
+        .expect("the window is open")
+        .expect("the missing-flow banner");
+    assert!(
+        title.contains("gone")
+            && title.contains("no longer in the repository")
+            && title.contains("implement"),
+        "the banner names the missing run flow and the default shown: {title}"
+    );
+    assert!(cx.debug_bounds("flow-workflow-pin-banner").is_some());
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `[env]` rows and `[repo_map]` fields are structured graph-level rows using
+/// only the schema's own fields; an empty env name and a command-mode map with
+/// no command are live blocking findings, and the saved file carries the
+/// values — including an env-only save, which must be a real revision.
+#[gpui_kit::gpui::test]
+fn env_rows_and_repo_map_fields_are_structured_and_persist(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("env-repo-map");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let path = warp_flow_core::layout::workflow_file(&repo);
+    let handle = open_template(cx, &repo, WORKFLOW);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // An added row starts empty, and an empty env key is a blocking finding
+    // with its location and fix hint.
+    click(cx, "flow-workflow-env-add");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-env-row-0").is_some());
+    let issues = validation_of(&handle, cx);
+    let empty_env = issues
+        .iter()
+        .find(|(_, field, ..)| *field == Some("env"))
+        .expect("an empty env key is a finding");
+    assert!(empty_env.0.is_none(), "an env finding is graph-level");
+    assert!(empty_env.2, "the empty key blocks Save");
+    assert!(empty_env.3.contains("env key"), "{}", empty_env.3);
+    assert!(!empty_env.4.is_empty());
+    assert!(cx.debug_bounds("flow-workflow-validation").is_some());
+
+    type_field(cx, "flow-env-key-0", "BAD=KEY");
+    let issues = validation_of(&handle, cx);
+    assert!(
+        issues.iter().any(|(_, field, _, message, _)| {
+            *field == Some("env") && message.contains("BAD=KEY")
+        }),
+        "the finding names the offending env key: {issues:?}"
+    );
+    click(cx, "flow-env-remove-0");
+    settle(cx);
+    assert!(graph_of(&handle, cx).env.is_empty());
+    assert!(validation_of(&handle, cx).is_empty());
+
+    click(cx, "flow-workflow-env-add");
+    settle(cx);
+    type_field(cx, "flow-env-key-0", "PATH");
+    type_field(cx, "flow-env-value-0", "/flow/bin");
+    let env = graph_of(&handle, cx).env;
+    assert_eq!(env.get("PATH").map(String::as_str), Some("/flow/bin"));
+    assert!(validation_of(&handle, cx).is_empty());
+
+    // Repo map: command mode with no command is a live finding; the command
+    // plus the numeric fields are structured rows.
+    click(cx, "flow-repo-map-enabled-on");
+    click(cx, "flow-repo-map-mode-command");
+    settle(cx);
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.repo_map.enabled, Some(true));
+    assert_eq!(
+        graph.repo_map.mode,
+        Some(warp_flow_core::repo_map::RepoMapMode::Command)
+    );
+    let issues = validation_of(&handle, cx);
+    let repo_map = issues
+        .iter()
+        .find(|(_, field, ..)| *field == Some("repo_map"))
+        .expect("command mode without a command is a finding");
+    assert!(repo_map.2);
+    assert!(repo_map.3.contains("command"), "{}", repo_map.3);
+    assert!(!repo_map.4.is_empty());
+    assert!(cx.debug_bounds("flow-workflow-repo-map").is_some());
+
+    type_field(cx, "flow-field-repo-map-command", "ctags -R");
+    type_field(cx, "flow-field-repo-map-max-bytes", "2048");
+    type_field(cx, "flow-field-repo-map-timeout", "30");
+    settle(cx);
+    let graph = graph_of(&handle, cx);
+    assert_eq!(graph.repo_map.command.as_deref(), Some("ctags -R"));
+    assert_eq!(graph.repo_map.max_bytes, Some(2048));
+    assert_eq!(graph.repo_map.timeout_secs, Some(30));
+    assert!(validation_of(&handle, cx).is_empty());
+
+    // Save: the env-only and repo_map rows are real revisions the engine reads
+    // back from the file.
+    click(cx, "flow-workflow-page-save");
+    pump_until(cx, "the env and repo_map rows to persist", |_cx| {
+        Workflow::read(&path).is_ok_and(|graph| {
+            graph.env.get("PATH").map(String::as_str) == Some("/flow/bin")
+                && graph.repo_map.max_bytes == Some(2048)
+        })
+    });
+    let saved = Workflow::read(&path).expect("the saved file");
+    assert_eq!(saved.revision, 5, "a graph-level change appends a revision");
+    assert_eq!(saved.env.get("PATH").map(String::as_str), Some("/flow/bin"));
+    assert_eq!(saved.repo_map.enabled, Some(true));
+    assert_eq!(
+        saved.repo_map.mode,
+        Some(warp_flow_core::repo_map::RepoMapMode::Command)
+    );
+    assert_eq!(saved.repo_map.command.as_deref(), Some("ctags -R"));
+    assert_eq!(saved.repo_map.max_bytes, Some(2048));
+    assert_eq!(saved.repo_map.timeout_secs, Some(30));
+    saved.validate().expect("the saved graph validates");
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The diagram keeps the read-down layout and draws declared loops
+/// distinctively; the selected step's links are highlighted, and focusing an
+/// edge marks exactly that loop.
+#[gpui_kit::gpui::test]
+fn the_diagram_highlights_the_selected_steps_links_and_the_focused_loop(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("diagram-focus");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _issue) = seed_repo(&home, Some(WORKFLOW));
+    let handle = open_template(cx, &repo, PIPELINE);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    // Select `review`, the step that loops back to `code`.
+    select(&handle, cx, 3);
+    let links = handle
+        .read_with(cx, |host, cx| host.0.read(cx).diagram_focus_for_probe())
+        .expect("the window is open");
+    let loop_link = links
+        .iter()
+        .find(|(from, to, trigger, back, ..)| {
+            from == "review" && to == "code" && *trigger == Some("verdict_changes") && *back
+        })
+        .unwrap_or_else(|| panic!("the review loop is drawn: {links:?}"));
+    assert!(loop_link.4, "the selected step's loop is highlighted");
+    assert!(!loop_link.5, "no edge is focused until one is picked");
+    assert!(
+        links.iter().any(|(from, to, trigger, back, incident, _)| {
+            trigger.is_none() && !back && *incident && (from == "review" || to == "review")
+        }),
+        "a dependency touching the selected step is highlighted: {links:?}"
+    );
+    assert!(
+        links
+            .iter()
+            .any(|(_, _, trigger, back, incident, _)| { trigger.is_none() && !back && !*incident }),
+        "links away from the selection stay unhighlighted: {links:?}"
+    );
+    assert!(cx.debug_bounds("flow-workflow-legend").is_some());
+    assert!(cx.debug_bounds("flow-workflow-diagram").is_some());
+
+    // The layout keeps reading downwards: every ordinary dependency link goes
+    // from a shallower rank to a deeper one, while declared loops climb back.
+    let graph = graph_of(&handle, cx);
+    let layout = warp_flow::ui::graph::layout(&graph);
+    for link in &layout.links {
+        let from = layout
+            .nodes
+            .iter()
+            .find(|node| node.index == link.from)
+            .expect("link sender");
+        let to = layout
+            .nodes
+            .iter()
+            .find(|node| node.index == link.to)
+            .expect("link target");
+        if link.trigger.is_none() && !link.back {
+            assert!(
+                from.rank < to.rank,
+                "a dependency draws downwards: {} (rank {}) -> {} (rank {})",
+                from.id,
+                from.rank,
+                to.id,
+                to.rank
+            );
+        }
+        if link.trigger.is_some() {
+            assert!(link.back, "a declared edge is a loop, not a downward line");
+        }
+    }
+
+    // Focus the selected step's loop edge: exactly that link is focused.
+    click(cx, "flow-step-edge-select-0");
+    let links = handle
+        .read_with(cx, |host, cx| host.0.read(cx).diagram_focus_for_probe())
+        .expect("the window is open");
+    let focused: Vec<_> = links.iter().filter(|link| link.5).collect();
+    assert_eq!(focused.len(), 1, "one edge is focused: {links:?}");
+    assert_eq!(focused[0].0, "review");
+    assert_eq!(focused[0].1, "code");
+    assert_eq!(focused[0].2, Some("verdict_changes"));
+    assert!(focused[0].3, "the focused link is still drawn as a loop");
 
     let _ = std::fs::remove_dir_all(&home);
 }

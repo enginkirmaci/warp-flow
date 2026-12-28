@@ -86,15 +86,21 @@ pub(crate) fn write_attempt(
         front.set("task", format!("{task:02}"));
     }
     front.set("attempt", attempt.to_string());
+    // The durable round identity matches the `attempts/` suffix; the window
+    // `attempt` above is the budget attempt and can lag behind it after a
+    // rework edge.
+    front.set("round", history.to_string());
     front.set("status", record.status.clone());
     front.set("updated", timestamp(SystemTime::now()));
 
     let mut body = format!("# Session: {step}\n\n");
-    let text = record.text.trim();
+    // Transcripts are committed with the issue folder, so secrets are
+    // redacted before clipping and storing; existing files are not rewritten.
+    let text = crate::redact::redact(record.text.trim());
     if text.is_empty() {
         body.push_str("_The session reported no text._\n");
     } else {
-        let (dropped, kept) = clip_tail(text, TRANSCRIPT_BYTES);
+        let (dropped, kept) = clip_tail(&text, TRANSCRIPT_BYTES);
         if dropped > 0 {
             body.push_str(&format!(
                 "> Transcript clipped: the first {dropped} bytes were dropped, and the last \
@@ -289,5 +295,33 @@ mod tests {
             kept.starts_with('🦀'),
             "the tail begins at a whole character"
         );
+    }
+
+    #[test]
+    fn a_transcript_is_redacted_before_storing_and_carries_its_round() {
+        let issue = scratch("redact");
+        let text = "export GITHUB_TOKEN=ghp_SENTINEL_TRANSCRIPT_TOKEN\n\
+                    Authorization: Bearer SENTINEL_TRANSCRIPT_BEARER\n\
+                    password=SENTINEL_TRANSCRIPT_PASSWORD\n\
+                    -----BEGIN RSA PRIVATE KEY-----\nSENTINEL_TRANSCRIPT_KEY\n\
+                    -----END RSA PRIVATE KEY-----";
+        let path = write_attempt(&issue, "code", None, 1, 3, &record("done", text))
+            .expect("the session is written");
+        for path in [path.clone(), issue.join("attempts/code-a3-session.md")] {
+            let written = std::fs::read_to_string(&path).expect("the file");
+            for secret in [
+                "SENTINEL_TRANSCRIPT_TOKEN",
+                "SENTINEL_TRANSCRIPT_BEARER",
+                "SENTINEL_TRANSCRIPT_PASSWORD",
+                "SENTINEL_TRANSCRIPT_KEY",
+            ] {
+                assert!(!written.contains(secret), "{secret} leaked in {written}");
+            }
+            assert!(written.contains("<redacted>"), "{written}");
+            let document = Document::read(&path).expect("parses");
+            assert_eq!(document.front.get("round"), Some("3"));
+            assert_eq!(document.front.get("attempt"), Some("1"));
+        }
+        let _ = std::fs::remove_dir_all(&issue);
     }
 }

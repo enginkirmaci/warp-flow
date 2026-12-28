@@ -18,6 +18,44 @@ use crate::evidence::StepEvidence;
 use crate::graph::Workflow;
 use crate::worktree::Repo;
 
+/// The issue's title: `spec.md`'s front-matter `title:`, else its first
+/// `# ` heading, else the folder name.
+///
+/// The title is the run's identity and it is data, so it has one schema rather
+/// than "whatever heading the body opens with": a brief that starts
+/// `# Implementation plan` must not rename its run. This is the same resolver
+/// [`crate::prepare`] uses, so the run screen, `run.md` and the closing report
+/// name the issue with one title. A malformed front matter has no keys to
+/// read, so the body's heading is all that is left; a blank `title:` is no
+/// title, not an empty one.
+pub(crate) fn spec_title(issue: &Path) -> String {
+    let spec = fs::read_to_string(issue.join("spec.md")).unwrap_or_default();
+    let document = Document::parse(&spec).ok();
+    let titled = document
+        .as_ref()
+        .and_then(|document| document.front.get("title"))
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    if let Some(title) = titled {
+        return title.to_owned();
+    }
+    let body = document.map_or(spec, |document| document.body);
+    body.lines()
+        .find_map(|line| {
+            line.strip_prefix("# ")
+                .map(str::trim)
+                .filter(|heading| !heading.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            issue
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| issue.display().to_string())
+        })
+}
+
 /// Render the closing report for `issue` into its markdown text.
 pub(crate) fn render(issue: &Path, workflow: &Workflow, repo: Option<&Repo>) -> Result<String> {
     let issue_name = issue.file_name().map_or_else(
@@ -27,17 +65,7 @@ pub(crate) fn render(issue: &Path, workflow: &Workflow, repo: Option<&Repo>) -> 
     let document = fs::read_to_string(issue.join("spec.md"))
         .ok()
         .and_then(|text| Document::parse(&text).ok());
-    let title = document
-        .as_ref()
-        .and_then(|document| {
-            document.body.lines().map(str::trim).find_map(|line| {
-                line.strip_prefix("# ")
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-            })
-        })
-        .map(str::to_owned)
-        .unwrap_or_else(|| issue_name.clone());
+    let title = spec_title(issue);
     let risk = document.as_ref().and_then(|document| {
         document
             .body
@@ -84,6 +112,28 @@ pub(crate) fn render(issue: &Path, workflow: &Workflow, repo: Option<&Repo>) -> 
                     .as_deref()
                     .map(code)
                     .unwrap_or_else(|| "—".to_owned()),
+            );
+        }
+    }
+    let skipped: Vec<&crate::artifact::Task> =
+        tasks.iter().filter(|task| task.is_skipped()).collect();
+    if !skipped.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Skipped");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "| # | Task | Reason |");
+        let _ = writeln!(out, "| --- | --- | --- |");
+        for task in skipped {
+            let reason = task
+                .skipped
+                .as_deref()
+                .map(cell)
+                .unwrap_or_else(|| "—".to_owned());
+            let _ = writeln!(
+                out,
+                "| {:02} | {} | {reason} |",
+                task.number,
+                cell(&task.title)
             );
         }
     }
@@ -293,7 +343,10 @@ pub(crate) fn render(issue: &Path, workflow: &Workflow, repo: Option<&Repo>) -> 
     }
 
     let mut open: Vec<String> = Vec::new();
-    for task in tasks.iter().filter(|task| !task.status.is_resolved()) {
+    for task in tasks
+        .iter()
+        .filter(|task| !task.status.is_resolved() && !task.is_skipped())
+    {
         open.push(format!(
             "task {:02} is still {}",
             task.number,
@@ -534,6 +587,52 @@ push = false
         assert!(
             first.contains("None."),
             "all questions consumed and review ready: {first}"
+        );
+    }
+
+    /// EN-06: the summary's title is the run's title. `prepare` resolves
+    /// `spec.md`'s front-matter `title:` first, then the first `# ` heading,
+    /// then the folder; the closing report uses the same resolver.
+    #[test]
+    fn the_summary_title_prefers_front_matter_over_the_body_heading() {
+        let dir = TempDir::new();
+        let issue = dir.path().join("demo-issue");
+        fs::create_dir_all(issue.join("issues")).unwrap();
+        fs::write(
+            issue.join("spec.md"),
+            "---\ntitle: Real title\nstatus: ready-for-agent\n---\n\n\
+             # Implementation plan\n\nBody.\n",
+        )
+        .unwrap();
+        let workflow = Workflow::parse(WORKFLOW).expect("workflow parses");
+        let text = render(&issue, &workflow, None).expect("renders");
+        assert!(text.contains("# Summary — Real title"), "{text}");
+        assert!(
+            !text.contains("# Summary — Implementation plan"),
+            "the body heading must not rename the run: {text}"
+        );
+    }
+
+    #[test]
+    fn the_summary_title_falls_back_to_the_heading_then_the_folder() {
+        let dir = TempDir::new();
+        let titled = dir.path().join("headed");
+        fs::create_dir_all(&titled).unwrap();
+        fs::write(titled.join("spec.md"), "# Ship the thing\n\nBody.\n").unwrap();
+        let workflow = Workflow::parse(WORKFLOW).expect("workflow parses");
+        assert!(
+            render(&titled, &workflow, None)
+                .expect("renders")
+                .contains("# Summary — Ship the thing")
+        );
+
+        let untitled = dir.path().join("folder-title");
+        fs::create_dir_all(&untitled).unwrap();
+        fs::write(untitled.join("spec.md"), "Just prose, no heading.\n").unwrap();
+        assert!(
+            render(&untitled, &workflow, None)
+                .expect("renders")
+                .contains("# Summary — folder-title")
         );
     }
 }

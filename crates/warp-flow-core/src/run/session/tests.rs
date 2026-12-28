@@ -1108,3 +1108,366 @@ started: 2026-11-23T10:00:00Z
     let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
     assert!(repair.contains("neither yes"), "{repair}");
 }
+
+#[test]
+fn a_repair_records_its_durable_round_and_redacts_failure_text() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+"#,
+    );
+    let runner =
+        Runner::new(RunnerConfig::new(&issue, workflow, FakeHarness::new())).expect("runner");
+    let step = runner.workflow.step("test").cloned().expect("step");
+    let failure = Failure {
+        outcome: FailureOutcome::Failed,
+        summary: "token=SENTINEL_REPAIR_TOKEN leaked".to_owned(),
+        detail: Some("Authorization: Bearer SENTINEL_REPAIR_BEARER".to_owned()),
+    };
+    let path = runner
+        .write_repair_round(&step, None, 1, 2, &failure, Some(3))
+        .expect("repair writes");
+    let raw = fs::read_to_string(&path).expect("repair reads");
+    for secret in ["SENTINEL_REPAIR_TOKEN", "SENTINEL_REPAIR_BEARER"] {
+        assert!(!raw.contains(secret), "{secret} leaked in {raw}");
+    }
+    assert!(raw.contains("<redacted>"), "{raw}");
+    let document = Document::read(&path).expect("repair parses");
+    assert_eq!(document.front.get("round"), Some("2"));
+    assert_eq!(document.front.get("round_of"), Some("3"));
+    assert_eq!(document.front.get("attempt"), Some("1"));
+    assert_eq!(document.front.get("of"), Some("3"));
+    assert!(
+        document.body.contains("(round 2 of 3, attempt 1 of 3)"),
+        "{}",
+        document.body
+    );
+
+    // A repair without an explicit round reads the durable history from
+    // `attempts/`: the second archived attempt of the step is round 2.
+    fs::create_dir_all(issue.join("attempts")).expect("attempts folder");
+    fs::write(issue.join("attempts/test-a1.md"), "x").expect("a1");
+    fs::write(issue.join("attempts/test-a2.md"), "x").expect("a2");
+    let path = runner
+        .write_repair(&step, None, 1, &failure)
+        .expect("repair writes");
+    let document = Document::read(&path).expect("repair parses");
+    assert_eq!(document.front.get("round"), Some("2"));
+    assert_eq!(document.front.get("attempt"), Some("1"));
+}
+
+#[test]
+fn the_run_record_redacts_record_notes_and_the_stop_note() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+"#,
+    );
+    let mut runner =
+        Runner::new(RunnerConfig::new(&issue, workflow, FakeHarness::new())).expect("runner");
+    runner
+        .record
+        .push("token=SENTINEL_RECORD_NOTE_TOKEN".to_owned());
+    runner.note = Some("password=SENTINEL_STOP_NOTE_PASSWORD".to_owned());
+    runner.write_run().expect("run.md writes");
+    let raw = fs::read_to_string(issue.join("run.md")).expect("run.md reads");
+    for secret in ["SENTINEL_RECORD_NOTE_TOKEN", "SENTINEL_STOP_NOTE_PASSWORD"] {
+        assert!(!raw.contains(secret), "{secret} leaked in {raw}");
+    }
+    assert!(raw.contains("<redacted>"), "{raw}");
+}
+
+/// A question step followed by a gate, so an accepted answer must continue to
+/// the step's dependent as well as marking the question done.
+fn typed_question_workflow(question_step: &str) -> String {
+    format!(
+        "schema = 3\nname = \"implement\"\nrevision = 1\n\n\
+         {question_step}\n\n\
+         [[step]]\nid = \"after\"\nkind = \"gate\"\ncommand = \"true\"\n"
+    )
+}
+
+/// Write an answer into the newest question file the way the CLI and the app
+/// do, then resume the run from its durable record.
+fn answer_and_resume(issue: &Path, workflow: &Workflow, answer: Option<&str>) -> RunStatus {
+    let path = issue.join("questions/01.md");
+    let mut question = Document::read(&path).expect("question parses");
+    if let Some(answer) = answer {
+        question.front.set("answer", answer);
+    }
+    question.front.set("state", "answered");
+    question.write_atomic(&path).expect("answer is written");
+    let mut config = RunnerConfig::new(issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    resumed.run().expect("resumed run")
+}
+
+#[test]
+fn each_typed_question_writes_its_shape_and_accepts_a_valid_answer() {
+    struct Case {
+        name: &'static str,
+        step: &'static str,
+        kind: &'static str,
+        expected_options: Option<&'static str>,
+        answer: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "approve default",
+            step: "[[step]]\nid = \"pick\"\nkind = \"question\"",
+            kind: "approve",
+            expected_options: Some("yes, no"),
+            answer: "yes, go ahead",
+        },
+        Case {
+            name: "select",
+            step: "[[step]]\nid = \"pick\"\nkind = \"question\"\nask = \"select\"\n\
+                   options = [\"A\", \"B\"]",
+            kind: "select",
+            expected_options: Some("A, B"),
+            answer: "B",
+        },
+        Case {
+            name: "multi subset",
+            step: "[[step]]\nid = \"pick\"\nkind = \"question\"\nask = \"multi\"\n\
+                   options = [\"A\", \"B\", \"C\"]",
+            kind: "multi",
+            expected_options: Some("A, B, C"),
+            answer: "C, A",
+        },
+        Case {
+            name: "text with a comma",
+            step: "[[step]]\nid = \"pick\"\nkind = \"question\"\nask = \"text\"",
+            kind: "text",
+            expected_options: None,
+            answer: "ship it, with the comma intact",
+        },
+    ];
+    for case in cases {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let workflow = workflow(&typed_question_workflow(case.step));
+        let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+        config.log = Box::new(MemoryLog::new());
+        let mut runner = Runner::new(config).expect("runner");
+        assert_eq!(
+            runner.run().expect("first run"),
+            RunStatus::Waiting,
+            "{}: a question waits for a person",
+            case.name
+        );
+
+        let question_path = issue.join("questions/01.md");
+        let question = Document::read(&question_path).expect("question parses");
+        assert_eq!(question.front.get("kind"), Some(case.kind), "{}", case.name);
+        assert_eq!(
+            question.front.get("options"),
+            case.expected_options,
+            "{}: options are written only when the shape has them",
+            case.name
+        );
+        assert_eq!(question.front.get("state"), Some("open"), "{}", case.name);
+        assert!(
+            question.body.contains("warp-flow"),
+            "{}: the question body explains the answer: {}",
+            case.name,
+            question.body
+        );
+        drop(runner);
+
+        assert_eq!(
+            answer_and_resume(&issue, &workflow, Some(case.answer)),
+            RunStatus::Done,
+            "{}: the valid answer proceeds",
+            case.name
+        );
+        let answered = Document::read(&question_path).expect("question parses");
+        assert_eq!(
+            answered.front.get("state"),
+            Some("consumed"),
+            "{}: the accepted answer is consumed",
+            case.name
+        );
+        assert!(
+            !issue.join("questions/02.md").exists(),
+            "{}: an accepted answer asks no second question",
+            case.name
+        );
+        let record = run_md(&issue);
+        assert_eq!(record.front.get("status"), Some("done"), "{}", case.name);
+        assert!(
+            record.body.contains("| pick | - | 1 | done |"),
+            "{}: the question row is done: {}",
+            case.name,
+            record.body
+        );
+        assert!(
+            record.body.contains("| after | - | 1 | passed |"),
+            "{}: the typed question proceeds to its dependent: {}",
+            case.name,
+            record.body
+        );
+    }
+}
+
+#[test]
+fn an_invalid_typed_answer_blocks_with_a_repair_and_never_completes() {
+    struct Case {
+        name: &'static str,
+        step: &'static str,
+        answer: Option<String>,
+        expected: Vec<&'static str>,
+    }
+    let long_text = "x".repeat(crate::graph::MAX_TEXT_ANSWER_CHARS + 1);
+    let select = "[[step]]\nid = \"pick\"\nkind = \"question\"\nask = \"select\"\n\
+                  options = [\"A\", \"B\"]";
+    let multi = "[[step]]\nid = \"pick\"\nkind = \"question\"\nask = \"multi\"\n\
+                 options = [\"A\", \"B\", \"C\"]";
+    let text = "[[step]]\nid = \"pick\"\nkind = \"question\"\nask = \"text\"";
+    let cases = vec![
+        Case {
+            name: "select missing answer",
+            step: select,
+            answer: None,
+            expected: vec!["no `answer:` value", "exactly one of", "`A`", "`B`"],
+        },
+        Case {
+            name: "select unknown option",
+            step: select,
+            answer: Some("C".to_owned()),
+            expected: vec![
+                "`C` is not one of the options",
+                "exactly one of",
+                "`A`",
+                "`B`",
+            ],
+        },
+        Case {
+            name: "multi unknown option",
+            step: multi,
+            answer: Some("A, D".to_owned()),
+            expected: vec![
+                "`D` is not one of the options",
+                "one or more of",
+                "`A`",
+                "`B`",
+                "`C`",
+            ],
+        },
+        Case {
+            name: "multi repeated option",
+            step: multi,
+            answer: Some("A, A".to_owned()),
+            expected: vec!["`A` is listed more than once", "each at most once"],
+        },
+        Case {
+            name: "multi empty entry",
+            step: multi,
+            answer: Some("A,,B".to_owned()),
+            expected: vec!["empty option between commas", "one or more of"],
+        },
+        Case {
+            name: "text blank",
+            step: text,
+            answer: Some("   ".to_owned()),
+            expected: vec!["no `answer:` value", "non-empty text"],
+        },
+        Case {
+            name: "text over the bound",
+            step: text,
+            answer: Some(long_text),
+            expected: vec!["4001 characters", "non-empty text", "4000"],
+        },
+    ];
+    for case in cases {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let workflow = workflow(&typed_question_workflow(case.step));
+        let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+        config.log = Box::new(MemoryLog::new());
+        let mut runner = Runner::new(config).expect("runner");
+        assert_eq!(
+            runner.run().expect("first run"),
+            RunStatus::Waiting,
+            "{}",
+            case.name
+        );
+        drop(runner);
+
+        assert_eq!(
+            answer_and_resume(&issue, &workflow, case.answer.as_deref()),
+            RunStatus::Blocked,
+            "{}: an invalid answer blocks the run",
+            case.name
+        );
+        let repair_path = issue.join("repairs/01.md");
+        let repair = fs::read_to_string(&repair_path)
+            .unwrap_or_else(|_| panic!("{}: a repair is written", case.name));
+        for needle in &case.expected {
+            assert!(
+                repair.contains(needle),
+                "{}: repair names `{needle}`:\n{repair}",
+                case.name
+            );
+        }
+        let question = Document::read(issue.join("questions/01.md")).expect("question parses");
+        assert_eq!(
+            question.front.get("state"),
+            Some("answered"),
+            "{}: an invalid answer is never consumed",
+            case.name
+        );
+        assert!(
+            !question
+                .front
+                .get("state")
+                .is_some_and(|state| state == "consumed"),
+            "{}",
+            case.name
+        );
+        let record = run_md(&issue);
+        assert_eq!(
+            record.front.get("status"),
+            Some("blocked"),
+            "{}: the record is blocked",
+            case.name
+        );
+        assert!(
+            record.body.contains("| pick | - | 1 | blocked |"),
+            "{}: the step row is blocked, not done: {}",
+            case.name,
+            record.body
+        );
+        assert!(
+            !record.body.contains("| pick | - | 1 | done |")
+                && !record.body.contains("| after | - | 1 | passed |"),
+            "{}: an invalid answer never completes the question or its dependent: {}",
+            case.name,
+            record.body
+        );
+        assert!(
+            !issue.join("questions/02.md").exists(),
+            "{}: a blocked answer does not open a second question",
+            case.name
+        );
+    }
+}

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::*;
 
@@ -105,6 +105,12 @@ pub(crate) struct AttemptEvidence {
     pub(crate) exit_code: Option<i32>,
     /// The gate's last 20 output lines.
     pub(crate) output: Option<String>,
+    /// The gate's bounded full output, before redaction; the scheduler writes
+    /// it as `attempts/<name>-a<round>-gate.log` and records its path.
+    pub(crate) output_log: Option<String>,
+    /// Whether the gate's output exceeded the log bound and only its end is
+    /// kept.
+    pub(crate) output_truncated: bool,
     /// The harness session id.
     pub(crate) session: Option<String>,
     /// The harness agent the attempt actually ran as, when it was a named one.
@@ -115,6 +121,19 @@ pub(crate) struct AttemptEvidence {
     pub(crate) agent_fallback: Option<String>,
     /// The merge commit a merge landed.
     pub(crate) commit: Option<String>,
+}
+
+/// One job in flight and the live evidence the scheduler keeps for it.
+///
+/// The evidence is written once at dispatch and refreshed from the worker's
+/// progress slot only when the harness observes a new session or state, so a
+/// long session shows its real start, session id and last known state in
+/// `steps/<step>.md` while `run.md`'s log has no row for it yet.
+struct RunningJob {
+    step: String,
+    task: Option<u32>,
+    slot: Arc<Mutex<crate::harness::SessionProgress>>,
+    evidence: crate::evidence::StepEvidence,
 }
 
 /// A step's attempt loop outcome.
@@ -235,8 +254,32 @@ pub(crate) fn running_label(step: &str, task: Option<u32>) -> String {
 impl<H: Harness + Send + 'static> Runner<H> {
     /// The run loop proper, without the fresh-run reset.
     pub(crate) fn drive(&mut self) -> Result<RunStatus> {
+        // A task a session or a forged record marked resolved without a
+        // verified merge is treated as unresolved before any queue work is
+        // settled (ADR-0031).
+        self.reconcile_unverified_resolved()?;
+        // A hand-written `wontfix` without the engine's skip marker is a
+        // request, not a completed disposition (ADR-0033): block before any
+        // step runs and name the Skip task action that records it.
+        if let Some(status) = self.block_bare_wontfix()? {
+            return Ok(status);
+        }
+        // A recorded push obligation is settled before anything else: the
+        // task may already be resolved from a local landing whose push failed
+        // (or crashed) and no ordinary step would run again. A push that still
+        // fails blocks here; a successful one clears the marker so the run can
+        // finish only with the remote up to date.
+        if let Some(status) = self.settle_pending_pushes()? {
+            return Ok(status);
+        }
         loop {
             let mut issue = Issue::open(&self.issue)?;
+            if self.reconcile_unverified_resolved()? {
+                issue = Issue::open(&self.issue)?;
+            }
+            if let Some(status) = self.block_bare_wontfix()? {
+                return Ok(status);
+            }
             let mut ran = false;
 
             // One pass over the ready steps. A step that needs the scheduler
@@ -267,8 +310,8 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     continue;
                 }
                 if step.per_task {
-                    let tasks: Vec<Task> = issue
-                        .ready_tasks()
+                    let tasks: Vec<Task> = self
+                        .ready_tasks(&issue)
                         .into_iter()
                         .filter(|task| {
                             !self
@@ -511,7 +554,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         let tasks: Vec<Task> = issue
                             .tasks()
                             .iter()
-                            .filter(|task| task.status.is_resolved())
+                            .filter(|task| self.task_merge_git_verified(task))
                             .cloned()
                             .collect();
                         StepWork::Cleanup {
@@ -615,13 +658,23 @@ impl<H: Harness + Send + 'static> Runner<H> {
             {
                 self.status = RunStatus::Done;
                 self.note = None;
-                self.write_run()?;
-                self.log_line("run done");
                 // The closing record — the last `run.md`, the summary and the
                 // cleanup's own notes — is part of the run, not a leftover for
                 // the next one to commit. Only the issue folder is staged, as
                 // at every other engine commit.
-                self.commit_issue(&format!("flow: done {}", self.issue_name()))?;
+                // The commit is an obligation: the marker is written first and
+                // cleared only after the commit succeeds (ADR-0032), so a
+                // failed close is not reported as a finished run.
+                if let Err(error) = self.commit_obligation(PendingCommit::Done) {
+                    self.status = RunStatus::Blocked;
+                    self.note = Some(format!("the closing commit could not be recorded: {error}"));
+                    let _ = self.write_run();
+                    self.log_line(&format!(
+                        "run closing commit failed; the run is not closed: {error}"
+                    ));
+                    return Ok(RunStatus::Blocked);
+                }
+                self.log_line("run done");
                 return Ok(RunStatus::Done);
             }
             if !ran {
@@ -694,12 +747,66 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 .join(", "),
         );
         self.write_run()?;
+        // Record each job as a running attempt before its worker starts: the
+        // canonical `steps/` file carries the real start time, and the worker's
+        // progress slot adds the session id and last known state while the
+        // session works. No `attempts/` archive is written for a running
+        // attempt; the finished evidence replaces this file and is archived.
+        let dispatch_started = timestamp(SystemTime::now());
+        let mut running: Vec<RunningJob> = Vec::with_capacity(jobs.len());
+        for job in &jobs {
+            let task = job.task.as_ref().map(|task| task.number);
+            let history = self.next_history_attempt(&job.step.id, task);
+            let evidence = crate::evidence::StepEvidence {
+                step: job.step.id.clone(),
+                task,
+                kind: super::session::step_kind_word(job.step.kind).to_owned(),
+                attempt: job.attempt,
+                round: Some(history),
+                outcome: "running".to_owned(),
+                started: dispatch_started.clone(),
+                finished: String::new(),
+                duration_ms: 0,
+                waited_ms: None,
+                command: match &job.work {
+                    StepWork::Gate { gate } => Some(gate.command.clone()),
+                    _ => None,
+                },
+                exit_code: None,
+                session: None,
+                agent: None,
+                agent_requested: None,
+                agent_fallback: None,
+                commit: None,
+                output: None,
+                full_log: None,
+                output_truncated: false,
+                progress_status: Some(match job.work {
+                    StepWork::Harness { .. } => "starting".to_owned(),
+                    _ => "running".to_owned(),
+                }),
+                progress_at: Some(dispatch_started.clone()),
+            };
+            if let Err(error) = evidence.write_running(&self.issue) {
+                self.log_line(&format!(
+                    "running evidence for `{}` could not be written: {error}",
+                    job.step.id
+                ));
+            }
+            running.push(RunningJob {
+                step: job.step.id.clone(),
+                task,
+                slot: Arc::new(Mutex::new(crate::harness::SessionProgress::default())),
+                evidence,
+            });
+        }
         let mut handles = Vec::with_capacity(jobs.len());
         let mut spawn_error = None;
-        for job in jobs {
+        for (index, job) in jobs.into_iter().enumerate() {
             let factory = Arc::clone(&factory);
             let issue = self.issue.clone();
             let sender = sender.clone();
+            let progress_slot = Arc::clone(&running[index].slot);
             let spawned = std::thread::Builder::new()
                 .name(format!("warp-flow-step-{}", job.step.id))
                 .spawn(move || {
@@ -715,22 +822,37 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         StepWork::Gate { gate } => {
                             evidence.command = Some(gate.command.clone());
                             let result = gate.run().map(|outcome| match outcome {
-                                GateOutcome::Passed { took, tail } => {
+                                GateOutcome::Passed {
+                                    took,
+                                    tail,
+                                    full,
+                                    truncated,
+                                } => {
                                     evidence.exit_code = Some(0);
                                     evidence.output = Some(tail);
+                                    evidence.output_log = Some(full);
+                                    evidence.output_truncated = truncated;
                                     gate_duration = Some(took.as_millis() as u64);
                                     StepOutcome::Done {
                                         wrote: Vec::new(),
                                         text: "passed".to_owned(),
                                     }
                                 }
-                                GateOutcome::Failed { code, tail, took } => {
+                                GateOutcome::Failed {
+                                    code,
+                                    tail,
+                                    full,
+                                    truncated,
+                                    took,
+                                } => {
                                     let reason = format!(
                                         "gate `{}` exited with code {code}\n{tail}",
                                         gate.name
                                     );
                                     evidence.exit_code = Some(code);
                                     evidence.output = Some(tail);
+                                    evidence.output_log = Some(full);
+                                    evidence.output_truncated = truncated;
                                     gate_duration = Some(took.as_millis() as u64);
                                     StepOutcome::Blocked { reason }
                                 }
@@ -766,6 +888,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                     task: job.task.as_ref().map(|task| task.number),
                                     attempt: job.attempt,
                                     session: Arc::clone(&slot),
+                                    progress: Arc::clone(&progress_slot),
                                 }),
                                 Err(error) => Err(error),
                             };
@@ -776,7 +899,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
                             (result, record, Some(questions_before), artifact_before)
                         }
                         StepWork::Cleanup { repo, tasks } => {
-                            (run_cleanup(&repo, &tasks), None, None, None)
+                            let result = run_cleanup(&repo, &tasks);
+                            // The run is over: its gate proofs must not let a
+                            // later run skip gates against a stale cache.
+                            crate::merge::clear_gate_cache(&repo);
+                            (result, None, None, None)
                         }
                     };
                     evidence.finished = timestamp(SystemTime::now());
@@ -830,32 +957,49 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let mut stopped = None;
         let mut apply_error = None;
         while applied < expected {
-            let Ok(report) = receiver.recv() else {
-                // A worker died without reporting: a panic, caught below when
-                // its handle is joined.
-                break;
-            };
-            applied += 1;
-            // The job leaves `running:` before its row is written, so the
-            // write that records it as done is the one that stops naming it.
-            self.clear_running(&report.step, report.task);
-            if apply_error.is_some() {
-                // Keep draining: the remaining workers still have to be joined
-                // before the error can leave this function.
-                continue;
-            }
-            match self.apply_report(report) {
-                Ok(Some(status)) => {
-                    // A blocking report outranks a wait: a run that cannot
-                    // advance is not waiting on a person beside its failure.
-                    if matches!(status, RunStatus::Blocked) || stopped.is_none() {
-                        stopped = Some(status);
+            match receiver.recv_timeout(Duration::from_millis(150)) {
+                Ok(report) => {
+                    applied += 1;
+                    // The job leaves `running:` before its row is written, so
+                    // the write that records it as done is the one that stops
+                    // naming it.
+                    self.clear_running(&report.step, report.task);
+                    if apply_error.is_some() {
+                        // Keep draining: the remaining workers still have to be
+                        // joined before the error can leave this function.
+                        continue;
+                    }
+                    match self.apply_report(report) {
+                        Ok(Some(status)) => {
+                            // A blocking report outranks a wait: a run that
+                            // cannot advance is not waiting on a person beside
+                            // its failure.
+                            if matches!(status, RunStatus::Blocked) || stopped.is_none() {
+                                stopped = Some(status);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => apply_error = Some(error),
                     }
                 }
-                Ok(None) => {}
-                Err(error) => apply_error = Some(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // A session can work for minutes; refresh the running
+                    // evidence when its harness observed something new so the
+                    // screen shows the open session and its last known state.
+                    self.refresh_running(&mut running);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // A worker died without reporting: a panic, caught below
+                    // when its handle is joined.
+                    break;
+                }
             }
         }
+        // Any job whose finished report was not applied (a spawn failure, a
+        // panic, or an apply error that discarded later reports) must not leave
+        // a "running" step evidence behind; a finished report has already
+        // replaced its file with the real outcome.
+        self.drop_unfinished_running(&running);
         let mut panicked = applied < expected;
         for handle in handles {
             if handle.join().is_err() {
@@ -882,6 +1026,73 @@ impl<H: Harness + Send + 'static> Runner<H> {
             self.write_run()?;
         }
         Ok(stopped)
+    }
+
+    /// Refresh the running evidence of every job whose progress changed.
+    ///
+    /// The scheduler is the issue folder's only writer, so the worker's
+    /// progress slot is polled here instead of written by the worker. Only a
+    /// changed session id, state or observation time rewrites the file.
+    fn refresh_running(&mut self, running: &mut [RunningJob]) {
+        let issue = self.issue.clone();
+        let mut errors = Vec::new();
+        for job in running.iter_mut() {
+            let snapshot = match job.slot.lock() {
+                Ok(slot) => slot.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            let session = snapshot.session.trim().to_owned();
+            let status = snapshot.status.trim().to_owned();
+            let updated = snapshot.updated.trim().to_owned();
+            let session_changed =
+                !session.is_empty() && job.evidence.session.as_deref() != Some(session.as_str());
+            let status_changed = !status.is_empty()
+                && job.evidence.progress_status.as_deref() != Some(status.as_str());
+            let updated_changed = !updated.is_empty()
+                && job.evidence.progress_at.as_deref() != Some(updated.as_str());
+            if !(session_changed || status_changed || updated_changed) {
+                continue;
+            }
+            if session_changed {
+                job.evidence.session = Some(session);
+            }
+            if status_changed {
+                job.evidence.progress_status = Some(status);
+            }
+            if updated_changed {
+                job.evidence.progress_at = Some(updated);
+            }
+            if let Err(error) = job.evidence.write_running(&issue) {
+                errors.push(format!(
+                    "running evidence for `{}` could not be written: {error}",
+                    job.step
+                ));
+            }
+        }
+        for line in errors {
+            self.log_line(&line);
+        }
+    }
+
+    /// Remove any canonical evidence still marked `running` for a job that
+    /// never reported its finish.
+    ///
+    /// A finished report already overwrote the file with the real outcome, so
+    /// a file that still says `running` belongs to a worker that spawned,
+    /// panicked or was never applied; leaving it would show a stale live step.
+    fn drop_unfinished_running(&mut self, running: &[RunningJob]) {
+        for job in running {
+            let path = crate::evidence::StepEvidence::path(&self.issue, &job.step, job.task);
+            if let Ok(current) = crate::evidence::StepEvidence::read(&path)
+                && current.outcome == "running"
+                && let Err(error) = fs::remove_file(&path)
+            {
+                self.log_line(&format!(
+                    "stale running evidence `{}` could not be removed: {error}",
+                    path.display()
+                ));
+            }
+        }
     }
 
     /// Record a dispatch failure in `run.md` before returning it.
@@ -1014,6 +1225,18 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if step.kind == StepKind::Harness && matches!(report.result, Ok(StepOutcome::Done { .. })) {
             match self.open_question_from(&step, task.as_ref(), report.questions_before.as_ref()) {
                 Ok(Some(path)) => {
+                    if let Err(error) = self.adopt_question(&step, task.as_ref(), &path) {
+                        let failure = Failure {
+                            outcome: FailureOutcome::Blocked,
+                            summary: format!(
+                                "a question written by `{}` could not be bound to the run: \
+                                 {error}",
+                                step.id
+                            ),
+                            detail: None,
+                        };
+                        return self.block_report(&step, task.as_ref(), report.attempt, failure);
+                    }
                     self.record_row(&step, task.as_ref(), report.attempt, "waiting")?;
                     self.write_evidence(
                         &step,
@@ -1156,8 +1379,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     && let Some(repo) = self.repo.clone()
                     && let Ok(worktree) = self.worktree(task)
                     && let Ok(tree) = crate::merge::tree_of(&worktree.path)
+                    && let Ok(gate) = self.gate_for(&step)
                 {
-                    let _ = crate::merge::write_gate_tree(&repo, task.number, &tree);
+                    let _ = crate::merge::record_gate_passed(
+                        &repo,
+                        task.number,
+                        &tree,
+                        self.workflow.revision,
+                        &gate,
+                    );
                 }
                 Ok(None)
             }
@@ -1225,7 +1455,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
         match outcome {
             Ok(outcome) => {
                 self.write_run()?;
-                if step.kind == StepKind::Merge {
+                // A PR wait is not an attempt: it records no failure and keeps
+                // no attempt evidence until the PR merges or a real failure
+                // blocks the turn (ADR-0035).
+                if step.kind == StepKind::Merge && !self.pr_waiting {
                     self.record_merge_evidence(step, task, &started, &clock, &outcome);
                 }
                 Ok(outcome)
@@ -1261,6 +1494,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let outcome_word = match outcome {
             StepRun::Done => "merged",
             StepRun::Waiting(_) => "waiting",
+            StepRun::Blocked if self.pr_waiting => "waiting",
             StepRun::Blocked | StepRun::Looped | StepRun::Stopped(_) => "failed",
         };
         let attempt = self
@@ -1321,10 +1555,79 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 // Require the engine's own waiting row: a pre-planted answered
                 // file is not an answer to a question this run asked.
                 if let Some(path) = self.answered_waiting_question(step, task)? {
+                    let shape = QuestionShape::of(step)?;
+                    let answer = self.answer_of(step, task)?;
+                    if shape.ask.is_typed() {
+                        // ADR-0034: a typed question accepts only an answer of
+                        // its declared shape. A missing, empty, unknown or
+                        // repeated answer blocks the run with a repair naming
+                        // the shape and options; it is never permission.
+                        let accepted = validate_typed_answer(&shape, answer.as_deref());
+                        self.record_question_evidence(
+                            step,
+                            task,
+                            &path,
+                            if accepted.is_ok() { "done" } else { "answered" },
+                            false,
+                        );
+                        match accepted {
+                            Ok(accepted) => {
+                                self.mark_question_consumed(&path)?;
+                                self.record_row(step, task, 1, "done")?;
+                                if self
+                                    .workflow
+                                    .result_gate()
+                                    .is_some_and(|gate| gate.id == step.id)
+                                {
+                                    self.refresh_summary()?;
+                                }
+                                let line =
+                                    format!("{label}: answered `{accepted}` by {}", path.display());
+                                self.log_line(&line);
+                                return Ok(StepRun::Done);
+                            }
+                            Err(reason) => {
+                                let (summary, detail) = match answer.as_deref() {
+                                    Some(value) => (
+                                        format!(
+                                            "question `{}` was answered `{}`, which is not a \
+                                             valid `{}` answer",
+                                            step.id,
+                                            short_answer(value),
+                                            shape.ask.as_str()
+                                        ),
+                                        format!(
+                                            "{reason}. Write a valid answer into `{}` and \
+                                             resume the run.",
+                                            path.display()
+                                        ),
+                                    ),
+                                    None => (
+                                        format!(
+                                            "question `{}` is marked answered but carries no \
+                                             `answer:` value",
+                                            step.id
+                                        ),
+                                        format!(
+                                            "{reason}. Write the answer into `{}` and resume \
+                                             the run.",
+                                            path.display()
+                                        ),
+                                    ),
+                                };
+                                let failure = Failure {
+                                    outcome: FailureOutcome::Blocked,
+                                    summary,
+                                    detail: Some(detail),
+                                };
+                                self.register_failure(step, task, 1, &failure, Retry::Never)?;
+                                return Ok(StepRun::Blocked);
+                            }
+                        }
+                    }
                     // The answer is read, not only noticed: an `answer_no` edge
                     // is what lets a rejected plan send the work back to the
                     // step that wrote it (ADR-0023).
-                    let answer = self.answer_of(step, task)?;
                     let word = answer.as_deref().map(Self::answer_word);
                     let answered_outcome = match word {
                         Some(AnswerWord::Yes) => "done",
@@ -1846,6 +2149,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             task: task_number,
             attempt,
             session: Arc::clone(&session),
+            progress: Arc::new(Mutex::new(crate::harness::SessionProgress::default())),
         };
         let mut harness = match self.harness_factory.build() {
             Ok(harness) => harness,
@@ -1912,6 +2216,27 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // the answer arrives in the file rather than in `run.md` (ADR-0025).
         match self.open_question_from(step, task, Some(&questions_before)) {
             Ok(Some(path)) => {
+                if let Err(error) = self.adopt_question(step, task, &path) {
+                    let failure = Failure {
+                        outcome: FailureOutcome::Blocked,
+                        summary: format!(
+                            "a question written by `{}` could not be bound to the run: {error}",
+                            step.id
+                        ),
+                        detail: None,
+                    };
+                    self.write_inline_evidence(
+                        step,
+                        task_number,
+                        attempt,
+                        history,
+                        failure.outcome.as_str(),
+                        &clock,
+                        &mut evidence,
+                        record.as_ref(),
+                    );
+                    return Ok(Attempt::Failed(failure));
+                }
                 self.write_inline_evidence(
                     step,
                     task_number,
@@ -2103,11 +2428,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     prompt.push_str(&format!("- `{}`: `{}`\n", gate.name, gate.command));
                 }
                 if !self.workflow.env.is_empty() {
-                    let env: Vec<String> = self
+                    // The prompt names the keys only: `[env]` values can hold
+                    // a credential, and a prompt is copied into session
+                    // transcripts that are committed with the issue folder.
+                    let keys: Vec<String> = self
                         .workflow
                         .env
-                        .iter()
-                        .map(|(key, value)| format!("`{key}={value}`"))
+                        .keys()
+                        .map(|key| format!("`{key}`"))
                         .collect();
                     let rule = if self.workflow.env.contains_key("PATH") {
                         "`PATH` is prepended to the inherited PATH; every other key overrides the \
@@ -2116,8 +2444,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         "every key overrides the inherited value"
                     };
                     prompt.push_str(&format!(
-                        "Every gate runs with this environment ({rule}): {}.\n",
-                        env.join(", ")
+                        "Every gate runs with the environment the flow's `[env]` table sets \
+                         ({rule}); its keys are: {}. The values are not shown here — do not put \
+                         secrets in `[env]`, because records are committed with the issue folder \
+                         and redaction is only a heuristic.\n",
+                        keys.join(", ")
                     ));
                 }
             }
@@ -2486,6 +2817,18 @@ pub(crate) fn agents_limit_exceeded(workdir: &Path) -> Option<String> {
             path.display()
         )
     })
+}
+
+/// A short, single-line excerpt of an answer for a repair's summary. The full
+/// value stays in the question file; a repair names enough to recognise it.
+fn short_answer(answer: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let one_line = answer.replace(['\r', '\n'], " ");
+    if one_line.chars().count() <= MAX_CHARS {
+        return one_line;
+    }
+    let cut: String = one_line.chars().take(MAX_CHARS).collect();
+    format!("{}…", cut.trim_end())
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ use gpui::{
 };
 use gpui_kit::test::TestQueryExt as _;
 use warp_flow::app::Launch;
+use warp_flow::store::RunFilter;
 use warp_flow::theme;
 use warp_flow::ui::window::FlowApp;
 
@@ -100,9 +101,19 @@ fn seed_waiting_repo(home: &Path, questions: u32) -> PathBuf {
 }
 
 fn open_app(cx: &mut TestAppContext, repos: Vec<PathBuf>) -> WindowHandle<FlowApp> {
-    cx.open_window(size(px(1500.), px(960.)), |window, cx| {
-        FlowApp::new(Launch { repos }, window, cx)
-    })
+    let mut page = None;
+    let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        let app = FlowApp::new(Launch { repos }, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 fn settle(cx: &mut VisualTestContext) {
@@ -319,6 +330,21 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("about-license-dialog").is_none(),
         "closing it takes it away"
+    );
+    // the About page has its own way back to the Settings groups
+    click(cx, "flow-about-back");
+    assert!(
+        cx.debug_bounds("flow-settings-appearance").is_some(),
+        "Back to settings returns to the group list"
+    );
+    assert!(
+        cx.debug_bounds("flow-about").is_none(),
+        "the About page leaves with its back link"
+    );
+    click(cx, "flow-settings-about");
+    assert!(
+        cx.debug_bounds("flow-about").is_some(),
+        "the About group opens again"
     );
     // the rail's Settings item is the way back from the About page to the
     // section's group list

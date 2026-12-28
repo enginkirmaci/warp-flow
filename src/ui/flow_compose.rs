@@ -57,8 +57,8 @@
 //!   with its steps/gates meta. Broken flows, the built-in
 //!   `warp-flow-example-flow` skill entry and anything that is not a scanned
 //!   repository flow are never offered;
-//! - the picker: an **Example workflow** label above a full-width trigger
-//!   showing `Choose an existing workflow…` or `repo / flow`, opening a
+//! - the picker: an **Example flow** label above a full-width trigger
+//!   showing `Choose an existing flow…` or `repo / flow`, opening a
 //!   grouped inline menu (current repository first) with a **None** choice, a
 //!   **View** link per row, closing on a click outside or Escape and
 //!   reachable from the keyboard. A row click (or Enter/Space on the active
@@ -68,7 +68,7 @@
 //!   `repo / flow` beside a flow-tile glyph and an icon-only Close X, and
 //!   whose body is [`FlowDetail::new_preview`] — the shared read-only diagram,
 //!   step inspector and Loops legend, never a second graph implementation.
-//!   The footer carries the **Example workflow** hint, **Close** and **Use as
+//!   The footer carries the **Example flow** hint, **Close** and **Use as
 //!   example** (or **Selected** when this example is already selected); the
 //!   preview never edits or adds a flow and closes without changing the
 //!   selection;
@@ -219,7 +219,7 @@ const SUGGESTION_LABEL_PREFIX: &str = "Use suggestion:";
 pub const SUGGESTION_DISMISS_LABEL: &str = "Dismiss the suggested prompt";
 
 /// The collapsed picker text while no example is selected.
-pub const PICKER_PLACEHOLDER: &str = "Choose an existing workflow…";
+pub const PICKER_PLACEHOLDER: &str = "Choose an existing flow…";
 
 /// The prompt field's height: the design's 78 px textarea rather than the
 /// older, taller box.
@@ -556,7 +556,7 @@ struct PreviewState {
     /// A transient based-on label, when the previewed example carries one.
     /// Scanned repository flows have no persisted `based_on`, so this is
     /// `None` for every example the picker offers today; the footer then says
-    /// "Example workflow".
+    /// "Example flow".
     based_on: Option<String>,
 }
 
@@ -1059,6 +1059,11 @@ impl FlowCompose {
     /// invalid name or disk error keeps the draft and shows the error inline.
     pub fn add_flow(&mut self, cx: &mut Context<Self>) {
         if self.state != ComposeState::DraftReady {
+            return;
+        }
+        if let Some(problem) = self.draft.as_ref().and_then(draft_problem) {
+            self.error = Some(format!("Add flow refused: {problem}"));
+            cx.notify();
             return;
         }
         let Some(workflow) = self.draft.as_ref().map(|draft| draft.workflow.clone()) else {
@@ -1608,7 +1613,7 @@ impl FlowCompose {
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
             .role(Role::Button)
-            .aria_label("None — use no example workflow")
+            .aria_label("None — use no example flow")
             .test_support()
             .occlude()
             .cursor_pointer()
@@ -1648,7 +1653,7 @@ impl FlowCompose {
             .id(SharedString::from(panel_selector.clone()))
             .debug_selector(move || panel_selector.clone())
             .role(Role::Menu)
-            .aria_label("Existing workflows")
+            .aria_label("Existing flows")
             .test_support()
             .flex()
             .flex_col()
@@ -1685,14 +1690,14 @@ impl FlowCompose {
                     .id(SharedString::from(empty_selector.clone()))
                     .debug_selector(move || empty_selector.clone())
                     .role(Role::Status)
-                    .aria_label("No existing workflows are available as examples.")
+                    .aria_label("No existing flows are available as examples.")
                     .test_support()
                     .px(px(10.))
                     .py(px(10.))
                     .text_size(px(theme::font_sub()))
                     .text_color(theme::text_muted())
                     .whitespace_normal()
-                    .child("No existing workflows are available as examples."),
+                    .child("No existing flows are available as examples."),
             );
         } else {
             for (index, (repo, items)) in grouped(&self.examples).into_iter().enumerate() {
@@ -1739,7 +1744,7 @@ impl FlowCompose {
         card.into_any_element()
     }
 
-    /// The **Example workflow** label, the full-width trigger with its flow
+    /// The **Example flow** label, the full-width trigger with its flow
     /// glyph and chevron, and the inline menu directly under it.
     fn render_picker(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let selected_label = self.selected_label();
@@ -1757,7 +1762,7 @@ impl FlowCompose {
         )
         .test_support()
         .cursor_pointer()
-        .a11y_button(format!("Example workflow: {display}"))
+        .a11y_button(format!("Example flow: {display}"))
         .aria_expanded(open)
         .on_click(cx.listener(|this, _, _, cx| {
             if this.picker_open {
@@ -1811,7 +1816,7 @@ impl FlowCompose {
                     .text_size(px(theme::font_micro()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_muted())
-                    .child("Example workflow"),
+                    .child("Example flow"),
             )
             .child(trigger);
         if open {
@@ -1847,7 +1852,7 @@ impl FlowCompose {
             .based_on
             .as_deref()
             .map(|based_on| format!("Based on {based_on}"))
-            .unwrap_or_else(|| "Example workflow".to_owned());
+            .unwrap_or_else(|| "Example flow".to_owned());
 
         let header = {
             let title_selector = format!("{PREVIEW_PREFIX}-title");
@@ -2112,6 +2117,7 @@ impl FlowCompose {
             .debug_selector(|| "flow-compose-suggestion".into())
             .role(Role::Button)
             .aria_label(label)
+            .tab_index(0)
             .test_support()
             .cursor_pointer()
             .flex_1()
@@ -2120,13 +2126,21 @@ impl FlowCompose {
             .text_size(px(theme::font_micro()))
             .text_color(theme::text_dim())
             .hover(|style| style.text_color(theme::text()))
+            .focus_visible(|style| style.bg(theme::raised()))
             .on_click(cx.listener(|this, _, window, cx| this.use_suggestion(window, cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.use_suggestion(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(text);
         let dismiss = div()
             .id("flow-compose-suggestion-dismiss")
             .debug_selector(|| "flow-compose-suggestion-dismiss".into())
             .role(Role::Button)
             .aria_label(SUGGESTION_DISMISS_LABEL)
+            .tab_index(0)
             .test_support()
             .cursor_pointer()
             .flex_shrink_0()
@@ -2134,7 +2148,14 @@ impl FlowCompose {
             .items_center()
             .rounded(px(4.))
             .hover(|style| style.bg(theme::raised()))
+            .focus_visible(|style| style.bg(theme::raised()))
             .on_click(cx.listener(|this, _, _window, cx| this.dismiss_suggestion(cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.dismiss_suggestion(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(icon(
                 "icons/icon-close.svg",
                 px(theme::icon_tiny()),
@@ -2485,6 +2506,22 @@ impl FlowCompose {
 /// is the composer's last honest check before offering **Add flow**.
 fn draft_problem(draft: &Draft) -> Option<String> {
     let workflow = &draft.workflow;
+    let unfilled: Vec<String> = workflow
+        .steps
+        .iter()
+        .filter(|step| {
+            step.kind == StepKind::Gate && step.enabled && step.placeholder_command().is_some()
+        })
+        .map(|step| format!("`{}`", step.id))
+        .collect();
+    if !unfilled.is_empty() {
+        return Some(format!(
+            "gate command{} still unfilled (`REPLACE:`): {}. Replace every REPLACE: placeholder \
+             with the repository's own command before Add flow",
+            if unfilled.len() == 1 { "" } else { "s" },
+            unfilled.join(", ")
+        ));
+    }
     if let Err(error) = workflow.validate() {
         return Some(format!("the draft graph is not valid: {error}"));
     }
@@ -2869,5 +2906,38 @@ mod tests {
             "dismissing a suggestion never edits the field"
         );
         assert_eq!(suggestion, None);
+    }
+
+    #[test]
+    fn a_draft_with_an_unfilled_replace_gate_is_refused_by_name() {
+        let toml = r#"
+schema = 3
+name = "draft"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "REPLACE: the repository's test command"
+depends_on = ["code"]
+"#;
+        let workflow = Workflow::parse(toml).expect("the draft parses");
+        let draft = Draft {
+            workflow,
+            toml: toml.to_owned(),
+            session: "probe".to_owned(),
+            based_on: None,
+            cleanup_warnings: Vec::new(),
+        };
+        let problem = draft_problem(&draft).expect("the placeholder draft is refused");
+        assert!(
+            problem.contains("REPLACE:") && problem.contains("`test`"),
+            "{problem}"
+        );
     }
 }

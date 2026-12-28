@@ -93,7 +93,8 @@ No field may be populated from prototype fixtures or Warp Station's cache.
 - `repos-flows`: repository strip above the flow cards (compact, no README row;
   the README is not painted in that view).
 - Formatting stays in the UI; the provider returns data, not painted rows. The
-  read-only markdown reader may render a README when the design calls for it.
+  Add page's read-only markdown reader may render the README there; the
+  repository flow view does not paint it.
 
 ## Tech Stack
 
@@ -165,8 +166,10 @@ contract and do not each re-run git.
    presents branch, tree, sync, remote/owner, language/build, last commit and
    README when available, with honest unknown/error states; adding still works
    when facts cannot be read and for accepted non-git folders.
-2. The repository view shows the same facts for the selected repository; a
-   README candidate is read and rendered/excerpted; no value is copied from
+2. The repository flow view shows the same compact facts strip for the selected
+   repository (branch, tree, sync, remote/owner, language/build, last commit);
+   the README is not painted there — a README candidate is read and
+   rendered/excerpted only on the Add repository page; no value is copied from
    Warp Station fixtures.
 3. No fact load starts a network process, modifies the repo or blocks the UI;
    cache/generation tests prove stale loads cannot leak across paths.

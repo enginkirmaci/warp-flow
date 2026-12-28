@@ -1,7 +1,7 @@
 //! The Runs section's list pane: the real repository scope list.
 //!
 //! The pane carries "Runs", Refresh and the one filled primary New run, then
-//! the triage summary `A of M need attention · R runs · D dirty`, the shared
+//! the triage summary `A of M needs you · R runs · D dirty`, the shared
 //! segmented repository scope and the sort menu. Below it the default All Repos
 //! row shows the active total and the attention-first state summary; Favorites
 //! and the rest band follow in the shared filter/sort order. A repository row
@@ -187,7 +187,7 @@ impl FlowApp {
         if empty {
             let empty = match self.repo_filter {
                 RepoFilter::All => "No repositories yet.",
-                RepoFilter::Attention => "No repository needs attention.",
+                RepoFilter::Attention => "No repository has work yet.",
                 RepoFilter::Favorites => "No favorites yet.",
                 RepoFilter::Archive => "No archived repositories.",
             };

@@ -82,7 +82,8 @@ fn seed_run(repo: &Path, id: &str, status: &str, title: &str, step: &str, task: 
 }
 
 /// Nine runs across two repositories and every non-empty lane:
-/// triage 1, ready 1, running 2, waiting on you 2, blocked 1, paused 1, landed 1.
+/// triage 1, ready 1, running 2, waiting on you 2, blocked 1, paused 1, landed 1;
+/// the bar folds Waiting and Blocked into `3 needs you`.
 fn seed_lanes(repo_a: &Path, repo_b: &Path) {
     seed_spec(repo_a, "triage-a", "needs-triage", "Triage run");
     seed_spec(repo_a, "ready-a", "ready-for-agent", "Ready run");
@@ -129,9 +130,19 @@ fn open_app(
     width: f32,
     height: f32,
 ) -> WindowHandle<FlowApp> {
-    cx.open_window(size(px(width), px(height)), |window, cx| {
-        FlowApp::new(Launch { repos }, window, cx)
-    })
+    let mut page = None;
+    let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
+        let app = FlowApp::new(Launch { repos }, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 fn settle(cx: &mut VisualTestContext) {
@@ -219,12 +230,13 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-const ALL_RUNS: &str = "Run statuses: 1 triage, 1 ready, 2 running, 2 waiting on you, \
-                        1 blocked, 1 paused, 1 landed. Open the list.";
+const ALL_RUNS: &str = "Run statuses: 3 needs you (2 waiting on you, 1 blocked), \
+                        1 triage, 1 ready, 2 running, 1 paused, 1 landed. Open the list.";
 
 /// The same board with only the attention runs counted: the fixture the one
 /// number is read in.
-const ONE_ATTENTION: &str = "Run statuses: 1 waiting on you, 1 blocked. Open the list.";
+const ONE_ATTENTION: &str =
+    "Run statuses: 2 needs you (1 waiting on you, 1 blocked). Open the list.";
 
 const PIP_SELECTOR: &str = "flow-rail-pip";
 
@@ -321,15 +333,20 @@ fn the_group_counts_non_empty_lanes_in_workflow_order(cx: &mut TestAppContext) {
 
     // Every non-empty lane is one entry in workflow order, left to right: the
     // worded attention entry stands at the head, and the rest keep their
-    // icon+count behind it. Waiting on you is said in words, not twice.
-    assert!(
-        cx.debug_bounds("flow-status-item-waiting").is_none(),
-        "Waiting on you is said in words, not repeated as an icon entry"
-    );
+    // icon+count behind it. Both attention lanes are said in the one worded
+    // entry, never repeated as icon entries.
+    for column in [Column::Waiting, Column::Blocked] {
+        assert!(
+            cx.debug_bounds(selector(&format!("flow-status-item-{}", column.key())))
+                .is_none(),
+            "{} is said in the one attention entry, not repeated as an icon entry",
+            column.key()
+        );
+    }
     let attention = bounds(cx, "flow-status-attention");
     let mut previous_right = Some(attention.origin.x + attention.size.width);
     for column in Column::ALL {
-        if column == Column::Waiting {
+        if column.is_attention() {
             continue;
         }
         let item = bounds(cx, &format!("flow-status-item-{}", column.key()));
@@ -554,8 +571,8 @@ fn counts_stay_global_across_sections_scope_filter_query_and_follow_scans(cx: &m
     );
     click(cx, "flow-runs-refresh");
     settle(cx);
-    let updated = "Run statuses: 1 triage, 1 ready, 3 running, 1 waiting on you, \
-                   1 blocked, 1 paused, 1 landed. Open the list.";
+    let updated = "Run statuses: 2 needs you (1 waiting on you, 1 blocked), \
+                   1 triage, 1 ready, 3 running, 1 paused, 1 landed. Open the list.";
     assert_group_label(cx, updated);
     let counts = state(handle, cx, |app| app.snapshot_for_probe().lane_counts());
     assert_eq!(
@@ -629,6 +646,11 @@ fn the_popover_closes_on_every_path_and_writes_nothing(cx: &mut TestAppContext) 
         cx.debug_bounds("flow-board").is_some() && cx.debug_bounds("flow-run").is_none(),
         "Esc closed only the popover, not the board"
     );
+    assert_eq!(
+        std::fs::read_to_string(&settings_path).expect("settings still readable"),
+        settings_before,
+        "opening, closing and Escaping the popover write no settings"
+    );
 
     // A click outside closes it.
     click(cx, "flow-status-group");
@@ -656,12 +678,23 @@ fn the_popover_closes_on_every_path_and_writes_nothing(cx: &mut TestAppContext) 
         "Repos lands on the repository flow view, not the editor"
     );
 
-    // Memory-only state: neither the settings document nor the issue folder
-    // changed.
+    // Memory-only popover state: only the durable last view changes with the
+    // navigation; the rest of the settings document is untouched and the issue
+    // folder is not written.
+    let after = std::fs::read_to_string(&settings_path).expect("settings still readable");
+    let mut before_json: serde_json::Value =
+        serde_json::from_str(&settings_before).expect("settings before is JSON");
+    let mut after_json: serde_json::Value =
+        serde_json::from_str(&after).expect("settings after is JSON");
     assert_eq!(
-        std::fs::read_to_string(&settings_path).expect("settings still readable"),
-        settings_before,
-        "opening and closing the popover wrote no settings"
+        after_json["last_view"]["section"], "repos",
+        "the section navigation persisted the last view: {after}"
+    );
+    before_json.as_object_mut().unwrap().remove("last_view");
+    after_json.as_object_mut().unwrap().remove("last_view");
+    assert_eq!(
+        after_json, before_json,
+        "popover state is memory-only; only last_view changed"
     );
     assert_eq!(names(&issue), files_before, "the issue folder is untouched");
     assert_eq!(
@@ -854,8 +887,8 @@ fn the_group_leads_with_one_worded_attention_entry(cx: &mut TestAppContext) {
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
 
-    // The one label leads the group: `2 waiting on you` stands at the head of
-    // the entries and Waiting on you is not said twice.
+    // The one label leads the group: `3 needs you` stands at the head of the
+    // entries and neither attention lane is said twice.
     let attention = bounds(cx, "flow-status-attention");
     let group = bounds(cx, "flow-status-group");
     assert!(
@@ -865,10 +898,11 @@ fn the_group_leads_with_one_worded_attention_entry(cx: &mut TestAppContext) {
     );
     for column in Column::ALL {
         let item = selector(&format!("flow-status-item-{}", column.key()));
-        if column == Column::Waiting {
+        if column.is_attention() {
             assert!(
                 cx.debug_bounds(item).is_none(),
-                "Waiting on you is said in words, not repeated as an icon entry"
+                "{} is said in the one attention entry, not repeated as an icon entry",
+                column.key()
             );
             continue;
         }
@@ -882,23 +916,27 @@ fn the_group_leads_with_one_worded_attention_entry(cx: &mut TestAppContext) {
         );
     }
 
-    // The group still announces every lane in workflow order, and it still
-    // names Waiting on you.
+    // The group announces the one attention total with its Waiting/Blocked
+    // breakdown and every other lane in workflow order.
     assert_group_label(cx, ALL_RUNS);
 
-    // `CHANGES` at SEMIBOLD, as painted: the entry's own words carry the
-    // attention hue in the heavier weight, and that hue is never the blocked
-    // lane's.
+    // `CHANGES` at SEMIBOLD, as painted: the one attention entry carries the
+    // attention hue for both folded lanes; a non-attention lane keeps its own.
     assert_eq!(
         warp_flow::ui::status_group::group_entry_hue(Column::Waiting),
         theme::CHANGES,
         "the attention entry is drawn in the attention hue, theme::CHANGES"
     );
-    let lane_hue = warp_flow::ui::status_group::group_entry_hue(Column::Blocked);
+    assert_eq!(
+        warp_flow::ui::status_group::group_entry_hue(Column::Blocked),
+        theme::CHANGES,
+        "Blocked folds into the same needs-you entry and hue"
+    );
+    let lane_hue = warp_flow::ui::status_group::group_entry_hue(Column::Running);
     assert_ne!(
         Hsla::from(lane_hue),
         Hsla::from(theme::CHANGES),
-        "the blocked lane keeps its own hue on its own icon entry"
+        "a non-attention lane keeps its own hue on its own icon entry"
     );
 
     cleanup(home);
@@ -943,7 +981,7 @@ fn the_pip_the_bar_and_the_os_title_read_one_attention_number(cx: &mut TestAppCo
     // The OS title says the same number in the same words as the bar.
     let title = os_title(cx);
     assert!(
-        title.contains(&format!("{bar} waiting on you")),
+        title.contains(&format!("{bar} needs you")),
         "the OS title names the same attention count: {title:?}"
     );
 
@@ -981,10 +1019,63 @@ fn the_pip_the_bar_and_the_os_title_read_one_attention_number(cx: &mut TestAppCo
         "one waiting run in the restored repository and one back from blocked"
     );
     assert!(
-        os_title(cx).contains(&format!("{bar} waiting on you")),
+        os_title(cx).contains(&format!("{bar} needs you")),
         "the OS title follows the same reading: {:?}",
         os_title(cx)
     );
+
+    cleanup(home);
+}
+
+/// L-03: Waiting=0, Blocked=1 is one `1 needs you` count in the title bar,
+/// with no second blocked icon entry: the same run is never counted twice.
+#[gpui_kit::gpui::test]
+fn one_blocked_run_reads_one_needs_you_and_is_not_counted_twice(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("blocked-only");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_run(&repo, "blocked-a", "blocked", "Blocked run", "review", "-");
+
+    let handle = open_app(cx, vec![repo], 1500., 960.);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    assert_group_label(cx, "Run statuses: 1 needs you (1 blocked). Open the list.");
+    assert!(
+        cx.debug_bounds("flow-status-attention").is_some(),
+        "the one worded entry says the attention total"
+    );
+    assert!(
+        cx.debug_bounds("flow-status-item-blocked").is_none(),
+        "the blocked run is not repeated as its own icon entry"
+    );
+    assert!(
+        cx.debug_bounds("flow-status-item-waiting").is_none(),
+        "no waiting lane entry appears when only blocked runs exist"
+    );
+    assert!(
+        os_title(cx).contains("1 needs you"),
+        "the OS title uses the same one count: {:?}",
+        os_title(cx)
+    );
+    assert!(
+        !os_title(cx).contains("waiting on you"),
+        "the OS title never calls a blocked run waiting on you: {:?}",
+        os_title(cx)
+    );
+
+    // The popover explains the number: Blocked is still its own lane there.
+    click(cx, "flow-status-group");
+    let blocked = cx.update(|window, _| window.find_by_label("Blocked: 1"));
+    assert_eq!(blocked.role(), Some(Role::Heading));
+    assert!(
+        cx.update(|window, _| window.try_find_by_label("Waiting on you: 0").is_none()),
+        "an empty Waiting on you lane has no section"
+    );
+    let attention = cx.update(|window, _| window.find_by_label("1 needs you: 1 blocked"));
+    assert_eq!(attention.role(), Some(Role::Status));
 
     cleanup(home);
 }

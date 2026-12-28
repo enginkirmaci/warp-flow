@@ -40,6 +40,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::artifact::Document;
 use crate::graph::Workflow;
 use crate::isolation::{Policy, is_valid_agent_id};
 use crate::{Error, Result, layout};
@@ -658,6 +659,863 @@ pub fn create_flow(repo_root: impl AsRef<Path>, workflow: &Workflow) -> Result<C
         path,
         workflow: created,
     })
+}
+
+/// One run that pins a flow identity in its issue folder.
+///
+/// A run pins its chosen graph at `.scratch/<slug>/workflow.toml` (and a
+/// policy beside it), so a pin outlives every later edit of the repository
+/// flow. Deleting a flow refuses while any pin still names it, and names these
+/// runs so a person can see what would be left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedRun {
+    /// The issue folder that holds the pin.
+    pub issue: PathBuf,
+    /// The issue folder's name (`.scratch/<id>`).
+    pub id: String,
+    /// The `status` recorded in the issue's `run.md`, when readable.
+    pub status: Option<String>,
+}
+
+impl PinnedRun {
+    /// A short human label: the issue id and its run status when known.
+    pub fn label(&self) -> String {
+        match &self.status {
+            Some(status) => format!("{} ({status})", self.id),
+            None => self.id.clone(),
+        }
+    }
+}
+
+/// What [`rename_flow`] wrote.
+#[derive(Debug, Clone)]
+pub struct RenamedFlow {
+    /// The slot the flow occupies after the rename (its slot is preserved).
+    pub source: FlowRef,
+    /// The flow's identity before the rename.
+    pub previous_id: String,
+    /// The flow's new identity, equal to its `Workflow.name`.
+    pub id: String,
+    /// The file the flow lives in after the rename.
+    pub path: PathBuf,
+    /// The graph as written, at the next revision.
+    pub workflow: Workflow,
+    /// The agent policy carried across the rename, when the flow had one.
+    pub policy: Option<Policy>,
+}
+
+/// What [`duplicate_flow`] wrote.
+#[derive(Debug, Clone)]
+pub struct DuplicatedFlow {
+    /// The new flow file, created in the named slot.
+    pub flow: CreatedFlow,
+    /// The fresh policy proposed for the new flow's harness steps, if it has
+    /// any. The source flow's policy is never copied or re-pointed.
+    pub policy: Option<Policy>,
+    /// A plain sentence about what happened to the agent policy.
+    pub notice: String,
+}
+
+/// What [`import_flow`] wrote.
+#[derive(Debug, Clone)]
+pub struct ImportedFlow {
+    /// The slot the flow was written to (the named slot for a new import, or
+    /// the existing flow's slot when `replace` replaced one).
+    pub source: FlowRef,
+    /// The imported flow's identity, equal to its `Workflow.name`.
+    pub id: String,
+    /// The file the flow was written to.
+    pub path: PathBuf,
+    /// The graph as written.
+    pub workflow: Workflow,
+    /// Whether an existing flow was replaced.
+    pub replaced: bool,
+    /// The existing agent policy carried forward (with its revision bumped)
+    /// when replacing a flow that had one.
+    pub policy: Option<Policy>,
+    /// A plain sentence about policy handling when there is something to say.
+    pub notice: Option<String>,
+}
+
+/// What [`delete_flow`] may remove besides the flow file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeleteFlowOptions {
+    /// Remove the agent policy file(s) that belong to the flow. Defaults to
+    /// `false`: the flow file goes and the policy is reported as an orphan.
+    pub remove_policy: bool,
+}
+
+/// What [`delete_flow`] removed or left behind.
+#[derive(Debug, Clone)]
+pub struct DeletedFlow {
+    /// The slot the deleted flow occupied.
+    pub source: FlowRef,
+    /// The deleted flow's identity.
+    pub id: String,
+    /// The flow file that was removed.
+    pub path: PathBuf,
+    /// Agent policy files removed with the flow.
+    pub removed_policy_files: Vec<PathBuf>,
+    /// Agent policy files left in place for a person to clean up.
+    pub left_policy_files: Vec<PathBuf>,
+    /// Agent ids whose machine definitions may still be installed. Nothing in
+    /// this crate touches the machine: removing those definitions is a
+    /// separate explicit action.
+    pub agents: Vec<String>,
+    /// A plain sentence about the policy and machine definitions.
+    pub notice: Option<String>,
+}
+
+/// Every run whose pin names `flow_id`.
+///
+/// A pin matches when the issue's `.scratch/<slug>/workflow.toml` parses to a
+/// graph named `flow_id`, or a policy pinned in `.scratch/<slug>/agents/`
+/// names it as its flow. The scan is read-only and ignores everything outside
+/// `repo_root/.scratch/`.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] when `.scratch/` exists but cannot be read.
+pub fn pinning_runs(repo_root: impl AsRef<Path>, flow_id: &str) -> Result<Vec<PinnedRun>> {
+    let repo_root = repo_root.as_ref();
+    let scratch = repo_root.join(".scratch");
+    let read = match fs::read_dir(&scratch) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(Error::io(&scratch, error)),
+    };
+    let mut runs = Vec::new();
+    for item in read {
+        let item = item.map_err(|error| Error::io(&scratch, error))?;
+        let issue = item.path();
+        if !issue.is_dir() {
+            continue;
+        }
+        let Some(id) = issue
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !pin_names_flow(&issue, flow_id) {
+            continue;
+        }
+        runs.push(PinnedRun {
+            issue: issue.clone(),
+            id,
+            status: run_status(&item.path().join("run.md")),
+        });
+    }
+    runs.sort_by(|left, right| left.issue.cmp(&right.issue));
+    Ok(runs)
+}
+
+/// Whether one issue folder's pinned workflow or pinned policy names `flow_id`.
+fn pin_names_flow(issue: &Path, flow_id: &str) -> bool {
+    if let Ok(workflow) = Workflow::read(layout::pinned_workflow(issue))
+        && workflow.name == flow_id
+    {
+        return true;
+    }
+    let folder = layout::pinned_agents_dir(issue);
+    let Ok(read) = fs::read_dir(&folder) else {
+        return false;
+    };
+    for item in read.flatten() {
+        let path = item.path();
+        if path.is_dir() || !path.to_string_lossy().ends_with(".toml") {
+            continue;
+        }
+        if Policy::read(&path).is_ok_and(|policy| policy.flow == flow_id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The `status` recorded in a `run.md`, when it can be read.
+fn run_status(path: &Path) -> Option<String> {
+    let document = Document::read(path).ok()?;
+    document
+        .front
+        .get("status")
+        .map(str::trim)
+        .filter(|status| !status.is_empty())
+        .map(str::to_owned)
+}
+
+/// The parsed agent policy files under `.flow/agents/` whose `flow` is
+/// `flow_id`, sorted by path.
+///
+/// A malformed or unreadable policy file cannot name a flow, so it is not
+/// returned here (discovery already reports it as a repository note). The
+/// lifecycle UI uses this read-only list to name the policy files and agents a
+/// delete would leave or remove; nothing here writes.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] when `.flow/agents/` exists but cannot be read.
+pub fn flow_policies(repo_root: impl AsRef<Path>, flow_id: &str) -> Result<Vec<(PathBuf, Policy)>> {
+    policies_for_flow(repo_root.as_ref(), flow_id)
+}
+
+/// The parsed agent policy files under `.flow/agents/` whose `flow` is
+/// `flow_id`, sorted by path.
+///
+/// A malformed or unreadable policy file cannot name a flow, so it is not
+/// returned here (discovery already reports it as a repository note).
+fn policies_for_flow(repo_root: &Path, flow_id: &str) -> Result<Vec<(PathBuf, Policy)>> {
+    let folder = layout::agents_dir(repo_root);
+    let read = match fs::read_dir(&folder) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => return Ok(Vec::new()),
+        Err(error) => return Err(Error::io(&folder, error)),
+    };
+    let mut policies = Vec::new();
+    for item in read {
+        let item = item.map_err(|error| Error::io(&folder, error))?;
+        let path = item.path();
+        if path.is_dir() || !path.to_string_lossy().ends_with(".toml") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(policy) = Policy::parse(&text) else {
+            continue;
+        };
+        if policy.flow == flow_id {
+            policies.push((path, policy));
+        }
+    }
+    policies.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(policies)
+}
+
+/// Find the entry occupying `source` in a discovered set.
+fn lifecycle_entry(set: &FlowSet, source: &FlowRef, action: &str) -> Result<FlowEntry> {
+    let entry = match source {
+        FlowRef::Legacy => set.legacy(),
+        FlowRef::Named(id) => set
+            .entries()
+            .iter()
+            .find(|entry| entry.source == FlowRef::Named(id.clone())),
+    };
+    let Some(entry) = entry else {
+        let label = match source {
+            FlowRef::Legacy => layout::WORKFLOW_FILE.to_owned(),
+            FlowRef::Named(id) => id.clone(),
+        };
+        return Err(Error::Flow(format!(
+            "cannot {action}: no flow `{label}` in {}",
+            layout::dir(set.repo_root()).display()
+        )));
+    };
+    Ok(entry.clone())
+}
+
+/// Refuse a new named flow when the legacy flow's identity cannot be read.
+fn refuse_unreadable_legacy(set: &FlowSet, action: &str) -> Result<()> {
+    if let Some(legacy) = set.legacy()
+        && legacy.id.is_none()
+    {
+        return Err(Error::Flow(format!(
+            "cannot {action}: the legacy flow at {} cannot be read ({}), so its name cannot be \
+             checked; fix or remove it first",
+            legacy.path.display(),
+            legacy
+                .problem
+                .as_deref()
+                .unwrap_or("the flow has no problem recorded")
+        )));
+    }
+    Ok(())
+}
+
+/// Rename a flow to `new_id`, moving its file and carrying its policy.
+///
+/// A named flow moves from `.flow/<old>.toml` to `.flow/<new_id>.toml`; the
+/// legacy flow keeps its `.flow/workflow.toml` slot and changes the embedded
+/// `Workflow.name` instead. The flow revision is bumped, and when the flow has
+/// an agent policy the policy's `flow` field and revision are bumped with it
+/// and the policy is validated against the renamed graph before anything is
+/// written. The stored agent id is kept as it is: it is generated once and
+/// never recomputed.
+///
+/// A policy that cannot be carried safely (a malformed policy shape, a policy
+/// file whose name is not its agent id, two policies claiming the flow, or a
+/// policy that no longer matches the flow's steps) refuses the rename before
+/// any file changes. A failure while writing restores the files it had
+/// changed, so the flow and its policy are never left as a half-written pair.
+/// Existing run pins are immutable copies and are not touched.
+///
+/// # Errors
+///
+/// Returns [`Error::Flow`] for an unknown or broken flow, an invalid, reserved
+/// or already-used id, an unreadable legacy flow, or a policy that cannot be
+/// carried safely; [`Error::Io`] for a filesystem failure.
+pub fn rename_flow(
+    repo_root: impl AsRef<Path>,
+    source: &FlowRef,
+    new_id: &str,
+) -> Result<RenamedFlow> {
+    let repo_root = repo_root.as_ref();
+    validate_id(new_id)?;
+    let set = FlowSet::discover(repo_root)?;
+    let entry = lifecycle_entry(&set, source, "rename the flow")?;
+    let old_id = entry.id.clone().ok_or_else(|| {
+        Error::Flow(format!(
+            "cannot rename the flow at {}: its name cannot be read",
+            entry.path.display()
+        ))
+    })?;
+    if old_id == new_id {
+        return Err(Error::Flow(format!(
+            "flow `{old_id}` already has that name; choose a different id"
+        )));
+    }
+    let Some(workflow) = entry.workflow.clone() else {
+        return Err(Error::Flow(format!(
+            "cannot rename flow `{old_id}`: {}",
+            entry
+                .problem
+                .as_deref()
+                .unwrap_or("the flow has no valid graph")
+        )));
+    };
+    if let Some(existing) = set.flow(new_id) {
+        return Err(Error::Flow(format!(
+            "cannot rename flow `{old_id}` to `{new_id}`: a flow named `{new_id}` already exists \
+             at {}",
+            existing.path.display()
+        )));
+    }
+    let target_source = match source {
+        FlowRef::Legacy => FlowRef::Legacy,
+        FlowRef::Named(_) => FlowRef::Named(new_id.to_owned()),
+    };
+    let target_path = flow_path(repo_root, &target_source);
+    if matches!(target_source, FlowRef::Named(_)) && target_path.exists() {
+        return Err(Error::Flow(format!(
+            "cannot rename flow `{old_id}` to `{new_id}`: {} already exists",
+            target_path.display()
+        )));
+    }
+
+    let mut renamed = workflow;
+    renamed.name = new_id.to_owned();
+    renamed.revision = renamed.revision.saturating_add(1);
+    renamed.validate()?;
+
+    let mut policies = policies_for_flow(repo_root, &old_id)?;
+    let new_name_policies = policies_for_flow(repo_root, new_id)?;
+    if let Some((path, _)) = new_name_policies.first() {
+        return Err(Error::Flow(format!(
+            "cannot rename flow `{old_id}` to `{new_id}`: an agent policy at {} already names \
+             flow `{new_id}`; move or remove that policy first",
+            path.display()
+        )));
+    }
+    if policies.len() > 1 {
+        let paths: Vec<String> = policies
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect();
+        return Err(Error::Flow(format!(
+            "cannot rename flow `{old_id}`: two agent policies claim it ({}); keep one first",
+            paths.join(" and ")
+        )));
+    }
+    let carried: Option<(PathBuf, Policy)> = match policies.pop() {
+        Some((path, mut policy)) => {
+            let stem = path.file_stem().and_then(|stem| stem.to_str());
+            if stem != Some(policy.agent.as_str()) {
+                return Err(Error::Flow(format!(
+                    "cannot rename flow `{old_id}`: its agent policy at {} is not named for \
+                     agent `{}`; fix the policy file name first",
+                    path.display(),
+                    policy.agent
+                )));
+            }
+            policy.flow = new_id.to_owned();
+            policy.revision = renamed.revision;
+            policy.validate(&renamed, new_id).map_err(|error| {
+                Error::Flow(format!(
+                    "cannot rename flow `{old_id}`: its agent policy at {} cannot be carried \
+                     across the rename: {}",
+                    path.display(),
+                    policy_reason(error)
+                ))
+            })?;
+            Some((path, policy))
+        }
+        None => None,
+    };
+
+    let flow_text = renamed.to_toml()?;
+    let policy_text = match &carried {
+        Some((_, policy)) => Some(policy.to_toml()?),
+        None => None,
+    };
+
+    if matches!(target_source, FlowRef::Named(_)) {
+        // Write the complete new file first (create-if-absent), then update
+        // the policy, then remove the old file. Any failure rolls back what
+        // this function wrote.
+        write_new(&target_path, &flow_text, new_id)?;
+        if let Some((policy_path, _)) = &carried {
+            let previous = fs::read_to_string(policy_path).ok();
+            let text = policy_text.as_deref().expect("policy text was rendered");
+            if let Err(error) = crate::artifact::write_atomic(policy_path, text) {
+                let _ = fs::remove_file(&target_path);
+                return Err(error);
+            }
+            if let Err(error) = fs::remove_file(&entry.path) {
+                if let Some(previous) = previous {
+                    let _ = crate::artifact::write_atomic(policy_path, &previous);
+                }
+                let _ = fs::remove_file(&target_path);
+                return Err(Error::io(&entry.path, error));
+            }
+        } else if let Err(error) = fs::remove_file(&entry.path) {
+            let _ = fs::remove_file(&target_path);
+            return Err(Error::io(&entry.path, error));
+        }
+    } else {
+        // The legacy slot keeps its path: update the flow atomically and then
+        // the policy, restoring the flow bytes if the policy write fails.
+        let previous_flow =
+            fs::read_to_string(&entry.path).map_err(|error| Error::io(&entry.path, error))?;
+        crate::artifact::write_atomic(&entry.path, &flow_text)?;
+        if let Some((policy_path, _)) = &carried {
+            let text = policy_text.as_deref().expect("policy text was rendered");
+            if let Err(error) = crate::artifact::write_atomic(policy_path, text) {
+                let _ = crate::artifact::write_atomic(&entry.path, &previous_flow);
+                return Err(error);
+            }
+        }
+    }
+
+    Ok(RenamedFlow {
+        source: target_source,
+        previous_id: old_id,
+        id: new_id.to_owned(),
+        path: target_path,
+        workflow: renamed,
+        policy: carried.map(|(_, policy)| policy),
+    })
+}
+
+/// Duplicate a flow into a new named flow at `new_id`.
+///
+/// The new flow copies the source graph at revision 1 with its name changed to
+/// `new_id`. The source's agent policy is never copied or re-pointed: when the
+/// copied graph has harness steps, a fresh policy is proposed for the new flow
+/// (`propose_policy`, assigning every harness step to a new agent id for this
+/// flow and allowing the installed skills), and the graph is assigned that
+/// agent; when it has no harness step, no policy is written. The notice in
+/// [`DuplicatedFlow`] says which happened.
+///
+/// # Errors
+///
+/// Returns [`Error::Flow`] for an unknown or broken source flow, an invalid,
+/// reserved or already-used id, or an unreadable legacy flow; [`Error::Io`]
+/// for a filesystem failure.
+pub fn duplicate_flow(
+    repo_root: impl AsRef<Path>,
+    source: &FlowRef,
+    new_id: &str,
+) -> Result<DuplicatedFlow> {
+    let repo_root = repo_root.as_ref();
+    validate_id(new_id)?;
+    let set = FlowSet::discover(repo_root)?;
+    let entry = lifecycle_entry(&set, source, "duplicate the flow")?;
+    let old_id = entry.id.clone().ok_or_else(|| {
+        Error::Flow(format!(
+            "cannot duplicate the flow at {}: its name cannot be read",
+            entry.path.display()
+        ))
+    })?;
+    if old_id == new_id {
+        return Err(Error::Flow(format!(
+            "cannot duplicate flow `{old_id}` as itself; choose a new id"
+        )));
+    }
+    let Some(workflow) = entry.workflow.clone() else {
+        return Err(Error::Flow(format!(
+            "cannot duplicate flow `{old_id}`: {}",
+            entry
+                .problem
+                .as_deref()
+                .unwrap_or("the flow has no valid graph")
+        )));
+    };
+    refuse_unreadable_legacy(&set, &format!("duplicate flow `{old_id}` as `{new_id}`"))?;
+    if let Some(existing) = set.flow(new_id) {
+        return Err(Error::Flow(format!(
+            "cannot duplicate flow `{old_id}` as `{new_id}`: a flow named `{new_id}` already \
+             exists at {}",
+            existing.path.display()
+        )));
+    }
+    let target_path = flow_path(repo_root, &FlowRef::Named(new_id.to_owned()));
+    if target_path.exists() {
+        return Err(Error::Flow(format!(
+            "cannot duplicate flow `{old_id}` as `{new_id}`: {} already exists",
+            target_path.display()
+        )));
+    }
+
+    let mut copy = workflow;
+    copy.name = new_id.to_owned();
+    copy.revision = 1;
+    copy.validate()?;
+    let (copy, policy) = match crate::isolation::propose_policy(repo_root, &copy) {
+        Some(policy) => {
+            crate::isolation::assign_flow_agent(&mut copy, &policy);
+            (copy, Some(policy))
+        }
+        None => (copy, None),
+    };
+    let (created, policy, notice) = match policy {
+        Some(policy) => {
+            let created = crate::isolation::create_flow_with_policy(repo_root, &copy, &policy)?;
+            let notice = format!(
+                "the source flow's agent policy was not copied; a fresh policy for `{new_id}` was \
+                 proposed with agent `{}`",
+                policy.agent
+            );
+            (created.flow, Some(created.policy), notice)
+        }
+        None => {
+            let created = create_flow(repo_root, &copy)?;
+            (
+                created,
+                None,
+                format!(
+                    "no agent policy was created for `{new_id}` because the flow has no harness \
+                     steps"
+                ),
+            )
+        }
+    };
+    Ok(DuplicatedFlow {
+        flow: created,
+        policy,
+        notice,
+    })
+}
+
+/// Import a flow from validated TOML into a repository.
+///
+/// The text must parse and validate as a graph, and its `name` must be a
+/// valid, non-reserved flow id. A new import writes `.flow/<id>.toml` at
+/// revision 1. When a flow with that identity already exists, the import is
+/// refused unless `replace` is `true`; a replace rewrites the existing flow's
+/// own slot (legacy or named) at the next revision and carries an existing
+/// agent policy forward only when it still matches the imported graph. A new
+/// import never copies or creates an agent policy, and reports that clearly.
+///
+/// # Errors
+///
+/// Returns [`Error::Workflow`] when the TOML is not a valid graph, [`Error::Flow`]
+/// for an invalid or reserved id, an existing flow without `replace`, an
+/// unreadable legacy flow, or a policy that cannot be carried; [`Error::Io`]
+/// for a filesystem failure.
+pub fn import_flow(
+    repo_root: impl AsRef<Path>,
+    toml_text: &str,
+    replace: bool,
+) -> Result<ImportedFlow> {
+    let repo_root = repo_root.as_ref();
+    let parsed = Workflow::parse(toml_text)?;
+    parsed.validate()?;
+    let id = parsed.name.clone();
+    validate_id(&id)?;
+    let set = FlowSet::discover(repo_root)?;
+
+    if let Some(existing) = set.flow(&id) {
+        if !replace {
+            return Err(Error::Flow(format!(
+                "flow `{id}` already exists at {}; pass replace to overwrite it",
+                existing.path.display()
+            )));
+        }
+        let source = existing.source.clone();
+        let path = existing.path.clone();
+        if path.exists() && path.is_dir() {
+            return Err(Error::Flow(format!(
+                "cannot replace flow `{id}`: {} is a directory",
+                path.display()
+            )));
+        }
+        let current = Workflow::read(&path).ok();
+        let mut next = parsed;
+        next.revision = current
+            .as_ref()
+            .map(|current| current.revision.saturating_add(1))
+            .unwrap_or(1);
+        next.validate()?;
+
+        let mut policies = policies_for_flow(repo_root, &id)?;
+        if policies.len() > 1 {
+            let paths: Vec<String> = policies
+                .iter()
+                .map(|(path, _)| path.display().to_string())
+                .collect();
+            return Err(Error::Flow(format!(
+                "cannot replace flow `{id}`: two agent policies claim it ({}); keep one first",
+                paths.join(" and ")
+            )));
+        }
+        let carried = match policies.pop() {
+            Some((policy_path, mut policy)) => {
+                let stem = policy_path.file_stem().and_then(|stem| stem.to_str());
+                if stem != Some(policy.agent.as_str()) {
+                    return Err(Error::Flow(format!(
+                        "cannot replace flow `{id}`: its agent policy at {} is not named for \
+                         agent `{}`; fix the policy file name first",
+                        policy_path.display(),
+                        policy.agent
+                    )));
+                }
+                policy.revision = next.revision;
+                policy.validate(&next, &id).map_err(|error| {
+                    Error::Flow(format!(
+                        "cannot replace flow `{id}`: its agent policy at {} does not match the \
+                         imported flow: {}; remove isolation or edit the imported graph first",
+                        policy_path.display(),
+                        policy_reason(error)
+                    ))
+                })?;
+                Some((policy_path, policy))
+            }
+            None => None,
+        };
+
+        let previous_flow = fs::read_to_string(&path).ok();
+        let flow_text = next.to_toml()?;
+        let policy_text = match &carried {
+            Some((_, policy)) => Some(policy.to_toml()?),
+            None => None,
+        };
+        crate::artifact::write_atomic(&path, &flow_text)?;
+        if let Some((policy_path, _)) = &carried {
+            let text = policy_text.as_deref().expect("policy text was rendered");
+            if let Err(error) = crate::artifact::write_atomic(policy_path, text) {
+                if let Some(previous) = previous_flow {
+                    let _ = crate::artifact::write_atomic(&path, &previous);
+                }
+                return Err(error);
+            }
+        }
+        let notice = match &carried {
+            Some((policy_path, policy)) => Some(format!(
+                "replaced flow `{id}`; its agent policy at {} was updated to revision {}",
+                policy_path.display(),
+                policy.revision
+            )),
+            None => None,
+        };
+        return Ok(ImportedFlow {
+            source,
+            id,
+            path,
+            workflow: next,
+            replaced: true,
+            policy: carried.map(|(_, policy)| policy),
+            notice,
+        });
+    }
+
+    refuse_unreadable_legacy(&set, &format!("import flow `{id}`"))?;
+    let source = FlowRef::Named(id.clone());
+    let path = flow_path(repo_root, &source);
+    if path.exists() {
+        return Err(Error::Flow(format!(
+            "cannot import flow `{id}`: {} already exists",
+            path.display()
+        )));
+    }
+    let orphan_policies = policies_for_flow(repo_root, &id)?;
+    if let Some((policy_path, _)) = orphan_policies.first() {
+        return Err(Error::Flow(format!(
+            "cannot import flow `{id}`: an agent policy at {} already names it; remove that \
+             policy or choose another id",
+            policy_path.display()
+        )));
+    }
+    let mut workflow = parsed;
+    workflow.revision = 1;
+    workflow.validate()?;
+    write_new(&path, &workflow.to_toml()?, &id)?;
+    Ok(ImportedFlow {
+        source,
+        id: id.clone(),
+        path,
+        workflow,
+        replaced: false,
+        policy: None,
+        notice: Some(format!(
+            "imported flow `{id}` without an agent policy; assign one in the flow editor if the \
+             flow has harness steps"
+        )),
+    })
+}
+
+/// Read a flow file exactly as it is on disk, for export.
+///
+/// This is the raw current TOML text, including its revision and comments; it
+/// is never re-serialized.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] when the flow file cannot be read.
+pub fn export_flow(repo_root: impl AsRef<Path>, source: &FlowRef) -> Result<String> {
+    let path = flow_path(repo_root, source);
+    fs::read_to_string(&path).map_err(|error| Error::io(&path, error))
+}
+
+/// Delete a flow file, refusing while any run pins its identity.
+///
+/// The flow's file is removed only after checking every issue folder under
+/// `.scratch/`: a run that pinned this flow (by graph name or pinned policy)
+/// blocks the delete and is named in the refusal. When the flow has an agent
+/// policy, the policy file is removed only when `options.remove_policy` is
+/// set; otherwise it is left in place and reported as an orphan. Machine
+/// definitions are never uninstalled here: agent ids are reported so the app
+/// can offer that as a separate explicit action.
+///
+/// # Errors
+///
+/// Returns [`Error::Flow`] for an unknown flow, an unreadable legacy flow, or
+/// pinning runs; [`Error::Io`] for a filesystem failure.
+pub fn delete_flow(
+    repo_root: impl AsRef<Path>,
+    source: &FlowRef,
+    options: DeleteFlowOptions,
+) -> Result<DeletedFlow> {
+    let repo_root = repo_root.as_ref();
+    let set = FlowSet::discover(repo_root)?;
+    let entry = lifecycle_entry(&set, source, "delete the flow")?;
+    let id = entry.id.clone().ok_or_else(|| {
+        Error::Flow(format!(
+            "cannot delete the legacy flow at {}: its name cannot be read, so its pinning runs \
+             cannot be checked; fix or remove it manually",
+            entry.path.display()
+        ))
+    })?;
+    let pins = pinning_runs(repo_root, &id)?;
+    if !pins.is_empty() {
+        let names: Vec<String> = pins.iter().map(PinnedRun::label).collect();
+        return Err(Error::Flow(format!(
+            "cannot delete flow `{id}`: {} run(s) pin it ({}); pinned copies are immutable, so \
+             the flow stays while those runs do",
+            pins.len(),
+            names.join(", ")
+        )));
+    }
+
+    let policies = policies_for_flow(repo_root, &id)?;
+    let agents: Vec<String> = policies
+        .iter()
+        .map(|(_, policy)| policy.agent.clone())
+        .collect();
+    let policy_paths: Vec<PathBuf> = policies.iter().map(|(path, _)| path.clone()).collect();
+
+    let mut removed_policy_files = Vec::new();
+    let mut previous_policies: Vec<(PathBuf, String)> = Vec::new();
+    if options.remove_policy {
+        for path in &policy_paths {
+            let previous = match fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    restore_policies(&previous_policies);
+                    return Err(Error::io(path, error));
+                }
+            };
+            if let Err(error) = fs::remove_file(path) {
+                restore_policies(&previous_policies);
+                return Err(Error::io(path, error));
+            }
+            previous_policies.push((path.clone(), previous));
+            removed_policy_files.push(path.clone());
+        }
+    }
+    if let Err(error) = fs::remove_file(&entry.path) {
+        restore_policies(&previous_policies);
+        return Err(Error::io(&entry.path, error));
+    }
+
+    let left_policy_files = if options.remove_policy {
+        Vec::new()
+    } else {
+        policy_paths
+    };
+    let notice = if !agents.is_empty() {
+        if options.remove_policy {
+            Some(format!(
+                "removed flow `{id}` and its agent policy; machine agent definitions for {} \
+                 were not uninstalled and may still be installed on this machine",
+                agents
+                    .iter()
+                    .map(|agent| format!("`{agent}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        } else if left_policy_files.len() > 1 {
+            Some(format!(
+                "removed flow `{id}`; its agent policies at {} were left in place as orphans, and \
+                 machine definitions for {} may still be installed",
+                left_policy_files
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                agents
+                    .iter()
+                    .map(|agent| format!("`{agent}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        } else {
+            Some(format!(
+                "removed flow `{id}`; its agent policy at {} was left in place as an orphan, and \
+                 machine definitions for {} may still be installed",
+                left_policy_files
+                    .first()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| layout::agents_dir(repo_root).display().to_string()),
+                agents
+                    .iter()
+                    .map(|agent| format!("`{agent}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        }
+    } else {
+        None
+    };
+
+    Ok(DeletedFlow {
+        source: entry.source,
+        id,
+        path: entry.path,
+        removed_policy_files,
+        left_policy_files,
+        agents,
+        notice,
+    })
+}
+
+/// Restore policy files removed by a failed delete.
+fn restore_policies(previous: &[(PathBuf, String)]) {
+    for (path, text) in previous {
+        let _ = crate::artifact::write_atomic(path, text);
+    }
 }
 
 /// Read one flow slot into an entry, recording any problem instead of
@@ -1750,5 +2608,573 @@ depends_on = ["missing"]
                 .all(|name| !name.starts_with('.') && name.ends_with(".toml")),
             "no temporary files are left behind: {names_on_disk:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::isolation::{Policy, policy_path};
+    use crate::test_support::TempDir;
+
+    const AGENT: &str = "warp-flow-demo-flow-7f3a01";
+    const OTHER_AGENT: &str = "warp-flow-demo-flow-7f3a02";
+
+    fn with_agent(name: &str, revision: u32, agent: &str) -> String {
+        format!(
+            r#"schema = 3
+name = "{name}"
+revision = {revision}
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "{agent}"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+agent = "{agent}"
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+depends_on = ["review"]
+"#
+        )
+    }
+
+    fn gate_only(name: &str, revision: u32) -> String {
+        format!(
+            r#"schema = 3
+name = "{name}"
+revision = {revision}
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+"#
+        )
+    }
+
+    fn write_file(root: &Path, source: &FlowRef, text: &str) -> PathBuf {
+        let path = flow_path(root, source);
+        fs::create_dir_all(path.parent().expect("flow folder")).expect("create flow folder");
+        fs::write(&path, text).expect("write flow");
+        path
+    }
+
+    fn seed_policy(root: &Path, flow: &str, agent: &str, steps: &[&str]) -> PathBuf {
+        let mut policy = Policy::base(flow, agent, steps.iter().map(|s| (*s).to_owned()).collect());
+        policy.revision = 1;
+        let path = policy_path(root, agent);
+        fs::create_dir_all(path.parent().expect("agents folder")).expect("agents folder");
+        fs::write(&path, policy.to_toml().expect("policy toml")).expect("write policy");
+        path
+    }
+
+    fn seed_run_pin(root: &Path, issue: &str, name: &str, text: &str) {
+        let dir = root.join(".scratch").join(issue);
+        fs::create_dir_all(&dir).expect("issue folder");
+        fs::write(layout::pinned_workflow(&dir), text.replace("{name}", name))
+            .expect("pin workflow");
+    }
+
+    #[test]
+    fn renaming_a_named_flow_moves_it_and_carries_its_policy() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let old = write_file(
+            root,
+            &FlowRef::Named("build".into()),
+            &with_agent("build", 4, AGENT),
+        );
+        let policy_file = seed_policy(root, "build", AGENT, &["code", "review"]);
+        // An existing run pins the old flow before the rename.
+        let pinned_dir = root.join(".scratch/demo");
+        fs::create_dir_all(&pinned_dir).expect("issue folder");
+        let pinned = layout::pinned_workflow(&pinned_dir);
+        fs::write(&pinned, fs::read_to_string(&old).expect("old text")).expect("pin");
+        let pinned_before = fs::read(&pinned).expect("pin bytes");
+
+        let renamed = rename_flow(root, &FlowRef::Named("build".into()), "ship").expect("rename");
+        assert_eq!(renamed.source, FlowRef::Named("ship".into()));
+        assert_eq!(renamed.previous_id, "build");
+        assert_eq!(renamed.id, "ship");
+        assert_eq!(
+            renamed.path,
+            flow_path(root, &FlowRef::Named("ship".into()))
+        );
+        assert!(!old.exists(), "the old file is moved");
+        assert_eq!(renamed.workflow.name, "ship");
+        assert_eq!(renamed.workflow.revision, 5);
+        let policy = renamed.policy.expect("policy carried");
+        assert_eq!(policy.flow, "ship");
+        assert_eq!(policy.agent, AGENT, "the stored agent id is kept");
+        assert_eq!(policy.revision, 5);
+        assert_eq!(policy.steps, vec!["code", "review"]);
+        let on_disk_policy = Policy::read(&policy_file).expect("policy reads");
+        assert_eq!(on_disk_policy, policy);
+        let on_disk = Workflow::read(&renamed.path).expect("flow reads");
+        assert_eq!(on_disk.name, "ship");
+        assert_eq!(on_disk.revision, 5);
+        assert_eq!(
+            fs::read(&pinned).expect("pin bytes"),
+            pinned_before,
+            "an existing run pin is untouched"
+        );
+        let set = FlowSet::discover(root).expect("discover");
+        assert_eq!(set.entries().len(), 1);
+        assert!(set.entries()[0].is_valid());
+        assert!(set.entries()[0].policy.is_some());
+    }
+
+    #[test]
+    fn renaming_the_legacy_flow_keeps_its_slot_and_carries_its_policy() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let path = write_file(root, &FlowRef::Legacy, &with_agent("implement", 2, AGENT));
+        seed_policy(root, "implement", AGENT, &["code", "review"]);
+
+        let renamed = rename_flow(root, &FlowRef::Legacy, "build").expect("rename");
+        assert_eq!(renamed.source, FlowRef::Legacy);
+        assert_eq!(renamed.path, path);
+        assert_eq!(renamed.id, "build");
+        assert_eq!(renamed.workflow.name, "build");
+        assert_eq!(renamed.workflow.revision, 3);
+        let policy = renamed.policy.expect("policy");
+        assert_eq!(policy.flow, "build");
+        assert_eq!(policy.agent, AGENT);
+        assert_eq!(policy.revision, 3);
+        assert!(path.exists(), "the legacy file stays in its slot");
+        assert_eq!(
+            Policy::read(policy_path(root, AGENT)).expect("policy").flow,
+            "build"
+        );
+    }
+
+    #[test]
+    fn renaming_refuses_bad_targets_and_unusable_policies_without_touching_files() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let old = write_file(
+            root,
+            &FlowRef::Named("build".into()),
+            &with_agent("build", 1, AGENT),
+        );
+        let policy_file = seed_policy(root, "build", AGENT, &["code", "review"]);
+        write_file(
+            root,
+            &FlowRef::Named("taken".into()),
+            &gate_only("taken", 1),
+        );
+        let old_before = fs::read_to_string(&old).expect("old text");
+        let policy_before = fs::read_to_string(&policy_file).expect("policy text");
+
+        for (target, needle) in [
+            ("Bad_Name", "lowercase"),
+            ("workflow", "reserved"),
+            ("build", "already"),
+            ("taken", "already exists"),
+        ] {
+            let error = rename_flow(root, &FlowRef::Named("build".into()), target)
+                .expect_err("bad target is refused");
+            assert!(error.to_string().contains(needle), "{target}: {error}");
+        }
+
+        // A policy whose steps no longer match the graph cannot be carried.
+        let broken = Policy::read(&policy_file).expect("policy");
+        let mut broken = broken;
+        broken.steps = vec!["code".into()];
+        crate::artifact::write_atomic(&policy_file, &broken.to_toml().expect("toml"))
+            .expect("write");
+        let error = rename_flow(root, &FlowRef::Named("build".into()), "ship")
+            .expect_err("a broken policy refuses the rename");
+        assert!(error.to_string().contains("cannot be carried"), "{error}");
+        assert_eq!(fs::read_to_string(&old).expect("old text"), old_before);
+        assert_eq!(Policy::read(&policy_file).expect("policy").agent, AGENT);
+
+        // A policy file named for another agent cannot be carried either.
+        crate::artifact::write_atomic(&policy_file, &policy_before).expect("restore");
+        let wrong = policy_path(root, OTHER_AGENT);
+        fs::copy(&policy_file, &wrong).expect("copy policy");
+        fs::remove_file(&policy_file).expect("remove original policy");
+        let error = rename_flow(root, &FlowRef::Named("build".into()), "ship")
+            .expect_err("a wrong file name refuses the rename");
+        assert!(error.to_string().contains("not named for"), "{error}");
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn renaming_refuses_when_two_policies_claim_the_flow() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        write_file(
+            root,
+            &FlowRef::Named("build".into()),
+            &with_agent("build", 1, AGENT),
+        );
+        seed_policy(root, "build", AGENT, &["code", "review"]);
+        // A second policy naming the flow under an id-shaped agent file name.
+        let other = "warp-flow-demo-build-abcdef";
+        let mut policy = Policy::base("build", other, vec!["code".into(), "review".into()]);
+        policy.revision = 1;
+        let path = policy_path(root, other);
+        fs::write(&path, policy.to_toml().expect("toml")).expect("write");
+        let error = rename_flow(root, &FlowRef::Named("build".into()), "ship")
+            .expect_err("two policies refuse");
+        assert!(error.to_string().contains("two agent policies"), "{error}");
+        assert!(flow_path(root, &FlowRef::Named("build".into())).exists());
+    }
+
+    #[test]
+    fn duplicating_a_flow_proposes_a_fresh_policy_and_never_copies_the_old_one() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let source = write_file(
+            root,
+            &FlowRef::Named("build".into()),
+            &with_agent("build", 3, AGENT),
+        );
+        let source_policy = seed_policy(root, "build", AGENT, &["code", "review"]);
+        let before = fs::read_to_string(&source_policy).expect("policy text");
+
+        let copy =
+            duplicate_flow(root, &FlowRef::Named("build".into()), "ship").expect("duplicate");
+        assert_eq!(copy.flow.source, FlowRef::Named("ship".into()));
+        assert_eq!(copy.flow.id, "ship");
+        assert_eq!(
+            copy.flow.path,
+            flow_path(root, &FlowRef::Named("ship".into()))
+        );
+        assert_eq!(copy.flow.workflow.name, "ship");
+        assert_eq!(copy.flow.workflow.revision, 1);
+        let policy = copy.policy.expect("fresh policy proposed");
+        assert_eq!(policy.flow, "ship");
+        assert_eq!(policy.agent, crate::isolation::new_agent_id(root, "ship"));
+        assert_ne!(policy.agent, AGENT);
+        assert_eq!(policy.revision, 1);
+        assert_eq!(policy.steps, vec!["code", "review"]);
+        assert_eq!(policy.skills, vec!["*".to_owned()]);
+        assert!(copy.notice.contains("not copied"));
+        assert!(copy.notice.contains("fresh policy"));
+        let copied = Workflow::read(&copy.flow.path).expect("copy");
+        for step in copied
+            .steps
+            .iter()
+            .filter(|step| step.kind == crate::graph::StepKind::Harness)
+        {
+            assert_eq!(step.declared_agent(), Some(policy.agent.as_str()));
+        }
+        assert_eq!(fs::read_to_string(&source_policy).expect("policy"), before);
+        assert_eq!(Workflow::read(&source).expect("source").revision, 3);
+        let set = FlowSet::discover(root).expect("discover");
+        assert_eq!(set.entries().len(), 2);
+        assert!(set.entries().iter().all(FlowEntry::is_valid));
+        assert_eq!(
+            set.flow("ship").expect("copy").policy.as_ref(),
+            Some(&policy)
+        );
+    }
+
+    #[test]
+    fn duplicating_a_gate_only_flow_reports_that_no_policy_was_created() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        write_file(
+            root,
+            &FlowRef::Named("build".into()),
+            &gate_only("build", 2),
+        );
+        let copy =
+            duplicate_flow(root, &FlowRef::Named("build".into()), "ship").expect("duplicate");
+        assert!(copy.policy.is_none());
+        assert!(copy.notice.contains("no agent policy"));
+        assert!(
+            !layout::agents_dir(root).exists()
+                || fs::read_dir(layout::agents_dir(root))
+                    .expect("read")
+                    .next()
+                    .is_none()
+        );
+    }
+
+    #[test]
+    fn duplicating_refuses_bad_ids_and_existing_names() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        write_file(
+            root,
+            &FlowRef::Named("build".into()),
+            &gate_only("build", 1),
+        );
+        write_file(
+            root,
+            &FlowRef::Named("taken".into()),
+            &gate_only("taken", 1),
+        );
+        for (target, needle) in [
+            ("Bad", "lowercase"),
+            ("workflow", "reserved"),
+            ("build", "as itself"),
+            ("taken", "already exists"),
+        ] {
+            let error = duplicate_flow(root, &FlowRef::Named("build".into()), target)
+                .expect_err("bad duplicate is refused");
+            assert!(error.to_string().contains(needle), "{target}: {error}");
+        }
+    }
+
+    #[test]
+    fn import_writes_a_named_flow_at_revision_one_without_policy() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let text = gate_only("imported", 9);
+        let imported = import_flow(root, &text, false).expect("import");
+        assert_eq!(imported.source, FlowRef::Named("imported".into()));
+        assert_eq!(imported.id, "imported");
+        assert_eq!(
+            imported.path,
+            flow_path(root, &FlowRef::Named("imported".into()))
+        );
+        assert!(!imported.replaced);
+        assert_eq!(imported.workflow.revision, 1);
+        assert!(imported.policy.is_none());
+        assert!(
+            imported
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("without an agent policy"))
+        );
+        let on_disk = Workflow::read(&imported.path).expect("read");
+        assert_eq!(on_disk.name, "imported");
+        assert_eq!(on_disk.revision, 1);
+        let set = FlowSet::discover(root).expect("discover");
+        assert!(set.flow("imported").is_some_and(FlowEntry::is_valid));
+        assert!(set.legacy().is_none(), "a new import uses the named slot");
+    }
+
+    #[test]
+    fn import_rejects_invalid_toml_reserved_ids_and_overwrite_without_replace() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        assert!(import_flow(root, "not toml [", false).is_err());
+        for (name, needle) in [("workflow", "reserved"), ("Bad_Name", "lowercase")] {
+            let text = gate_only(name, 1);
+            let error = import_flow(root, &text, false).expect_err("bad id refused");
+            assert!(error.to_string().contains(needle), "{name}: {error}");
+        }
+        assert!(
+            !layout::dir(root).exists()
+                || fs::read_dir(layout::dir(root))
+                    .expect("read")
+                    .next()
+                    .is_none()
+        );
+        let first = import_flow(root, &gate_only("alpha", 1), false).expect("import");
+        let error = import_flow(root, &gate_only("alpha", 4), false).expect_err("no overwrite");
+        assert!(error.to_string().contains("already exists"), "{error}");
+        assert_eq!(Workflow::read(&first.path).expect("read").revision, 1);
+    }
+
+    #[test]
+    fn import_replace_bumps_the_slot_and_carries_a_matching_policy() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let legacy = write_file(root, &FlowRef::Legacy, &with_agent("implement", 3, AGENT));
+        let policy_file = seed_policy(root, "implement", AGENT, &["code", "review"]);
+        // The imported graph keeps the same agent assignment, so the policy
+        // can be carried with its revision bumped.
+        let imported =
+            import_flow(root, &with_agent("implement", 99, AGENT), true).expect("replace");
+        assert_eq!(imported.source, FlowRef::Legacy);
+        assert!(imported.replaced);
+        assert_eq!(imported.path, legacy);
+        assert_eq!(imported.workflow.revision, 4);
+        let policy = imported.policy.expect("policy carried");
+        assert_eq!(policy.revision, 4);
+        assert_eq!(policy.flow, "implement");
+        assert_eq!(Policy::read(&policy_file).expect("policy").revision, 4);
+        assert_eq!(Workflow::read(&legacy).expect("flow").revision, 4);
+
+        // A policy that no longer matches refuses the replace and leaves the
+        // flow and policy on disk exactly as they were.
+        let flow_before = fs::read_to_string(&legacy).expect("flow text");
+        let policy_before = fs::read_to_string(&policy_file).expect("policy text");
+        let mismatched = with_agent("implement", 1, OTHER_AGENT);
+        let error = import_flow(root, &mismatched, true).expect_err("mismatched policy");
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the imported flow"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&legacy).expect("flow text"), flow_before);
+        assert_eq!(
+            fs::read_to_string(&policy_file).expect("policy text"),
+            policy_before
+        );
+    }
+
+    #[test]
+    fn import_replace_without_a_policy_starts_at_the_next_revision_of_a_broken_file() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let path = flow_path(root, &FlowRef::Named("alpha".into()));
+        fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        fs::write(&path, "not toml [").expect("broken file");
+        let imported = import_flow(root, &gate_only("alpha", 7), true).expect("replace broken");
+        assert_eq!(imported.source, FlowRef::Named("alpha".into()));
+        assert!(imported.replaced);
+        assert_eq!(imported.workflow.revision, 1);
+        assert!(imported.policy.is_none());
+        assert!(
+            FlowSet::discover(root)
+                .expect("discover")
+                .flow("alpha")
+                .is_some_and(FlowEntry::is_valid)
+        );
+    }
+
+    #[test]
+    fn import_refuses_an_orphan_policy_already_naming_the_id() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        seed_policy(root, "alpha", AGENT, &["code"]);
+        let error = import_flow(root, &gate_only("alpha", 1), false).expect_err("orphan policy");
+        assert!(error.to_string().contains("already names it"), "{error}");
+        assert!(!flow_path(root, &FlowRef::Named("alpha".into())).exists());
+    }
+
+    #[test]
+    fn export_returns_the_raw_current_bytes_even_for_a_broken_flow() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let raw = "# a hand-written comment\nnot valid toml [\n";
+        let path = flow_path(root, &FlowRef::Named("broken".into()));
+        fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        fs::write(&path, raw).expect("write raw");
+        let exported = export_flow(root, &FlowRef::Named("broken".into())).expect("export");
+        assert_eq!(exported, raw);
+        assert!(export_flow(root, &FlowRef::Named("missing".into())).is_err());
+    }
+
+    #[test]
+    fn pinned_runs_are_listed_and_block_delete() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let path = write_file(
+            root,
+            &FlowRef::Named("build".into()),
+            &gate_only("build", 1),
+        );
+        seed_run_pin(root, "alpha", "build", &gate_only("{name}", 1));
+        // A second pin names the flow through its pinned policy only.
+        let beta = root.join(".scratch/beta");
+        fs::create_dir_all(layout::pinned_agents_dir(&beta)).expect("agents");
+        let policy = Policy::base("build", AGENT, vec!["code".into()]);
+        fs::write(
+            layout::pinned_policy(&beta, AGENT),
+            policy.to_toml().expect("toml"),
+        )
+        .expect("pin policy");
+        fs::write(beta.join("run.md"), "---\nstatus: paused\n---\n").expect("run.md");
+
+        let pins = pinning_runs(root, "build").expect("pins");
+        let ids: Vec<&str> = pins.iter().map(|pin| pin.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "beta"]);
+        assert_eq!(pins[1].status.as_deref(), Some("paused"));
+        assert!(pins[1].label().contains("paused"));
+
+        let error = delete_flow(
+            root,
+            &FlowRef::Named("build".into()),
+            DeleteFlowOptions::default(),
+        )
+        .expect_err("pinned flow cannot be deleted");
+        assert!(error.to_string().contains("pin"), "{error}");
+        assert!(error.to_string().contains("alpha"), "{error}");
+        assert!(error.to_string().contains("beta"), "{error}");
+        assert!(path.exists(), "the flow is left in place");
+    }
+
+    #[test]
+    fn deleting_leaves_the_policy_as_an_orphan_by_default_and_removes_it_on_request() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let flow = write_file(
+            root,
+            &FlowRef::Named("build".into()),
+            &with_agent("build", 1, AGENT),
+        );
+        let policy_file = seed_policy(root, "build", AGENT, &["code", "review"]);
+
+        let deleted = delete_flow(
+            root,
+            &FlowRef::Named("build".into()),
+            DeleteFlowOptions::default(),
+        )
+        .expect("delete");
+        assert!(!flow.exists());
+        assert_eq!(deleted.left_policy_files, vec![policy_file.clone()]);
+        assert!(deleted.removed_policy_files.is_empty());
+        assert_eq!(deleted.agents, vec![AGENT.to_owned()]);
+        assert!(
+            deleted
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("orphan"))
+        );
+        assert!(
+            policy_file.exists(),
+            "the policy is left as a reported orphan"
+        );
+
+        // Recreate the flow and delete it with an explicit policy removal.
+        write_file(
+            root,
+            &FlowRef::Named("build".into()),
+            &with_agent("build", 1, AGENT),
+        );
+        let deleted = delete_flow(
+            root,
+            &FlowRef::Named("build".into()),
+            DeleteFlowOptions {
+                remove_policy: true,
+            },
+        )
+        .expect("delete with policy");
+        assert_eq!(deleted.removed_policy_files, vec![policy_file.clone()]);
+        assert!(deleted.left_policy_files.is_empty());
+        assert!(!policy_file.exists());
+        assert!(
+            deleted
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("not uninstalled"))
+        );
+    }
+
+    #[test]
+    fn deleting_refuses_an_unreadable_legacy_flow_and_an_unknown_flow() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        fs::create_dir_all(layout::dir(root)).expect("flow folder");
+        fs::write(layout::workflow_file(root), "not toml [").expect("broken legacy");
+        let error = delete_flow(root, &FlowRef::Legacy, DeleteFlowOptions::default())
+            .expect_err("broken legacy cannot check pins");
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+        assert!(layout::workflow_file(root).exists());
+        let error = delete_flow(
+            root,
+            &FlowRef::Named("missing".into()),
+            DeleteFlowOptions::default(),
+        )
+        .expect_err("missing");
+        assert!(error.to_string().contains("no flow"), "{error}");
     }
 }

@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use warp_flow_core::artifact::{Document, Issue, Status};
@@ -194,11 +195,6 @@ fn task_text(number: u32, title: &str, blocked_by: &str) -> String {
     )
 }
 
-/// The task file with its status resolved, as a merge step would write it.
-fn resolved(text: &str) -> String {
-    text.replace("**Status:** ready-for-agent", "**Status:** resolved")
-}
-
 fn position(body: &str, row: &str) -> usize {
     body.find(row)
         .unwrap_or_else(|| panic!("run.md is missing `{row}` in:\n{body}"))
@@ -228,34 +224,29 @@ per_task = true
 
 #[test]
 fn tasks_run_in_blocker_order() {
-    let world = World::new(LANE);
-    let (first_path, first_text) = world.task(1, "Rail keeps the selected commit", "None");
-    let (second_path, second_text) = world.task(2, "Rail keeps the selection after restart", "01");
+    // A task is settled only by a verified merge (ADR-0031), so the lane runs
+    // against a real repository: code commits each task's branch and the
+    // merge queue lands it; 02 may start only once 01's merge landed and
+    // verified.
+    let world = World::new(MERGE_LANE);
+    world.task(1, "Rail keeps the selected commit", "None");
+    world.task(2, "Rail keeps the selection after restart", "01");
+    world.git_repo();
 
-    let mut harness = FakeHarness::new();
-    harness.script(
-        "merge",
-        Scripted::Done {
-            files: vec![(first_path, resolved(&first_text))],
-            text: "merged 01".to_owned(),
-        },
-    );
-    harness.script(
-        "merge",
-        Scripted::Done {
-            files: vec![(second_path, resolved(&second_text))],
-            text: "merged 02".to_owned(),
-        },
-    );
-
-    let mut runner = world.runner(harness);
+    let harness = OrderedCommittingHarness {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let calls = Arc::clone(&harness.calls);
+    let (mut runner, _log) = world.repo_runner(&world.root, harness);
     assert_eq!(runner.run().expect("run"), RunStatus::Done);
 
-    // 01 went first, and 02 only after 01's file said resolved.
-    let calls = runner.harness().calls();
-    assert_eq!(calls.len(), 2, "one merge session per task");
-    assert!(calls[0].prompt.contains("task 01"), "{}", calls[0].prompt);
-    assert!(calls[1].prompt.contains("task 02"), "{}", calls[1].prompt);
+    // 01 coded and merged before 02's session started.
+    let seen = calls.lock().expect("calls lock").clone();
+    assert_eq!(
+        seen,
+        vec![("code".to_owned(), Some(1)), ("code".to_owned(), Some(2)),],
+        "one code session per task, blocker first"
+    );
 
     let issue = Issue::open(&world.issue).expect("issue reopens");
     assert!(
@@ -266,16 +257,46 @@ fn tasks_run_in_blocker_order() {
         "{:?}",
         issue.tasks()
     );
+    assert!(
+        issue.tasks().iter().all(|task| task.merged.is_some()),
+        "each landed task records its merge commit: {:?}",
+        issue.tasks()
+    );
 
     let run = world.run_md();
     assert_eq!(run.front.get("status"), Some("done"));
-    let test_one = position(&run.body, "| test | 01 | 1 | passed |");
-    let merge_one = position(&run.body, "| merge | 01 | 1 | done |");
-    let test_two = position(&run.body, "| test | 02 | 1 | passed |");
-    let merge_two = position(&run.body, "| merge | 02 | 1 | done |");
-    assert!(test_one < merge_one, "{}", run.body);
-    assert!(merge_one < test_two, "{}", run.body);
-    assert!(test_two < merge_two, "{}", run.body);
+    let code_one = position(&run.body, "| code | 01 | 1 | done |");
+    let merge_one = position(&run.body, "| merge | 01 | 1 | merged |");
+    let code_two = position(&run.body, "| code | 02 | 1 | done |");
+    let merge_two = position(&run.body, "| merge | 02 | 1 | merged |");
+    assert!(code_one < merge_one, "{}", run.body);
+    assert!(merge_one < code_two, "{}", run.body);
+    assert!(code_two < merge_two, "{}", run.body);
+}
+
+/// A committing harness that records which step and task each session ran for.
+#[derive(Clone)]
+struct OrderedCommittingHarness {
+    calls: Arc<Mutex<Vec<(String, Option<u32>)>>>,
+}
+
+impl Harness for OrderedCommittingHarness {
+    fn run(&mut self, request: &StepRequest) -> warp_flow_core::Result<StepOutcome> {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push((request.step.id.clone(), request.task));
+        if request.step.per_task {
+            let name = format!("feature-{:02}.txt", request.task.unwrap_or(0));
+            fs::write(request.workdir.join(&name), "done\n").expect("feature file");
+            run_git(&request.workdir, &["add", &name]);
+            run_git(&request.workdir, &["commit", "--quiet", "-m", "task work"]);
+        }
+        Ok(StepOutcome::Done {
+            wrote: Vec::new(),
+            text: "done".to_owned(),
+        })
+    }
 }
 
 #[test]
@@ -915,5 +936,65 @@ fn tasks_without_a_files_field_still_run_in_parallel() {
         files_peak(&world, 2),
         2,
         "task files without Files keep the old parallel behaviour"
+    );
+}
+
+#[test]
+fn a_feature_branch_checkout_is_refused_before_any_session() {
+    // EN-03: the preflight refuses a checkout that is not on `main` clearly,
+    // naming the branch and how to fix it, and no session is started.
+    let world = World::new(MERGE_LANE);
+    world.task(1, "Off main", "None");
+    world.git_repo();
+    run_git(&world.root, &["checkout", "--quiet", "-b", "feature"]);
+    let workflow = Workflow::read(layout::pinned_workflow(&world.issue)).expect("workflow");
+    let harness = FakeHarness::new();
+    let probe = harness.clone();
+    let mut config = RunnerConfig::new(&world.issue, workflow, harness);
+    config.workdir = world.root.clone();
+    config.repo = Some(Repo::open(&world.root).expect("repo opens"));
+    let error = match Runner::new(config) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a feature-branch checkout must be refused"),
+    };
+    assert!(error.contains("main"), "the refusal names main: {error}");
+    assert!(
+        error.contains("feature"),
+        "the refusal names the branch: {error}"
+    );
+    assert!(
+        error.contains("check out `main`"),
+        "the refusal says how to fix it: {error}"
+    );
+    assert!(
+        probe.calls().is_empty(),
+        "no session was started on the refused checkout"
+    );
+}
+
+#[test]
+fn a_detached_head_is_refused_before_any_session() {
+    let world = World::new(MERGE_LANE);
+    world.task(1, "Detached", "None");
+    world.git_repo();
+    run_git(&world.root, &["checkout", "--quiet", "--detach", "HEAD"]);
+    let workflow = Workflow::read(layout::pinned_workflow(&world.issue)).expect("workflow");
+    let harness = FakeHarness::new();
+    let probe = harness.clone();
+    let mut config = RunnerConfig::new(&world.issue, workflow, harness);
+    config.workdir = world.root.clone();
+    config.repo = Some(Repo::open(&world.root).expect("repo opens"));
+    let error = match Runner::new(config) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a detached HEAD must be refused"),
+    };
+    assert!(
+        error.contains("detached HEAD"),
+        "the refusal names the detached HEAD: {error}"
+    );
+    assert!(error.contains("main"), "the refusal names main: {error}");
+    assert!(
+        probe.calls().is_empty(),
+        "no session was started on the detached checkout"
     );
 }

@@ -113,6 +113,7 @@ fn the_settings_rows_and_the_motion_switch(cx: &mut TestAppContext) {
         catalog: Vec::new(),
         notifications: warp_flow::store::Notifications::default(),
         repo_sort: Default::default(),
+        last_view: None,
     };
     settings.save();
     assert!(!warpui_kit_core::motion::reduced());

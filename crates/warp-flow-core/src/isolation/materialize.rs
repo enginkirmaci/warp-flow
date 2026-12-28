@@ -19,10 +19,12 @@
 //! caveat too, never silently reported as enforced.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +47,13 @@ const BUNDLE_PREFIX: &str = "warp-flow-agent-";
 
 /// The prefix every OpenCode agent file we write starts with.
 const OPENCODE_MARKER_PREFIX: &str = "<!-- warp-flow agent: ";
+
+/// How long an install waits for another holder of the same lock before
+/// giving up with a named reason.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// How often a waiting install retries the non-blocking lock.
+const LOCK_POLL: Duration = Duration::from_millis(5);
 
 /// The machine-local paths materialization reads and writes.
 ///
@@ -118,6 +127,119 @@ pub fn dsh_profile_manifest(env: &MachineEnv) -> PathBuf {
 /// The per-agent skill root for a DSH skill allowlist: `<state>/skills`.
 pub fn skill_root(env: &MachineEnv, agent: &str) -> PathBuf {
     agent_dir(env, agent).join("skills")
+}
+
+/// The folder install locks live in: `<state>/locks`.
+///
+/// Lock files live outside the per-agent state folder so uninstalling an agent
+/// never removes the file that serializes its own install.
+pub fn locks_dir(env: &MachineEnv) -> PathBuf {
+    env.warp_flow_home.join("locks")
+}
+
+/// The per-agent install lock path: `<state>/locks/agent-<agent>.lock`.
+pub fn agent_lock_path(env: &MachineEnv, agent: &str) -> PathBuf {
+    let safe: String = agent
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    locks_dir(env).join(format!("agent-{safe}.install.lock"))
+}
+
+/// The shared DSH profile manifest lock path:
+/// `<state>/locks/dsh-profile-manifest.lock`.
+pub fn manifest_lock_path(env: &MachineEnv) -> PathBuf {
+    locks_dir(env).join("dsh-profile-manifest.lock")
+}
+
+/// One held OS file lock. Dropping it closes the file, which releases the
+/// lock; a crash releases it too, so a stale lock file never blocks forever.
+pub struct InstallLock {
+    file: File,
+}
+
+impl InstallLock {
+    fn acquire(path: &Path, what: &str) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| Error::io(path, error))?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        let owner = fs::read_to_string(path)
+                            .unwrap_or_default()
+                            .trim()
+                            .replace('\n', " ");
+                        let holder = if owner.is_empty() {
+                            "another process".to_owned()
+                        } else {
+                            owner
+                        };
+                        return Err(Error::Flow(format!(
+                            "timed out waiting for the {what} lock at {} ({holder}); another \
+                             install is still running",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(LOCK_POLL);
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(Error::io(path, error));
+                }
+            }
+        }
+        // The lock is ours, so the owner note may be refreshed. A failure to
+        // write it is not a failure to hold the lock.
+        let _ = file.set_len(0);
+        let _ = writeln!(
+            file,
+            "pid {} · warp-flow {} · since {}",
+            std::process::id(),
+            crate::VERSION,
+            crate::run::timestamp(SystemTime::now())
+        );
+        let _ = file.flush();
+        Ok(Self { file })
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Claim the per-agent install lock. Serializes approvals, declines, applies
+/// and uninstalls for one agent across threads and processes.
+pub fn lock_agent(env: &MachineEnv, agent: &str) -> Result<InstallLock> {
+    InstallLock::acquire(
+        &agent_lock_path(env, agent),
+        &format!("flow-agent `{agent}` install"),
+    )
+}
+
+/// Claim the shared DSH profile manifest lock. Serializes edits to the one
+/// `web` profile manifest among every agent's install and uninstall.
+pub fn lock_manifest(env: &MachineEnv) -> Result<InstallLock> {
+    InstallLock::acquire(&manifest_lock_path(env), "DSH profile manifest")
 }
 
 /// The hash of the embedded DSH base preset snapshot.
@@ -413,6 +535,7 @@ pub fn installed_dsh_version() -> Option<String> {
 /// machine. The first approval's timestamp is kept; a decline is cleared.
 pub fn approve(env: &MachineEnv, policy: &Policy, repo_root: &Path) -> Result<AgentState> {
     policy.to_toml()?;
+    let _lock = lock_agent(env, &policy.agent)?;
     let mut state = state_for(env, policy, repo_root)?;
     if state.approved_at.is_none() {
         state.approved_at = Some(crate::run::timestamp(SystemTime::now()));
@@ -427,6 +550,7 @@ pub fn approve(env: &MachineEnv, policy: &Policy, repo_root: &Path) -> Result<Ag
 /// is not withdrawn here.
 pub fn decline(env: &MachineEnv, policy: &Policy, repo_root: &Path) -> Result<AgentState> {
     policy.to_toml()?;
+    let _lock = lock_agent(env, &policy.agent)?;
     let mut state = state_for(env, policy, repo_root)?;
     if state.approved_at.is_none() && state.declined_at.is_none() {
         state.declined_at = Some(crate::run::timestamp(SystemTime::now()));
@@ -1074,6 +1198,12 @@ pub fn apply(
     env: &MachineEnv,
     runner: &mut dyn CommandRunner,
 ) -> Result<AgentState> {
+    // One install per agent at a time, across threads and processes. The
+    // manifest lock is held beside it while the shared DSH web profile is
+    // edited, so two different agents installing at once cannot drop each
+    // other's bundle entry.
+    let _agent_lock = lock_agent(env, &plan.agent)?;
+    let _manifest_lock = plan.dsh.as_ref().map(|_| lock_manifest(env)).transpose()?;
     let mut state = load_state(env, &plan.agent)?.unwrap_or_default();
     if state.approved_at.is_none() {
         return Err(Error::Flow(format!(
@@ -1138,10 +1268,22 @@ fn apply_inner(plan: &InstallPlan, env: &MachineEnv, runner: &mut dyn CommandRun
     if let Some(dsh) = &plan.dsh {
         crate::artifact::write_atomic(&dsh.bundle_dir.join("package.json"), &dsh.package_json)?;
         crate::artifact::write_atomic(&dsh.bundle_dir.join("cordis.patch.yml"), &dsh.patch)?;
-        crate::artifact::write_atomic(&dsh.backup, &dsh.manifest_before)?;
-        crate::artifact::write_atomic(&dsh.manifest, &dsh.manifest_after)?;
+        // Re-read the shared manifest under the lock: a plan computed before
+        // another agent's install must not write its stale copy over a newer
+        // manifest. The additive edit keeps every other bundle and dependency.
+        let current = match fs::read_to_string(&dsh.manifest) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                dsh.manifest_before.clone()
+            }
+            Err(error) => return Err(Error::io(&dsh.manifest, error)),
+        };
+        let after = edit_dsh_manifest(&current, &dsh.package, &dsh.bundle_dir)
+            .map_err(|reason| Error::Flow(format!("{}: {reason}", dsh.manifest.display())))?;
+        crate::artifact::write_atomic(&dsh.backup, &current)?;
+        crate::artifact::write_atomic(&dsh.manifest, &after)?;
         if let Err(error) = runner.run(&dsh.install) {
-            let _ = crate::artifact::write_atomic(&dsh.manifest, &dsh.manifest_before);
+            let _ = crate::artifact::write_atomic(&dsh.manifest, &current);
             return Err(error);
         }
     }
@@ -1149,15 +1291,63 @@ fn apply_inner(plan: &InstallPlan, env: &MachineEnv, runner: &mut dyn CommandRun
 }
 
 fn install_skill_root(plan: &SkillRootPlan) -> Result<()> {
-    if plan.dir.exists() {
-        fs::remove_dir_all(&plan.dir).map_err(|error| Error::io(&plan.dir, error))?;
-    }
-    fs::create_dir_all(&plan.dir).map_err(|error| Error::io(&plan.dir, error))?;
-    for link in &plan.links {
-        if let Some(parent) = link.target.parent() {
-            fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+    // Build the whole root in a sibling temporary directory, then swap it
+    // into place. A concurrent reader of the DSH skill root therefore sees
+    // either the old complete set or the new complete set, never a
+    // half-populated directory. Same-parent placement keeps the rename on one
+    // filesystem.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = plan
+        .dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+    let name = plan
+        .dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "skills".to_owned());
+    let unique = format!(
+        "{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let temporary = parent.join(format!(".{name}.tmp.{unique}"));
+    let _ = fs::remove_dir_all(&temporary);
+    fs::create_dir_all(&temporary).map_err(|error| Error::io(&temporary, error))?;
+    let build = (|| -> Result<()> {
+        for link in &plan.links {
+            let relative = link.target.strip_prefix(&plan.dir).unwrap_or(&link.target);
+            let target = temporary.join(relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+            }
+            link_skill(&link.source, &target)?;
         }
-        link_skill(&link.source, &link.target)?;
+        Ok(())
+    })();
+    if let Err(error) = build {
+        let _ = fs::remove_dir_all(&temporary);
+        return Err(error);
+    }
+    let existing = fs::symlink_metadata(&plan.dir).is_ok();
+    if existing {
+        let backup = parent.join(format!(".{name}.old.{unique}"));
+        let _ = fs::remove_dir_all(&backup);
+        if let Err(error) = fs::rename(&plan.dir, &backup) {
+            let _ = fs::remove_dir_all(&temporary);
+            return Err(Error::io(&plan.dir, error));
+        }
+        if let Err(error) = fs::rename(&temporary, &plan.dir) {
+            let _ = fs::rename(&backup, &plan.dir);
+            let _ = fs::remove_dir_all(&temporary);
+            return Err(Error::io(&plan.dir, error));
+        }
+        let _ = fs::remove_dir_all(&backup);
+    } else if let Err(error) = fs::rename(&temporary, &plan.dir) {
+        let _ = fs::remove_dir_all(&temporary);
+        return Err(Error::io(&plan.dir, error));
     }
     Ok(())
 }
@@ -1207,6 +1397,8 @@ fn copy_dir(source: &Path, target: &Path) -> Result<()> {
 /// [`Error::Flow`] for a failed install command or an unreadable manifest,
 /// [`Error::Io`] for a filesystem failure.
 pub fn uninstall(env: &MachineEnv, agent: &str, runner: &mut dyn CommandRunner) -> Result<()> {
+    let _agent_lock = lock_agent(env, agent)?;
+    let _manifest_lock = lock_manifest(env)?;
     let package = format!("{BUNDLE_PREFIX}{agent}");
     let manifest = dsh_profile_manifest(env);
     if manifest.is_file() {
@@ -2058,5 +2250,263 @@ mod tests {
         assert!(!dsh.patch.contains("skill-filesystem"), "{}", dsh.patch);
         assert!(!dsh.patch.contains("tool-skill"), "{}", dsh.patch);
         assert!(none.caveats.is_empty(), "{:?}", none.caveats);
+    }
+
+    #[derive(Clone)]
+    struct SlowRunner {
+        active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CommandRunner for SlowRunner {
+        fn run(&mut self, _command: &PlannedCommand) -> Result<()> {
+            let now = self
+                .active
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            self.active
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn two_threads_applying_the_same_agent_are_serialized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let dir = TempDir::new();
+        let (env, repo) = machine(&dir);
+        for skill in ["alpha", "beta"] {
+            let folder = repo.join(".agents/skills").join(skill);
+            fs::create_dir_all(&folder).expect("skill folder");
+            fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {skill}\ndescription: test\n---\n# {skill}\n"),
+            )
+            .expect("skill file");
+        }
+
+        let mut first = policy("example");
+        first.skills = vec!["alpha".to_owned()];
+        first.capabilities.web = true;
+        let mut second = policy("example");
+        second.revision = 4;
+        second.skills = vec!["beta".to_owned()];
+        let plan_first = plan(&first, &repo, &env).expect("first plan");
+        let plan_second = plan(&second, &repo, &env).expect("second plan");
+        approve(&env, &first, &repo).expect("approve");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for plan in [plan_first.clone(), plan_second.clone()] {
+            let env = env.clone();
+            let barrier = Arc::clone(&barrier);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            threads.push(std::thread::spawn(move || {
+                let mut runner = SlowRunner { active, peak };
+                barrier.wait();
+                apply(&plan, &env, &mut runner).expect("concurrent apply")
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("the install thread finishes");
+        }
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "the per-agent lock serializes the DSH install command"
+        );
+
+        let manifest_text = fs::read_to_string(dsh_profile_manifest(&env)).expect("manifest");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_text).expect("manifest JSON");
+        let package = format!("warp-flow-agent-{AGENT}");
+        assert_eq!(
+            manifest["dependencies"][&package],
+            format!("link:{}", dsh_bundle_dir(&env, AGENT).display())
+        );
+        assert_eq!(manifest["dependencies"]["keep-me"], "1.0.0");
+        let bundles = manifest["dsh"]["profile"]["bundles"]
+            .as_array()
+            .expect("bundles");
+        assert_eq!(
+            bundles
+                .iter()
+                .filter(|entry| entry.as_str() == Some(package.as_str()))
+                .count(),
+            1,
+            "one valid owner entry: {manifest}"
+        );
+        assert!(
+            bundles
+                .iter()
+                .any(|entry| entry.as_str() == Some("@deepseek-ai/dsh-base")),
+            "the base bundle stays: {manifest}"
+        );
+
+        let state = load_state(&env, AGENT)
+            .expect("state")
+            .expect("a state record");
+        assert!(state.approved_at.is_some());
+        let materialized = state.materialized.clone().expect("materialized");
+        assert_eq!(
+            state.policy.as_ref().map(|stamp| stamp.hash.as_str()),
+            Some(materialized.policy_hash.as_str()),
+            "state policy and materialization agree"
+        );
+        let (winner_plan, winner_policy, loser_policy) =
+            if materialized.policy_hash == first.content_hash() {
+                (&plan_first, &first, &second)
+            } else {
+                assert_eq!(materialized.policy_hash, second.content_hash());
+                (&plan_second, &second, &first)
+            };
+        assert!(is_current(&env, winner_policy));
+        assert!(!is_current(&env, loser_policy));
+        assert_eq!(
+            fs::read_to_string(opencode_agent_path(&env, AGENT)).expect("OpenCode agent"),
+            winner_plan
+                .opencode
+                .as_ref()
+                .expect("OpenCode plan")
+                .contents
+        );
+        let installed_dsh = winner_plan.dsh.as_ref().expect("DSH plan");
+        assert_eq!(
+            fs::read_to_string(dsh_bundle_dir(&env, AGENT).join("cordis.patch.yml"))
+                .expect("installed patch"),
+            installed_dsh.patch
+        );
+        let mut linked: Vec<String> = fs::read_dir(skill_root(&env, AGENT))
+            .expect("skill root")
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .collect();
+        linked.sort();
+        let mut expected: Vec<String> = winner_policy
+            .skills
+            .iter()
+            .map(|skill| skill.clone())
+            .collect();
+        expected.sort();
+        assert_eq!(linked, expected, "no skill link is lost or left behind");
+        let leftovers: Vec<String> = fs::read_dir(agent_dir(&env, AGENT))
+            .expect("agent dir")
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temporary skill-root directory is left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn the_skill_root_swap_never_exposes_a_partial_root() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = TempDir::new();
+        let (env, repo) = machine(&dir);
+        for skill in ["alpha", "beta", "gamma"] {
+            let folder = repo.join(".agents/skills").join(skill);
+            fs::create_dir_all(&folder).expect("skill folder");
+            fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {skill}\ndescription: test\n---\n# {skill}\n"),
+            )
+            .expect("skill file");
+        }
+        let mut first = policy("example");
+        first.skills = vec!["alpha".to_owned(), "beta".to_owned()];
+        let mut second = policy("example");
+        second.revision = 4;
+        second.skills = vec!["beta".to_owned(), "gamma".to_owned()];
+        let plan_first = plan(&first, &repo, &env).expect("first plan");
+        let plan_second = plan(&second, &repo, &env).expect("second plan");
+        approve(&env, &first, &repo).expect("approve");
+        apply(&plan_first, &env, &mut RecordingRunner::default()).expect("first install");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&done);
+        let reader_env = env.clone();
+        let reader = std::thread::spawn(move || {
+            let root = skill_root(&reader_env, AGENT);
+            let read_names = || -> Option<Vec<String>> {
+                let entries = fs::read_dir(&root).ok()?;
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                    .collect();
+                names.sort();
+                Some(names)
+            };
+            while !stop.load(Ordering::SeqCst) {
+                let Some(names) = read_names() else {
+                    // The two renames leave at most a brief absent window, never
+                    // a half-populated directory.
+                    std::thread::yield_now();
+                    continue;
+                };
+                let valid = names == ["alpha", "beta"] || names == ["beta", "gamma"];
+                if valid {
+                    continue;
+                }
+                // A reader that opened the retired root just before the swap
+                // can observe that old directory's entries being removed; the
+                // path itself immediately resolves to the new complete root.
+                // A genuinely half-populated root never clears on re-read.
+                let mut recovered = false;
+                for _ in 0..5 {
+                    std::thread::yield_now();
+                    if read_names().is_some_and(|again| {
+                        again == ["alpha", "beta"] || again == ["beta", "gamma"]
+                    }) {
+                        recovered = true;
+                        break;
+                    }
+                }
+                assert!(
+                    recovered,
+                    "a concurrent reader saw a partial or corrupt skill root: {names:?}"
+                );
+            }
+        });
+        for round in 0..120 {
+            let plan = if round % 2 == 0 {
+                &plan_second
+            } else {
+                &plan_first
+            };
+            apply(plan, &env, &mut RecordingRunner::default()).expect("swap install");
+        }
+        done.store(true, Ordering::SeqCst);
+        reader.join().expect("the reader thread finishes cleanly");
+    }
+
+    #[test]
+    fn stale_lock_files_do_not_block_an_install() {
+        let dir = TempDir::new();
+        let (env, repo) = machine(&dir);
+        let policy = policy("example");
+        let plan = plan(&policy, &repo, &env).expect("plan");
+        approve(&env, &policy, &repo).expect("approve");
+        let lock = agent_lock_path(&env, AGENT);
+        fs::create_dir_all(lock.parent().expect("locks folder")).expect("locks folder");
+        fs::write(&lock, "pid 999999 · stale owner\n").expect("stale agent lock");
+        let manifest_lock = manifest_lock_path(&env);
+        fs::write(&manifest_lock, "pid 999999 · stale owner\n").expect("stale manifest lock");
+        let state = apply(&plan, &env, &mut RecordingRunner::default())
+            .expect("a stale lock file is not a held lock");
+        assert!(state.approved_at.is_some());
+        assert!(is_current(&env, &policy));
     }
 }

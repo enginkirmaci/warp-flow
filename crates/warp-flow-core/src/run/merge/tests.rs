@@ -461,8 +461,15 @@ name = "implement"
 revision = 1
 
 [[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+mode = "local"
+
+[[step]]
 id = "cleanup"
 kind = "cleanup"
+depends_on = ["merge"]
 "#;
 
 const CONFLICT_WORKFLOW: &str = r#"
@@ -552,11 +559,24 @@ fn a_cleanup_step_removes_merged_worktrees_and_branches() {
         // A squash merge, as the flow's merge queue lands a task (K01): the
         // branch tip is not an ancestor of `main`, so cleanup must force-delete
         // a branch it knows the task landed from.
+        let tip = run_git(&worktree.path, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
         run_git(
             &root,
             &["merge", "--squash", "--quiet", worktree.branch.as_str()],
         );
-        run_git(&root, &["commit", "--quiet", "-m", "land"]);
+        let message = format!(
+            "flow: merge task {:02} ({})\n\nSquashed task branch `{}` at {tip}.\n\n\
+             Flow-Branch: {}\nFlow-Tip: {tip}\n",
+            task.number, worktree.branch, worktree.branch, worktree.branch
+        );
+        run_git(&root, &["commit", "--quiet", "-m", &message]);
+        let landed = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        Issue::open(&issue)
+            .expect("issue opens")
+            .set_merged(task.number, &landed)
+            .expect("merged recorded");
         worktrees.push(worktree);
     }
 
@@ -1293,9 +1313,11 @@ fn a_worktree_left_by_another_plan_is_not_adopted() {
 }
 
 #[test]
-fn a_merge_whose_checkout_is_on_another_branch_blocks_with_a_repair() {
-    // A git refusal used to propagate as a run error while `run.md` still
-    // said `running`; it is a failed attempt with a repair now.
+fn a_checkout_on_another_branch_is_refused_before_any_session_or_merge() {
+    // EN-03: starting on a branch other than `main` used to spend sessions and
+    // then block at the merge; the start preflight refuses it up front, before
+    // a session or a repair is written. (A checkout that switches away after
+    // the start is still caught by the merge queue itself.)
     let dir = TempDir::new();
     let root = repository(&dir);
     let issue = issue_in(&root);
@@ -1309,36 +1331,40 @@ fn a_merge_whose_checkout_is_on_another_branch_blocks_with_a_repair() {
     run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
     run_git(&root, &["checkout", "-b", "somewhere-else"]);
 
-    let mut harness = FakeHarness::new();
-    harness.script(
-        "analyze",
-        Scripted::Done {
-            files: vec![(issue.join("spec.md"), "# Spec\n".to_owned())],
-            text: "analyzed".to_owned(),
-        },
-    );
-    harness.script(
-        "code",
-        Scripted::Done {
-            files: Vec::new(),
-            text: "coded".to_owned(),
-        },
-    );
+    let harness = FakeHarness::new();
+    let probe = harness.clone();
     let workflow = Workflow::parse(MERGE_WORKFLOW).expect("workflow parses");
     let mut config = RunnerConfig::new(&issue, workflow, harness);
     config.workdir = root.clone();
     config.repo = Some(repo);
     config.max_attempts = 2;
     config.log = Box::new(MemoryLog::new());
-    let mut runner = Runner::new(config).expect("runner");
-
-    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
-    assert_eq!(run_md(&issue).front.get("status"), Some("blocked"));
-    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair written");
-    assert!(repair.contains("somewhere-else"), "{repair}");
+    let error = match Runner::new(config) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a checkout on another branch is refused at the start"),
+    };
+    assert!(error.contains("somewhere-else"), "{error}");
+    assert!(error.contains("not `main`"), "{error}");
+    assert!(error.contains("check out `main`"), "{error}");
     assert!(
-        repair.contains("could not finish"),
-        "the merge's own words survive: {repair}"
+        probe.calls().is_empty(),
+        "no session started on the off-main checkout"
+    );
+    assert!(!issue.join("run.md").exists(), "no run record was written");
+    assert!(!issue.join("repairs").exists(), "no repair was written");
+    assert_eq!(
+        run_git(
+            &root,
+            &[
+                "log",
+                "--format=%s",
+                "--grep=^flow: merge task",
+                "somewhere-else"
+            ]
+        )
+        .trim(),
+        "",
+        "nothing merged into the wrong branch"
     );
 }
 
@@ -1635,7 +1661,7 @@ edges = [{ to = "code", when = "verdict_changes", max = 1, on_exhausted = "block
     assert!(
         document
             .body
-            .contains("| resolve-conflict | 01 | 1 | blocked |"),
+            .contains("| resolve-conflict | 01 | 2 | blocked |"),
         "the exhausted edge recorded its blocked row:\n{}",
         document.body
     );
@@ -1968,17 +1994,19 @@ fn an_already_merged_branch_is_reconciled_and_resolves_the_task() {
     fs::write(worktree.path.join("feature.txt"), "done\n").expect("feature file");
     run_git(&worktree.path, &["add", "feature.txt"]);
     run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+    let tip = run_git(&worktree.path, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
     run_git(
         &root,
-        &[
-            "merge",
-            "--no-ff",
-            "--quiet",
-            "-m",
-            "flow: merge task 01",
-            worktree.branch.as_str(),
-        ],
+        &["merge", "--squash", "--quiet", worktree.branch.as_str()],
     );
+    let message = format!(
+        "flow: merge task 01 ({})\n\nSquashed task branch `{}` at {tip}.\n\n\
+         Flow-Branch: {}\nFlow-Tip: {tip}\n",
+        worktree.branch, worktree.branch, worktree.branch
+    );
+    run_git(&root, &["commit", "--quiet", "-m", &message]);
     let graph = Workflow::parse(&merge_only_workflow(false)).expect("workflow parses");
     let mut config = RunnerConfig::new(&issue, graph, FakeHarness::new());
     config.workdir = root.clone();
@@ -2412,17 +2440,19 @@ depends_on = ["merge"]
     fs::write(worktree.path.join("feature.txt"), "done\n").expect("feature file");
     run_git(&worktree.path, &["add", "feature.txt"]);
     run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+    let tip = run_git(&worktree.path, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
     run_git(
         &root,
-        &[
-            "merge",
-            "--no-ff",
-            "--quiet",
-            "-m",
-            "flow: merge task 01",
-            worktree.branch.as_str(),
-        ],
+        &["merge", "--squash", "--quiet", worktree.branch.as_str()],
     );
+    let message = format!(
+        "flow: merge task 01 ({})\n\nSquashed task branch `{}` at {tip}.\n\n\
+         Flow-Branch: {}\nFlow-Tip: {tip}\n",
+        worktree.branch, worktree.branch, worktree.branch
+    );
+    run_git(&root, &["commit", "--quiet", "-m", &message]);
     // The crash left the task resolved but wrote no `merged` row.
     let mut tasks = Issue::open(&issue).expect("issue opens");
     tasks
@@ -2446,9 +2476,12 @@ depends_on = ["merge"]
     );
     let document = run_md(&issue);
     assert_eq!(document.front.get("status"), Some("done"));
+    // The task's merge verifies in git but has no `merged` row yet: the merge
+    // step runs once to reconcile the record (AlreadyMerged), never the
+    // named repair step.
     assert!(
-        !document.body.contains("| merge |"),
-        "no merge turn ran over the crash state:\n{}",
+        document.body.contains("| merge | 01 | 1 | merged |"),
+        "the merge re-ran only to record its row:\n{}",
         document.body
     );
     assert_eq!(
@@ -2695,4 +2728,445 @@ fn two_tasks_land_as_two_commits_on_main_and_keep_their_branches() {
         );
     }
     assert_eq!(run_git(&root, &["status", "--porcelain"]), "");
+}
+
+/// Make a bare remote under `dir`, add it as `origin` in `root`, and push
+/// `main` to it. Returns the remote path.
+fn bare_remote(dir: &TempDir, root: &Path) -> PathBuf {
+    let remote = dir.path().join("remote.git");
+    fs::create_dir(&remote).expect("remote directory");
+    run_git(
+        &remote,
+        &["init", "--bare", "--initial-branch=main", "--quiet"],
+    );
+    let remote_text = remote.to_str().expect("utf8 remote path");
+    run_git(root, &["remote", "add", "origin", remote_text]);
+    run_git(root, &["push", "--quiet", "-u", "origin", "main"]);
+    remote
+}
+
+/// A repair body naming any of `needles`, or `None`.
+fn repair_containing(issue: &Path, needles: &[&str]) -> Option<String> {
+    let repairs = fs::read_dir(issue.join("repairs")).ok()?;
+    for entry in repairs.flatten() {
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        if needles.iter().all(|needle| text.contains(needle)) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_push_is_retried_after_a_fix_and_the_run_only_finishes_pushed() {
+    // EN-01: a fan-out push failure after a local squash landing leaves the
+    // task unresolved with a durable pending-push marker; the person's retry
+    // pushes again and the run reports done only once the remote matches.
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    let text = merge_only_workflow(true);
+    fs::write(crate::layout::pinned_workflow(&issue), &text).expect("workflow");
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "workflow"]);
+    let remote = bare_remote(&dir, &root);
+    let hook = remote.join("hooks/pre-receive");
+    fs::create_dir_all(hook.parent().expect("hooks folder")).expect("hooks folder");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("pre-receive hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("hook executable");
+
+    let repo = Repo::open(&root).expect("repo opens");
+    let opened = Issue::open(&issue).expect("issue opens");
+    let worktree = TaskWorktree::create(&repo, opened.task(1).expect("task 1")).expect("worktree");
+    record_branch(&issue, 1, &worktree.branch);
+    fs::write(worktree.path.join("feature.txt"), "done\n").expect("feature file");
+    run_git(&worktree.path, &["add", "feature.txt"]);
+    run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+    let remote_before = run_git(&remote, &["rev-parse", "main"]).trim().to_owned();
+
+    let graph = Workflow::parse(&text).expect("workflow parses");
+    let mut config = RunnerConfig::new(&issue, graph.clone(), FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo.clone());
+    config.max_attempts = 2;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    drop(runner);
+    let document = run_md(&issue);
+    assert_eq!(document.front.get("status"), Some("blocked"));
+    assert!(
+        document.body.contains("**Record:** push pending: task 01"),
+        "the push obligation is durable in run.md:\n{}",
+        document.body
+    );
+    assert!(
+        !document.body.contains("| merged |"),
+        "a failed push does not leave a merged row:\n{}",
+        document.body
+    );
+    assert!(
+        repair_containing(&issue, &["push"]).is_some(),
+        "the repair names the failed push"
+    );
+    let reopened = Issue::open(&issue).expect("issue reopens");
+    assert_eq!(
+        reopened.task(1).expect("task 1").status,
+        Status::ReadyForAgent,
+        "the task stays unresolved while the push is owed"
+    );
+    assert_eq!(
+        run_git(&remote, &["rev-parse", "main"]).trim(),
+        remote_before,
+        "the remote did not receive the failed push"
+    );
+
+    // Fix the remote (the hook rejected the push) and retry.
+    fs::remove_file(&hook).expect("remove hook");
+    let mut config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.max_attempts = 2;
+    config.resume = ResumeReason::Retry;
+    config.log = Box::new(MemoryLog::new());
+    let mut retried = Runner::resume(config).expect("resume");
+    assert_eq!(retried.run().expect("retry"), RunStatus::Done);
+
+    let document = run_md(&issue);
+    assert_eq!(document.front.get("status"), Some("done"));
+    assert!(
+        document.body.contains("| merge | 01 | 1 | merged |"),
+        "the retry's new attempt window records the merged row:\n{}",
+        document.body
+    );
+    assert!(
+        !document.body.contains("push pending:"),
+        "the successful push clears the obligation:\n{}",
+        document.body
+    );
+    let reopened = Issue::open(&issue).expect("issue reopens");
+    assert_eq!(
+        reopened.task(1).expect("task 1").status,
+        Status::Resolved,
+        "the task resolves only after the push succeeds"
+    );
+    let merge_commit = run_git(
+        &root,
+        &["log", "--format=%H", "--grep=^flow: merge task 01", "main"],
+    )
+    .lines()
+    .next()
+    .map(str::to_owned)
+    .expect("the merge commit");
+    assert_eq!(
+        run_git(&remote, &["rev-parse", "main"]).trim(),
+        merge_commit,
+        "the retry pushed the folded merge commit to the remote"
+    );
+    assert!(
+        run_git(&remote, &["show", "main:.scratch/demo/issues/01-first.md"])
+            .contains("**Status:** resolved"),
+        "the remote carries the folded task record"
+    );
+}
+
+#[test]
+fn a_merge_landed_before_its_record_is_pushed_on_resume() {
+    // EN-01 (crash): the squash landed on main before the run recorded it;
+    // resuming with `push = true` reconciles it, folds the record in, pushes
+    // the final commit and finishes only then.
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    let text = merge_only_workflow(true);
+    fs::write(crate::layout::pinned_workflow(&issue), &text).expect("workflow");
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "workflow"]);
+    let remote = bare_remote(&dir, &root);
+
+    let repo = Repo::open(&root).expect("repo opens");
+    let opened = Issue::open(&issue).expect("issue opens");
+    let worktree = TaskWorktree::create(&repo, opened.task(1).expect("task 1")).expect("worktree");
+    record_branch(&issue, 1, &worktree.branch);
+    fs::write(worktree.path.join("feature.txt"), "done\n").expect("feature file");
+    run_git(&worktree.path, &["add", "feature.txt"]);
+    run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+
+    // A crashed run had already written its opening record before the merge.
+    fs::write(
+        issue.join("run.md"),
+        "---\nissue: demo\nworkflow: implement\nrevision: 1\nmax_attempts: 2\nstatus: running\n\
+         started: 2026-12-27T00:00:00Z\nupdated: 2026-12-27T00:00:00Z\n---\n\n\
+         # Run: implement\n\n## Log\n\n| Step | Task | Attempt | Outcome | At |\n\
+         | --- | --- | --- | --- | --- |\n",
+    )
+    .expect("run.md");
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "flow: issue demo"]);
+    run_git(&root, &["push", "--quiet", "-u", "origin", "main"]);
+
+    // Land the squash (rebase the branch, squash-merge it with the trailers)
+    // and stop before the record is written, as a crash there would.
+    run_git(&worktree.path, &["rebase", "main"]);
+    let tip = run_git(&worktree.path, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    run_git(&root, &["merge", "--squash", "--quiet", &worktree.branch]);
+    let body = format!(
+        "flow: merge task 01 ({})\n\nSquashed task branch `{}` at {tip}.\n\n\
+         Flow-Branch: {}\nFlow-Tip: {tip}\n",
+        worktree.branch, worktree.branch, worktree.branch
+    );
+    run_git(
+        &root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "--quiet",
+            "-m",
+            &body,
+        ],
+    );
+
+    let graph = Workflow::parse(&text).expect("workflow parses");
+    let mut config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.max_attempts = 2;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::resume(config).expect("resume");
+    assert_eq!(runner.run().expect("resume run"), RunStatus::Done);
+
+    let merge_commit = run_git(
+        &root,
+        &["log", "--format=%H", "--grep=^flow: merge task 01", "main"],
+    )
+    .lines()
+    .next()
+    .map(str::to_owned)
+    .expect("the merge commit");
+    assert_eq!(
+        run_git(&remote, &["rev-parse", "main"]).trim(),
+        merge_commit,
+        "resume pushed the folded merge commit to the remote"
+    );
+    assert!(
+        run_git(&remote, &["show", "main:.scratch/demo/issues/01-first.md"])
+            .contains("**Status:** resolved"),
+        "the remote carries the reconciled record"
+    );
+}
+
+#[test]
+fn cleanup_clears_the_gate_proof_cache() {
+    // EN-04: the run's gate proofs are cleared at cleanup so a later run
+    // cannot skip gates against a stale cache.
+    const WORKFLOW: &str = r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+mode = "local"
+depends_on = []
+
+[[step]]
+id = "cleanup"
+kind = "cleanup"
+depends_on = ["merge"]
+"#;
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    fs::write(crate::layout::pinned_workflow(&issue), WORKFLOW).expect("workflow");
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "workflow"]);
+
+    let repo = Repo::open(&root).expect("repo opens");
+    let opened = Issue::open(&issue).expect("issue opens");
+    let worktree = TaskWorktree::create(&repo, opened.task(1).expect("task 1")).expect("worktree");
+    record_branch(&issue, 1, &worktree.branch);
+    fs::write(worktree.path.join("feature.txt"), "done\n").expect("feature file");
+    run_git(&worktree.path, &["add", "feature.txt"]);
+    run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+
+    let cache = root.join(".git/warp-flow-cache/gate-tree/task-01");
+    fs::create_dir_all(cache.parent().expect("cache parent")).expect("cache dir");
+    fs::write(&cache, "{\"revision\":1,\"tree\":\"x\",\"gates\":[]}\n").expect("cache file");
+
+    let graph = Workflow::parse(WORKFLOW).expect("workflow parses");
+    let mut config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.max_attempts = 2;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+    assert!(
+        !cache.exists(),
+        "cleanup removed the run's gate proof cache"
+    );
+}
+
+#[test]
+fn a_resolved_task_without_a_merged_row_still_pushes_before_closing() {
+    // EN-01: a crash between writing `resolved` and the `merged` row must not
+    // let the run close while the requested push is owed.
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    let text = merge_only_workflow(true);
+    fs::write(crate::layout::pinned_workflow(&issue), &text).expect("workflow");
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "workflow"]);
+    let remote = bare_remote(&dir, &root);
+
+    let repo = Repo::open(&root).expect("repo opens");
+    let opened = Issue::open(&issue).expect("issue opens");
+    let worktree = TaskWorktree::create(&repo, opened.task(1).expect("task 1")).expect("worktree");
+    record_branch(&issue, 1, &worktree.branch);
+    fs::write(worktree.path.join("feature.txt"), "done\n").expect("feature file");
+    run_git(&worktree.path, &["add", "feature.txt"]);
+    run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+    run_git(
+        &root,
+        &[
+            "merge",
+            "--no-ff",
+            "--quiet",
+            "-m",
+            "flow: merge task 01",
+            worktree.branch.as_str(),
+        ],
+    );
+    // The crash left the task resolved, but no `merged` row or marker exists.
+    let mut tasks = Issue::open(&issue).expect("issue opens");
+    tasks
+        .set_status(1, Status::Resolved)
+        .expect("task resolved");
+
+    let graph = Workflow::parse(&text).expect("workflow parses");
+    let mut config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.max_attempts = 2;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let remote_head = run_git(&remote, &["rev-parse", "main"]).trim().to_owned();
+    assert_ne!(
+        remote_head,
+        run_git(&remote, &["rev-list", "--max-parents=0", "main"])
+            .lines()
+            .next()
+            .expect("root"),
+        "the owed push reached the remote before the run closed"
+    );
+    assert!(
+        run_git(&remote, &["show", "main:.scratch/demo/issues/01-first.md"])
+            .contains("**Status:** resolved"),
+        "the remote carries the resolved record"
+    );
+    let document = run_md(&issue);
+    assert!(
+        !document.body.contains("push pending:"),
+        "the successful push cleared the obligation:\n{}",
+        document.body
+    );
+}
+
+#[test]
+fn cleanup_leaves_a_skipped_tasks_branch_and_worktree_in_place() {
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = root.join(".scratch/demo");
+    fs::create_dir_all(issue.join("issues")).expect("issue folder");
+    for (number, title) in [(1, "First task"), (2, "Second task")] {
+        fs::write(
+            issue.join(format!("issues/{number:02}-task.md")),
+            task_text(number, title, "ready-for-agent"),
+        )
+        .expect("task file");
+    }
+    fs::write(crate::layout::pinned_workflow(&issue), CLEANUP_WORKFLOW).expect("workflow");
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "issue"]);
+
+    let repo = Repo::open(&root).expect("repo opens");
+    let opened = Issue::open(&issue).expect("issue opens");
+    let mut worktrees = Vec::new();
+    for task in opened.tasks() {
+        let worktree = TaskWorktree::create(&repo, task).expect("worktree created");
+        record_branch(&issue, task.number, &worktree.branch);
+        worktrees.push(worktree);
+    }
+    // Task 01 lands; task 02 is skipped with its branch/worktree still present.
+    let first = &worktrees[0];
+    fs::write(first.path.join("1.txt"), "work\n").expect("work file");
+    run_git(&first.path, &["add", "1.txt"]);
+    run_git(&first.path, &["commit", "--quiet", "-m", "task work"]);
+    let tip = run_git(&first.path, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    run_git(
+        &root,
+        &["merge", "--squash", "--quiet", first.branch.as_str()],
+    );
+    let message = format!(
+        "flow: merge task 01 ({})\n\nSquashed task branch `{}` at {tip}.\n\n\
+         Flow-Branch: {}\nFlow-Tip: {tip}\n",
+        first.branch, first.branch, first.branch
+    );
+    run_git(&root, &["commit", "--quiet", "-m", &message]);
+    let landed = run_git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let mut opened = Issue::open(&issue).expect("issue opens");
+    opened.set_merged(1, &landed).expect("merged recorded");
+    opened
+        .set_status(1, crate::artifact::Status::Resolved)
+        .expect("resolved recorded");
+    opened
+        .set_skipped(2, "parked for later", "2026-01-01T00:00:00Z")
+        .expect("skipped recorded");
+
+    let workflow = Workflow::parse(CLEANUP_WORKFLOW).expect("workflow parses");
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    assert!(
+        !worktrees[0].path.exists(),
+        "the merged task's worktree is removed"
+    );
+    assert!(
+        run_git(&root, &["branch", "--list", worktrees[0].branch.as_str()])
+            .trim()
+            .is_empty(),
+        "the merged task's branch is deleted"
+    );
+    assert!(
+        worktrees[1].path.exists(),
+        "the skipped task's worktree stays"
+    );
+    assert!(
+        !run_git(&root, &["branch", "--list", worktrees[1].branch.as_str()])
+            .trim()
+            .is_empty(),
+        "the skipped task's branch stays"
+    );
+    let task = fs::read_to_string(issue.join("issues/02-task.md")).expect("task file");
+    assert!(task.contains("**Skipped:** parked for later · 2026-01-01T00:00:00Z"));
 }

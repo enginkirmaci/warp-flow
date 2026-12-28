@@ -353,7 +353,13 @@ fn open_app(
         page = Some(cx.entity());
         app
     });
-    (handle, page.expect("the window entity exists"))
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    (handle, page)
 }
 
 fn settle(cx: &mut VisualTestContext) {
@@ -769,7 +775,7 @@ fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
         "there is no top-level Workflow tab: the pinned graph is reached from the Run rail"
     );
     assert_eq!(
-        cx.update(|window, _| window.find_by_label("Show workflow").role()),
+        cx.update(|window, _| window.find_by_label("Show flow").role()),
         Some(Role::Button),
         "the Steps header's graph button is a real button"
     );
@@ -965,7 +971,7 @@ fn the_workflow_rail_template_opens_the_repository_editor_and_back_restores_the_
     click(cx, "flow-rail-node-draft");
     assert_eq!(history_len(cx, &page), 2);
     assert_eq!(selected_step(cx, &page).as_deref(), Some("draft"));
-    let template = cx.update(|window, _| window.find_by_label("Template"));
+    let template = cx.update(|window, _| window.find_by_label("Open flow"));
     assert_eq!(template.role(), Some(Role::Button));
 
     click(cx, "flow-rail-template");
@@ -1403,6 +1409,7 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
         task: Some(2),
         kind: "harness".to_owned(),
         attempt: 1,
+        round: None,
         outcome: "running".to_owned(),
         started: "2026-11-21T12:02:00Z".to_owned(),
         finished: "2026-11-21T12:07:00Z".to_owned(),
@@ -1416,6 +1423,10 @@ fn the_steps_rail_lists_the_pinned_workflow_in_derived_groups_with_real_progress
         agent_fallback: None,
         commit: None,
         output: None,
+        full_log: None,
+        output_truncated: false,
+        progress_status: None,
+        progress_at: None,
     }
     .write(&issue_dir(&repo, "run-groups"))
     .expect("step evidence");
@@ -1578,6 +1589,7 @@ fn the_run_head_shows_the_elapsed_total_and_its_phase_bar(cx: &mut TestAppContex
                 "harness".to_owned()
             },
             attempt: 1,
+            round: None,
             outcome: "done".to_owned(),
             started: "2026-11-21T11:00:00Z".to_owned(),
             finished: "2026-11-21T11:03:45Z".to_owned(),
@@ -1591,6 +1603,10 @@ fn the_run_head_shows_the_elapsed_total_and_its_phase_bar(cx: &mut TestAppContex
             agent_fallback: None,
             commit: None,
             output: None,
+            full_log: None,
+            output_truncated: false,
+            progress_status: None,
+            progress_at: None,
         }
         .write(&issue_dir(&repo, "run-timing"))
         .expect("step evidence");
@@ -2945,7 +2961,7 @@ fn the_landed_focus_shows_only_real_record_facts(cx: &mut TestAppContext) {
     assert_eq!(state.role(), Some(Role::Status));
     assert!(
         cx.update(
-            |window, _| window.find_by_label("Workflow: implement@7").role() == Some(Role::Status)
+            |window, _| window.find_by_label("Flow: implement@7").role() == Some(Role::Status)
         ),
         "the recorded workflow is a landing fact"
     );
@@ -3667,6 +3683,717 @@ fn per_task_steps_fold_their_task_lanes_and_a_click_selects_that_task(cx: &mut T
         history_len(cx, &page),
         after,
         "reselecting the same step and task is not navigation"
+    );
+
+    cleanup(home);
+}
+
+/// The timeline fixture's pinned flow: planning, a human gate, per-task build
+/// and gate, the merge queue and cleanup.
+const TIMELINE_WORKFLOW: &str = "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\
+     produces = \"spec.md\"\n\n\
+     [[step]]\nid = \"approve-plan\"\nkind = \"question\"\ndepends_on = [\"analyze\"]\n\n\
+     [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n\
+     depends_on = [\"approve-plan\"]\n\n\
+     [[step]]\nid = \"test\"\nkind = \"gate\"\ncommand = \"cargo test\"\nper_task = true\n\
+     depends_on = [\"code\"]\n\n\
+     [[step]]\nid = \"merge\"\nkind = \"merge\"\nper_task = true\ndepends_on = [\"test\"]\n\n\
+     [[step]]\nid = \"cleanup\"\nkind = \"cleanup\"\ndepends_on = [\"merge\"]\n";
+
+fn seed_timeline_repo(home: &Path, id: &str) -> PathBuf {
+    let repo = seed_repo(home, "repo-a");
+    seed_spec(&repo, id, "ready-for-agent", "Timeline run", "Body.");
+    seed_run(
+        &repo,
+        id,
+        "blocked",
+        "test@01",
+        &[
+            ("analyze", "-", 1, "done", "2026-11-21T11:00:00Z"),
+            ("approve-plan", "-", 1, "waiting", "2026-11-21T11:01:00Z"),
+            ("approve-plan", "-", 1, "done", "2026-11-21T11:02:00Z"),
+            ("code", "01", 1, "done", "2026-11-21T11:03:00Z"),
+            ("test", "01", 1, "passed", "2026-11-21T11:04:00Z"),
+            (
+                "test",
+                "01",
+                1,
+                "sent-back:code:gate_passed",
+                "2026-11-21T11:05:00Z",
+            ),
+            ("code", "01", 2, "done", "2026-11-21T11:06:00Z"),
+            ("test", "01", 2, "failed", "2026-11-21T11:08:00Z"),
+            ("merge", "01", 1, "done", "2026-11-21T11:10:00Z"),
+            ("cleanup", "-", 1, "done", "2026-11-21T11:12:00Z"),
+        ],
+    );
+    seed_workflow(&repo, id, TIMELINE_WORKFLOW);
+    seed_task(&repo, id, 1, "First task");
+    let dir = issue_dir(&repo, id);
+    std::fs::create_dir_all(dir.join("repairs")).expect("repairs folder");
+    std::fs::write(
+        dir.join("repairs/01.md"),
+        "---\nstep: test\ntask: 01\nattempt: 2\nof: 3\noutcome: failed\n\
+         at: 2026-11-21T11:08:00Z\n---\n\n# Repair 01\n\ncargo test failed on task 01\n",
+    )
+    .expect("repair");
+    seed_session(
+        &repo,
+        id,
+        "analyze.md",
+        "analyze",
+        1,
+        "I analyzed the request.",
+    );
+    for evidence in [
+        StepEvidence {
+            step: "analyze".to_owned(),
+            kind: "harness".to_owned(),
+            attempt: 1,
+            round: Some(1),
+            outcome: "done".to_owned(),
+            started: "2026-11-21T11:00:00Z".to_owned(),
+            finished: "2026-11-21T11:02:00Z".to_owned(),
+            duration_ms: 120_000,
+            session: Some("ses_analyze".to_owned()),
+            ..StepEvidence::default()
+        },
+        StepEvidence {
+            step: "approve-plan".to_owned(),
+            kind: "question".to_owned(),
+            attempt: 1,
+            round: Some(1),
+            outcome: "done".to_owned(),
+            waited_ms: Some(30_000),
+            ..StepEvidence::default()
+        },
+        StepEvidence {
+            step: "code".to_owned(),
+            task: Some(1),
+            kind: "harness".to_owned(),
+            attempt: 2,
+            round: Some(2),
+            outcome: "done".to_owned(),
+            duration_ms: 60_000,
+            ..StepEvidence::default()
+        },
+        StepEvidence {
+            step: "test".to_owned(),
+            task: Some(1),
+            kind: "gate".to_owned(),
+            attempt: 1,
+            round: Some(1),
+            outcome: "passed".to_owned(),
+            duration_ms: 5_000,
+            exit_code: Some(0),
+            ..StepEvidence::default()
+        },
+        StepEvidence {
+            step: "test".to_owned(),
+            task: Some(1),
+            kind: "gate".to_owned(),
+            attempt: 2,
+            round: Some(2),
+            outcome: "failed".to_owned(),
+            duration_ms: 10_000,
+            exit_code: Some(1),
+            output: Some("assertion failed".to_owned()),
+            ..StepEvidence::default()
+        },
+        StepEvidence {
+            step: "merge".to_owned(),
+            task: Some(1),
+            kind: "merge".to_owned(),
+            attempt: 1,
+            round: Some(1),
+            outcome: "done".to_owned(),
+            duration_ms: 2_000,
+            commit: Some("abc123def4567890".to_owned()),
+            ..StepEvidence::default()
+        },
+    ] {
+        evidence.write(&dir).expect("step evidence");
+    }
+    repo
+}
+
+#[gpui_kit::gpui::test]
+fn the_timeline_rail_derives_the_record_and_selects_the_event_step(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("timeline");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_timeline_repo(&home, "run-timeline");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 0);
+
+    // The rail's third view is reachable from the Steps header.
+    assert!(cx.debug_bounds("flow-rail-mode-workflow").is_some());
+    click(cx, "flow-rail-mode-timeline");
+    assert!(cx.debug_bounds("flow-rail-timeline").is_some());
+    assert!(
+        has_label_containing(cx, "10 events"),
+        "the count names the derived events: {:?}",
+        labels(cx)
+    );
+    for index in 0..10 {
+        assert!(
+            cx.debug_bounds(selector(&format!("flow-timeline-event-{index}")))
+                .is_some(),
+            "event {index} is drawn"
+        );
+    }
+    // Gate pass/fail, question wait/answer, edge round, merge and cleanup are
+    // all real events, in the record's chronological order.
+    for needle in [
+        "step done",
+        "waiting for your answer",
+        "answered",
+        "gate passed",
+        "gate failed",
+        "sent back to code (gate_passed)",
+        "merged",
+        "cleaned up",
+        "exit 1",
+        "cargo test failed on task 01",
+        "commit abc123def456",
+    ] {
+        assert!(
+            has_label_containing(cx, needle),
+            "the timeline names {needle:?}: {:?}",
+            labels(cx)
+        );
+    }
+
+    // Selecting an event selects its real step and task, and the record and
+    // Steps rail follow; switching back shows the same selection.
+    click(cx, "flow-timeline-event-3");
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("code"));
+    assert_eq!(
+        page.read_with(cx, |page, _| {
+            let key = page.selected_run_for_probe().expect("run open");
+            page.view_state_for_probe()
+                .selected_task_for_step(key, "code")
+        }),
+        Some(1)
+    );
+    click(cx, "flow-rail-mode-steps");
+    assert_eq!(
+        selected_step(cx, &page).as_deref(),
+        Some("code"),
+        "the selected step stays in sync with the Steps rail"
+    );
+    click(cx, "flow-rail-mode-timeline");
+
+    // Compact condenses by step/task: attempts, rounds, recorded work.
+    click(cx, "flow-timeline-mode-compact");
+    assert!(cx.debug_bounds("flow-timeline-compact-0").is_some());
+    assert!(
+        has_label_containing(cx, "2 attempts"),
+        "compact counts recorded attempts: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "rounds 1, 2"),
+        "compact lists the recorded rounds: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "recorded 10s"),
+        "compact reads the recorded duration of the test gate: {:?}",
+        labels(cx)
+    );
+    click(cx, "flow-timeline-compact-3");
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("test"));
+
+    // Raw replays the record's log rows, and a row still selects its step.
+    click(cx, "flow-timeline-mode-raw");
+    assert!(cx.debug_bounds("flow-timeline-raw-0").is_some());
+    assert!(
+        has_label_containing(cx, "| test | 01 | 2 | failed | 2026-11-21T11:08:00Z |"),
+        "raw shows the record row verbatim: {:?}",
+        labels(cx)
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_timeline_opens_for_a_paused_run(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("timeline-paused");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo,
+        "run-paused",
+        "ready-for-agent",
+        "Paused run",
+        "Body.",
+    );
+    seed_run(
+        &repo,
+        "run-paused",
+        "paused",
+        "code@01",
+        &[
+            ("analyze", "-", 1, "done", "2026-11-21T11:00:00Z"),
+            ("code", "01", 1, "done", "2026-11-21T11:03:00Z"),
+        ],
+    );
+    seed_workflow(
+        &repo,
+        "run-paused",
+        "[[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\n\
+         [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n",
+    );
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 0);
+    click(cx, "flow-rail-mode-timeline");
+    assert!(cx.debug_bounds("flow-timeline-event-0").is_some());
+    assert!(cx.debug_bounds("flow-timeline-event-1").is_some());
+    click(cx, "flow-timeline-event-1");
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("code"));
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_timeline_opens_for_a_held_result(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("timeline-held");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-held", "ready-for-agent", "Held run", "Body.");
+    seed_held_run(
+        &repo,
+        "run-held",
+        "blocked",
+        "approve-result",
+        &[
+            ("summary", "-", 1, "done", "2026-11-21T11:00:00Z"),
+            ("approve-result", "-", 1, "held", "2026-11-21T11:05:00Z"),
+        ],
+    );
+    seed_workflow(
+        &repo,
+        "run-held",
+        "[[step]]\nid = \"summary\"\nkind = \"harness\"\nskill = \"summary\"\n\n\
+         [[step]]\nid = \"approve-result\"\nkind = \"question\"\ndepends_on = [\"summary\"]\n",
+    );
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 0);
+    click(cx, "flow-rail-mode-timeline");
+    assert!(cx.debug_bounds("flow-timeline-event-0").is_some());
+    assert!(cx.debug_bounds("flow-timeline-event-1").is_some());
+    assert!(
+        has_label_containing(cx, "held"),
+        "the held row is derived from the record: {:?}",
+        labels(cx)
+    );
+    click(cx, "flow-timeline-event-1");
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("approve-result"));
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_run_screen_shows_the_budget_and_last_known_live_state_without_a_driver(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("live-stale");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-live", "ready-for-agent", "Live run", "Body.");
+    seed_workflow(
+        &repo,
+        "run-live",
+        "[[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\n",
+    );
+    seed_task(&repo, "run-live", 1, "First task");
+    let dir = issue_dir(&repo, "run-live");
+    std::fs::write(
+        dir.join("run.md"),
+        "---\nissue: run-live\nworkflow: implement\nrevision: 7\nmax_attempts: 5\n\
+         running: code@01\nstatus: running\nstarted: 2026-11-21T11:00:00Z\n\
+         updated: 2026-11-21T12:10:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n| --- | --- | --- | --- | --- |\n",
+    )
+    .expect("run.md");
+    StepEvidence {
+        step: "code".to_owned(),
+        task: Some(1),
+        kind: "harness".to_owned(),
+        attempt: 1,
+        round: Some(1),
+        outcome: "running".to_owned(),
+        started: "2026-11-21T12:00:00Z".to_owned(),
+        finished: String::new(),
+        session: Some("ses_live".to_owned()),
+        progress_status: Some("busy".to_owned()),
+        progress_at: Some("2026-11-21T12:01:00Z".to_owned()),
+        ..StepEvidence::default()
+    }
+    .write_running(&dir)
+    .expect("running evidence");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 0);
+
+    // The budget is surfaced in the Run screen and in the selected record.
+    assert!(cx.debug_bounds("flow-run-budget").is_some());
+    assert!(
+        has_label_containing(cx, "Attempt budget: 5"),
+        "the recorded budget is visible: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "attempt budget 5"),
+        "the step header repeats the run's budget: {:?}",
+        labels(cx)
+    );
+
+    // A record that says running with no worker behind it is stale history,
+    // never live motion: it names the open session and its last known state.
+    assert!(cx.debug_bounds("flow-run-focus-spinner").is_none());
+    assert!(cx.debug_bounds("flow-run-live").is_some());
+    assert!(cx.debug_bounds("flow-record-live").is_some());
+    for needle in [
+        "Last known state:",
+        "session ses_live",
+        "busy",
+        "no live worker drives it",
+    ] {
+        assert!(
+            has_label_containing(cx, needle),
+            "the stale live line names {needle:?}: {:?}",
+            labels(cx)
+        );
+    }
+    assert!(
+        !labels(cx).iter().any(|label| label.contains("elapsed")),
+        "a stale attempt never claims elapsed time: {:?}",
+        labels(cx)
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_run_overflow_menu_works_from_the_keyboard_and_returns_focus(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("menu-keyboard");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_repo(&home, "repo-a");
+    seed_spec(&repo, "run-menu", "ready-for-agent", "Menu run", "Body.");
+    seed_run(
+        &repo,
+        "run-menu",
+        "done",
+        "cleanup",
+        &[("cleanup", "-", 1, "done", "2026-11-21T11:12:00Z")],
+    );
+    seed_workflow(
+        &repo,
+        "run-menu",
+        "[[step]]\nid = \"cleanup\"\nkind = \"cleanup\"\n",
+    );
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 0);
+    let run_focus = page.read_with(cx, |page, _| page.run_focus_handle());
+
+    // The trigger is a tab stop; a click focuses it and opens the menu.
+    click(cx, "flow-run-overflow");
+    assert!(cx.debug_bounds("flow-run-menu").is_some());
+    let trigger_focus = page.read_with(cx, |page, _| page.run_menu_trigger_focus_for_probe());
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        trigger_focus,
+        "the overflow trigger takes focus"
+    );
+    // Escape closes the menu and leaves focus on the focused trigger.
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-menu").is_none(),
+        "Escape closes the overflow menu"
+    );
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        trigger_focus,
+        "Escape leaves focus on the trigger"
+    );
+    // Enter on the focused trigger opens it again without a pointer.
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-menu").is_some(),
+        "Enter opens the overflow menu from the focused trigger"
+    );
+    // ArrowDown moves focus to the first row, ArrowDown again to the second,
+    // ArrowUp back to the first; Enter activates Copy run id.
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    cx.simulate_keystrokes("up");
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-menu").is_none(),
+        "activating a row closes the menu"
+    );
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("run-menu".to_owned()),
+        "the keyboard-activated Copy run id row ran its action"
+    );
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(run_focus),
+        "closing an activated row returns focus to the Run pane"
+    );
+
+    cleanup(home);
+}
+
+/// A committed repository with one rerun-able run: two gates `a` and `b`, a
+/// blocked record whose current step is `a` (a done, b failed), or a completed
+/// record for the closed refusal.
+fn seed_rerun_probe_repo(home: &Path, status: &str) -> PathBuf {
+    let repo = home.join("repo-rerun");
+    std::fs::create_dir_all(repo.join("src")).expect("repository folder");
+    run_git(&repo, &["init", "--initial-branch=main", "--quiet"]);
+    run_git(&repo, &["config", "user.email", "probe@example.com"]);
+    run_git(&repo, &["config", "user.name", "UI Probe"]);
+    run_git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("src/lib.rs"), "alpha\n").expect("main's file");
+
+    let issue = repo.join(".scratch/demo");
+    std::fs::create_dir_all(issue.join("issues")).expect("issues folder");
+    std::fs::write(
+        issue.join("spec.md"),
+        "---\nstatus: ready-for-agent\n---\n\n# Rerun probe\n\nBody.\n",
+    )
+    .expect("spec.md");
+    let refused = status == "refused";
+    let workflow = if refused {
+        "schema = 3\nname = \"implement\"\nrevision = 7\n\n\
+         [[step]]\nid = \"code\"\nkind = \"gate\"\ncommand = \"true\"\ncwd = \".\"\n\
+         timeout_secs = 30\nper_task = true\n\n\
+         [[step]]\nid = \"merge\"\nkind = \"merge\"\nper_task = true\n\
+         depends_on = [\"code\"]\n"
+    } else {
+        "schema = 3\nname = \"implement\"\nrevision = 7\n\n\
+         [[step]]\nid = \"a\"\nkind = \"gate\"\ncommand = \"true\"\ncwd = \".\"\n\
+         timeout_secs = 30\n\n\
+         [[step]]\nid = \"b\"\nkind = \"gate\"\ncommand = \"true\"\ncwd = \".\"\n\
+         timeout_secs = 30\ndepends_on = [\"a\"]\n"
+    };
+    std::fs::write(warp_flow_core::layout::pinned_workflow(&issue), workflow)
+        .expect("workflow.toml");
+    let task = if refused {
+        "# 01: Demo\n\n**What to build:** the first task.\n**Blocked by:** None\n\
+         **Status:** resolved\n**Category:** feature\n**Branch:** agent/01-demo\n\
+         **Merged:** 1234567890abcdef\n\n- [x] done\n"
+    } else {
+        "# 01: Demo\n\n**What to build:** the first task.\n**Blocked by:** None\n\
+         **Status:** ready-for-agent\n**Category:** feature\n\n- [ ] done\n"
+    };
+    std::fs::write(issue.join("issues/01-demo.md"), task).expect("task file");
+    let rows = if status == "done" {
+        "| a | - | 1 | done | 2026-11-21T12:00:00Z |\n| b | - | 1 | done | 2026-11-21T12:01:00Z |\n"
+    } else if refused {
+        "| code | 01 | 1 | done | 2026-11-21T12:00:00Z |\n\
+         | merge | 01 | 1 | merged | 2026-11-21T12:01:00Z |\n"
+    } else {
+        "| a | - | 1 | done | 2026-11-21T12:00:00Z |\n| b | - | 1 | failed | 2026-11-21T12:01:00Z |\n"
+    };
+    let step = if refused { "code" } else { "a" };
+    let run_status = if refused { "blocked" } else { status };
+    let running = if status == "blocked" {
+        "running: a\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        issue.join("run.md"),
+        format!(
+            "---\nissue: demo\nworkflow: implement\nrevision: 7\nstep: {step}\n\
+             status: {run_status}\n{running}max_attempts: 3\nstarted: 2026-11-21T11:00:00Z\n\
+             updated: 2026-11-21T12:00:00Z\n---\n\n# Run: implement\n\n## Log\n\n\
+             | Step | Task | Attempt | Outcome | At |\n| --- | --- | --- | --- | --- |\n{rows}"
+        ),
+    )
+    .expect("run.md");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "rerun probe fixture"]);
+    repo
+}
+
+#[gpui_kit::gpui::test]
+fn rerun_from_this_step_confirms_the_affected_steps_and_records_the_window(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("rerun-ui");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_rerun_probe_repo(&home, "blocked");
+    let issue = repo.join(".scratch/demo");
+    let run_path = issue.join("run.md");
+    let run_before = std::fs::read_to_string(&run_path).expect("run.md");
+
+    let (handle, page) = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 2);
+    pump_until_bounds(cx, "flow-selected-step-rerun", "the rerun control");
+    assert!(
+        cx.debug_bounds("flow-selected-step-a").is_some(),
+        "step a is the selected step record"
+    );
+    // Wait for the background record read to carry the eligible verdict.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while has_label_containing(cx, "Checking whether this step can be rerun") {
+        assert!(Instant::now() < deadline, "the rerun verdict never landed");
+        settle(cx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        has_label_containing(cx, "Rerun from this step…"),
+        "the selected-step area offers Rerun from this step: {:?}",
+        labels(cx)
+    );
+    let base = history_len(cx, &page);
+    click(cx, "flow-selected-step-rerun");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_some(),
+        "Rerun from this step opens the shared confirmation"
+    );
+    assert_eq!(history_len(cx, &page), base + 1);
+    let content = page
+        .read_with(cx, |page, _| page.review_modal_content_for_probe())
+        .expect("the shared confirmation is open");
+    assert_eq!(content.title, "Rerun from this step");
+    assert_eq!(content.confirm_label, "Rerun from this step");
+    let will_rerun = content
+        .rows
+        .iter()
+        .find(|row| row.label == "Will rerun")
+        .map(|row| row.value.clone())
+        .expect("Will rerun row");
+    assert!(
+        will_rerun.contains("a, b"),
+        "the confirmation names the target and downstream steps: {will_rerun}"
+    );
+    assert!(
+        has_label_containing(cx, "step_windows: a@<row index>"),
+        "the confirmation names the record marker: {:?}",
+        labels(cx)
+    );
+
+    // Esc closes without sending anything and returns the history step.
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-review-modal").is_none());
+    assert_eq!(history_len(cx, &page), base);
+    assert_eq!(
+        std::fs::read_to_string(&run_path).expect("run.md"),
+        run_before,
+        "closing the modal mutates nothing"
+    );
+
+    click(cx, "flow-selected-step-rerun");
+    assert!(cx.debug_bounds("flow-review-modal").is_some());
+    click(cx, "flow-review-confirm");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "confirm closes the modal: {:?}",
+        page.read_with(cx, |page, _| page.review_modal_error_for_probe())
+    );
+    assert_eq!(history_len(cx, &page), base);
+    let mut recorded = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        settle(cx);
+        let run = std::fs::read_to_string(&run_path).expect("run.md");
+        if run.contains("step_windows: a@2") {
+            recorded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(recorded, "the engine wrote step_windows to run.md");
+    let run = warp_flow_core::Document::read(&run_path).expect("run.md parses");
+    assert_eq!(run.front.get("step_windows"), Some("a@2"));
+    assert!(
+        run.body.contains("**Record:** rerun from `a`"),
+        "{}",
+        run.body
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn rerun_from_this_step_is_disabled_with_the_reason_when_the_record_is_closed(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("rerun-ui-closed");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_rerun_probe_repo(&home, "refused");
+    let issue = repo.join(".scratch/demo");
+    let run_path = issue.join("run.md");
+    let run_before = std::fs::read_to_string(&run_path).expect("run.md");
+
+    let (handle, page) = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    open_card_from_end(cx, &page, 1);
+    pump_until_bounds(
+        cx,
+        "flow-selected-step-rerun-reason",
+        "the rerun refusal reason",
+    );
+    assert!(
+        has_label_containing(cx, "already landed"),
+        "the disabled rerun shows the engine's merge-barrier reason: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Rerun from this step…, unavailable"),
+        "the disabled control announces itself unavailable: {:?}",
+        labels(cx)
+    );
+    let base = history_len(cx, &page);
+    click(cx, "flow-selected-step-rerun");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "a disabled rerun opens nothing"
+    );
+    assert_eq!(history_len(cx, &page), base);
+    assert_eq!(
+        std::fs::read_to_string(&run_path).expect("run.md"),
+        run_before
     );
 
     cleanup(home);

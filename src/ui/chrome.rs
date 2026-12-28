@@ -14,12 +14,14 @@ use gpui::{
 };
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::A11yDisabledExt as _;
 use warpui_kit_core::A11y as _;
 use warpui_kit_core::about::AppId;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{field, icon, shell};
 
 use crate::theme;
+use crate::ui::new_run;
 use crate::ui::window::{FlowApp, Section};
 
 /// The title-bar search placeholder on Runs. It names what the board model
@@ -36,6 +38,15 @@ pub(crate) const SEARCH_REPOS_PLACEHOLDER: &str = "Search repositories…";
 /// installed family.
 pub(crate) const SEARCH_SETTINGS_PLACEHOLDER: &str = "Search settings…";
 
+/// Below this window width the title bar drops the family row, folds the
+/// search box to an icon (or a compact field while it is in use) and lets the
+/// status group shrink to its attention entry, so the controls a person needs
+/// at 940 px — New run, Refresh, the list toggle and the window buttons — keep
+/// their room instead of overlapping the search field.
+fn title_bar_narrow(window: &Window) -> bool {
+    f32::from(window.bounds().size.width) < theme::AUTO_FOLD_WIDTH
+}
+
 impl FlowApp {
     /// The title bar. Everything on it is a control island in one drag region:
     /// the controls occlude the bar's press, so a click stays a click.
@@ -44,6 +55,7 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let narrow = title_bar_narrow(window);
         let mut bar = shell::title_bar()
             .debug_selector(|| "flow-titlebar".into())
             // Windows turns this hitbox into HTCAPTION; the controls on the bar
@@ -75,21 +87,26 @@ impl FlowApp {
             // the left column carries the bar's inset and the brand, so the
             // right side can run flush to the window edge — see the kit's
             // `title_bar` for why that split is not cosmetic
-            .child(
-                shell::title_bar_left()
+            .child({
+                let mut left = shell::title_bar_left()
                     .debug_selector(|| "flow-titlebar-left".into())
                     .child(brand())
-                    .child(shell::bar_separator())
-                    // the family: the shared titlebar row
-                    .child(shell::family_links(AppId::Flow, true))
-                    // After the app links, before the search field: Back is
-                    // the shell's one history control.
-                    .child(self.back_button(cx)),
-            );
+                    .child(shell::bar_separator());
+                // The family row is the first thing a narrow bar drops: the
+                // suite links are convenience, while Back and the section's
+                // own controls are the work. It returns as soon as the
+                // window is wide enough.
+                if !narrow {
+                    left = left.child(shell::family_links(AppId::Flow, true));
+                }
+                // After the app links, before the search field: Back is the
+                // shell's one history control.
+                left.child(self.back_button(cx))
+            });
         // The search field sits between the bar's two flexible columns, so
         // the kit's symmetric inset keeps it centred. Settings and About show
         // no field: search there is deferred.
-        if let Some(search) = self.render_search_field(window) {
+        if let Some(search) = self.render_search_field(window, cx) {
             bar = bar.child(search);
         }
         let mut right = div()
@@ -102,8 +119,37 @@ impl FlowApp {
             .gap_2();
         // The global lane-status group sits after the search area and before
         // the right-hand controls.
-        if let Some(status) = self.render_status_group(cx) {
+        if let Some(status) = self.render_status_group(narrow, cx) {
             right = right.child(status);
+        }
+        // At a narrow width the Runs list auto-folds away (unless the person
+        // brings it back with the toggle or Ctrl+\). New run and Refresh live
+        // in that list's head, so the title bar keeps them reachable while the
+        // list is not drawn: the primary action never depends on the folded
+        // pane. Once the list is drawn they live there and this pair steps
+        // aside so no control is said twice.
+        if self.section == Section::Runs
+            && self.list_effectively_hidden(window)
+            && !self.settings.repos.is_empty()
+        {
+            right = right
+                .child(
+                    title_icon(
+                        "flow-runs-refresh",
+                        "Refresh the runs",
+                        "icons/icon-refresh.svg",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx)))
+                    .on_key_down(cx.listener(
+                        |this, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                this.refresh_now(cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    )),
+                )
+                .child(new_run::button(self, cx));
         }
         // The window says what it is driving in its OS title only: the bar
         // keeps its right side for the controls a person presses, and a
@@ -185,11 +231,32 @@ impl FlowApp {
     /// and the `Ctrl K` chip around the window's one search input. The box's
     /// id is its debug selector (`flow-search`) and the kit input carries the
     /// section's accessible name.
-    fn render_search_field(&self, window: &Window) -> Option<AnyElement> {
+    fn render_search_field(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.search_active() {
             return None;
         }
-        let field = field::boxed(
+        let narrow = title_bar_narrow(window);
+        // A narrow bar keeps the search one click (and Ctrl+K) away as a
+        // magnifier; focusing it or typing a query brings the compact field
+        // back so the query stays visible while it filters.
+        if narrow && !self.search_focus.is_focused(window) && self.query.is_empty() {
+            return Some(
+                title_icon(
+                    "flow-search-toggle",
+                    "Search (Ctrl+K)",
+                    "icons/icon-search.svg",
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.focus_search(window, cx)))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        this.focus_search(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .into_any_element(),
+            );
+        }
+        let mut search_box = field::boxed(
             "flow-search",
             &self.search_focus,
             window,
@@ -198,7 +265,7 @@ impl FlowApp {
         .debug_selector(|| "flow-search".into())
         .occlude()
         .flex_shrink_0()
-        .w(px(theme::scaled(360.)))
+        .w(px(theme::scaled(if narrow { 190. } else { 360. })))
         // The bar starts a window move on its own press; the field is a
         // control and must keep its press.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -211,9 +278,11 @@ impl FlowApp {
             field::input(&self.search_field)
                 .cleanable(true)
                 .aria_label(self.search_placeholder()),
-        )
-        .child(field::kbd("Ctrl K"));
-        Some(field.into_any_element())
+        );
+        if !narrow {
+            search_box = search_box.child(field::kbd("Ctrl K"));
+        }
+        Some(search_box.into_any_element())
     }
 
     /// The list toggle: the pane the shell folds away, and the one `Ctrl+\`
@@ -232,7 +301,14 @@ impl FlowApp {
         title_icon("flow-list-toggle", label, icon_path)
             .debug_selector(|| "flow-list-toggle".into())
             .test_support()
+            .track_focus(&self.list_toggle_focus)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_list(window, cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.toggle_list(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .into_any_element()
     }
 
@@ -245,6 +321,8 @@ impl FlowApp {
             .debug_selector(|| "flow-back".into())
             .a11y_button("Back")
             .aria_keyshortcuts("Alt+←")
+            .track_focus(&self.back_focus)
+            .tab_index(0)
             .test_support()
             .occlude()
             .flex_shrink_0()
@@ -256,6 +334,10 @@ impl FlowApp {
             .rounded(px(6.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(tooltip_text("Back (Alt+←)"))
+            .focus_visible(|style| style.bg(theme::raised()))
+            .when(!enabled, |button| {
+                button.aria_description("Nothing to go back to")
+            })
             .child(icon(
                 "icons/icon-arrow-left.svg",
                 px(theme::icon_medium()),
@@ -265,11 +347,17 @@ impl FlowApp {
             button = button
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::raised()))
-                .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)));
+                .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        this.go_back(window, cx);
+                        cx.stop_propagation();
+                    }
+                }));
         } else {
             button = button.opacity(0.45);
         }
-        button.into_any_element()
+        button.a11y_disabled(!enabled).into_any_element()
     }
 
     /// The rail: the two work sections, then Settings at the foot. The About
@@ -297,6 +385,11 @@ impl FlowApp {
     /// One rail item, with the pip that counts the runs waiting on a person.
     fn rail_item(&self, section: Section, waiting: usize, cx: &mut Context<Self>) -> AnyElement {
         let selector = format!("flow-rail-{}", section.key());
+        let focus = match section {
+            Section::Runs => &self.runs_rail_focus,
+            Section::Repos => &self.repos_rail_focus,
+            Section::Settings => &self.settings_rail_focus,
+        };
         let mut item = shell::rail_item(
             SharedString::from(selector.clone()),
             section.icon(),
@@ -304,6 +397,10 @@ impl FlowApp {
             self.section == section,
         )
         .debug_selector(move || selector.clone())
+        .aria_keyshortcuts(section.shortcut())
+        .track_focus(focus)
+        .tab_index(0)
+        .focus_visible(|style| style.bg(theme::raised()))
         // The kit's item carries the role and the name a screen reader hears
         // (`a11y_tab`); the suite's observation API reads the same native
         // properties, so registering the item is what lets a probe find a
@@ -313,7 +410,15 @@ impl FlowApp {
         .test_support()
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_section(section, window, cx);
-        }));
+        }))
+        .on_key_down(
+            cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.open_section(section, window, cx);
+                    cx.stop_propagation();
+                }
+            }),
+        );
         if section == Section::Runs && waiting > 0 {
             item = item.child(
                 div()
@@ -371,6 +476,7 @@ fn title_icon(
         .debug_selector(move || id.into())
         .a11y_button(label)
         .cursor_pointer()
+        .tab_index(0)
         .occlude()
         .flex_shrink_0()
         .w(px(34.))
@@ -380,6 +486,7 @@ fn title_icon(
         .justify_center()
         .rounded(px(6.))
         .hover(|style| style.bg(theme::raised()))
+        .focus_visible(|style| style.bg(theme::raised()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .tooltip(tooltip_text(label))
         .child(icon(

@@ -21,6 +21,7 @@ pub(crate) use run_record::RecordState;
 pub(crate) use run_triage::TriageEdit;
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use gpui::prelude::*;
 use gpui::{
@@ -41,6 +42,7 @@ use crate::store::{
 };
 use crate::theme;
 use crate::ui::actions::{self, Primary};
+use crate::ui::run_timing::{LiveProgress, running_evidence};
 use crate::ui::view_state::{RAIL_RATIO_MAX, RAIL_RATIO_MIN};
 use crate::ui::window::{FlowApp, ensure_document};
 
@@ -71,6 +73,8 @@ impl FlowApp {
         self.selected_run = None;
         self.run_ui.reset();
         self.answer_field
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.answer_area
             .update(cx, |state, cx| state.set_value("", window, cx));
         window.focus(&self.board_focus, cx);
         cx.notify();
@@ -183,6 +187,8 @@ impl FlowApp {
                 self.run_ui.answer_error = None;
                 self.answer_field
                     .update(cx, |state, cx| state.set_value("", window, cx));
+                self.answer_area
+                    .update(cx, |state, cx| state.set_value("", window, cx));
                 cx.notify();
             }
             Err(error) => {
@@ -199,7 +205,10 @@ impl FlowApp {
     pub(crate) fn start_run(&mut self, issue: PathBuf, cx: &mut Context<Self>) {
         match self.host.start(&issue) {
             Ok(()) => self.run_ui.action_error = None,
-            Err(error) => self.run_ui.action_error = Some(error),
+            Err(error) => {
+                self.run_ui.action_error =
+                    Some(crate::ui::preflight::error_with_fixes(&issue, error));
+            }
         }
         cx.notify();
     }
@@ -218,7 +227,10 @@ impl FlowApp {
     pub(crate) fn resume_run(&mut self, issue: PathBuf, cx: &mut Context<Self>) {
         match self.host.resume(&issue) {
             Ok(()) => self.run_ui.action_error = None,
-            Err(error) => self.run_ui.action_error = Some(error),
+            Err(error) => {
+                self.run_ui.action_error =
+                    Some(crate::ui::preflight::error_with_fixes(&issue, error));
+            }
         }
         cx.notify();
     }
@@ -233,7 +245,10 @@ impl FlowApp {
     pub(crate) fn retry_run(&mut self, issue: PathBuf, cx: &mut Context<Self>) {
         match self.host.retry(&issue) {
             Ok(()) => self.run_ui.action_error = None,
-            Err(error) => self.run_ui.action_error = Some(error),
+            Err(error) => {
+                self.run_ui.action_error =
+                    Some(crate::ui::preflight::error_with_fixes(&issue, error));
+            }
         }
         cx.notify();
     }
@@ -303,12 +318,16 @@ impl FlowApp {
         let had_question = self.run_ui.answer_for.is_some();
         let switched_run = self.run_ui.issue.as_deref() != Some(prep.dir.as_path());
         let switched_question = self.run_ui.answer_for != question_path;
-        let stale_draft = question_path.is_none() && !self.answer_field.read(cx).value().is_empty();
+        let stale_draft = question_path.is_none()
+            && (!self.answer_field.read(cx).value().is_empty()
+                || !self.answer_area.read(cx).value().is_empty());
         if switched_run || switched_question || stale_draft {
             self.run_ui.multi.clear();
             self.run_ui.answer_pending = None;
             self.run_ui.answer_error = None;
             self.answer_field
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.answer_area
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         if switched_run {
@@ -388,6 +407,7 @@ impl FlowApp {
         }
         self.run_ui.answer_for = question_path;
         self.run_ui.issue = Some(prep.dir);
+        self.ensure_run_menu_focus(cx);
         self.prepare_run_record(&prep.key, window, cx);
         self.prepare_triage(&prep.key, window, cx);
         // The first time a run opens, its rail groups start expanded so the
@@ -448,6 +468,61 @@ impl FlowApp {
             .iter()
             .find(|repo| repo.path == run.key.repo)
             .and_then(|repo| repo.driver.as_deref())
+    }
+
+    /// Another run holding `run`'s repository's run lock right now, named for
+    /// the reason a Start/Resume/Retry is disabled before the click.
+    ///
+    /// - This window's host driving another run in the repository names that
+    ///   run by issue id, by the same root-or-under-root rule `Host::begin`
+    ///   refuses with.
+    /// - Another warp-flow process holding the repository's run lock names the
+    ///   running record when the scan has one, else the lock's owner line.
+    /// - The run's own record being driven is not "busy": that is the
+    ///   `run_elsewhere` path, which keeps the takeover/gone verbs honest.
+    pub(crate) fn repo_busy_for(&self, run: &Run) -> Option<actions::RepoBusy> {
+        let repo = self
+            .snapshot
+            .repos
+            .iter()
+            .find(|repo| repo.path == run.key.repo);
+        let root = repo
+            .and_then(|repo| repo.root.as_deref())
+            .unwrap_or(run.key.repo.as_path());
+        if let Some(active) = self.host_snapshot.driving_in_repo(root) {
+            if active.issue != run.dir {
+                let id = active
+                    .issue
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| active.issue.display().to_string());
+                return Some(actions::RepoBusy::Run(id));
+            }
+            return None;
+        }
+        if self.run_driven(run) {
+            return None;
+        }
+        let driver = repo.and_then(|repo| repo.driver.as_deref())?;
+        // The repository's run lock is held by another process (or by this
+        // window's host before its snapshot named the run). Name the running
+        // record when the scan has one; otherwise the lock owner is the only
+        // honest name.
+        let other = repo.and_then(|repo| {
+            repo.runs
+                .iter()
+                .find(|other| other.dir != run.dir && other.status.is_running() && !other.archived)
+                .map(|other| other.key.id.clone())
+        });
+        if other.is_none() && run.status.is_running() {
+            // This run's own running record is the lock holder: the
+            // `run_elsewhere` path already describes it as driven elsewhere.
+            return None;
+        }
+        Some(actions::RepoBusy::Process {
+            owner: driver.to_owned(),
+            run: other,
+        })
     }
 
     /// Whether the run is being driven at all — by this window's host or by
@@ -526,6 +601,29 @@ impl FlowApp {
             }
         } else if let Some(focus) = self.render_state_focus(run, host.as_ref(), cx) {
             column = column.child(focus);
+        }
+        if let Some(band) = self.render_run_preflight(run, phase) {
+            column = column.child(band);
+        }
+        if let Some(budget) = run.attempt_budget {
+            let label = format!(
+                "Attempt budget: {budget} · {}",
+                count_word(run.attempts, "recorded attempt")
+            );
+            column = column.child(
+                div()
+                    .id("flow-run-budget")
+                    .debug_selector(|| "flow-run-budget".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(label.clone())
+                    .test_support()
+                    .w_full()
+                    .px(px(theme::scaled(20.)))
+                    .pb(px(theme::scaled(8.)))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(label),
+            );
         }
         if let Some(band) = agent_fallback_band(run) {
             column = column.child(band);
@@ -680,6 +778,64 @@ impl FlowApp {
         (window_width - rail - list).max(1.)
     }
 
+    /// The read-only preflight report for the open run, cached in the run
+    /// screen's state by the run's own visible facts so a frame does not run
+    /// git again. It is the same collected diagnosis the CLI's `doctor` prints.
+    fn run_preflight(
+        &self,
+        run: &Run,
+        phase: Option<Phase>,
+    ) -> warp_flow_core::doctor::DoctorReport {
+        let repo = self.snapshot.repo(&run.key.repo);
+        let key = crate::ui::preflight::run_preflight_key(
+            run,
+            phase,
+            repo.is_some_and(|view| view.dirty),
+            repo.and_then(|view| view.driver.clone()),
+        );
+        self.run_ui.preflight.report(key, || {
+            let mut report = warp_flow_core::doctor::doctor(&run.dir);
+            if let Some(fallback) =
+                warp_flow_core::isolation::pre_session_fallback_for_issue(&run.dir)
+            {
+                let steps = fallback.steps.join(", ");
+                report.findings.push(warp_flow_core::Diagnostic::warning(
+                    "agent-fallback",
+                    steps.clone(),
+                    format!("step(s) {steps}: {}", fallback.reason),
+                    fallback.fix,
+                ));
+            }
+            report
+        })
+    }
+
+    /// The preflight band above the state focus, shown only when the run's
+    /// state offers Start, Resume or Retry: the verbs a preflight can help a
+    /// person decide about. A running, waiting, held or finished run has no
+    /// such verb, so it draws no band.
+    fn render_run_preflight(&self, run: &Run, phase: Option<Phase>) -> Option<AnyElement> {
+        let busy = self.repo_busy_for(run);
+        let plan = actions::plan_with_busy(run, phase, self.run_elsewhere(run), busy.as_ref());
+        if !matches!(
+            plan.primary,
+            Some(Primary::Start | Primary::Resume | Primary::Retry { .. })
+        ) {
+            return None;
+        }
+        let report = self.run_preflight(run, phase);
+        let band =
+            crate::ui::preflight::render_band(&report, "flow-run-preflight", "Preflight", &[])?;
+        Some(
+            div()
+                .w_full()
+                .px(px(theme::scaled(20.)))
+                .pb(px(theme::scaled(8.)))
+                .child(band)
+                .into_any_element(),
+        )
+    }
+
     /// The state focus: what the run's real lane and record say is happening,
     /// with the existing action plan's primary. The waiting question is the
     /// focus for a question and is rendered separately.
@@ -709,7 +865,8 @@ impl FlowApp {
         if run.waiting_for_door && !phase.is_some_and(phase_moves) {
             return Some(self.render_warning_focus(run, host, cx));
         }
-        let plan = actions::plan_with(run, phase, self.run_elsewhere(run));
+        let busy = self.repo_busy_for(run);
+        let plan = actions::plan_with_busy(run, phase, self.run_elsewhere(run), busy.as_ref());
         if run.status.is_running() {
             return Some(self.render_active_focus(run, host, plan, false, cx));
         }
@@ -923,6 +1080,27 @@ impl FlowApp {
                     .child(label),
             );
         }
+        let live = running_evidence(run, &current_step, task).and_then(|evidence| {
+            LiveProgress::read(run, evidence, self.run_active(run), SystemTime::now())
+        });
+        if let Some(progress) = &live {
+            let words = progress.words();
+            band = band.child(
+                div()
+                    .id("flow-run-live")
+                    .debug_selector(|| "flow-run-live".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(words.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(if progress.live {
+                        theme::BEHIND
+                    } else {
+                        theme::text_dim()
+                    })
+                    .child(words),
+            );
+        }
         if cleanup {
             let (done, total) = run_rail::progress(run);
             let label = format!("{done}/{total} steps done");
@@ -991,6 +1169,23 @@ impl FlowApp {
                     .child(note),
             );
         }
+        // A running record whose repository is held by another run this
+        // window drives has no takeover verb; name the run it waits for.
+        if plan.primary.is_none()
+            && let Some(reason) = &plan.repo_busy
+        {
+            band = band.child(
+                div()
+                    .id("flow-run-focus-busy")
+                    .debug_selector(|| "flow-run-focus-busy".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(reason.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(reason.clone()),
+            );
+        }
         self.with_focus_action(band, run, plan, cx)
             .into_any_element()
     }
@@ -1006,7 +1201,13 @@ impl FlowApp {
         host: Option<&RunSnapshot>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let plan = actions::plan_with(run, host.map(|host| host.phase), self.run_elsewhere(run));
+        let busy = self.repo_busy_for(run);
+        let plan = actions::plan_with_busy(
+            run,
+            host.map(|host| host.phase),
+            self.run_elsewhere(run),
+            busy.as_ref(),
+        );
         let reason = run
             .stop_reason
             .clone()
@@ -1109,7 +1310,13 @@ impl FlowApp {
         host: Option<&RunSnapshot>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let plan = actions::plan_with(run, host.map(|host| host.phase), self.run_elsewhere(run));
+        let busy = self.repo_busy_for(run);
+        let plan = actions::plan_with_busy(
+            run,
+            host.map(|host| host.phase),
+            self.run_elsewhere(run),
+            busy.as_ref(),
+        );
         let clock = host
             .and_then(|host_run| host_run.finished.as_deref())
             .and_then(clock_word);
@@ -1208,7 +1415,7 @@ impl FlowApp {
                 .child(head_mono(run.workflow.clone())),
         );
         if !run.workflow.trim().is_empty() && run.workflow.trim() != "—" {
-            band = band.child(focus_fact(format!("Workflow: {}", run.workflow)));
+            band = band.child(focus_fact(format!("Flow: {}", run.workflow)));
         }
         if run.tasks_total > 0 {
             band = band.child(focus_fact(format!(
@@ -1258,7 +1465,7 @@ impl FlowApp {
                 ),
         );
         if !run.workflow.trim().is_empty() && run.workflow.trim() != "—" {
-            band = band.child(focus_fact(format!("Workflow: {}", run.workflow)));
+            band = band.child(focus_fact(format!("Flow: {}", run.workflow)));
         }
         if let Some(reason) = run
             .stop_reason
@@ -1299,29 +1506,50 @@ impl FlowApp {
             Primary::Retry { .. } => "flow-run-focus-retry",
         };
         let issue = run.dir.clone();
+        let busy = plan.repo_busy.clone();
+        let enabled = blocked.is_none() && busy.is_none();
+        let reason = busy
+            .clone()
+            .or_else(|| blocked.map(str::to_owned))
+            .or_else(|| plan.primary_reason.map(str::to_owned));
         let button = action_button(
             primary.id(),
             primary.word(),
             primary.filled(),
             Some(primary.icon()),
-            blocked.is_none(),
-            blocked.or(plan.primary_reason),
+            enabled,
+            reason.as_deref(),
             cx.listener(move |this, _, _, cx| match primary {
+                _ if !enabled => {}
                 Primary::Start if this.triage_blocks_start(cx) => {}
                 Primary::Start => this.start_run(issue.clone(), cx),
                 Primary::Resume => this.resume_run(issue.clone(), cx),
                 Primary::Retry { .. } => this.retry_run(issue.clone(), cx),
             }),
         );
-        Some(
-            div()
-                .debug_selector(move || focus_selector.into())
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(button)
-                .into_any_element(),
-        )
+        let mut row = div()
+            .debug_selector(move || focus_selector.into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(button);
+        // The repository-busy reason is visible text beside the disabled
+        // verb, not only a tooltip: the person sees why Start/Resume waits
+        // and which run it waits for before any click.
+        if let Some(reason) = &busy {
+            row = row.child(
+                div()
+                    .id("flow-run-primary-hint")
+                    .debug_selector(|| "flow-run-primary-hint".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(reason.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(reason.clone()),
+            );
+        }
+        Some(row.into_any_element())
     }
 
     fn with_focus_action(
@@ -1487,7 +1715,13 @@ impl FlowApp {
 
         // The footer names the same verb the head shows: a harness block must
         // not read "Retry gate", and a run with no failing step continues.
-        let plan = actions::plan_with(run, host.map(|host| host.phase), self.run_elsewhere(run));
+        let busy = self.repo_busy_for(run);
+        let plan = actions::plan_with_busy(
+            run,
+            host.map(|host| host.phase),
+            self.run_elsewhere(run),
+            busy.as_ref(),
+        );
         let retry_word = plan.primary.map_or("Resume", Primary::word);
         if let Some(action) = self.focus_action_element(run, plan, cx) {
             card = card.child(action);
@@ -1514,6 +1748,7 @@ impl FlowApp {
     /// path. The pending line keeps a second approval off the card until the
     /// next scan clears the durable marker.
     fn render_held_focus(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.repo_busy_for(run).map(|busy| busy.reason());
         let reason = run
             .stop_reason
             .as_deref()
@@ -1574,6 +1809,20 @@ impl FlowApp {
                     .text_color(theme::text_dim())
                     .child(reason),
             );
+        if let Some(busy) = &busy {
+            card = card.child(
+                div()
+                    .id("flow-run-held-busy")
+                    .debug_selector(|| "flow-run-held-busy".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(busy.clone())
+                    .test_support()
+                    .mt(px(8.))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_dim())
+                    .child(busy.clone()),
+            );
+        }
         if pending {
             card = card.child(
                 div()
@@ -1590,15 +1839,20 @@ impl FlowApp {
         } else {
             let key = run.key.clone();
             let issue = run.dir.clone();
+            let busy_reason = busy.clone();
+            let approve_enabled = busy_reason.is_none();
             card = card.child(div().mt(px(10.)).flex().items_center().gap(px(8.)).child(
                 action_button(
                     "flow-run-approve-result",
                     "Approve result",
                     true,
                     Some("icons/icon-check.svg"),
-                    true,
-                    None,
+                    approve_enabled,
+                    busy_reason.as_deref(),
                     cx.listener(move |this, _, window, cx| {
+                        if !approve_enabled {
+                            return;
+                        }
                         // The engine's own verdict names the result gate and
                         // reports an in-flight worker; the confirm dispatch is
                         // still the authority.
@@ -1630,13 +1884,16 @@ impl FlowApp {
     /// a held result can never offer a verb the engine would refuse.
     pub(crate) fn render_run_actions(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
         let host_run = self.host_snapshot.run(&run.dir);
-        let plan = actions::plan_with(
+        let busy = self.repo_busy_for(run);
+        let plan = actions::plan_with_busy(
             run,
             host_run.map(|host_run| host_run.phase),
             self.run_elsewhere(run),
+            busy.as_ref(),
         );
         let open = self.run_ui.run_menu_open;
         let anchor = std::rc::Rc::clone(&self.run_ui.run_menu_anchor);
+        let trigger_focus = self.run_ui.record.menu_trigger.clone();
         let mut slot = div()
             .debug_selector(|| "flow-run-actions".into())
             .relative()
@@ -1653,6 +1910,13 @@ impl FlowApp {
                     .test_support()
                     .cursor_pointer()
                     .tab_index(0)
+                    .when(trigger_focus.is_some(), |trigger| {
+                        trigger.track_focus(
+                            trigger_focus
+                                .as_ref()
+                                .expect("the trigger focus stop exists"),
+                        )
+                    })
                     .focus_visible(|style| style.bg(theme::raised()))
                     .flex()
                     .items_center()
@@ -1660,7 +1924,15 @@ impl FlowApp {
                     .size(px(theme::scaled(30.)))
                     .rounded(px(6.))
                     .hover(|style| style.bg(theme::raised()))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if let Some(handle) = &this.run_ui.record.menu_trigger {
+                                window.focus(handle, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_prepaint(move |bounds, _, _| {
                         *anchor.borrow_mut() = Some(bounds);
                     })
@@ -1668,9 +1940,40 @@ impl FlowApp {
                         if open {
                             this.close_run_menu(cx);
                         } else {
-                            this.refresh_explain_availability(cx);
-                            this.run_ui.run_menu_open = true;
-                            cx.notify();
+                            this.open_run_menu(cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        // Enter/Space toggle the menu explicitly, the way a
+                        // button does; ArrowDown/ArrowUp open it too, and the
+                        // next Arrow key enters the first/last row once the
+                        // menu has painted its focus stops.
+                        match event.keystroke.key.as_str() {
+                            "enter" | "space" | " " => {
+                                if this.run_ui.run_menu_open {
+                                    this.close_run_menu(cx);
+                                } else {
+                                    this.open_run_menu(cx);
+                                }
+                                cx.stop_propagation();
+                            }
+                            "escape" if this.run_ui.run_menu_open => {
+                                this.close_run_menu(cx);
+                                cx.stop_propagation();
+                            }
+                            "down" | "up" => {
+                                if this.run_ui.run_menu_open {
+                                    this.focus_run_menu_edge(
+                                        event.keystroke.key == "down",
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.open_run_menu(cx);
+                                }
+                                cx.stop_propagation();
+                            }
+                            _ => {}
                         }
                     }))
                     .child(icon(
@@ -1701,9 +2004,75 @@ impl FlowApp {
     /// armed inside it. The waiting card's own Abandon is a separate control.
     pub(crate) fn close_run_menu(&mut self, cx: &mut Context<Self>) {
         self.run_ui.run_menu_open = false;
+        self.run_ui.record.menu_cursor = None;
         self.run_ui.abandon_confirm = None;
         self.run_ui.delete_confirm = None;
         cx.notify();
+    }
+
+    /// Open the overflow menu: refresh the read-only Explain availability and
+    /// make sure the row focus stops exist.
+    fn open_run_menu(&mut self, cx: &mut Context<Self>) {
+        self.refresh_explain_availability(cx);
+        self.ensure_run_menu_focus(cx);
+        self.run_ui.record.menu_cursor = None;
+        self.run_ui.run_menu_open = true;
+        cx.notify();
+    }
+
+    /// Allocate the overflow menu's focus stops once per open run: the trigger
+    /// and the rows Arrow keys cycle through.
+    fn ensure_run_menu_focus(&mut self, cx: &mut Context<Self>) {
+        if self.run_ui.record.menu_trigger.is_none() {
+            self.run_ui.record.menu_trigger = Some(cx.focus_handle());
+        }
+        while self.run_ui.record.menu_rows.len() < 12 {
+            self.run_ui.record.menu_rows.push(cx.focus_handle());
+        }
+    }
+
+    /// Close the overflow menu and return keyboard focus to the Run pane.
+    fn close_run_menu_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_run_menu(cx);
+        window.focus(&self.run_focus, cx);
+    }
+
+    /// Focus the first (`first`) or last rendered menu row from the trigger.
+    fn focus_run_menu_edge(&mut self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.run_ui.record.menu_row_count.get();
+        if count == 0 {
+            return;
+        }
+        let index = if first { 0 } else { count - 1 };
+        self.focus_run_menu_row_at(index, window, cx);
+    }
+
+    /// Move focus to the next/previous rendered menu row, wrapping around the
+    /// rows that are actually enabled and drawn.
+    pub(crate) fn focus_run_menu_row(
+        &mut self,
+        index: usize,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.run_ui.record.menu_row_count.get();
+        if count == 0 {
+            return;
+        }
+        let next = if forward {
+            (index + 1) % count
+        } else {
+            (index + count - 1) % count
+        };
+        self.focus_run_menu_row_at(next, window, cx);
+    }
+
+    fn focus_run_menu_row_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.run_ui.record.menu_rows.get(index).cloned() {
+            self.run_ui.record.menu_cursor = Some(index);
+            window.focus(&handle, cx);
+        }
     }
 
     /// The overflow menu itself: Pause or Resume by the action plan's own
@@ -1716,6 +2085,20 @@ impl FlowApp {
     ) -> AnyElement {
         let anchor = std::rc::Rc::clone(&self.run_ui.run_menu_anchor);
         let host = self.host_snapshot.run(&run.dir);
+        // Hand the keyboard row focus stops out in render order, only for the
+        // rows that are enabled and drawn. Arrow keys wrap around the rendered
+        // count, so a hidden Pause or a disabled Resume is never a dead stop.
+        let menu_focus = self.run_ui.record.menu_rows.clone();
+        let mut focus_index = 0usize;
+        let mut slot_for = |enabled: bool| -> Option<(usize, gpui::FocusHandle)> {
+            if !enabled {
+                return None;
+            }
+            let index = focus_index;
+            let handle = menu_focus.get(index).cloned();
+            focus_index += 1;
+            handle.map(|handle| (index, handle))
+        };
         let mut menu = controls::popover_card()
             .id("flow-run-menu")
             .debug_selector(|| "flow-run-menu".into())
@@ -1741,20 +2124,20 @@ impl FlowApp {
         if let Some(pause) = plan.pause {
             let issue = run.dir.clone();
             let enabled = pause.enabled;
-            let row = controls::menu_row_with_icon(
+            let slot = slot_for(enabled);
+            let row = run_menu_row(
                 "flow-run-pause",
                 "Pause run",
                 "icons/icon-pause.svg",
                 theme::text_dim(),
-                None,
                 false,
-                theme::font_control(),
-                cx.listener(move |this, _, _, cx| {
-                    if enabled {
-                        this.close_run_menu(cx);
-                        this.pause_run(issue.clone(), cx);
-                    }
-                }),
+                enabled,
+                slot,
+                cx,
+                move |this, window, cx| {
+                    this.close_run_menu_to(window, cx);
+                    this.pause_run(issue.clone(), cx);
+                },
             );
             menu = menu.child(if pause.enabled {
                 row
@@ -1771,53 +2154,138 @@ impl FlowApp {
         }
         if matches!(plan.primary, Some(Primary::Resume)) {
             let issue = run.dir.clone();
-            menu = menu.child(controls::menu_row_with_icon(
+            let enabled = plan.repo_busy.is_none();
+            let slot = slot_for(enabled);
+            let row = run_menu_row(
                 "flow-run-menu-resume",
                 "Resume run",
                 "icons/icon-play.svg",
                 theme::text_dim(),
-                None,
                 false,
-                theme::font_control(),
-                cx.listener(move |this, _, _, cx| {
-                    this.close_run_menu(cx);
+                enabled,
+                slot,
+                cx,
+                move |this, window, cx| {
+                    this.close_run_menu_to(window, cx);
                     this.resume_run(issue.clone(), cx);
-                }),
-            ));
+                },
+            );
+            if let Some(reason) = &plan.repo_busy {
+                menu = menu.child(
+                    div()
+                        .id("flow-run-menu-resume-slot")
+                        .opacity(0.55)
+                        .tooltip(tooltip_text(reason.clone()))
+                        .child(row)
+                        .into_any_element(),
+                );
+            } else {
+                menu = menu.child(row);
+            }
+        }
+        // A held result's one verb besides Abandon is Approve result; the
+        // held card owns the button and its confirmation, and the menu names
+        // the same command so the overflow never offers Resume instead.
+        if run.is_held() {
+            let key = run.key.clone();
+            let issue = run.dir.clone();
+            let enabled = plan.repo_busy.is_none();
+            let slot = slot_for(enabled);
+            let row = run_menu_row(
+                "flow-run-menu-approve-result",
+                "Approve result",
+                "icons/icon-check.svg",
+                theme::text_dim(),
+                false,
+                enabled,
+                slot,
+                cx,
+                move |this, window, cx| {
+                    this.close_run_menu_to(window, cx);
+                    let held = this.host.held_result_eligibility(&issue).ok();
+                    this.open_held_result_modal(key.clone(), held, window, cx);
+                },
+            );
+            if let Some(reason) = &plan.repo_busy {
+                menu = menu.child(
+                    div()
+                        .id("flow-run-menu-approve-slot")
+                        .opacity(0.55)
+                        .tooltip(tooltip_text(reason.clone()))
+                        .child(row)
+                        .into_any_element(),
+                );
+            } else {
+                menu = menu.child(row);
+            }
         }
 
         let id = run.key.id.clone();
-        menu = menu.child(controls::menu_row_with_icon(
+        let slot = slot_for(true);
+        menu = menu.child(run_menu_row(
             "flow-run-copy-id",
             "Copy run id",
             "icons/icon-copy.svg",
             theme::text_dim(),
-            None,
             false,
-            theme::font_control(),
-            cx.listener(move |this, _, _, cx| {
-                this.close_run_menu(cx);
+            true,
+            slot,
+            cx,
+            move |this, window, cx| {
+                this.close_run_menu_to(window, cx);
                 cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
                 cx.notify();
-            }),
+            },
         ));
 
         let dir = run.dir.clone();
-        menu = menu.child(controls::menu_row_with_icon(
+        let slot = slot_for(true);
+        menu = menu.child(run_menu_row(
             "flow-run-open-folder",
             "Open run folder",
             "icons/icon-folder.svg",
             theme::text_dim(),
-            None,
             false,
-            theme::font_control(),
-            cx.listener(move |this, _, _, cx| {
-                this.close_run_menu(cx);
+            true,
+            slot,
+            cx,
+            move |this, window, cx| {
+                this.close_run_menu_to(window, cx);
                 this.open_run_folder(dir.clone(), cx);
-            }),
+            },
         ));
-        if let Some(row) = self.render_explain_menu_row(run, host, cx) {
-            menu = menu.child(row);
+        if explain::state_eligible(run, host).is_ok() {
+            if self.explain_trigger_state(run, host).is_ok() {
+                // The enabled explanation row is the same keyboard-capable row
+                // as the rest of this menu; a disabled or pending one keeps
+                // the existing row that announces its reason.
+                let key = run.key.clone();
+                let slot = slot_for(true);
+                let row = run_menu_row(
+                    "flow-run-explain-menu-row",
+                    "Explain this failure",
+                    "icons/icon-send.svg",
+                    theme::text_dim(),
+                    false,
+                    true,
+                    slot,
+                    cx,
+                    move |this, window, cx| {
+                        this.close_run_menu_to(window, cx);
+                        this.start_explain(&key, window, cx);
+                    },
+                );
+                menu = menu.child(
+                    div()
+                        .id("flow-run-explain-menu-slot")
+                        .debug_selector(|| "flow-run-explain-menu".into())
+                        .cursor_pointer()
+                        .child(row)
+                        .into_any_element(),
+                );
+            } else if let Some(row) = self.render_explain_menu_row(run, host, cx) {
+                menu = menu.child(row);
+            }
         }
 
         // Archiving is a reversible hide, so it sits above the destructive
@@ -1833,7 +2301,8 @@ impl FlowApp {
         let can_archive = run.archived || !moving;
         let issue = run.dir.clone();
         let archived = run.archived;
-        let row = controls::menu_row_with_icon(
+        let slot = slot_for(can_archive);
+        let row = run_menu_row(
             "flow-run-archive",
             if archived {
                 "Restore run"
@@ -1842,16 +2311,14 @@ impl FlowApp {
             },
             "icons/icon-box.svg",
             theme::text_dim(),
-            None,
             false,
-            theme::font_control(),
-            cx.listener(move |this, _, _, cx| {
-                if !can_archive {
-                    return;
-                }
-                this.close_run_menu(cx);
+            can_archive,
+            slot,
+            cx,
+            move |this, window, cx| {
+                this.close_run_menu_to(window, cx);
                 this.archive_run(issue.clone(), !archived, cx);
-            }),
+            },
         );
         menu = menu.child(if can_archive {
             row
@@ -1876,7 +2343,8 @@ impl FlowApp {
                     Phase::Starting | Phase::Running | Phase::Pausing | Phase::Finishing
                 )
             });
-            let row = controls::menu_row_with_icon(
+            let slot = slot_for(!stopping);
+            let row = run_menu_row(
                 "flow-run-delete",
                 if armed {
                     "Click again to delete"
@@ -1885,21 +2353,19 @@ impl FlowApp {
                 },
                 "icons/icon-trash.svg",
                 theme::DANGER,
-                None,
                 true,
-                theme::font_control(),
-                cx.listener(move |this, _, _, cx| {
-                    if stopping {
-                        return;
-                    }
+                !stopping,
+                slot,
+                cx,
+                move |this, window, cx| {
                     if this.run_ui.delete_confirm.as_ref() == Some(&key) {
-                        this.close_run_menu(cx);
+                        this.close_run_menu_to(window, cx);
                         this.delete_run(key.clone(), cx);
                     } else {
                         this.run_ui.delete_confirm = Some(key.clone());
                         cx.notify();
                     }
-                }),
+                },
             );
             menu = menu
                 .child(div().my(px(4.)).h(px(1.)).w_full().bg(theme::hairline()))
@@ -1931,7 +2397,8 @@ impl FlowApp {
             let key = run.key.clone();
             let issue = run.dir.clone();
             let enabled = abandon.enabled;
-            let row = controls::menu_row_with_icon(
+            let slot = slot_for(enabled);
+            let row = run_menu_row(
                 "flow-run-abandon",
                 if armed {
                     "Click again to abandon"
@@ -1940,21 +2407,19 @@ impl FlowApp {
                 },
                 "icons/icon-close.svg",
                 theme::DANGER,
-                None,
                 true,
-                theme::font_control(),
-                cx.listener(move |this, _, _, cx| {
-                    if !enabled {
-                        return;
-                    }
+                enabled,
+                slot,
+                cx,
+                move |this, window, cx| {
                     if this.run_ui.abandon_confirm.as_ref() == Some(&key) {
-                        this.close_run_menu(cx);
+                        this.close_run_menu_to(window, cx);
                         this.abandon_run(issue.clone(), cx);
                     } else {
                         this.run_ui.abandon_confirm = Some(key.clone());
                         cx.notify();
                     }
-                }),
+                },
             );
             menu = menu
                 .child(div().my(px(4.)).h(px(1.)).w_full().bg(theme::hairline()))
@@ -1971,6 +2436,8 @@ impl FlowApp {
                         .into_any_element()
                 });
         }
+        drop(slot_for);
+        self.run_ui.record.menu_row_count.set(focus_index);
         menu.into_any_element()
     }
 
@@ -2002,6 +2469,117 @@ impl FlowApp {
 // ---- small rendering helpers ----------------------------------------------
 
 /// A state focus band: the main column's flat strip, separated by a hairline.
+/// The overflow trigger's focus stop, for the keyboard probes.
+impl FlowApp {
+    pub fn run_menu_trigger_focus_for_probe(&self) -> Option<gpui::FocusHandle> {
+        self.run_ui.record.menu_trigger.clone()
+    }
+}
+
+/// One run-overflow menu row that works with a keyboard and a screen reader.
+///
+/// The shared `controls::menu_row_with_icon` is mouse-only; this one carries
+/// the same look with a real focus stop, role and label, Enter/Space
+/// activation through the shared click path, ArrowUp/ArrowDown moving between
+/// rows, and Escape closing the menu and returning focus to the Run pane.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a menu row is id, label, glyph, ink, destructive, enabled, cx and its action; grouping them would only move the positional list into a struct"
+)]
+fn run_menu_row(
+    selector: &'static str,
+    label: impl Into<SharedString>,
+    glyph: &'static str,
+    ink: gpui::Rgba,
+    destructive: bool,
+    enabled: bool,
+    slot: Option<(usize, gpui::FocusHandle)>,
+    cx: &mut Context<FlowApp>,
+    on_activate: impl Fn(&mut FlowApp, &mut Window, &mut Context<FlowApp>) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    let text_color = if destructive {
+        theme::DANGER
+    } else {
+        theme::text()
+    };
+    let a11y_label = label.clone();
+    let visible = label.clone();
+    let row_index = slot.as_ref().map(|(index, _)| *index);
+    let on_activate = std::rc::Rc::new(on_activate);
+    let click_activate = std::rc::Rc::clone(&on_activate);
+    let key_activate = on_activate;
+    let mut row = div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .a11y_menu_item(a11y_label)
+        .test_support()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(theme::scaled(12.)))
+        .min_h(px(theme::scaled(32.)))
+        .px(px(theme::scaled(12.)))
+        .rounded(px(6.))
+        .text_size(px(theme::font_control()))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(text_color);
+    if let Some((_, handle)) = &slot {
+        row = row.track_focus(handle).tab_index(0);
+    }
+    row.when(enabled, |row| {
+        row.cursor_pointer()
+            .focus_visible(|style| style.bg(theme::raised()))
+            .hover(|style| style.bg(theme::raised()))
+    })
+    .when(!enabled, |row| row.opacity(0.45))
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(cx.listener(move |this, _, window, cx| {
+        if enabled {
+            click_activate(this, window, cx);
+        }
+    }))
+    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+        match event.keystroke.key.as_str() {
+            "enter" | "space" | " " => {
+                if enabled {
+                    key_activate(this, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            "escape" => {
+                this.close_run_menu(cx);
+                window.focus(&this.run_focus, cx);
+                cx.stop_propagation();
+            }
+            "down" => {
+                if let Some(index) = row_index {
+                    this.focus_run_menu_row(index, true, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            "up" => {
+                if let Some(index) = row_index {
+                    this.focus_run_menu_row(index, false, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }))
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(theme::scaled(12.)))
+            .flex_1()
+            .min_w(px(0.))
+            .child(icon(glyph, px(16.), ink))
+            .child(div().min_w_0().flex_1().truncate().child(visible)),
+    )
+    .into_any_element()
+}
+
 fn focus_band(selector: &'static str) -> gpui::Div {
     div()
         .debug_selector(move || selector.into())
@@ -2262,6 +2840,7 @@ fn state_color(state: StepState) -> gpui::Rgba {
         StepState::Waiting => theme::CHANGES,
         StepState::Idle => theme::text_dim(),
         StepState::Skipped => theme::text_muted(),
+        StepState::Held => theme::CHANGES,
     }
 }
 
@@ -2273,6 +2852,7 @@ fn state_icon(state: StepState) -> &'static str {
         StepState::Waiting => "icons/icon-shield.svg",
         StepState::Idle => "icons/icon-clock.svg",
         StepState::Skipped => "icons/icon-minus.svg",
+        StepState::Held => "icons/icon-shield.svg",
     }
 }
 
@@ -2319,7 +2899,7 @@ fn is_blocked(run: &Run, phase: Option<Phase>) -> bool {
 /// question. The marker is what separates it from an ordinary block or a
 /// failed gate; a closed record and an open question keep their own focuses.
 fn is_held(run: &Run) -> bool {
-    run.held_result && run.status.is_blocked() && run.question.is_none()
+    run.is_held()
 }
 
 fn is_paused(run: &Run, phase: Option<Phase>) -> bool {
@@ -2641,6 +3221,7 @@ mod tests {
             StepState::Waiting,
             StepState::Idle,
             StepState::Skipped,
+            StepState::Held,
         ] {
             let path = state_icon(state);
             assert!(

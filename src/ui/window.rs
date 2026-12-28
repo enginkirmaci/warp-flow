@@ -23,7 +23,7 @@ use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton,
     ScrollHandle, SharedString, Window, div, px, relative,
 };
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use warpui_kit_core::A11y as _;
 use warpui_kit_core::list_nav::ListKey;
 use warpui_kit_core::pane_nav::PaneNav;
@@ -36,7 +36,10 @@ use crate::author_host::{AuthorRequest, AuthorSnapshot, AuthorStartError, Author
 use crate::door::SharedBoard;
 use crate::host::{self, Host, HostSnapshot};
 use crate::notify::{self, NoticeKind};
-use crate::store::{self, FlowSource, FlowView, RunFilter, RunKey, RunState, Snapshot, StepState};
+use crate::store::{
+    self, FlowSource, FlowView, LastRunView, LastView, RunFilter, RunKey, RunState, Snapshot,
+    StepState,
+};
 use crate::theme;
 use crate::ui::history::History;
 use crate::ui::repo_flows::RepoFlowsEvent;
@@ -62,6 +65,17 @@ gpui::actions!(
         /// Focuses and selects the title-bar search field on Runs and Repos;
         /// `Ctrl/Cmd+K` answers to it.
         FocusSearch,
+        /// Opens the Runs section; `Ctrl+1` answers to it.
+        OpenRuns,
+        /// Opens the Repos section; `Ctrl+2` answers to it.
+        OpenRepos,
+        /// Opens the Settings section; `Ctrl+3` answers to it.
+        OpenSettings,
+        /// Opens the global command palette; `Ctrl/Cmd+P` answers to it.
+        OpenPalette,
+        /// Opens the contextual action panel for the selected item;
+        /// `Ctrl+Shift+A` answers to it.
+        OpenActionPanel,
     ]
 );
 
@@ -112,6 +126,16 @@ impl Section {
             Self::Runs => "icons/icon-flow.svg",
             Self::Repos => "icons/icon-repos.svg",
             Self::Settings => "icons/icon-cog.svg",
+        }
+    }
+
+    /// The keyboard shortcut that opens this section, as the rail's
+    /// accessibility label and the shortcuts sheet spell it.
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Self::Runs => "Ctrl+1",
+            Self::Repos => "Ctrl+2",
+            Self::Settings => "Ctrl+3",
         }
     }
 
@@ -188,6 +212,9 @@ enum PendingNav {
         flow: Option<FlowRef>,
         path: PathBuf,
     },
+    /// **Create from default menu** on a repository with no flows: open the
+    /// flow-scoped editor on the legacy slot with the shipped default menu.
+    CreateFirstFlow { repo: PathBuf },
     /// The repository flow view's **Back to repositories** was pressed.
     BackToRepositories,
     /// The Add repository page accepted a resolved path.
@@ -196,6 +223,49 @@ enum PendingNav {
     AddRepoCancel,
     /// The Add repository page's **Back to repositories** breadcrumb.
     AddRepoBackToRepositories,
+}
+
+/// What the flow editor's unsaved-changes guard will do once the person picks
+/// Save or Discard. Every navigation that would replace the editor's working
+/// copy stores its own continuation here, so Cancel simply drops it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlowGuardAction {
+    /// Title-bar Back / `Alt+←`.
+    GoBack,
+    /// The page head's **Back to <repo>**.
+    FlowEditorBack,
+    /// A rail section switch (including pressing Repos again).
+    OpenSection(Section),
+    /// A repository row selection (or All Repos) in the left list.
+    SelectRepo(Option<PathBuf>),
+    /// A flow card's route to the flow-scoped editor.
+    OpenFlowEditor {
+        repo: PathBuf,
+        flow: Option<FlowRef>,
+        path: PathBuf,
+    },
+    /// The Run rail's **Template** hand-off.
+    OpenRunTemplate(PathBuf),
+    /// Opening a run from a row or card.
+    OpenRun(RunKey),
+    /// Opening the Add repository page over the editor.
+    AddRepo,
+    /// Closing the window.
+    CloseWindow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowGuardPhase {
+    Asking,
+    Saving,
+    Error,
+}
+
+/// The flow editor's Save / Discard / Cancel guard while a navigation waits.
+struct FlowGuard {
+    action: FlowGuardAction,
+    phase: FlowGuardPhase,
+    error: Option<String>,
 }
 
 /// The authoring seam a window without the app's authoring host gets: probes
@@ -251,7 +321,11 @@ pub(crate) struct ViewSnapshot {
     /// The flow identity the Repos section is showing in Flow detail or the
     /// flow-scoped editor; `None` for the repository flow view.
     pub(crate) flow_route: Option<FlowRoute>,
+    /// What the run's Template hand-off pinned while its repository flow is
+    /// edited, so Back restores the pinned-run banner with the view.
+    pub(crate) template_pin: Option<crate::ui::screens::workflow::TemplatePin>,
     pub(crate) filter: RunFilter,
+    pub(crate) attention_first: bool,
     pub(crate) query: String,
     pub(crate) list_hidden: bool,
     pub(crate) view_state: ViewState,
@@ -270,7 +344,9 @@ impl PartialEq for ViewSnapshot {
             && self.run_tab == other.run_tab
             && self.selected_repo == other.selected_repo
             && self.flow_route == other.flow_route
+            && self.template_pin == other.template_pin
             && self.filter == other.filter
+            && self.attention_first == other.attention_first
             && self.query == other.query
             && self.list_hidden == other.list_hidden
             && self.view_state == other.view_state
@@ -359,6 +435,9 @@ pub(crate) struct RunScreenState {
     /// The explicit read-only "Explain this failure" action: passive Agent
     /// availability, at most one request, and its result or named error.
     pub explain: crate::ui::run_explain::ExplainState,
+    /// The Run screen's read-only preflight report, cached by the run's own
+    /// visible facts so a frame does not re-run git. It resets with the pane.
+    pub preflight: crate::ui::preflight::PreflightCache,
 }
 
 impl RunScreenState {
@@ -450,6 +529,10 @@ pub struct FlowApp {
     pub(crate) view_state: ViewState,
     /// Which runs the run column lists.
     pub(crate) filter: RunFilter,
+    /// The default Attention First board lens: Waiting on you + Blocked in
+    /// those two lanes. It is view state, mutually exclusive with `filter`;
+    /// `All runs` (or any ordinary filter) turns it off.
+    pub(crate) attention_first: bool,
     /// The title-bar search query; empty until the search UI (Task 14) writes
     /// it. Never persisted.
     pub(crate) query: String,
@@ -462,8 +545,39 @@ pub struct FlowApp {
     /// Whether the title bar's Run statuses popover is open. It is memory-only
     /// and never part of the history snapshot or disk state.
     pub(crate) status: crate::ui::status_group::StatusState,
+    /// The command palette / contextual action panel overlay: memory-only
+    /// view state, never part of the history snapshot or disk state.
+    pub(crate) palette: crate::ui::palette::PaletteState,
+    /// The status-group trigger's focus handle, so closing the popover returns
+    /// focus to the control that opened it.
+    pub(crate) status_focus: FocusHandle,
+    /// The status popover's roving list focus and cursor: one tab stop whose
+    /// arrows walk every listed run and Enter opens it.
+    pub(crate) status_list_focus: FocusHandle,
+    pub(crate) status_cursor: Rc<RefCell<usize>>,
     /// Whether the board's filter menu is open.
     pub(crate) filter_open: bool,
+    /// The filter trigger's focus handle, so Escape and a chosen row return
+    /// the keyboard to the menu button.
+    pub(crate) filter_focus: FocusHandle,
+    /// The lane index's roving focus handle and cursor lane: the index is one
+    /// tab stop whose arrows walk every lane and Enter reveals it.
+    pub(crate) lane_index_focus: FocusHandle,
+    pub(crate) lane_cursor: Rc<RefCell<usize>>,
+    /// Focus handles of the shell controls the keyboard probes drive
+    /// directly: the three rail items, Back, the list toggle, and the
+    /// Attention-First empty state's Show all runs action.
+    pub(crate) runs_rail_focus: FocusHandle,
+    pub(crate) repos_rail_focus: FocusHandle,
+    pub(crate) settings_rail_focus: FocusHandle,
+    pub(crate) back_focus: FocusHandle,
+    pub(crate) list_toggle_focus: FocusHandle,
+    pub(crate) empty_all_runs_focus: FocusHandle,
+    /// The All runs row of the board filter menu, for the menu keyboard probe.
+    pub(crate) filter_all_focus: FocusHandle,
+    /// One focus handle per Settings group row, in [`SettingsGroup::ALL`]
+    /// order.
+    pub(crate) settings_group_focuses: Vec<FocusHandle>,
     /// Where the last frame painted the board's filter trigger, so the
     /// deferred menu anchors under it.
     pub(crate) filter_anchor: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
@@ -487,6 +601,12 @@ pub struct FlowApp {
     /// bar's toggle). This is the preference: the Runs list also folds away on
     /// its own below [`theme::AUTO_FOLD_WIDTH`] without changing it.
     pub(crate) list_hidden: bool,
+    /// This session's explicit override of the Runs auto-fold at a narrow
+    /// window: `Some(true)` hides, `Some(false)` shows, `None` lets the
+    /// auto-fold decide. The toggle (and `Ctrl+\`) sets it while the list is
+    /// auto-folded so the toggle can bring the list back at 940 px; leaving
+    /// the narrow Runs view clears it and returns to `list_hidden`.
+    pub(crate) list_narrow_override: Option<bool>,
     /// The list pane's live width: the owner's dragged width when one is saved,
     /// else 360 on Runs and 432 elsewhere, always through
     /// `shell::clamp_list_width`. [`FlowApp::render`] keeps it in step with the
@@ -528,6 +648,12 @@ pub struct FlowApp {
     /// Whether the sort menu is open, and where its trigger was painted.
     pub(crate) repo_sort_open: bool,
     pub(crate) repo_sort_anchor: Rc<RefCell<Option<Bounds<gpui::Pixels>>>>,
+    /// The sort trigger's focus stop: the trigger opens the menu, and the
+    /// menu returns focus here when it closes.
+    pub(crate) repo_sort_focus: FocusHandle,
+    /// The New run button's focus stop, shared by the list header and the
+    /// narrow title-bar copy so the primary action is keyboard reachable.
+    pub(crate) runs_new_focus: FocusHandle,
     /// The open repository row menu, at the pointer where it was requested.
     pub(crate) repo_menu: Option<RepoMenuState>,
     /// The context menu's keyboard owner: Escape closes it.
@@ -553,9 +679,19 @@ pub struct FlowApp {
     /// Which repository flow the Repos section is showing in Flow detail or
     /// the flow-scoped editor; `None` for the repository flow view.
     pub(crate) flow_route: Option<FlowRoute>,
+    /// What the run's Template hand-off pinned while its repository flow is
+    /// edited; cleared on any ordinary flow-editor entry.
+    template_pin: Option<crate::ui::screens::workflow::TemplatePin>,
     /// The route flow/detail events asked for, applied at the next frame while
     /// the window is available.
     pending_nav: Option<PendingNav>,
+    /// The flow editor's unsaved-changes guard, when a navigation would lose
+    /// the working copy (or the window is closing).
+    flow_guard: Option<FlowGuard>,
+    /// The guard dialog's focus handle.
+    flow_guard_focus: FocusHandle,
+    /// Where focus returns when the guard is cancelled.
+    flow_guard_return_focus: Option<FocusHandle>,
     /// Whether the window is maximized, read in `render` so the zoom button's
     /// glyph follows the compositor.
     pub(crate) maximized: bool,
@@ -609,6 +745,10 @@ pub struct FlowApp {
     pub(crate) explain_availability_generation: u32,
     /// The single-line answer field a `text` (or unknown-kind) question uses.
     pub(crate) answer_field: Entity<InputState>,
+    /// The multi-line answer field a `text` question writes its answer from.
+    /// Like `answer_field`, one entity is shared by every run and question and
+    /// its draft is scoped to the question it was typed for.
+    pub(crate) answer_area: Entity<TextareaState>,
     /// The repository whose row's Forget affordance is armed. The list pane is
     /// the one place a repository is added or forgotten (ADR-0015), and the
     /// affordance takes two presses: the first arms the row and the second
@@ -729,19 +869,47 @@ impl FlowApp {
         let board_focus = cx.focus_handle();
         let runs_list_focus = cx.focus_handle();
         let repo_menu_focus = cx.focus_handle();
+        let repo_sort_focus = cx.focus_handle().tab_stop(true);
+        let runs_new_focus = cx.focus_handle().tab_stop(true);
         let run_focus = cx.focus_handle().tab_stop(true);
         let rail_focus = cx.focus_handle();
         let brief_focus = cx.focus_handle();
         let review_modal_focus = cx.focus_handle();
+        let flow_guard_focus = cx.focus_handle();
         let detail_focus = cx.focus_handle();
+        let status_focus = cx.focus_handle().tab_stop(true);
+        let status_list_focus = cx.focus_handle().tab_stop(true);
+        let filter_focus = cx.focus_handle().tab_stop(true);
+        let lane_index_focus = cx.focus_handle().tab_stop(true);
+        let runs_rail_focus = cx.focus_handle().tab_stop(true);
+        let repos_rail_focus = cx.focus_handle().tab_stop(true);
+        let settings_rail_focus = cx.focus_handle().tab_stop(true);
+        let back_focus = cx.focus_handle().tab_stop(true);
+        let list_toggle_focus = cx.focus_handle().tab_stop(true);
+        let empty_all_runs_focus = cx.focus_handle().tab_stop(true);
+        let filter_all_focus = cx.focus_handle().tab_stop(true);
+        let settings_group_focuses = SettingsGroup::ALL
+            .iter()
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect();
         let answer_field =
             cx.new(|cx| InputState::new(window, cx).placeholder("Or write the answer yourself"));
+        let answer_area = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder("Write the answer")
+        });
         let review_note =
             cx.new(|cx| InputState::new(window, cx).placeholder("Write what should change"));
         let search_field = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::ui::chrome::SEARCH_RUNS_PLACEHOLDER)
         });
         let search_focus = search_field.read(cx).focus_handle(cx);
+        let palette_field = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::ui::palette::PALETTE_PLACEHOLDER)
+        });
+        let palette_focus = palette_field.read(cx).focus_handle(cx);
+        let palette_confirm_cancel_focus = cx.focus_handle().tab_stop(true);
         // Typing in the title-bar field is a view-state change: it writes the
         // window query and never pushes history.
         cx.subscribe(&search_field, |this, _, event: &InputEvent, cx| {
@@ -751,12 +919,32 @@ impl FlowApp {
             }
         })
         .detach();
+        // The palette's one input writes the overlay's filter query only.
+        cx.subscribe(&palette_field, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = this.palette.input.read(cx).value().to_string();
+                this.palette_set_query(query, cx);
+            }
+        })
+        .detach();
         let pane_nav = Rc::new(PaneNav::new());
         let text_menu = text_menu::install(cx);
         let shortcuts_focus = cx.focus_handle();
         // The answer field is FlowApp state: a keystroke must repaint the
         // Submit button that reads whether the field is empty.
         cx.observe(&answer_field, |_, _, cx| cx.notify()).detach();
+        cx.observe(&answer_area, |_, _, cx| cx.notify()).detach();
+        // The text area drives the card's disabled reason and Answer button,
+        // so every edit repaints the window.
+        cx.subscribe(&answer_area, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                // Typing a text answer clears an "answer first" rejection, as
+                // choosing an option does on the option rows.
+                this.run_ui.answer_error = None;
+                cx.notify();
+            }
+        })
+        .detach();
         // The confirmation's note field decides whether its confirm is enabled.
         cx.observe(&review_note, |_, _, cx| cx.notify()).detach();
         window.focus(&board_focus, cx);
@@ -788,11 +976,31 @@ impl FlowApp {
             history: History::new(),
             view_state: ViewState::new(),
             filter: RunFilter::default(),
+            attention_first: true,
             query: String::new(),
             search_field,
             search_focus,
             status: crate::ui::status_group::StatusState::default(),
+            palette: crate::ui::palette::PaletteState::new(
+                palette_field,
+                palette_focus,
+                palette_confirm_cancel_focus,
+            ),
+            status_focus,
+            status_list_focus,
+            status_cursor: Rc::new(RefCell::new(0)),
             filter_open: false,
+            filter_focus,
+            lane_index_focus,
+            lane_cursor: Rc::new(RefCell::new(0)),
+            runs_rail_focus,
+            repos_rail_focus,
+            settings_rail_focus,
+            back_focus,
+            list_toggle_focus,
+            empty_all_runs_focus,
+            filter_all_focus,
+            settings_group_focuses,
             filter_anchor: Rc::new(RefCell::new(None)),
             runs_list_focus,
             scope_cursor: None,
@@ -801,6 +1009,7 @@ impl FlowApp {
             shortcuts_open: false,
             shortcuts_focus,
             list_hidden: false,
+            list_narrow_override: None,
             list_width,
             settings_group: SettingsGroup::default(),
             list_resizing: false,
@@ -816,6 +1025,8 @@ impl FlowApp {
             repo_cursor: None,
             repo_sort_open: false,
             repo_sort_anchor: Rc::new(RefCell::new(None)),
+            repo_sort_focus,
+            runs_new_focus,
             repo_menu: None,
             repo_menu_focus,
             repo_row_bounds: Rc::new(RefCell::new(Vec::new())),
@@ -827,7 +1038,11 @@ impl FlowApp {
             rail_scroll: ScrollHandle::new(),
             screen: None,
             flow_route: None,
+            template_pin: None,
             pending_nav: None,
+            flow_guard: None,
+            flow_guard_focus,
+            flow_guard_return_focus: None,
             maximized: false,
             zoom_available: true,
             zoom_retry: false,
@@ -847,12 +1062,37 @@ impl FlowApp {
             next_explain_request: 0,
             explain_availability_generation: 0,
             answer_field,
+            answer_area,
             forget_armed: None,
             window_title: String::new(),
             quit,
         };
+        app.restore_last_view();
+        app.focus_screen(window, cx);
         app.start_scan(cx);
         app.start_host_poll(cx);
+        // The guard advances when a save it started finishes: the workflow
+        // entity notifies its observers from `finish_save`, and the next window
+        // frame either leaves through the stored action or shows the error.
+        let workflow = app.screens.workflow_for_probe();
+        cx.observe(&workflow, |this, _, cx| {
+            if this.flow_guard.is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
+        // A dirty flow editor guards the window's close too: the close is
+        // refused, the guard opens with the close as its continuation, and
+        // Save/Discard close the window afterwards. The handler compares the
+        // editor's state through the same guard the navigation paths use.
+        let close_handle = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let mut allow = true;
+            if let Some(app) = close_handle.upgrade() {
+                allow = app.update(cx, |this, cx| !this.flow_guard_blocks_close(window, cx));
+            }
+            allow
+        });
         app
     }
 
@@ -1067,27 +1307,19 @@ impl FlowApp {
         }
     }
 
-    /// Show one notice, keep the newest few, and take it away after its while.
+    /// Show one notice and keep the newest few.
+    ///
+    /// Notices stay until someone opens or dismisses them (or newer notices
+    /// rotate them out): an attention event must not disappear on a timer
+    /// while its person is reading it (WCAG 2.2.1). The cap keeps the corner
+    /// from becoming a log.
     fn push_notice(&mut self, mut notice: Notice, cx: &mut Context<Self>) {
         self.next_notice = self.next_notice.wrapping_add(1);
         notice.id = self.next_notice;
-        let id = notice.id;
         self.notices.push(notice);
         while self.notices.len() > 3 {
             self.notices.remove(0);
         }
-        // A notice that outlives its event is clutter: it goes on its own,
-        // and a click takes it away sooner.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(8))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.notices.retain(|notice| notice.id != id);
-                cx.notify();
-            });
-        })
-        .detach();
         cx.notify();
     }
 
@@ -1163,6 +1395,108 @@ impl FlowApp {
         }
     }
 
+    /// The durable last view, built from the window's validated navigation
+    /// state. Session-only fields (query, per-run selections, scroll, list
+    /// visibility, settings group) are deliberately left out.
+    fn last_view(&self) -> LastView {
+        let tab = self
+            .run_tab()
+            .unwrap_or_else(|| self.view_state.selected_tab());
+        LastView {
+            section: self.section.key().to_owned(),
+            repo: self.selected_repo.clone(),
+            run: self.selected_run.as_ref().map(|key| LastRunView {
+                repo: key.repo.clone(),
+                id: key.id.clone(),
+                tab: tab.key().to_owned(),
+            }),
+            filter: if self.attention_first {
+                "attention-first".to_owned()
+            } else {
+                self.filter.key().to_owned()
+            },
+        }
+    }
+
+    /// Write the last view to settings only when it changed. Called from the
+    /// navigation seams, never from a render frame.
+    pub(crate) fn persist_last_view(&mut self) {
+        let view = self.last_view();
+        if self.settings.last_view.as_ref() == Some(&view) {
+            return;
+        }
+        self.settings.last_view = Some(view.clone());
+        store::Settings::update(|saved| saved.last_view = Some(view));
+    }
+
+    /// Reopen the remembered view at launch, validating what the configured
+    /// repositories already know. The first scan's `reconcile_selection`
+    /// catches up what only the scan can validate: a run or repository that
+    /// disappeared falls back to the board with the saved lens and scope.
+    fn restore_last_view(&mut self) {
+        let Some(saved) = self.settings.last_view.clone() else {
+            return;
+        };
+        let section = match saved.section.as_str() {
+            "runs" => Section::Runs,
+            "repos" => Section::Repos,
+            "settings" => Section::Settings,
+            _ => Section::Runs,
+        };
+        let configured = |path: &Path| self.settings.repos.iter().any(|known| known == path);
+        let repo = saved.repo.as_ref().filter(|path| configured(path)).cloned();
+        let (filter, attention_first) = match saved.filter.as_str() {
+            "attention-first" => (RunFilter::All, true),
+            key => match RunFilter::ALL
+                .into_iter()
+                .find(|filter| filter.key() == key)
+            {
+                Some(filter) => (filter, false),
+                None => (RunFilter::All, true),
+            },
+        };
+        self.section = section;
+        self.selected_repo = repo.clone();
+        self.scope_cursor = repo;
+        self.filter = filter;
+        self.attention_first = attention_first;
+        let mut restored_run = false;
+        if let Some(run) = saved.run
+            && !run.id.trim().is_empty()
+            && configured(&run.repo)
+        {
+            let tab = RunTab::ALL
+                .into_iter()
+                .find(|tab| tab.key() == run.tab)
+                .unwrap_or(RunTab::Run);
+            self.selected_run = Some(RunKey {
+                repo: run.repo,
+                id: run.id,
+            });
+            self.cursor = self.selected_run.clone();
+            self.view_state.set_selected_tab(tab);
+            if section == Section::Runs {
+                self.screen = Some(tab.screen());
+            }
+            restored_run = true;
+        }
+        match section {
+            Section::Runs => {
+                if !restored_run {
+                    self.screen = None;
+                }
+            }
+            Section::Repos => {
+                self.screen = Some(Screen::RepoFlows);
+                self.flow_route = None;
+            }
+            Section::Settings => {
+                self.screen = Some(Screen::Settings);
+                self.settings_group = SettingsGroup::default();
+            }
+        }
+    }
+
     /// The view the window is showing, as Back remembers it.
     fn capture_view(&self) -> ViewSnapshot {
         ViewSnapshot {
@@ -1172,7 +1506,9 @@ impl FlowApp {
             run_tab: self.run_tab(),
             selected_repo: self.selected_repo.clone(),
             flow_route: self.flow_route.clone(),
+            template_pin: self.template_pin.clone(),
             filter: self.filter,
+            attention_first: self.attention_first,
             query: self.query.clone(),
             list_hidden: self.list_hidden,
             view_state: self.view_state.clone(),
@@ -1435,6 +1771,14 @@ impl FlowApp {
     /// nothing when the stack is empty (Back is then disabled). An overlay's
     /// close path calls this same pop/consume seam.
     pub(crate) fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flow_guard_blocks(FlowGuardAction::GoBack, window, cx) {
+            return;
+        }
+        self.go_back_now(window, cx);
+    }
+
+    /// Pop one history entry without the flow-editor guard.
+    fn go_back_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Back leaves the run pane like any other navigation: a dirty triage
         // draft asks before the view that owns it is dropped.
         if self.triage_guard_dirty(cx) {
@@ -1467,8 +1811,10 @@ impl FlowApp {
         });
         self.selected_repo = saved.selected_repo;
         self.flow_route = saved.flow_route;
+        self.template_pin = saved.template_pin;
         self.scope_cursor = self.selected_repo.clone();
         self.filter = saved.filter;
+        self.attention_first = saved.attention_first;
         self.query = saved.query;
         self.list_hidden = saved.list_hidden;
         self.view_state = saved.view_state;
@@ -1480,6 +1826,8 @@ impl FlowApp {
         if self.selected_run != previous_run {
             self.run_ui.reset();
             self.answer_field
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.answer_area
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         // A brief is part of the view the Back stack restores: leaving a
@@ -1508,6 +1856,7 @@ impl FlowApp {
         if self.run_ui.review_modal.is_some() {
             window.focus(&self.review_modal_focus, cx);
         }
+        self.persist_last_view();
         cx.notify();
     }
 
@@ -1543,6 +1892,7 @@ impl FlowApp {
         // it (see `open_section`), and the field must not keep the old words.
         self.sync_search_field(window, cx);
         self.focus_screen(window, cx);
+        self.persist_last_view();
         cx.notify();
     }
 
@@ -1556,6 +1906,14 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.flow_guard_blocks(FlowGuardAction::OpenSection(section), window, cx) {
+            return;
+        }
+        self.open_section_now(section, window, cx);
+    }
+
+    /// Open a section without the flow-editor guard.
+    fn open_section_now(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         if self.section == section {
             // Settings' About page takes the section's whole width, so the
             // group list it was opened from is not on screen; the rail's own
@@ -1668,13 +2026,86 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.flow_guard_blocks(FlowGuardAction::OpenRunTemplate(repo.clone()), window, cx) {
+            return;
+        }
+        self.open_run_template_now(repo, window, cx);
+    }
+
+    /// Open the run's repository flow in the editor without the guard.
+    fn open_run_template_now(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.new_run = None;
         self.add_repo = None;
         self.push_history();
         self.section = Section::Repos;
         self.flow_route = self.template_flow_route(&repo);
+        // Remember what the run pinned before the route changes, so the
+        // repository editor can show the revision mismatch (or say the run's
+        // flow is gone and which default is shown). The pinned copy itself is
+        // never edited.
+        self.template_pin = self.template_pin_for(&repo);
         self.adopt_repo(Some(repo), cx);
         self.open_screen(Some(Screen::Workflow), window, cx);
+    }
+
+    /// What the open run pinned, for the repository editor its **Template**
+    /// hand-off opens. The pinned copy is read from the issue folder, never
+    /// written; the run's recorded revision is preferred over the file's.
+    fn template_pin_for(&self, repo: &Path) -> Option<crate::ui::screens::workflow::TemplatePin> {
+        let run = self
+            .selected_run
+            .as_ref()
+            .and_then(|key| self.snapshot.find(key))?;
+        let run_workflow = run.workflow.trim().to_owned();
+        let run_flow_name = run_workflow_name(&run.workflow)
+            .or_else(|| run.graph.as_ref().map(|graph| graph.name.clone()))
+            .filter(|name| !name.is_empty() && name != "—");
+        let pin_path = warp_flow_core::layout::pinned_workflow(&run.dir);
+        let (pinned, pinned_note) = if pin_path.is_file() {
+            match warp_flow_core::graph::Workflow::read(&pin_path) {
+                Ok(graph) => (Some(graph), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "the pinned workflow.toml could not be read: {error}"
+                    )),
+                ),
+            }
+        } else {
+            (None, Some("the run has no pinned workflow.toml".to_owned()))
+        };
+        let pinned_revision = run_workflow_revision(&run.workflow)
+            .or_else(|| pinned.as_ref().map(|graph| graph.revision));
+        let matched_flow = self.template_flow_route(repo).is_some();
+        let shown_identity = self.snapshot.repo(repo).and_then(|view| {
+            if matched_flow {
+                let route = self.template_flow_route(repo)?;
+                view.flows
+                    .iter()
+                    .find(|flow| flow.path == route.path)
+                    .map(|flow| flow.label())
+            } else {
+                view.flows
+                    .iter()
+                    .find(|flow| flow.source == crate::store::FlowSource::Legacy)
+                    .or_else(|| (view.flows.len() == 1).then(|| &view.flows[0]))
+                    .map(|flow| flow.label())
+            }
+        });
+        Some(crate::ui::screens::workflow::TemplatePin {
+            run_workflow,
+            run_flow_name,
+            pinned_revision,
+            pinned,
+            pinned_note,
+            matched_flow,
+            shown_identity,
+        })
     }
 
     /// The repository flow the open run's Template action should edit: the
@@ -1772,7 +2203,13 @@ impl FlowApp {
     /// there — and the same key brings the list back. Showing the list hands
     /// the focus straight back.
     pub(crate) fn toggle_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.list_hidden = !self.list_hidden;
+        if self.auto_folds_list(window) {
+            let hidden = self.list_effectively_hidden(window);
+            self.list_narrow_override = Some(!hidden);
+        } else {
+            self.list_hidden = !self.list_hidden;
+            self.list_narrow_override = None;
+        }
         // Below the Runs auto-fold threshold the preference can change while
         // the list stays out of the tree; only move focus to a pane that is
         // actually drawn.
@@ -1813,7 +2250,11 @@ impl FlowApp {
     /// toggle preference or the Runs list's auto-fold. The preference itself is
     /// never changed by the fold.
     pub(crate) fn list_effectively_hidden(&self, window: &Window) -> bool {
-        self.list_hidden || self.auto_folds_list(window)
+        if self.auto_folds_list(window) {
+            self.list_narrow_override.unwrap_or(true)
+        } else {
+            self.list_hidden
+        }
     }
 
     /// Move the list edge to the pointer's window position while its drag is
@@ -1907,12 +2348,72 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.palette.open || self.palette.confirm.is_some() {
+            self.close_palette(window, cx);
+        }
         self.focus_search(window, cx);
     }
 
     /// The `Alt+←` binding's handler: the same pop the title bar's Back takes.
     fn back_action(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.confirm.is_some() {
+            self.cancel_palette_confirm(window, cx);
+            return;
+        }
+        if self.palette.open {
+            self.close_palette(window, cx);
+            return;
+        }
         self.go_back(window, cx);
+    }
+
+    /// `Ctrl+1`: the Runs section, through the same seam the rail uses.
+    fn open_runs_action(&mut self, _: &OpenRuns, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open || self.palette.confirm.is_some() {
+            self.close_palette(window, cx);
+        }
+        self.open_section(Section::Runs, window, cx);
+    }
+
+    /// `Ctrl+2`: the Repos section.
+    fn open_repos_action(&mut self, _: &OpenRepos, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.open || self.palette.confirm.is_some() {
+            self.close_palette(window, cx);
+        }
+        self.open_section(Section::Repos, window, cx);
+    }
+
+    /// `Ctrl+3`: the Settings section.
+    fn open_settings_action(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette.open || self.palette.confirm.is_some() {
+            self.close_palette(window, cx);
+        }
+        self.open_section(Section::Settings, window, cx);
+    }
+
+    /// `Ctrl/Ctrl+P`: open or close the global command palette.
+    fn open_palette_action(
+        &mut self,
+        _: &OpenPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_palette(window, cx);
+    }
+
+    /// `Ctrl/Cmd+Shift+A`: open or close the contextual action panel.
+    fn open_action_panel_action(
+        &mut self,
+        _: &OpenActionPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_action_panel(window, cx);
     }
 
     /// Star or unstar a repository. The Favorites band follows on the next
@@ -1925,13 +2426,32 @@ impl FlowApp {
     }
 
     /// Set the run column's filter. The design's "Clear filters" is this with
-    /// [`RunFilter::All`].
+    /// [`RunFilter::All`]. Choosing an ordinary filter also leaves the
+    /// Attention First lens: `filter` and `attention_first` are mutually
+    /// exclusive, so the trigger always names exactly one view.
     pub(crate) fn set_filter(&mut self, filter: RunFilter, cx: &mut Context<Self>) {
-        if self.filter == filter {
+        if self.filter == filter && !self.attention_first {
             return;
         }
         self.filter = filter;
+        self.attention_first = false;
         self.reconcile_selection();
+        self.persist_last_view();
+        cx.notify();
+    }
+
+    /// Select or leave the Attention First board lens. Turning it on returns
+    /// the ordinary filter to `All`; turning it off leaves `All runs`, the one
+    /// step back to the full seven-lane workflow order.
+    pub(crate) fn set_attention_first(&mut self, attention_first: bool, cx: &mut Context<Self>) {
+        if self.attention_first == attention_first {
+            return;
+        }
+        self.attention_first = attention_first;
+        self.filter = RunFilter::All;
+        *self.lane_cursor.borrow_mut() = 0;
+        self.reconcile_selection();
+        self.persist_last_view();
         cx.notify();
     }
 
@@ -2084,7 +2604,10 @@ impl FlowApp {
                         self.sync_repo_flows_now(&repo, window, cx);
                     }
                 }
-                Screen::Workflow => self.show_workflow_for_repo(&repo, driving, cx),
+                Screen::Workflow => {
+                    self.show_workflow_for_repo(&repo, driving, cx);
+                    self.refresh_workflow_live_runs(&repo, cx);
+                }
                 _ => self
                     .screens
                     .show_repo(screen, ScreenRepo { repo, driving }, cx),
@@ -2138,6 +2661,7 @@ impl FlowApp {
     /// repository's default flow when the section is showing the template
     /// hand-off (no route).
     fn show_workflow_for_repo(&mut self, repo: &Path, driving: bool, cx: &mut Context<Self>) {
+        let pin = self.template_pin.clone();
         let route = self.flow_route.clone().filter(|route| route.repo == repo);
         let Some(route) = route else {
             self.screens.show_repo(
@@ -2148,6 +2672,9 @@ impl FlowApp {
                 },
                 cx,
             );
+            self.screens
+                .workflow_for_probe()
+                .update(cx, |screen, cx| screen.set_template_pin(pin, cx));
             return;
         };
         // The store's current reading is authoritative; a flow that vanished
@@ -2170,6 +2697,9 @@ impl FlowApp {
             self.screens
                 .show_workflow_flow_view(repo.to_path_buf(), &missing, cx);
         }
+        self.screens
+            .workflow_for_probe()
+            .update(cx, |screen, cx| screen.set_template_pin(pin, cx));
     }
 
     /// Build or switch the repository flow view for `repo`, subscribing to its
@@ -2236,6 +2766,10 @@ impl FlowApp {
                 });
                 cx.notify();
             }
+            RepoFlowsEvent::CreateFirstFlow { repo } => {
+                self.pending_nav = Some(PendingNav::CreateFirstFlow { repo: repo.clone() });
+                cx.notify();
+            }
             RepoFlowsEvent::FlowAdded { .. } => {
                 // The composer already wrote the flow through the engine; a
                 // prompt scan is what makes its card appear from the store.
@@ -2246,6 +2780,44 @@ impl FlowApp {
 
     /// Open the flow-scoped editor for the exact flow a card named.
     pub(crate) fn open_flow_in_editor(
+        &mut self,
+        repo: PathBuf,
+        flow: Option<FlowRef>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.flow_guard_blocks(
+            FlowGuardAction::OpenFlowEditor {
+                repo: repo.clone(),
+                flow: flow.clone(),
+                path: path.clone(),
+            },
+            window,
+            cx,
+        ) {
+            return;
+        }
+        self.open_flow_in_editor_now(repo, flow, path, window, cx);
+    }
+
+    /// Open the manual first-flow editor for `repo`: the legacy slot with the
+    /// shipped default menu, no Agent session involved.
+    pub(crate) fn open_default_menu_editor(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = warp_flow_core::worktree::Repo::open(&repo)
+            .map(|opened| opened.root)
+            .unwrap_or_else(|_| repo.clone());
+        let path = warp_flow_core::flows::flow_path(&root, &FlowRef::Legacy);
+        self.open_flow_in_editor(repo, Some(FlowRef::Legacy), path, window, cx);
+    }
+
+    /// Open the flow-scoped editor without the flow-editor guard.
+    fn open_flow_in_editor_now(
         &mut self,
         repo: PathBuf,
         flow: Option<FlowRef>,
@@ -2268,6 +2840,7 @@ impl FlowApp {
         self.selected_repo = Some(repo.clone());
         self.scope_cursor = Some(repo.clone());
         self.flow_route = Some(FlowRoute { repo, flow, path });
+        self.template_pin = None;
         self.open_screen(Some(Screen::Workflow), window, cx);
     }
 
@@ -2277,6 +2850,14 @@ impl FlowApp {
     /// rail's Template, the flow view becomes a new stop over the editor so
     /// title-bar Back can return.
     pub(crate) fn flow_editor_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flow_guard_blocks(FlowGuardAction::FlowEditorBack, window, cx) {
+            return;
+        }
+        self.flow_editor_back_now(window, cx);
+    }
+
+    /// Leave the editor for the flow view without the flow-editor guard.
+    fn flow_editor_back_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.section != Section::Repos || self.screen != Some(Screen::Workflow) {
             return;
         }
@@ -2289,7 +2870,228 @@ impl FlowApp {
         }
         self.push_history();
         self.flow_route = None;
+        self.template_pin = None;
         self.open_screen(Some(Screen::RepoFlows), window, cx);
+    }
+
+    /// Whether the Repos flow editor currently holds unsaved edits a
+    /// navigation would lose.
+    fn flow_editor_has_unsaved(&self, cx: &gpui::App) -> bool {
+        self.section == Section::Repos
+            && self.screen == Some(Screen::Workflow)
+            && self
+                .screens
+                .workflow_for_probe()
+                .read(cx)
+                .has_unsaved_edits()
+    }
+
+    /// Intercept `action` when it would replace a dirty flow editor's working
+    /// copy. Returns true when the caller must stop: the guard was opened, or
+    /// it is already open. Save/Discard on the guard run the stored action.
+    fn flow_guard_blocks(
+        &mut self,
+        action: FlowGuardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.flow_guard.is_some() {
+            return true;
+        }
+        if !self.flow_editor_has_unsaved(cx) {
+            return false;
+        }
+        self.open_flow_guard(action, window, cx);
+        true
+    }
+
+    /// Open the Save / Discard / Cancel guard for `action` and focus it.
+    fn open_flow_guard(
+        &mut self,
+        action: FlowGuardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flow_guard_return_focus = window.focused(cx);
+        self.flow_guard = Some(FlowGuard {
+            action,
+            phase: FlowGuardPhase::Asking,
+            error: None,
+        });
+        window.focus(&self.flow_guard_focus, cx);
+        cx.notify();
+    }
+
+    /// The close path's guard: a dirty editor refuses the window close and
+    /// opens the dialog with `CloseWindow` as its continuation.
+    fn flow_guard_blocks_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.flow_guard.is_some() {
+            return true;
+        }
+        if !self.flow_editor_has_unsaved(cx) {
+            return false;
+        }
+        self.open_flow_guard(FlowGuardAction::CloseWindow, window, cx);
+        true
+    }
+
+    /// Advance a guard whose Save is in flight: a finished save runs the stored
+    /// action, a failed one shows the editor's error in the dialog.
+    fn advance_flow_guard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(guard) = self.flow_guard.as_ref() else {
+            return;
+        };
+        if guard.phase != FlowGuardPhase::Saving {
+            return;
+        }
+        let workflow = self.screens.workflow_for_probe();
+        let (saving, dirty, error) = {
+            let screen = workflow.read(cx);
+            (
+                screen.save_in_flight(),
+                screen.has_unsaved_edits(),
+                screen.error_for_probe().map(str::to_owned),
+            )
+        };
+        if saving {
+            return;
+        }
+        if dirty {
+            if let Some(guard) = self.flow_guard.as_mut() {
+                guard.phase = FlowGuardPhase::Error;
+                guard.error = Some(error.unwrap_or_else(|| {
+                    "The flow could not be saved; fix the error in the editor and try again."
+                        .to_owned()
+                }));
+            }
+            cx.notify();
+            return;
+        }
+        let Some(guard) = self.flow_guard.take() else {
+            return;
+        };
+        self.perform_flow_guard_action(guard.action, window, cx);
+    }
+
+    /// Run the navigation a Save/Discard on the guard allowed.
+    fn perform_flow_guard_action(
+        &mut self,
+        action: FlowGuardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            FlowGuardAction::GoBack => self.go_back_now(window, cx),
+            FlowGuardAction::FlowEditorBack => self.flow_editor_back_now(window, cx),
+            FlowGuardAction::OpenSection(section) => self.open_section_now(section, window, cx),
+            FlowGuardAction::SelectRepo(repo) => self.select_repo_now(repo, window, cx),
+            FlowGuardAction::OpenFlowEditor { repo, flow, path } => {
+                self.open_flow_in_editor_now(repo, flow, path, window, cx);
+            }
+            FlowGuardAction::OpenRunTemplate(repo) => {
+                self.open_run_template_now(repo, window, cx);
+            }
+            FlowGuardAction::OpenRun(key) => self.open_run_now(key, window, cx),
+            FlowGuardAction::AddRepo => self.open_add_repo_now(window, cx),
+            FlowGuardAction::CloseWindow => {
+                window.remove_window();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Save from the guard dialog; the pending action resumes when it lands.
+    fn flow_guard_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(guard) = self.flow_guard.as_ref() else {
+            return;
+        };
+        if guard.phase == FlowGuardPhase::Saving {
+            return;
+        }
+        let workflow = self.screens.workflow_for_probe();
+        if !workflow.read(cx).can_save() {
+            if let Some(guard) = self.flow_guard.as_mut() {
+                guard.phase = FlowGuardPhase::Error;
+                guard.error = Some("There is nothing this editor can save right now.".to_owned());
+            }
+            cx.notify();
+            return;
+        }
+        workflow.update(cx, |screen, cx| screen.save_from_shortcut(cx));
+        if let Some(guard) = self.flow_guard.as_mut() {
+            guard.phase = FlowGuardPhase::Saving;
+            guard.error = None;
+        }
+        cx.notify();
+    }
+
+    /// Discard the editor's unsaved edits and continue the pending navigation.
+    fn flow_guard_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(guard) = self.flow_guard.take() else {
+            return;
+        };
+        let workflow = self.screens.workflow_for_probe();
+        workflow.update(cx, |screen, cx| {
+            screen.discard_changes(cx);
+        });
+        self.perform_flow_guard_action(guard.action, window, cx);
+    }
+
+    /// Cancel the guard and return focus to the editor.
+    fn cancel_flow_guard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flow_guard.take().is_none() {
+            return;
+        }
+        if let Some(focus) = self.flow_guard_return_focus.take() {
+            window.focus(&focus, cx);
+        } else {
+            window.focus(&self.board_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Save the visible flow editor from `Ctrl+S`. Returns whether a save was
+    /// started.
+    fn save_flow_editor(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.flow_guard.is_some() {
+            return false;
+        }
+        if self.section != Section::Repos || self.screen != Some(Screen::Workflow) {
+            return false;
+        }
+        let workflow = self.screens.workflow_for_probe();
+        if !workflow.read(cx).can_save() {
+            return false;
+        }
+        workflow.update(cx, |screen, cx| screen.save_from_shortcut(cx));
+        cx.notify();
+        true
+    }
+
+    /// Refresh the flow editor's active-run labels from the scan, so a save's
+    /// clean-tree warning names the live runs it will block.
+    fn refresh_workflow_live_runs(&self, repo: &Path, cx: &mut gpui::App) {
+        let runs: Vec<String> = self
+            .snapshot
+            .repo(repo)
+            .map(|view| {
+                view.active_runs()
+                    .filter(|run| {
+                        matches!(
+                            run.column,
+                            crate::store::Column::Triage
+                                | crate::store::Column::Ready
+                                | crate::store::Column::Waiting
+                                | crate::store::Column::Blocked
+                                | crate::store::Column::Paused
+                        )
+                    })
+                    .map(|run| format!("{} ({})", run.title, run.column.label()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let workflow = self.screens.workflow_for_probe();
+        workflow.update(cx, |screen, cx| screen.set_live_runs(runs, cx));
     }
 
     /// Keep the filter, cursor and open run attached to things the new
@@ -2355,16 +3157,18 @@ impl FlowApp {
             // hidden.
             self.status.open = false;
         }
+        self.persist_last_view();
     }
 
     /// The keys of every card the board shows, in its row-major order: the
     /// snapshot's repository rows, then the workflow-ordered lanes inside each
     /// row. The cursor never stands on a card the scope, filter or query hides.
     pub(crate) fn visible_keys(&self) -> Vec<RunKey> {
-        crate::ui::board_model::board_active(
+        crate::ui::board_model::board_lens(
             &self.snapshot,
             self.selected_repo.as_deref(),
             self.filter,
+            self.attention_first,
             &self.query,
             &self.settings.archived,
         )
@@ -2392,6 +3196,19 @@ impl FlowApp {
     }
 
     pub(crate) fn select_repo(
+        &mut self,
+        repo: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.flow_guard_blocks(FlowGuardAction::SelectRepo(repo.clone()), window, cx) {
+            return;
+        }
+        self.select_repo_now(repo, window, cx);
+    }
+
+    /// Select a repository without the flow-editor guard.
+    fn select_repo_now(
         &mut self,
         repo: Option<PathBuf>,
         window: &mut Window,
@@ -2492,6 +3309,7 @@ impl FlowApp {
             // out-of-scope run here must not push a second entry.
             self.clear_detail();
         }
+        self.persist_last_view();
         cx.notify();
     }
 
@@ -2499,6 +3317,14 @@ impl FlowApp {
     /// page replaces so Back/Cancel/Escape restore it. The list stays beside
     /// the page and the page works with zero repositories.
     pub(crate) fn open_add_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flow_guard_blocks(FlowGuardAction::AddRepo, window, cx) {
+            return;
+        }
+        self.open_add_repo_now(window, cx);
+    }
+
+    /// Open the Add repository page without the flow-editor guard.
+    fn open_add_repo_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = self.add_repo.clone() {
             page.update(cx, |page, cx| page.focus_path(window, cx));
             return;
@@ -2713,6 +3539,14 @@ impl FlowApp {
     }
 
     pub(crate) fn open_run(&mut self, key: RunKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flow_guard_blocks(FlowGuardAction::OpenRun(key.clone()), window, cx) {
+            return;
+        }
+        self.open_run_now(key, window, cx);
+    }
+
+    /// Open a run without the flow-editor guard.
+    fn open_run_now(&mut self, key: RunKey, window: &mut Window, cx: &mut Context<Self>) {
         // Switching to another run drops the triage draft of the open one: ask
         // first when it is dirty. Opening the same run is never a draft loss.
         if self.selected_run.as_ref() != Some(&key) && self.triage_guard_dirty(cx) {
@@ -2742,7 +3576,10 @@ impl FlowApp {
         self.run_ui.reset();
         self.answer_field
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.answer_area
+            .update(cx, |state, cx| state.set_value("", window, cx));
         window.focus(&self.run_focus, cx);
+        self.persist_last_view();
         cx.notify();
     }
 
@@ -2757,6 +3594,7 @@ impl FlowApp {
             self.push_history();
             self.clear_detail();
         }
+        self.persist_last_view();
         cx.notify();
     }
 
@@ -2921,6 +3759,69 @@ impl FlowApp {
         self.board_focus.clone()
     }
 
+    /// One rail item's focus handle, for the keyboard probe.
+    #[doc(hidden)]
+    pub fn rail_focus_handle(&self, section: Section) -> FocusHandle {
+        match section {
+            Section::Runs => self.runs_rail_focus.clone(),
+            Section::Repos => self.repos_rail_focus.clone(),
+            Section::Settings => self.settings_rail_focus.clone(),
+        }
+    }
+
+    /// The title-bar Back focus handle, for the keyboard probe.
+    #[doc(hidden)]
+    pub fn back_focus_handle(&self) -> FocusHandle {
+        self.back_focus.clone()
+    }
+
+    /// The list toggle's focus handle, for the keyboard probe.
+    #[doc(hidden)]
+    pub fn list_toggle_focus_handle(&self) -> FocusHandle {
+        self.list_toggle_focus.clone()
+    }
+
+    /// The status trigger's focus handle, for the popover keyboard probe.
+    #[doc(hidden)]
+    pub fn status_focus_handle(&self) -> FocusHandle {
+        self.status_focus.clone()
+    }
+
+    /// The status popover list's roving focus handle, for the keyboard probe.
+    #[doc(hidden)]
+    pub fn status_list_focus_handle(&self) -> FocusHandle {
+        self.status_list_focus.clone()
+    }
+
+    /// The board filter trigger's focus handle, for the menu keyboard probe.
+    #[doc(hidden)]
+    pub fn filter_focus_handle(&self) -> FocusHandle {
+        self.filter_focus.clone()
+    }
+
+    /// The filter menu's All runs row focus handle, for the menu keyboard
+    /// probe.
+    #[doc(hidden)]
+    pub fn filter_all_focus_handle(&self) -> FocusHandle {
+        self.filter_all_focus.clone()
+    }
+
+    /// The Attention-First empty state's Show all runs focus handle.
+    #[doc(hidden)]
+    pub fn empty_all_runs_focus_handle(&self) -> FocusHandle {
+        self.empty_all_runs_focus.clone()
+    }
+
+    /// One Settings group row's focus handle, for the keyboard probe.
+    #[doc(hidden)]
+    pub fn settings_group_focus_handle(&self, group: SettingsGroup) -> FocusHandle {
+        let index = SettingsGroup::ALL
+            .iter()
+            .position(|candidate| *candidate == group)
+            .unwrap_or(0);
+        self.settings_group_focuses[index].clone()
+    }
+
     /// The Runs scope list's focus handle, for the list keyboard probe.
     #[doc(hidden)]
     pub fn runs_list_focus_handle(&self) -> FocusHandle {
@@ -3079,6 +3980,26 @@ impl FlowApp {
         self.set_filter(filter, cx);
     }
 
+    /// Whether the board is on the default Attention First lens, for the
+    /// board probes.
+    #[doc(hidden)]
+    pub fn attention_first_for_probe(&self) -> bool {
+        self.attention_first
+    }
+
+    /// Select or leave the Attention First lens the way the menu does, for the
+    /// board probes.
+    #[doc(hidden)]
+    pub fn set_attention_first_for_probe(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.set_attention_first(on, cx);
+    }
+
+    /// The lane index's roving focus handle, for the keyboard probe.
+    #[doc(hidden)]
+    pub fn lane_index_focus_handle(&self) -> FocusHandle {
+        self.lane_index_focus.clone()
+    }
+
     /// The title-bar query, for the history probe before the search field
     /// exists (Task 14 owns the field). The value is memory-only.
     #[doc(hidden)]
@@ -3100,6 +4021,12 @@ impl FlowApp {
         self.search_field.clone()
     }
 
+    /// The title-bar search input's focus handle, for the Ctrl+K probe.
+    #[doc(hidden)]
+    pub fn search_focus_handle_for_probe(&self) -> FocusHandle {
+        self.search_focus.clone()
+    }
+
     /// How many views the Back stack holds.
     #[doc(hidden)]
     pub fn history_len_for_probe(&self) -> usize {
@@ -3116,6 +4043,21 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn review_modal_open_for_probe(&self) -> bool {
         self.run_ui.review_modal.is_some()
+    }
+
+    /// Whether the flow editor's unsaved-changes guard dialog is up, for
+    /// navigation-guard probes.
+    #[doc(hidden)]
+    pub fn flow_guard_open_for_probe(&self) -> bool {
+        self.flow_guard.is_some()
+    }
+
+    /// Why the guard's last Save failed, if it did, for probes.
+    #[doc(hidden)]
+    pub fn flow_guard_error_for_probe(&self) -> Option<&str> {
+        self.flow_guard
+            .as_ref()
+            .and_then(|guard| guard.error.as_deref())
     }
 
     /// The confirmation's real rows, for probes.
@@ -3212,6 +4154,13 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn answer_draft_for_probe(&self, cx: &gpui::App) -> String {
         self.answer_field.read(cx).value().to_string()
+    }
+
+    /// The text the window-level answer area currently holds, so a probe can
+    /// prove one run's draft is not visible for another.
+    #[doc(hidden)]
+    pub fn answer_area_draft_for_probe(&self, cx: &gpui::App) -> String {
+        self.answer_area.read(cx).value().to_string()
     }
 
     /// The host, so a probe can inspect phases and logs directly.
@@ -3317,8 +4266,189 @@ impl FlowApp {
     }
 }
 
+impl FlowApp {
+    /// The flow editor's Save / Discard / Cancel guard: one blocking dialog
+    /// over the whole window while a navigation waits on the unsaved graph.
+    fn render_flow_guard(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(guard) = self.flow_guard.as_ref() else {
+            return div().into_any_element();
+        };
+        let phase = guard.phase;
+        let error = guard.error.clone();
+        let saving = phase == FlowGuardPhase::Saving;
+        let action_line = match guard.action {
+            FlowGuardAction::CloseWindow => "Closing the window will discard the unsaved graph.",
+            _ => "Leaving the editor will replace the unsaved graph.",
+        };
+        let save_click = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.flow_guard_save(window, cx);
+        });
+        let discard_click = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.flow_guard_discard(window, cx);
+        });
+        let cancel_click = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.cancel_flow_guard(window, cx);
+        });
+        let close_x = cx.listener(|this, _, window, cx| {
+            cx.stop_propagation();
+            this.cancel_flow_guard(window, cx);
+        });
+        let escape = cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                this.cancel_flow_guard(window, cx);
+            }
+        });
+        let title = div().flex_1().min_w_0().flex().flex_col().child(
+            div()
+                .id("flow-flow-guard-title")
+                .debug_selector(|| "flow-flow-guard-title".into())
+                .role(gpui::Role::Heading)
+                .aria_label("Unsaved flow changes")
+                .text_size(px(theme::font_brand()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text())
+                .child("Unsaved flow changes"),
+        );
+        let header = shell::dialog_header_element(
+            title,
+            controls::quiet_close(
+                "flow-flow-guard-x-button",
+                "Close the unsaved-changes dialog",
+            )
+            .debug_selector(|| "flow-flow-guard-x".into())
+            .on_click(close_x),
+        );
+        let mut body = div()
+            .id("flow-flow-guard-body")
+            .debug_selector(|| "flow-flow-guard-body".into())
+            .flex()
+            .flex_col()
+            .gap(px(theme::scaled(10.)))
+            .px(px(theme::scaled(16.)))
+            .py(px(theme::scaled(14.)))
+            .text_size(px(theme::font_body()))
+            .line_height(relative(1.45))
+            .text_color(theme::text_dim())
+            .whitespace_normal()
+            .child(format!(
+                "The flow editor has unsaved changes. {action_line} Save them, discard them, \
+                 or cancel and stay."
+            ));
+        if saving {
+            body = body.child(
+                div()
+                    .id("flow-flow-guard-saving")
+                    .debug_selector(|| "flow-flow-guard-saving".into())
+                    .role(gpui::Role::Status)
+                    .aria_label("Saving the flow…")
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child("Saving the flow…"),
+            );
+        }
+        if let Some(error) = &error {
+            body = body.child(
+                div()
+                    .id("flow-flow-guard-error")
+                    .debug_selector(|| "flow-flow-guard-error".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(error.clone())
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.45))
+                    .text_color(theme::DANGER)
+                    .child(error.clone()),
+            );
+        }
+        let save_button = div()
+            .debug_selector(|| "flow-flow-guard-save".into())
+            .child(controls::button(
+                "flow-flow-guard-save-button",
+                if saving { "Saving…" } else { "Save" },
+                controls::BtnKind::Primary(theme::on_accent()),
+                theme::accent(),
+                theme::font_control(),
+                !saving,
+                save_click,
+            ));
+        let discard_button = div()
+            .debug_selector(|| "flow-flow-guard-discard".into())
+            .child(controls::button(
+                "flow-flow-guard-discard-button",
+                "Discard",
+                controls::BtnKind::Chip,
+                theme::accent(),
+                theme::font_control(),
+                !saving,
+                discard_click,
+            ));
+        let cancel_button = div()
+            .debug_selector(|| "flow-flow-guard-cancel".into())
+            .child(controls::button(
+                "flow-flow-guard-cancel-button",
+                "Cancel",
+                controls::BtnKind::Chip,
+                theme::accent(),
+                theme::font_control(),
+                true,
+                cancel_click,
+            ));
+        let footer = shell::dialog_footer(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_muted())
+                        .child(
+                            "Save before leaving, discard the unsaved edits, or cancel and stay.",
+                        ),
+                )
+                .child(cancel_button)
+                .child(discard_button)
+                .child(save_button),
+        );
+        shell::dialog_scrim()
+            .id("flow-flow-guard")
+            .debug_selector(|| "flow-flow-guard".into())
+            .role(gpui::Role::Dialog)
+            .aria_label("Unsaved flow changes")
+            .on_key_down(escape)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.cancel_flow_guard(window, cx);
+            }))
+            .child(
+                shell::dialog_card()
+                    .id("flow-flow-guard-card")
+                    .debug_selector(|| "flow-flow-guard-card".into())
+                    .track_focus(&self.flow_guard_focus)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .w(px(theme::scaled(580.)))
+                    .max_w(relative(1.))
+                    .child(header)
+                    .child(body)
+                    .child(footer),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for FlowApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A guard waiting on the save it started advances before any route
+        // event is applied: the stored navigation runs only after the write
+        // lands, or the dialog shows why it did not.
+        self.advance_flow_guard(window, cx);
         // Route moves requested by the repository flow view or Flow detail
         // events are applied here, where the window is available for history
         // restore, focus and building the destination entity.
@@ -3329,6 +4459,9 @@ impl Render for FlowApp {
                 }
                 PendingNav::OpenFlowEditor { repo, flow, path } => {
                     self.open_flow_in_editor(repo, flow, path, window, cx);
+                }
+                PendingNav::CreateFirstFlow { repo } => {
+                    self.open_default_menu_editor(repo, window, cx);
                 }
                 PendingNav::BackToRepositories => self.open_runs_board_all_repos(window, cx),
                 PendingNav::AddRepoSubmit { path } => self.submit_add_repo(path, window, cx),
@@ -3348,6 +4481,11 @@ impl Render for FlowApp {
         // floating (the user floats it) drops the control on the next paint
         self.zoom_available =
             warpui_kit_core::shell::zoom_control_in_render(window, &mut self.zoom_retry);
+        // A narrow Runs auto-fold is the only place the explicit override
+        // applies; leaving that state returns to the stored preference.
+        if !self.auto_folds_list(window) {
+            self.list_narrow_override = None;
+        }
         // The list width is section-dependent until a drag saves an override:
         // keep the live width in step before either pane reads it. Auto-fold
         // changes only whether the list is drawn, never its stored width.
@@ -3411,6 +4549,12 @@ impl Render for FlowApp {
             .review_modal
             .is_some()
             .then(|| self.render_review_modal(window, cx));
+        // The flow editor's unsaved-changes guard sits above every pane and
+        // the editor it protects, like the shared confirmation.
+        let flow_guard = self
+            .flow_guard
+            .is_some()
+            .then(|| self.render_flow_guard(window, cx));
         div()
             .size_full()
             .flex()
@@ -3425,10 +4569,28 @@ impl Render for FlowApp {
             .on_action(cx.listener(Self::focus_search_action))
             // `Alt+←` and the title bar's Back button pop one history entry.
             .on_action(cx.listener(Self::back_action))
+            .on_action(cx.listener(Self::open_runs_action))
+            .on_action(cx.listener(Self::open_repos_action))
+            .on_action(cx.listener(Self::open_settings_action))
+            .on_action(cx.listener(Self::open_palette_action))
+            .on_action(cx.listener(Self::open_action_panel_action))
             // Esc closes the status popover before any focused pane sees it.
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.status.open && event.keystroke.key == "escape" {
                     this.set_status_open(false, cx);
+                    window.focus(&this.status_focus, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.flow_guard.is_some() && event.keystroke.key == "escape" {
+                    this.cancel_flow_guard(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "s"
+                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                    && this.save_flow_editor(cx)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -3485,11 +4647,14 @@ impl Render for FlowApp {
             })
             .children(brief)
             .children(review_modal)
+            .children(flow_guard)
             .children(self.render_repo_menu(cx))
             .child(self.text_menu.clone())
             .when(self.list_resizing, |root| {
                 root.child(self.render_list_drag_overlay(cx))
             })
+            .children(self.render_palette(window, cx))
+            .children(self.render_palette_confirm(cx))
     }
 }
 
@@ -3519,11 +4684,21 @@ impl FlowApp {
             NoticeKind::Blocked => (theme::DANGER, "icons/icon-close.svg"),
             NoticeKind::Finished => (theme::ADD, "icons/icon-check.svg"),
         };
-        let key = notice.key.clone();
+        let click_key = notice.key.clone();
+        let open_key = notice.key.clone();
         let id = notice.id;
+        let label = format!(
+            "{}: {} — {}. Press Enter to open the run.",
+            notice.kind.label(),
+            notice.title,
+            notice.body
+        );
         div()
             .id(SharedString::from(format!("flow-notice-{id}")))
             .debug_selector(move || format!("flow-notice-{id}"))
+            .role(gpui::Role::Alert)
+            .aria_label(label)
+            .tab_index(0)
             .flex()
             .flex_col()
             .gap(px(3.))
@@ -3535,10 +4710,20 @@ impl FlowApp {
             .border_color(hue)
             .bg(theme::surface())
             .cursor_pointer()
+            .focus_visible(|style| style.bg(theme::raised()))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_run(key.clone(), window, cx);
+                this.open_run(click_key.clone(), window, cx);
                 this.dismiss_notice(id, cx);
             }))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        this.open_run(open_key.clone(), window, cx);
+                        this.dismiss_notice(id, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -3559,16 +4744,30 @@ impl FlowApp {
                             .debug_selector(move || format!("flow-notice-close-{id}"))
                             .cursor_pointer()
                             .a11y_button("Dismiss notification")
+                            .tab_index(0)
                             .size(px(24.))
                             .rounded(px(6.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .hover(|style| style.bg(theme::HOVER))
+                            .focus_visible(|style| style.bg(theme::HOVER))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.dismiss_notice(id, cx);
                             }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if matches!(
+                                        event.keystroke.key.as_str(),
+                                        "enter" | "space" | " "
+                                    ) {
+                                        cx.stop_propagation();
+                                        this.dismiss_notice(id, cx);
+                                        window.focus(&this.board_focus, cx);
+                                    }
+                                },
+                            ))
                             .child(icon(
                                 "icons/icon-close.svg",
                                 px(theme::icon_small()),
@@ -3764,11 +4963,20 @@ impl FlowApp {
             }
             shown += 1;
             let selected = self.settings_group == group;
+            let group_index = SettingsGroup::ALL
+                .iter()
+                .position(|candidate| *candidate == group)
+                .unwrap_or(0);
+            let row_focus = &self.settings_group_focuses[group_index];
             let selector = format!("flow-settings-{}", group.key());
             let row = shell::list_row(SharedString::from(selector.clone()), selected)
                 .debug_selector(move || selector.clone())
                 .role(gpui::Role::Button)
                 .aria_label(group.label())
+                .aria_description(group.blurb())
+                .track_focus(row_focus)
+                .tab_index(0)
+                .focus_visible(|style| style.bg(theme::raised()))
                 .flex()
                 .flex_col()
                 .justify_center()
@@ -3778,10 +4986,25 @@ impl FlowApp {
                 .py(px(10.))
                 .border_b_1()
                 .border_color(theme::hairline())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.settings_group = group;
+                    if group == SettingsGroup::About {
+                        window.focus(&this.board_focus, cx);
+                    }
                     cx.notify();
                 }))
+                .on_key_down(
+                    cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            this.settings_group = group;
+                            if group == SettingsGroup::About {
+                                window.focus(&this.board_focus, cx);
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .child(
                     div()
                         .text_size(px(theme::font_name()))
@@ -3875,6 +5098,11 @@ fn run_workflow_name(workflow: &str) -> Option<String> {
         .map_or(workflow, |(name, _)| name)
         .trim();
     (!name.is_empty() && name != "—").then(|| name.to_owned())
+}
+
+/// The revision in `run.md`'s `workflow@revision` label, when it names one.
+fn run_workflow_revision(workflow: &str) -> Option<u32> {
+    workflow.rsplit_once('@')?.1.trim().parse().ok()
 }
 
 /// Whether a repository flow answers to the run's workflow name: its identity

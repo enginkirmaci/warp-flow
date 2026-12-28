@@ -16,10 +16,447 @@ use warp_flow_core::diff::TaskDiff;
 use warp_flow_core::graph::{Step, StepKind, Trigger};
 
 use crate::host::{
-    ApproveHeldResultEligibility, RequestChangesEligibility, RestartFromCodeEligibility,
-    RestoreLastGoodEligibility, ReviewEligibility,
+    ApproveHeldResultEligibility, RequestChangesEligibility, RerunFromStepEligibility,
+    RestartFromCodeEligibility, RestoreLastGoodEligibility, ReviewEligibility, SkipTaskEligibility,
 };
 use crate::store::{Question, Run, RunState, StepState, TaskProgress, TaskRow};
+
+/// The honest explanation of the review restrictions that follow a merge.
+///
+/// Once any task's merge has started or landed, the pinned run cannot un-merge
+/// `main`; the engine refuses the three code-resetting review actions for the
+/// rest of the run. A new run (with a flow that has the edge/step the run
+/// lacks) is the way to do more work. Every surface says this before a click.
+pub const POST_MERGE_LIMIT: &str = "Once any task merge starts or lands, Request changes, \
+    Restart from code and Restore last good are refused for the rest of this run; a new run \
+    is needed for more work on main.";
+
+// ---- the review delta, findings and attempt comparison --------------------
+
+/// The review-delta banner's reading of the real record.
+///
+/// It comes from the newest archived review artifact under `attempts/` (the
+/// same `attempts/review-NN-a<round>.md` the engine's review prompt reads) and
+/// the task's recorded branch. Nothing here guesses a reviewed commit or a
+/// commit count: a missing `HEAD:` line, a commit that is not a commit, an
+/// ancestor test that fails and a missing branch each get their own sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewDelta {
+    /// The pinned flow could not be read.
+    NoWorkflow { reason: String },
+    /// The pinned flow has no per-task review step.
+    NoReviewStep,
+    /// The review step declares no artifact to archive.
+    NoArtifact { step: String },
+    /// No archived review round exists under `attempts/` yet.
+    NoArchive { step: String },
+    /// The newest archive exists but could not be read.
+    Unreadable {
+        step: String,
+        round: u32,
+        archive: String,
+        reason: String,
+    },
+    /// The newest archive records no `HEAD:` line.
+    MissingHead {
+        step: String,
+        round: u32,
+        archive: String,
+    },
+    /// The archive's `HEAD:` names a commit this repository does not have.
+    MissingCommit {
+        step: String,
+        round: u32,
+        archive: String,
+        head: String,
+    },
+    /// The task records no branch to compare against.
+    NoBranch {
+        step: String,
+        round: u32,
+        archive: String,
+        head: String,
+    },
+    /// The recorded branch no longer exists.
+    BranchGone {
+        step: String,
+        round: u32,
+        archive: String,
+        head: String,
+        branch: String,
+    },
+    /// The reviewed commit is not an ancestor of the branch tip.
+    NotAncestor {
+        step: String,
+        round: u32,
+        archive: String,
+        head: String,
+        branch: String,
+    },
+    /// The commit count could not be read from git.
+    CannotCount {
+        step: String,
+        round: u32,
+        archive: String,
+        head: String,
+        branch: String,
+        reason: String,
+    },
+    /// A real archived review and a real count of commits since it.
+    CommitsSince {
+        step: String,
+        round: u32,
+        archive: String,
+        head: String,
+        branch: String,
+        commits: usize,
+    },
+}
+
+impl ReviewDelta {
+    /// The banner's one honest sentence.
+    pub fn banner(&self) -> String {
+        match self {
+            Self::NoWorkflow { reason } => format!(
+                "The pinned flow could not be read ({reason}); the review record cannot be \
+                 interpreted."
+            ),
+            Self::NoReviewStep => "The pinned flow has no per-task review step; there is no \
+                                   reviewed commit to show."
+                .to_owned(),
+            Self::NoArtifact { step } => format!(
+                "Review step `{step}` declares no produced artifact, so it has no archived \
+                 review to read."
+            ),
+            Self::NoArchive { step } => format!(
+                "No review archive under `attempts/` for `{step}` yet; no reviewed commit is \
+                 recorded."
+            ),
+            Self::Unreadable {
+                round,
+                archive,
+                reason,
+                ..
+            } => format!(
+                "The newest review archive `{archive}` (round {round}) could not be read \
+                 ({reason}); the reviewed commit is unknown."
+            ),
+            Self::MissingHead { round, archive, .. } => format!(
+                "The last review archive `{archive}` (round {round}) records no `HEAD:` line, \
+                 so the commit it reviewed and the commits since it cannot be shown."
+            ),
+            Self::MissingCommit {
+                round,
+                archive,
+                head,
+                ..
+            } => format!(
+                "The last review archive `{archive}` (round {round}) records `HEAD: {head}`, \
+                 which is not a commit in this repository; the commits since it cannot be \
+                 counted."
+            ),
+            Self::NoBranch {
+                round,
+                archive,
+                head,
+                ..
+            } => format!(
+                "Last reviewed `{head}` in round {round} (`{archive}`); the task records no \
+                 branch, so the commits since it cannot be counted."
+            ),
+            Self::BranchGone {
+                round,
+                archive,
+                head,
+                branch,
+                ..
+            } => format!(
+                "Last reviewed `{head}` in round {round} (`{archive}`); the recorded branch \
+                 `{branch}` is not present, so the commits since it cannot be counted."
+            ),
+            Self::NotAncestor {
+                round,
+                archive,
+                head,
+                branch,
+                ..
+            } => format!(
+                "Last reviewed `{head}` in round {round} (`{archive}`); that commit is not an \
+                 ancestor of `{branch}` (the branch was rewritten or reset), so the commits \
+                 since it cannot be counted. The next review covers the whole branch."
+            ),
+            Self::CannotCount {
+                round,
+                archive,
+                head,
+                reason,
+                ..
+            } => format!(
+                "Last reviewed `{head}` in round {round} (`{archive}`); the commits since it \
+                 could not be counted ({reason})."
+            ),
+            Self::CommitsSince {
+                round,
+                archive,
+                head,
+                branch,
+                commits,
+                ..
+            } => format!(
+                "Last reviewed `{head}` (round {round}, `{archive}`) · {} since on `{branch}`.",
+                crate::ui::plural(*commits, "commit")
+            ),
+        }
+    }
+
+    /// The archived review round this reading came from, when it has one.
+    pub fn archived_round(&self) -> Option<u32> {
+        match self {
+            Self::Unreadable { round, .. }
+            | Self::MissingHead { round, .. }
+            | Self::MissingCommit { round, .. }
+            | Self::NoBranch { round, .. }
+            | Self::BranchGone { round, .. }
+            | Self::NotAncestor { round, .. }
+            | Self::CannotCount { round, .. }
+            | Self::CommitsSince { round, .. } => Some(*round),
+            Self::NoWorkflow { .. }
+            | Self::NoReviewStep
+            | Self::NoArtifact { .. }
+            | Self::NoArchive { .. } => None,
+        }
+    }
+
+    /// The reviewed commit the record names, when the archive has one.
+    pub fn reviewed_head(&self) -> Option<&str> {
+        match self {
+            Self::MissingCommit { head, .. }
+            | Self::NoBranch { head, .. }
+            | Self::BranchGone { head, .. }
+            | Self::NotAncestor { head, .. }
+            | Self::CannotCount { head, .. }
+            | Self::CommitsSince { head, .. } => Some(head),
+            _ => None,
+        }
+    }
+}
+
+/// Where one finding in the rail came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindingOrigin {
+    /// A numbered `findings/NN.md` the engine recorded (a person's Request
+    /// changes note, or a future engine-recorded disposition).
+    EngineRecorded { file: String },
+    /// A finding read from a review artifact's body, canonical or archived.
+    ReviewArtifact {
+        artifact: String,
+        verdict: Option<String>,
+    },
+}
+
+impl FindingOrigin {
+    /// The rail's short source word.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::EngineRecorded { .. } => "Recorded finding",
+            Self::ReviewArtifact { .. } => "Review artifact",
+        }
+    }
+
+    /// The file the finding was read from, relative to the issue folder.
+    pub fn file(&self) -> &str {
+        match self {
+            Self::EngineRecorded { file } => file,
+            Self::ReviewArtifact { artifact, .. } => artifact,
+        }
+    }
+}
+
+/// One finding row in the Changes findings rail.
+///
+/// The row has no invented lifecycle state: `disposition` is present only when
+/// the record itself carries a `disposition:` field, and the UI shows it as
+/// recorded (read-only). A reviewer's or model's prose never becomes a status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// A stable selector suffix, derived from the source file and round.
+    pub id: String,
+    pub origin: FindingOrigin,
+    pub step: Option<String>,
+    pub task: Option<u32>,
+    pub round: Option<u32>,
+    pub budget: Option<u32>,
+    pub edge: Option<String>,
+    pub source: Option<String>,
+    pub at: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    /// The note or finding text, trimmed.
+    pub note: String,
+    /// The record's own disposition word, when its front matter carries one.
+    pub disposition: Option<String>,
+}
+
+impl Finding {
+    /// `path:line` when the record or its note names a location.
+    pub fn location(&self) -> Option<String> {
+        let file = self.file.as_deref().filter(|file| !file.is_empty())?;
+        Some(match self.line {
+            Some(line) => format!("{file}:{line}"),
+            None => file.to_owned(),
+        })
+    }
+
+    /// `round 1 of 2` when the record names a round/budget, else `round 1`.
+    pub fn round_label(&self) -> Option<String> {
+        let round = self.round?;
+        Some(match self.budget {
+            Some(budget) => format!("round {round} of {budget}"),
+            None => format!("round {round}"),
+        })
+    }
+
+    /// The row's accessible summary: every recorded fact, nothing inferred.
+    pub fn label(&self) -> String {
+        let mut parts = vec![self.origin.word().to_owned(), self.origin.file().to_owned()];
+        if let Some(step) = &self.step {
+            parts.push(format!("step {step}"));
+        }
+        if let Some(task) = self.task {
+            parts.push(format!("task {task:02}"));
+        }
+        if let Some(round) = self.round_label() {
+            parts.push(round);
+        }
+        if let Some(location) = self.location() {
+            parts.push(location);
+        }
+        if let Some(disposition) = &self.disposition {
+            parts.push(format!("recorded disposition {disposition}"));
+        }
+        if !self.note.is_empty() {
+            parts.push(self.note.clone());
+        }
+        parts.join(" · ")
+    }
+
+    /// The short line under a row's location: the record's own source fields.
+    pub fn meta(&self) -> String {
+        let mut parts = vec![self.origin.file().to_owned()];
+        if let Some(source) = &self.source {
+            parts.push(source.clone());
+        }
+        if let Some(edge) = &self.edge {
+            parts.push(format!("edge {edge}"));
+        }
+        if let Some(at) = &self.at {
+            parts.push(at.clone());
+        }
+        if let FindingOrigin::ReviewArtifact {
+            verdict: Some(verdict),
+            ..
+        } = &self.origin
+        {
+            parts.push(format!("verdict {verdict}"));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// One archived attempt's evidence excerpt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptRecord {
+    pub step: String,
+    pub task: u32,
+    /// The archive path relative to the issue folder
+    /// (`attempts/code-task-01-a1.md`), or `steps/...` for a canonical fallback.
+    pub source: String,
+    /// True when the record is the canonical `steps/` copy because no archive
+    /// existed for this side.
+    pub canonical: bool,
+    pub round: Option<u32>,
+    pub attempt: u32,
+    pub outcome: String,
+    pub started: String,
+    pub finished: String,
+    pub duration_ms: u64,
+    pub command: Option<String>,
+    pub exit_code: Option<i32>,
+    pub output: Option<String>,
+}
+
+impl AttemptRecord {
+    /// The line naming which round/attempt this archive holds.
+    pub fn identity(&self) -> String {
+        match self.round {
+            Some(round) => format!("round {round} · attempt {}", self.attempt),
+            None => format!("attempt {}", self.attempt),
+        }
+    }
+
+    /// The archive's relative path, labelled as a fallback when it is canonical.
+    pub fn source_label(&self) -> String {
+        if self.canonical {
+            format!("{} (current step record; no archive copy)", self.source)
+        } else {
+            self.source.clone()
+        }
+    }
+}
+
+/// One side of the attempt comparison: a real archive, or why there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttemptSide {
+    Record(AttemptRecord),
+    Missing { reason: String },
+}
+
+impl AttemptSide {
+    /// The real record, when this side has one.
+    pub fn record(&self) -> Option<&AttemptRecord> {
+        match self {
+            Self::Record(record) => Some(record),
+            Self::Missing { .. } => None,
+        }
+    }
+
+    /// The honest fallback sentence when there is no archive copy.
+    pub fn missing_reason(&self) -> Option<&str> {
+        match self {
+            Self::Record(_) => None,
+            Self::Missing { reason } => Some(reason),
+        }
+    }
+}
+
+/// Previous and current attempt evidence for one step and task, side by side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptCompare {
+    pub step: String,
+    pub task: u32,
+    pub previous: AttemptSide,
+    pub current: AttemptSide,
+}
+
+/// One per-task step offered in the attempt-comparison selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptStep {
+    pub id: String,
+    /// How many `attempts/` archive copies exist for this step and task.
+    pub archives: usize,
+    /// Whether any archive or canonical step record exists to compare.
+    pub has_record: bool,
+}
+
+/// Pick the step the attempt comparison opens on: the first step with a real
+/// record in the pinned flow's order, else the first per-task step.
+pub fn default_attempt_step(steps: &[AttemptStep]) -> Option<String> {
+    steps
+        .iter()
+        .find(|step| step.has_record)
+        .or_else(|| steps.first())
+        .map(|step| step.id.clone())
+}
 
 /// One task's real file count and `+/-` diffstat, read from its branch diff.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,6 +497,8 @@ pub struct TaskCard {
     pub intent: Option<String>,
     /// The task file's recorded status.
     pub status: Status,
+    /// The engine's `**Skipped:**` value when the task is a recorded skip.
+    pub skipped: Option<String>,
     /// The foundation progress reading; `None` only when the run cannot read
     /// one, never fabricated as done or planned.
     pub progress: Option<TaskProgress>,
@@ -113,6 +552,7 @@ fn task_cards_from(
             title: task.title.clone(),
             intent: task.intent.clone(),
             status: task.status,
+            skipped: task.skipped.clone(),
             progress: progress(task.number),
             stats: stats.get(&task.number).copied(),
             selected: selected == Some(task.number),
@@ -213,6 +653,14 @@ pub enum ReviewAction {
     RestoreLastGood {
         task: u32,
     },
+    /// Skip the task as wontfix with the person's required reason.
+    SkipTask {
+        task: u32,
+    },
+    /// Rerun the run from one step with a fresh attempt window.
+    RerunFromStep {
+        step: String,
+    },
 }
 
 impl ReviewAction {
@@ -224,6 +672,8 @@ impl ReviewAction {
             Self::RequestChanges { .. } => "Request changes",
             Self::RestartFromCode { .. } => "Restart from code",
             Self::RestoreLastGood { .. } => "Restore last good",
+            Self::SkipTask { .. } => "Skip task…",
+            Self::RerunFromStep { .. } => "Rerun from this step…",
         }
     }
 
@@ -232,10 +682,12 @@ impl ReviewAction {
         match self {
             Self::RequestChanges { task }
             | Self::RestartFromCode { task }
-            | Self::RestoreLastGood { task } => Some(*task),
+            | Self::RestoreLastGood { task }
+            | Self::SkipTask { task } => Some(*task),
             Self::ApproveResultOpen { .. }
             | Self::ApproveResultHeld
-            | Self::HoldResultOpen { .. } => None,
+            | Self::HoldResultOpen { .. }
+            | Self::RerunFromStep { .. } => None,
         }
     }
 
@@ -260,7 +712,7 @@ impl ReviewAction {
 
     /// Whether confirming requires a non-empty note.
     pub fn note_required(&self) -> bool {
-        matches!(self, Self::RequestChanges { .. })
+        matches!(self, Self::RequestChanges { .. } | Self::SkipTask { .. })
     }
 
     /// Whether its confirm is styled as destructive.
@@ -364,6 +816,7 @@ pub struct ConfirmContext<'a> {
     pub action: &'a ReviewAction,
     pub eligibility: Option<&'a ReviewEligibility>,
     pub held_eligibility: Option<&'a ApproveHeldResultEligibility>,
+    pub rerun_eligibility: Option<&'a RerunFromStepEligibility>,
     pub stats: &'a BTreeMap<u32, TaskStats>,
     pub branches: &'a BTreeMap<u32, TaskBranch>,
 }
@@ -401,7 +854,7 @@ pub fn landed_facts(run: &Run) -> Vec<String> {
     let mut facts = Vec::new();
     let workflow = run.workflow.trim();
     if !workflow.is_empty() && workflow != "—" {
-        facts.push(format!("Workflow: {workflow}"));
+        facts.push(format!("Flow: {workflow}"));
     }
     if run.tasks_total > 0 {
         facts.push(format!(
@@ -529,9 +982,9 @@ pub fn review_bar(
             });
         }
         if let (Some(task), Some(Ok(review))) = (selected, eligibility) {
-            let (request, restart, restore) = task_bar_actions(task, review);
+            let (request, restart, restore, skip) = task_bar_actions(task, review);
             let mut offered = false;
-            for action in [request, restart, restore] {
+            for action in [request, restart, restore, skip] {
                 if !action.enabled {
                     continue;
                 }
@@ -599,13 +1052,14 @@ pub fn review_bar(
             format!("Could not check which review actions apply: {error}"),
         ),
         Some(Ok(review)) => {
-            let (request, restart, restore) = task_bar_actions(task, review);
-            if !(request.enabled || restart.enabled || restore.enabled) {
+            let (request, restart, restore, skip) = task_bar_actions(task, review);
+            if !(request.enabled || restart.enabled || restore.enabled || skip.enabled) {
                 let reason = request
                     .reason
                     .clone()
                     .or_else(|| restart.reason.clone())
                     .or_else(|| restore.reason.clone())
+                    .or_else(|| skip.reason.clone())
                     .unwrap_or_else(|| "No review action applies to this task.".to_owned());
                 return quiet(ReviewBarState::Review, reason);
             }
@@ -613,18 +1067,23 @@ pub fn review_bar(
                 ReviewBarState::Review,
                 format!(
                     "Actions apply to {scope_label}. Request changes sends it back to code with \
-                     your note; Restart reruns its code; Restore discards its diff."
+                     your note; Restart reruns its code; Restore discards its diff; Skip task \
+                     parks it as wontfix for the rest of the run. {POST_MERGE_LIMIT}"
                 ),
             );
             bar.actions.push(request);
             bar.actions.push(restart);
             bar.overflow.push(restore);
+            bar.overflow.push(skip);
             bar
         }
     }
 }
 
-fn task_bar_actions(task: u32, review: &ReviewEligibility) -> (BarAction, BarAction, BarAction) {
+fn task_bar_actions(
+    task: u32,
+    review: &ReviewEligibility,
+) -> (BarAction, BarAction, BarAction, BarAction) {
     let request = match &review.request_changes {
         RequestChangesEligibility::Eligible { .. } => BarAction {
             action: ReviewAction::RequestChanges { task },
@@ -661,7 +1120,19 @@ fn task_bar_actions(task: u32, review: &ReviewEligibility) -> (BarAction, BarAct
             reason: Some(reason.clone()),
         },
     };
-    (request, restart, restore)
+    let skip = match &review.skip_task {
+        SkipTaskEligibility::Eligible { .. } => BarAction {
+            action: ReviewAction::SkipTask { task },
+            enabled: true,
+            reason: None,
+        },
+        SkipTaskEligibility::Refused { reason } => BarAction {
+            action: ReviewAction::SkipTask { task },
+            enabled: false,
+            reason: Some(reason.clone()),
+        },
+    };
+    (request, restart, restore, skip)
 }
 
 fn held_availability(
@@ -696,6 +1167,8 @@ pub fn confirmation(context: ConfirmContext<'_>) -> ConfirmContent {
         ReviewAction::RequestChanges { task } => request_changes_content(&context, *task),
         ReviewAction::RestartFromCode { task } => restart_content(&context, *task),
         ReviewAction::RestoreLastGood { task } => restore_content(&context, *task),
+        ReviewAction::SkipTask { task } => skip_task_content(&context, *task),
+        ReviewAction::RerunFromStep { step } => rerun_content(&context, step),
     }
 }
 
@@ -719,6 +1192,12 @@ fn approve_content(context: &ConfirmContext<'_>, open: bool) -> ConfirmContent {
         ConfirmRow {
             label: "Attempt",
             value: approve_attempt_value(run),
+        },
+        ConfirmRow {
+            label: "Reused",
+            value: "The record's task files, findings and journal stay; merged work is already \
+                    on main."
+                .to_owned(),
         },
         ConfirmRow {
             label: "Not touched",
@@ -777,6 +1256,11 @@ fn hold_content(context: &ConfirmContext<'_>) -> ConfirmContent {
             value: approve_attempt_value(run),
         },
         ConfirmRow {
+            label: "Reused",
+            value: "The task worktrees, branches, merged commits and record stay for review."
+                .to_owned(),
+        },
+        ConfirmRow {
             label: "Not touched",
             value: "Merged work is already on main; nothing merged is touched.".to_owned(),
         },
@@ -831,6 +1315,11 @@ fn request_changes_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmCo
         }
     };
     let discarded = format!("The current review, gates and result approval for task {task:02}.");
+    let reused = format!(
+        "Plan, other tasks, the pinned flow, journal notes, earlier findings and attempts \
+         stay. {}",
+        task_branch_kept(context.branches, task)
+    );
     let then = match (&review_step, &target, round, budget) {
         (Some(review_step), Some(target), Some(round), Some(budget)) => format!(
             "Sends task {task:02} back along {review_step}'s verdict_changes edge to {target}; \
@@ -852,12 +1341,20 @@ fn request_changes_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmCo
             value: will_run,
         },
         ConfirmRow {
+            label: "Reused",
+            value: reused,
+        },
+        ConfirmRow {
             label: "Attempt",
             value: attempt_value(run, target.as_deref(), task, false),
         },
         ConfirmRow {
             label: "Discarded",
             value: discarded,
+        },
+        ConfirmRow {
+            label: "After a merge",
+            value: POST_MERGE_LIMIT.to_owned(),
         },
         ConfirmRow {
             label: "Then",
@@ -901,6 +1398,11 @@ fn restart_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmContent {
         )
     };
     let discarded = format!("The result gate and current review/gates for task {task:02}.");
+    let reused = format!(
+        "Plan, other tasks, the pinned flow, journal notes, earlier findings and attempts \
+         stay. {}",
+        task_branch_kept(context.branches, task)
+    );
     let rows = vec![
         ConfirmRow {
             label: "Scope",
@@ -909,6 +1411,10 @@ fn restart_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmContent {
         ConfirmRow {
             label: "Will run",
             value: will_run,
+        },
+        ConfirmRow {
+            label: "Reused",
+            value: reused,
         },
         ConfirmRow {
             label: "Attempt",
@@ -926,6 +1432,10 @@ fn restart_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmContent {
             value: discarded,
         },
         ConfirmRow {
+            label: "After a merge",
+            value: POST_MERGE_LIMIT.to_owned(),
+        },
+        ConfirmRow {
             label: "Then",
             value: "Opens a fresh attempt window for this task's lane and drives code; earlier \
                     attempts and journal notes stay."
@@ -938,7 +1448,7 @@ fn restart_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmContent {
         destructive: false,
         note_required: false,
         rows,
-        helper: Some("Other tasks, the plan and the pinned graph stay untouched.".to_owned()),
+        helper: Some("Other tasks, the plan and the pinned flow stay untouched.".to_owned()),
     }
 }
 
@@ -967,15 +1477,33 @@ fn restore_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmContent {
         format!("{} (task {task:02}, after you resume)", reopened.join(", "))
     };
     let will_revert = match &branch {
-        Some(branch) => format!(
-            "Branch {branch} is reset to its base and the task's worktree is removed; task \
-             {task:02}'s files and diff return to base. Attempts and journal notes are kept."
-        ),
+        Some(branch) => {
+            let worktree = context
+                .branches
+                .get(&task)
+                .and_then(|info| info.worktree.as_ref())
+                .map(|path| format!("the worktree at {} is removed", path.display()))
+                .unwrap_or_else(|| "the task's worktree is removed".to_owned());
+            format!(
+                "Branch {branch} is reset to its base and {worktree}; task {task:02}'s files and \
+                 diff return to base. Attempts and journal notes are kept."
+            )
+        }
         None => format!(
             "Task {task:02}'s files and diff return to its base state; attempts and journal \
              notes are kept."
         ),
     };
+    let reused = format!(
+        "Plan, other tasks, the pinned flow, the issue folder's findings, attempts and journal \
+         notes stay; main and every other branch stay. {}",
+        match context.branches.get(&task) {
+            Some(info) if !info.branch.is_empty() => {
+                format!("The task's recorded branch name `{}` stays.", info.branch)
+            }
+            _ => "The task's recorded `**Branch:**` line, if one exists, stays.".to_owned(),
+        }
+    );
     let then = match &code_step {
         Some(code_step) => format!(
             "The run pauses at {code_step}; no session starts until you resume, then {} run.",
@@ -997,6 +1525,10 @@ fn restore_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmContent {
             value: will_run,
         },
         ConfirmRow {
+            label: "Reused",
+            value: reused,
+        },
+        ConfirmRow {
             label: "Attempt",
             value: attempt_value(
                 run,
@@ -1010,6 +1542,10 @@ fn restore_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmContent {
         ConfirmRow {
             label: "Will revert",
             value: will_revert,
+        },
+        ConfirmRow {
+            label: "After a merge",
+            value: POST_MERGE_LIMIT.to_owned(),
         },
         ConfirmRow {
             label: "Then",
@@ -1026,6 +1562,155 @@ fn restore_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmContent {
             "Main, the issue folder and every other task stay untouched; nothing is pushed."
                 .to_owned(),
         ),
+    }
+}
+
+fn skip_task_content(context: &ConfirmContext<'_>, task: u32) -> ConfirmContent {
+    let run = context.run;
+    let branch = context
+        .branches
+        .get(&task)
+        .filter(|info| !info.branch.is_empty())
+        .map(|info| match &info.worktree {
+            Some(worktree) => format!(
+                "Branch `{}` and its worktree at {} stay in place for Debris/gc; nothing is pushed.",
+                info.branch,
+                worktree.display()
+            ),
+            None => format!(
+                "Branch `{}` and its worktree stay in place for Debris/gc; nothing is pushed.",
+                info.branch
+            ),
+        })
+        .unwrap_or_else(|| {
+            "The task's branch and worktree stay in place for Debris/gc; nothing is pushed."
+                .to_owned()
+        });
+    let rows = vec![
+        ConfirmRow {
+            label: "Scope",
+            value: task_scope(run, task),
+        },
+        ConfirmRow {
+            label: "Will do",
+            value: format!(
+                "Task {task:02} is skipped as wontfix: the engine writes `**Status:** wontfix` \
+                 and `**Skipped:** <reason> · <timestamp>` on its task file, and a **Record:** \
+                 note in run.md. No code, gate, review or merge runs for it."
+            ),
+        },
+        ConfirmRow {
+            label: "Dependents",
+            value: format!("Tasks blocked by task {task:02} stay blocked and do not start."),
+        },
+        ConfirmRow {
+            label: "Not landed",
+            value: format!("Task {task:02} is never merged, resolved or counted as landed."),
+        },
+        ConfirmRow {
+            label: "Debris",
+            value: branch,
+        },
+        ConfirmRow {
+            label: "Then",
+            value: "The run continues with the remaining tasks; a run with only skipped tasks \
+                    remaining can finish."
+                .to_owned(),
+        },
+    ];
+    ConfirmContent {
+        title: "Skip task",
+        confirm_label: "Skip task",
+        destructive: false,
+        note_required: true,
+        rows,
+        helper: Some(
+            "The reason is saved on the task file and in the run record; nothing is skipped \
+             until you confirm."
+                .to_owned(),
+        ),
+    }
+}
+
+/// The enabled downstream closure of `step` from the scanned graph, for the
+/// rerun confirmation when the host verdict is not supplied.
+fn rerun_closure(run: &Run, step: &str) -> Vec<String> {
+    let Some(graph) = run.graph.as_ref() else {
+        return vec![step.to_owned()];
+    };
+    graph
+        .steps
+        .iter()
+        .filter(|candidate| {
+            candidate.enabled
+                && (candidate.id == step
+                    || graph
+                        .resolve(candidate)
+                        .iter()
+                        .any(|dependency| dependency == step))
+        })
+        .map(|candidate| candidate.id.clone())
+        .collect()
+}
+
+fn rerun_content(context: &ConfirmContext<'_>, step: &str) -> ConfirmContent {
+    let run = context.run;
+    let reopened = match context.rerun_eligibility {
+        Some(RerunFromStepEligibility::Eligible { reopened, .. }) => reopened.clone(),
+        _ => rerun_closure(run, step),
+    };
+    let will_run = if reopened.is_empty() {
+        format!("`{step}`")
+    } else {
+        format!(
+            "{} (the target and every enabled step downstream of it; all tasks for per-task \
+             steps)",
+            reopened.join(", ")
+        )
+    };
+    let rows = vec![
+        ConfirmRow {
+            label: "Scope",
+            value: format!("step `{step}`"),
+        },
+        ConfirmRow {
+            label: "Will rerun",
+            value: will_run,
+        },
+        ConfirmRow {
+            label: "Kept",
+            value: "Earlier rows, attempt and round numbers, archived evidence and findings stay \
+                     in the log; the record is not rewritten."
+                .to_owned(),
+        },
+        ConfirmRow {
+            label: "Attempt",
+            value: "The reopened steps get a fresh attempt window; durable round and archive \
+                    numbers continue."
+                .to_owned(),
+        },
+        ConfirmRow {
+            label: "After a merge",
+            value: "Refused while any task has merged if the reopened set contains a per-task \
+                    step or the merge step; a step strictly downstream of the merge (summary, \
+                    approve-result, cleanup) is allowed."
+                .to_owned(),
+        },
+        ConfirmRow {
+            label: "Then",
+            value: format!(
+                "Writes step_windows: {step}@<row index> to run.md and drives the run from \
+                 `{step}`."
+            ),
+        },
+    ];
+    ConfirmContent {
+        title: "Rerun from this step",
+        confirm_label: "Rerun from this step",
+        destructive: true,
+        note_required: false,
+        rows,
+        helper: Some("Nothing is un-completed until you confirm.".to_owned()),
     }
 }
 
@@ -1065,6 +1750,26 @@ fn downstream_steps(run: &Run, start: Option<&str>) -> Vec<String> {
         return Vec::new();
     };
     graph.per_task_downstream_of(start)
+}
+
+/// What the task's recorded branch and worktree do under a code-resetting
+/// action that keeps them (Request changes and Restart from code). Only the
+/// loaded facts are named; an unloaded branch/worktree is not guessed.
+fn task_branch_kept(branches: &BTreeMap<u32, TaskBranch>, task: u32) -> String {
+    match branches.get(&task) {
+        Some(info) if !info.branch.is_empty() => match &info.worktree {
+            Some(worktree) => format!(
+                "Branch `{}` and its worktree at {} stay; nothing is pushed.",
+                info.branch,
+                worktree.display()
+            ),
+            None => format!(
+                "Branch `{}` and its worktree stay; nothing is pushed.",
+                info.branch
+            ),
+        },
+        _ => "No branch or worktree is removed; nothing is pushed.".to_owned(),
+    }
 }
 
 fn approve_gate(
@@ -1125,6 +1830,7 @@ fn summary_publication(run: &Run) -> Option<String> {
         Some(StepState::Waiting) => format!("{name} is waiting"),
         Some(StepState::Failed) => format!("{name} failed"),
         Some(StepState::Skipped) => format!("{name} was skipped"),
+        Some(StepState::Held) => format!("{name} is on hold"),
         Some(StepState::Idle) | None => format!("{name} has not run yet"),
     })
 }
@@ -1207,7 +1913,7 @@ fn approve_will_do(run: &Run, branches: &BTreeMap<u32, TaskBranch>, gate: Option
                 ));
             }
         }
-        None => sentences.push("The pinned workflow has no cleanup step.".to_owned()),
+        None => sentences.push("The pinned flow has no cleanup step.".to_owned()),
     }
     if let Some(summary) = summary_publication(run) {
         sentences.push(format!("{summary}."));
@@ -1284,6 +1990,7 @@ mod tests {
             title: title.to_owned(),
             intent: intent.map(str::to_owned),
             status: Status::ReadyForAgent,
+            skipped: None,
             blocked_by: Vec::new(),
             branch: None,
             worktree: None,
@@ -1381,6 +2088,7 @@ mod tests {
             title: format!("Task {number}"),
             intent: None,
             status: Status::ReadyForAgent,
+            skipped: None,
             progress,
             stats: None,
             selected: false,
@@ -1518,6 +2226,7 @@ mod tests {
             title: title.to_owned(),
             intent: None,
             status,
+            skipped: None,
             blocked_by: Vec::new(),
             branch: None,
             worktree: None,
@@ -1613,6 +2322,9 @@ depends_on = ["approve-result"]
             approve_held_result: ApproveHeldResultEligibility::Refused {
                 reason: "no held result".to_owned(),
             },
+            skip_task: SkipTaskEligibility::Refused {
+                reason: "skip is refused".to_owned(),
+            },
         }
     }
 
@@ -1626,7 +2338,7 @@ depends_on = ["approve-result"]
         assert_eq!(bar.state, ReviewBarState::Landed);
         assert_eq!(bar.state.word(), "Landed");
         assert!(bar.actions.is_empty() && bar.overflow.is_empty());
-        assert!(bar.helper.contains("Workflow: implement@1"));
+        assert!(bar.helper.contains("Flow: implement@1"));
         assert!(bar.helper.contains("Recorded tasks: 1/2"));
         assert!(bar.helper.contains("Recorded attempts: 3"));
 
@@ -1752,11 +2464,17 @@ depends_on = ["approve-result"]
             approve_held_result: ApproveHeldResultEligibility::Refused {
                 reason: "no held result".to_owned(),
             },
+            skip_task: SkipTaskEligibility::Eligible { task: 1 },
         };
         let bar = review_bar(&review, Some(1), Some(&Ok(eligibility)), None, false, false);
         assert_eq!(bar.state, ReviewBarState::Review);
         assert_eq!(bar.scope.as_deref(), Some("task 01 · First task"));
         assert!(bar.helper.contains("Actions apply to task 01 · First task"));
+        assert!(
+            bar.helper.contains("refused for the rest of this run"),
+            "the bar states the post-merge limit before any click: {}",
+            bar.helper
+        );
         assert_eq!(bar.actions.len(), 2);
         assert!(bar.actions[0].enabled);
         assert_eq!(
@@ -1768,12 +2486,14 @@ depends_on = ["approve-result"]
             bar.actions[1].reason.as_deref(),
             Some("no code work started")
         );
-        assert_eq!(bar.overflow.len(), 1);
+        assert_eq!(bar.overflow.len(), 2);
         assert!(!bar.overflow[0].enabled);
         assert_eq!(
             bar.overflow[0].reason.as_deref(),
             Some("no recorded branch")
         );
+        assert_eq!(bar.overflow[1].action, ReviewAction::SkipTask { task: 1 });
+        assert!(bar.overflow[1].enabled);
 
         let all_refused = review_bar(
             &review,
@@ -1855,6 +2575,7 @@ depends_on = ["approve-result"]
             approve_held_result: ApproveHeldResultEligibility::Refused {
                 reason: "no held result".to_owned(),
             },
+            skip_task: SkipTaskEligibility::Eligible { task: 1 },
         };
         let stats = BTreeMap::new();
         let branches = BTreeMap::new();
@@ -1872,6 +2593,7 @@ depends_on = ["approve-result"]
             action: &ReviewAction::RequestChanges { task: 1 },
             eligibility: Some(&eligibility),
             held_eligibility: None,
+            rerun_eligibility: None,
             stats: &stats,
             branches: &branches,
         });
@@ -1883,6 +2605,13 @@ depends_on = ["approve-result"]
         assert!(
             row_value(&request, "Discarded").contains("current review, gates and result approval")
         );
+        assert!(row_value(&request, "Reused").contains("Plan, other tasks, the pinned flow"));
+        assert!(row_value(&request, "Reused").contains("nothing is pushed"));
+        let post_merge = row_value(&request, "After a merge");
+        assert!(
+            post_merge.contains("Request changes, Restart from code and Restore last good")
+                && post_merge.contains("a new run is needed")
+        );
         assert!(row_value(&request, "Then").contains("round 1 of 2"));
 
         let restart = confirmation(ConfirmContext {
@@ -1890,6 +2619,7 @@ depends_on = ["approve-result"]
             action: &ReviewAction::RestartFromCode { task: 1 },
             eligibility: Some(&eligibility),
             held_eligibility: None,
+            rerun_eligibility: None,
             stats: &stats,
             branches: &branches,
         });
@@ -1897,12 +2627,15 @@ depends_on = ["approve-result"]
         assert_eq!(row_value(&restart, "Attempt"), "attempt 1 of 5");
         assert!(row_value(&restart, "Will run").contains("code, lint, review"));
         assert!(row_value(&restart, "Discarded").contains("result gate and current review/gates"));
+        assert!(row_value(&restart, "Reused").contains("earlier findings and attempts stay"));
+        assert!(row_value(&restart, "After a merge").contains("refused for the rest of this run"));
 
         let restore = confirmation(ConfirmContext {
             run: &run,
             action: &ReviewAction::RestoreLastGood { task: 1 },
             eligibility: Some(&eligibility),
             held_eligibility: None,
+            rerun_eligibility: None,
             stats: &stats,
             branches: &branches,
         });
@@ -1914,6 +2647,8 @@ depends_on = ["approve-result"]
         assert!(row_value(&restore, "Will revert").contains("agent/01-first"));
         assert!(row_value(&restore, "Will revert").contains("journal notes are kept"));
         assert!(row_value(&restore, "Then").contains("pauses at code"));
+        assert!(row_value(&restore, "Reused").contains("main and every other branch stay"));
+        assert!(row_value(&restore, "After a merge").contains("a new run is needed"));
 
         // No record: the Attempt row is `—`, never a fixed budget.
         run.has_run = false;
@@ -1922,6 +2657,7 @@ depends_on = ["approve-result"]
             action: &ReviewAction::RequestChanges { task: 1 },
             eligibility: Some(&eligibility),
             held_eligibility: None,
+            rerun_eligibility: None,
             stats: &stats,
             branches: &branches,
         });
@@ -2003,6 +2739,7 @@ depends_on = ["approve-result"]
             },
             eligibility: None,
             held_eligibility: None,
+            rerun_eligibility: None,
             stats: &stats,
             branches: &branches,
         });
@@ -2037,6 +2774,7 @@ depends_on = ["approve-result"]
             },
             eligibility: None,
             held_eligibility: None,
+            rerun_eligibility: None,
             stats: &stats,
             branches: &branches,
         });
@@ -2069,6 +2807,7 @@ depends_on = ["approve-result"]
             held_eligibility: Some(&ApproveHeldResultEligibility::Eligible {
                 gate: "approve-result".to_owned(),
             }),
+            rerun_eligibility: None,
             stats: &stats,
             branches: &branches,
         });
@@ -2082,5 +2821,157 @@ depends_on = ["approve-result"]
         assert!(row("Not touched").contains("earlier hold stays in the record"));
         assert!(row("Not touched").contains("nothing merged is touched"));
         assert!(row("Then").contains("continues at cleanup"));
+    }
+
+    #[test]
+    fn review_delta_banners_name_real_facts_and_refuse_to_invent_a_count() {
+        let counted = ReviewDelta::CommitsSince {
+            step: "review".to_owned(),
+            round: 2,
+            archive: "attempts/review-01-a2.md".to_owned(),
+            head: "1111111111111111111111111111111111111111".to_owned(),
+            branch: "agent/01-first".to_owned(),
+            commits: 3,
+        };
+        let banner = counted.banner();
+        assert!(
+            banner.contains("1111111111111111111111111111111111111111"),
+            "{banner}"
+        );
+        assert!(banner.contains("round 2"), "{banner}");
+        assert!(banner.contains("attempts/review-01-a2.md"), "{banner}");
+        assert!(banner.contains("3 commits since"), "{banner}");
+        assert!(banner.contains("agent/01-first"), "{banner}");
+        assert_eq!(
+            counted.reviewed_head(),
+            Some("1111111111111111111111111111111111111111")
+        );
+        assert_eq!(counted.archived_round(), Some(2));
+
+        let one = ReviewDelta::CommitsSince {
+            step: "review".to_owned(),
+            round: 2,
+            archive: "attempts/review-01-a2.md".to_owned(),
+            head: "1111111111111111111111111111111111111111".to_owned(),
+            branch: "agent/01-first".to_owned(),
+            commits: 1,
+        };
+        assert!(one.banner().contains("1 commit since"), "{}", one.banner());
+        let zero = ReviewDelta::CommitsSince {
+            step: "review".to_owned(),
+            round: 2,
+            archive: "attempts/review-01-a2.md".to_owned(),
+            head: "1111111111111111111111111111111111111111".to_owned(),
+            branch: "agent/01-first".to_owned(),
+            commits: 0,
+        };
+        assert!(
+            zero.banner().contains("0 commits since"),
+            "{}",
+            zero.banner()
+        );
+
+        let missing_head = ReviewDelta::MissingHead {
+            step: "review".to_owned(),
+            round: 1,
+            archive: "attempts/review-01-a1.md".to_owned(),
+        };
+        assert!(missing_head.banner().contains("no `HEAD:` line"));
+        assert_eq!(missing_head.reviewed_head(), None);
+
+        let not_ancestor = ReviewDelta::NotAncestor {
+            step: "review".to_owned(),
+            round: 1,
+            archive: "attempts/review-01-a1.md".to_owned(),
+            head: "2222222".to_owned(),
+            branch: "agent/01-first".to_owned(),
+        };
+        assert!(not_ancestor.banner().contains("not an ancestor"));
+        assert!(
+            not_ancestor.banner().contains("rewritten or reset"),
+            "the fallback says why the count is unavailable"
+        );
+        // No branch is a sentence, not a zero.
+        let missing_commit = ReviewDelta::MissingCommit {
+            step: "review".to_owned(),
+            round: 1,
+            archive: "attempts/review-01-a1.md".to_owned(),
+            head: "deadbeef".to_owned(),
+        };
+        assert!(
+            missing_commit
+                .banner()
+                .contains("not a commit in this repository")
+        );
+        assert_eq!(ReviewDelta::NoReviewStep.archived_round(), None);
+    }
+
+    #[test]
+    fn finding_rows_display_only_recorded_location_round_and_disposition() {
+        let finding = Finding {
+            id: "finding-01".to_owned(),
+            origin: FindingOrigin::EngineRecorded {
+                file: "findings/01.md".to_owned(),
+            },
+            step: Some("review".to_owned()),
+            task: Some(1),
+            round: Some(2),
+            budget: Some(3),
+            edge: Some("verdict_changes:code".to_owned()),
+            source: Some("request-changes".to_owned()),
+            at: Some("2026-12-20T10:00:00Z".to_owned()),
+            file: Some("src/lib.rs".to_owned()),
+            line: Some(42),
+            note: "return the spawn error".to_owned(),
+            disposition: None,
+        };
+        assert_eq!(finding.location().as_deref(), Some("src/lib.rs:42"));
+        assert_eq!(finding.round_label().as_deref(), Some("round 2 of 3"));
+        let label = finding.label();
+        assert!(label.contains("step review"), "{label}");
+        assert!(label.contains("task 01"), "{label}");
+        assert!(label.contains("round 2 of 3"), "{label}");
+        assert!(label.contains("src/lib.rs:42"), "{label}");
+        assert!(label.contains("return the spawn error"), "{label}");
+        assert!(
+            !label.contains("invalid"),
+            "no disposition is invented: {label}"
+        );
+        assert!(
+            !label.contains("Needs attention"),
+            "no lifecycle state is invented"
+        );
+        assert!(finding.meta().contains("request-changes"));
+
+        // A disposition is shown only when the record itself carries it.
+        let recorded = Finding {
+            disposition: Some("invalid".to_owned()),
+            ..finding
+        };
+        assert!(recorded.label().contains("recorded disposition invalid"));
+    }
+
+    #[test]
+    fn default_attempt_step_prefers_a_step_with_a_record_in_pinned_order() {
+        let steps = vec![
+            AttemptStep {
+                id: "code".to_owned(),
+                archives: 0,
+                has_record: false,
+            },
+            AttemptStep {
+                id: "review".to_owned(),
+                archives: 2,
+                has_record: true,
+            },
+        ];
+        assert_eq!(default_attempt_step(&steps).as_deref(), Some("review"));
+        let empty = vec![AttemptStep {
+            id: "code".to_owned(),
+            archives: 0,
+            has_record: false,
+        }];
+        assert_eq!(default_attempt_step(&empty).as_deref(), Some("code"));
+        assert_eq!(default_attempt_step(&[]), None);
     }
 }

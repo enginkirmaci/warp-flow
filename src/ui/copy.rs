@@ -76,11 +76,16 @@ pub fn count_word(count: usize, word: &str) -> String {
     format!("{count} {word}{}", if count == 1 { "" } else { "s" })
 }
 
-/// The one phrase for "a person has to act": `need attention`.
-pub const NEED_ATTENTION: &str = "need attention";
+/// The one phrase for "a person has to act": Waiting + Blocked as one count,
+/// `needs you`. The board's lane words stay `Waiting on you` and `Blocked`;
+/// this is the aggregate concept the title bar, the board filter, the Runs
+/// list sentence and the OS title share.
+pub const NEEDS_YOU: &str = "needs you";
 
-/// The attention entry's wording in the title bar: `Waiting on you`.
-pub const WAITING_ON_YOU: &str = "Waiting on you";
+/// A run-attention count in the one approved phrase: `1 needs you`.
+pub fn needs_you(count: usize) -> String {
+    format!("{count} {NEEDS_YOU}")
+}
 
 /// A lane's heading, owned by the store's `Column`.
 pub fn lane_label(column: Column) -> &'static str {
@@ -92,12 +97,12 @@ pub fn lane_word(column: Column) -> &'static str {
     column.state_word()
 }
 
-/// The Runs list-head sentence, identical at zero: `2 of 7 need attention ·
+/// The Runs list-head sentence, identical at zero: `2 of 7 needs you ·
 /// 7 runs · 2 dirty`. A dirty tree is reported separately and is never
 /// counted as attention.
 pub fn runs_summary(attention: usize, total: usize, dirty: usize) -> String {
     format!(
-        "{attention} of {total} {NEED_ATTENTION} · {} · {dirty} dirty",
+        "{attention} of {total} {NEEDS_YOU} · {} · {dirty} dirty",
         plural(total, "run")
     )
 }

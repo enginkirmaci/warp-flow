@@ -1,6 +1,6 @@
 # Spec: Documents tab — V1
 
-Status: proposed  
+Status: implemented  
 Depends on: `runs-foundation`  
 Umbrella: [`../SPEC.md`](../SPEC.md) · Map: [`capability-map.md`](capability-map.md)
 
@@ -50,7 +50,7 @@ and shows the reader as read-only.
   7. `sessions/*.md`
   8. `repairs/NN.md`
   Every entry is a real file; absent files are not invented. `workflow.toml`
-  is shown in the Workflow rail and inputs under `attachments/` are not listed
+  is shown in the Flow rail and inputs under `attachments/` are not listed
   here (they are inputs, not documents). A file a step wrote that this build
   does not know appears as a produced document, never silently dropped.
 - Rows show the file's relative path/name (matching the design's file list), a

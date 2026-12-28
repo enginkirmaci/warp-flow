@@ -266,7 +266,7 @@ fn the_list_sentence_reads_the_scope_counts() {
 
     assert_eq!(
         copy::runs_summary(counts.attention, counts.total, counts.dirty),
-        "2 of 7 need attention · 7 runs · 1 dirty",
+        "2 of 7 needs you · 7 runs · 1 dirty",
         "the sentence counts runs, not repositories, and names the dirty tree apart"
     );
 
@@ -292,7 +292,7 @@ fn the_sentence_is_stable_at_zero() {
     );
     assert_eq!(
         copy::runs_summary(counts.attention, counts.total, counts.dirty),
-        "0 of 0 need attention · 0 runs · 0 dirty",
+        "0 of 0 needs you · 0 runs · 0 dirty",
         "the words stay at zero"
     );
     assert_eq!(snapshot.need_you_count(None), 0);

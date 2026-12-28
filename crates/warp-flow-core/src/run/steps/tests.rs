@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::artifact;
 use crate::graph::Workflow;
 use crate::harness::{FakeHarness, Scripted};
 use crate::test_support::TempDir;
@@ -141,6 +142,194 @@ impl Harness for PanickingHarness {
     fn run(&mut self, _request: &StepRequest) -> Result<StepOutcome> {
         panic!("worker panic for the dispatch test");
     }
+}
+
+/// A harness that leaves live progress on the request while the scheduler's
+/// running evidence is being polled, so the test can prove the session id and
+/// last state reach `steps/<step>.md` before the attempt finishes.
+#[derive(Clone)]
+struct ProgressHarness {
+    seen: Arc<Mutex<Vec<(String, String, String)>>>,
+}
+
+impl Harness for ProgressHarness {
+    fn run(&mut self, request: &StepRequest) -> Result<StepOutcome> {
+        let path =
+            crate::evidence::StepEvidence::path(&request.issue, &request.step.id, request.task);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let wait = |pred: &dyn Fn(&crate::evidence::StepEvidence) -> bool| -> Result<crate::evidence::StepEvidence> {
+            loop {
+                if let Ok(evidence) = crate::evidence::StepEvidence::read(&path)
+                    && pred(&evidence)
+                {
+                    return Ok(evidence);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(Error::Harness(format!(
+                        "running evidence never matched; last: {:?}",
+                        crate::evidence::StepEvidence::read(&path).ok()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let first = wait(&|evidence| {
+            evidence.outcome == "running"
+                && !evidence.started.is_empty()
+                && evidence.kind == "harness"
+                && evidence.round == Some(1)
+        })?;
+        if request.issue.join("attempts/analyze-a1.md").exists() {
+            return Err(Error::Harness(
+                "an in-progress attempt must not be archived as a finished one".to_owned(),
+            ));
+        }
+        {
+            let mut progress = request
+                .progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            progress.observe("ses_live", "opencode", "busy");
+        }
+        let second = wait(&|evidence| {
+            evidence.outcome == "running"
+                && evidence.session.as_deref() == Some("ses_live")
+                && evidence.progress_status.as_deref() == Some("busy")
+                && evidence.progress_at.is_some()
+        })?;
+        {
+            let mut progress = request
+                .progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            progress.observe("ses_live", "opencode", "working");
+        }
+        let third = wait(&|evidence| {
+            evidence.outcome == "running" && evidence.progress_status.as_deref() == Some("working")
+        })?;
+        self.seen.lock().expect("seen lock").push((
+            first.started,
+            second.session.unwrap_or_default(),
+            third.progress_status.unwrap_or_default(),
+        ));
+        let mut record = request
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *record = Some(crate::harness::SessionRecord {
+            harness: "opencode".to_owned(),
+            session: "ses_live".to_owned(),
+            status: "done".to_owned(),
+            text: "finished".to_owned(),
+            agent: None,
+        });
+        artifact::write_atomic(
+            &request.issue.join("spec.md"),
+            "# Spec\n\nThe live attempt wrote this.\n",
+        )?;
+        Ok(StepOutcome::Done {
+            wrote: Vec::new(),
+            text: "done".to_owned(),
+        })
+    }
+}
+
+#[test]
+fn a_running_step_records_its_start_session_and_state_then_final_evidence_replaces_it() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let harness = ProgressHarness {
+        seen: Arc::clone(&seen),
+    };
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "analyze"
+kind = "harness"
+skill = "analyze"
+produces = "spec.md"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, harness);
+    config.workdir = dir.path().to_path_buf();
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Done);
+
+    let seen = seen.lock().expect("seen lock").clone();
+    assert_eq!(seen.len(), 1);
+    let (started, session, status) = &seen[0];
+    assert!(
+        !started.is_empty(),
+        "the running evidence carries its real start"
+    );
+    assert_eq!(session, "ses_live");
+    assert_eq!(status, "working");
+
+    // The finished attempt replaced the running evidence and archived itself.
+    let final_evidence = crate::evidence::StepEvidence::read(&issue.join("steps/analyze.md"))
+        .expect("final evidence");
+    assert_eq!(final_evidence.outcome, "done");
+    assert_eq!(final_evidence.session.as_deref(), Some("ses_live"));
+    assert_eq!(final_evidence.progress_status, None);
+    assert!(issue.join("attempts/analyze-a1.md").is_file());
+    let run = run_md(&issue);
+    assert_eq!(run.front.get("status"), Some("done"));
+    assert_eq!(run.front.get("running"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failing_gate_stores_its_full_output_as_a_redacted_attempt_artifact() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "for i in $(seq 1 40); do echo line $i; done; echo token=SENTINEL_GATE_FULL_TOKEN; exit 3"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 1;
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+
+    let evidence =
+        crate::evidence::StepEvidence::read(&issue.join("steps/check.md")).expect("gate evidence");
+    assert_eq!(evidence.outcome, "failed");
+    assert_eq!(evidence.exit_code, Some(3));
+    assert_eq!(
+        evidence.full_log.as_deref(),
+        Some("attempts/check-a1-gate.log")
+    );
+    assert!(!evidence.output_truncated);
+    let tail = evidence.output.as_deref().expect("the 20-line tail stays");
+    assert_eq!(tail.lines().count(), 20, "{tail}");
+    assert!(tail.contains("<redacted>"), "{tail}");
+    assert!(!tail.contains("SENTINEL_GATE_FULL_TOKEN"), "{tail}");
+
+    let log_path = issue.join("attempts/check-a1-gate.log");
+    let log = fs::read_to_string(&log_path).expect("full log artifact");
+    assert!(log.contains("line 1\n"), "the head survives: {log}");
+    assert!(log.contains("line 40"), "the end survives: {log}");
+    assert!(!log.contains("SENTINEL_GATE_FULL_TOKEN"), "{log}");
+    assert!(log.contains("<redacted>"), "{log}");
+    let archived = fs::read_to_string(issue.join("attempts/check-a1.md")).expect("attempt copy");
+    assert!(
+        archived.contains("output_log: attempts/check-a1-gate.log"),
+        "{archived}"
+    );
 }
 
 #[test]
@@ -938,8 +1127,14 @@ per_task = false
         "a run-wide gate is not a task-branch check: {prompt}"
     );
     assert!(
-        prompt.contains("PATH=/flow/bin") && prompt.contains("DOTNET_CLI_TELEMETRY_OPTOUT=1"),
-        "the prompt names the environment the gates run with: {prompt}"
+        prompt.contains("`PATH`") && prompt.contains("`DOTNET_CLI_TELEMETRY_OPTOUT`"),
+        "the prompt names the environment keys the gates run with: {prompt}"
+    );
+    assert!(
+        !prompt.contains("/flow/bin")
+            && !prompt.contains("PATH=/flow/bin")
+            && !prompt.contains("DOTNET_CLI_TELEMETRY_OPTOUT=1"),
+        "the prompt never carries a `[env]` value: {prompt}"
     );
 }
 

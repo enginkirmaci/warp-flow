@@ -7,6 +7,8 @@
 //! only when step evidence recorded one; nothing here is persisted.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::SystemTime;
 
 use gpui::prelude::*;
 use gpui::{
@@ -17,12 +19,16 @@ use warp_flow_core::graph::{Step, StepKind, Workflow};
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, icon, motion};
 
-use crate::store::{LaneView, Run, RunState, StepState, StepView, outcome_state};
+use crate::store::{
+    LaneView, Repair, Run, RunRow, RunState, Session, StepEvidence, StepState, StepView,
+    outcome_state, parse_stamp,
+};
 use crate::theme;
-use crate::ui::view_state::RailView;
+use crate::ui::run_timing::{LiveProgress, local_clock};
+use crate::ui::view_state::{RailView, TimelineMode};
 use crate::ui::window::FlowApp;
 
-use super::{count_word, duration_ms_words, state_color, state_icon};
+use super::{count_word, duration_ms_words, kind_word, state_color, state_icon};
 
 /// The width the collapsed rail keeps: enough for one glyph and its progress.
 pub(crate) const MINI_RAIL_WIDTH: f32 = 56.;
@@ -330,6 +336,7 @@ fn workflow_summary(run: &Run) -> Vec<String> {
     let mut failed = 0;
     let mut skipped = 0;
     let mut not_run = 0;
+    let mut held = 0;
     for step in &run.steps {
         match step.state {
             StepState::Done => done += 1,
@@ -338,6 +345,7 @@ fn workflow_summary(run: &Run) -> Vec<String> {
             StepState::Failed => failed += 1,
             StepState::Skipped => skipped += 1,
             StepState::Idle => not_run += 1,
+            StepState::Held => held += 1,
         }
     }
     let mut parts = Vec::new();
@@ -346,6 +354,7 @@ fn workflow_summary(run: &Run) -> Vec<String> {
         (running, "running"),
         (waiting, "waiting"),
         (failed, "failed"),
+        (held, "held"),
         (skipped, "skipped"),
         (not_run, "not run yet"),
     ] {
@@ -411,6 +420,651 @@ fn current_step_id(run: &Run) -> Option<String> {
     (step != "—" && !step.is_empty()).then_some(step)
 }
 
+/// A test-only bare run: the minimum `Run` a pure derivation needs.
+#[cfg(test)]
+pub(crate) fn bare_run() -> Run {
+    Run {
+        key: crate::store::RunKey {
+            repo: PathBuf::from("/tmp/repo"),
+            id: "demo".to_owned(),
+        },
+        dir: PathBuf::from("/tmp/repo/.scratch/demo"),
+        has_run: true,
+        title: "Demo".to_owned(),
+        status: RunState::Running,
+        column: crate::store::Column::Running,
+        held_result: false,
+        waiting_for_door: false,
+        step: "code".to_owned(),
+        workflow: "implement@7".to_owned(),
+        attempts: 0,
+        attempt_budget: None,
+        tasks_total: 0,
+        tasks_done: 0,
+        task_rows: Vec::new(),
+        task_levels: Vec::new(),
+        question: None,
+        open_questions: Vec::new(),
+        rows: Vec::new(),
+        stop_reason: None,
+        graph: None,
+        workflow_path: None,
+        workflow_note: None,
+        steps: Vec::new(),
+        spec: String::new(),
+        result_summary: None,
+        tasks: String::new(),
+        sessions: Vec::new(),
+        repairs: Vec::new(),
+        evidence: Vec::new(),
+        note: None,
+        started: None,
+        archived: false,
+        updated: None,
+        scan_stamp: 0,
+    }
+}
+
+/// One derived event of the run ledger.
+///
+/// Every field comes from the scanned record (`run.md` rows, `steps/`
+/// evidence, `repairs/`, `sessions/` and the pinned graph); nothing is
+/// persisted and no missing fact is filled in. A missing time, duration,
+/// session or commit renders as `—` or is left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TimelineEvent {
+    /// The recorded RFC 3339 UTC stamp (`at:` of a row, `started:` of a
+    /// running attempt), or empty when absent.
+    pub(crate) at: String,
+    /// The local `HH:MM:SS` clock, or `—` when the stamp is missing.
+    pub(crate) clock: String,
+    pub(crate) step: String,
+    pub(crate) task: Option<u32>,
+    /// The row's attempt/round cell, when it carries one.
+    pub(crate) round: Option<String>,
+    /// The step's kind from the pinned graph, else from its evidence.
+    pub(crate) kind: Option<StepKind>,
+    /// The event's one-word category: `gate`, `step`, `question`, `merge`,
+    /// `edge`, `cleanup`, `summary` or `running`.
+    pub(crate) word: &'static str,
+    /// What happened, in one phrase.
+    pub(crate) title: String,
+    /// Recorded facts only: duration, wait, exit code, session, commit, repair
+    /// reason, live state.
+    pub(crate) detail: Option<String>,
+    pub(crate) state: StepState,
+    /// Whether a live driver backs this event (only a running attempt can).
+    pub(crate) live: bool,
+    /// A record document this event can open, when it is a real file under a
+    /// folder the Documents reader lists (`questions/`, `sessions/`,
+    /// `repairs/`).
+    pub(crate) artifact: Option<PathBuf>,
+}
+
+/// One Compact row: a step (and task) with its recorded attempts and work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompactRow {
+    pub(crate) step: String,
+    pub(crate) task: Option<u32>,
+    pub(crate) kind: Option<StepKind>,
+    pub(crate) attempts: usize,
+    pub(crate) latest: Option<String>,
+    pub(crate) rounds: Vec<String>,
+    pub(crate) recorded_ms: Option<u64>,
+    pub(crate) state: StepState,
+}
+
+/// The task suffix for a timeline row: ` task 01`, or nothing.
+fn timeline_task_suffix(task: Option<u32>) -> String {
+    task.map_or_else(String::new, |task| format!(" task {task:02}"))
+}
+
+/// The step's kind: the pinned graph first, else the evidence's own `kind:`.
+fn step_kind_of(run: &Run, step: &str) -> Option<StepKind> {
+    if let Some(graph_step) = run.graph.as_ref().and_then(|graph| graph.step(step)) {
+        return Some(graph_step.kind);
+    }
+    run.evidence
+        .iter()
+        .find(|evidence| evidence.step == step)
+        .and_then(|evidence| match evidence.kind.as_str() {
+            "gate" => Some(StepKind::Gate),
+            "harness" => Some(StepKind::Harness),
+            "question" => Some(StepKind::Question),
+            "merge" => Some(StepKind::Merge),
+            "summary" => Some(StepKind::Summary),
+            "cleanup" => Some(StepKind::Cleanup),
+            _ => None,
+        })
+}
+
+/// The clock for one recorded stamp, `—` when it is absent or malformed.
+fn event_clock(at: &str) -> String {
+    parse_stamp(at)
+        .map(local_clock)
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+/// A row's task cell as a task number (`-` is no task).
+fn task_cell(cell: &str) -> Option<u32> {
+    let cell = cell.trim();
+    if cell.is_empty() || cell == "-" || cell == "—" {
+        return None;
+    }
+    cell.parse::<u32>().ok()
+}
+
+/// The repair that belongs to one row: same step and task, and its attempt
+/// or time matches the row.
+fn repair_for_row<'a>(run: &'a Run, row: &RunRow, task: Option<u32>) -> Option<&'a Repair> {
+    let row_round = row.attempt.trim().parse::<u32>().ok();
+    run.repairs.iter().rev().find(|repair| {
+        let repair_task = task_cell(repair.task.as_deref().unwrap_or(""));
+        repair.step == row.step
+            && repair_task == task
+            && (row_round
+                .is_some_and(|round| repair.attempt.trim().parse::<u32>().ok() == Some(round))
+                || (!repair.at.trim().is_empty() && repair.at.trim() == row.at.trim()))
+    })
+}
+
+/// The session record for one step and task, newest first.
+fn session_for<'a>(run: &'a Run, step: &str, task: Option<u32>) -> Option<&'a Session> {
+    run.sessions.iter().rev().find(|session| {
+        session.step == step && task_cell(session.task.as_deref().unwrap_or("")) == task
+    })
+}
+
+/// The latest terminal evidence for one row, matched by durable round first,
+/// then by window attempt. A mismatch is left unmatched rather than borrowing
+/// another attempt's duration.
+fn evidence_for_row<'a>(
+    run: &'a Run,
+    row: &RunRow,
+    task: Option<u32>,
+) -> Option<(usize, &'a StepEvidence)> {
+    let round = row.attempt.trim().parse::<u32>().ok()?;
+    // The evidence must describe the same outcome category as the row: a
+    // question's `waiting` row never borrows its later `done` attempt's wait,
+    // and a `sent-back` edge row never borrows a real attempt's duration.
+    let matching = |evidence: &StepEvidence| {
+        evidence.step == row.step
+            && evidence.task == task
+            && evidence.outcome != "running"
+            && outcome_state(&evidence.outcome) == outcome_state(&row.outcome)
+    };
+    run.evidence
+        .iter()
+        .enumerate()
+        .filter(|(_, evidence)| matching(evidence) && evidence.round == Some(round))
+        .max_by(|(_, left), (_, right)| left.started.cmp(&right.started))
+        .or_else(|| {
+            run.evidence
+                .iter()
+                .enumerate()
+                .filter(|(_, evidence)| matching(evidence) && evidence.attempt == round)
+                .max_by(|(_, left), (_, right)| left.started.cmp(&right.started))
+        })
+}
+
+/// The first non-empty repair line, bounded so one event never becomes a
+/// paragraph.
+fn repair_reason(repair: &Repair) -> Option<String> {
+    let line = repair
+        .summary
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(clip_words(line, 160))
+}
+
+fn clip_words(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut clipped: String = text.chars().take(limit).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// A recorded duration for one step/task, `—` when evidence records none.
+fn recorded_duration(evidence: Option<&StepEvidence>, kind: Option<StepKind>) -> Option<String> {
+    let evidence = evidence?;
+    let ms = if kind == Some(StepKind::Question) {
+        evidence
+            .waited_ms
+            .filter(|waited| *waited > 0)
+            .unwrap_or(evidence.duration_ms)
+    } else {
+        evidence.duration_ms
+    };
+    (ms > 0).then(|| duration_ms_words(ms))
+}
+
+/// The run's derived timeline in chronological order.
+///
+/// Rows give the chronology; the matching latest evidence adds the recorded
+/// duration, exit code, session and commit; a matching repair adds the
+/// engine's own reason and its openable path; sessions add their openable
+/// transcript. Evidence with no row (an old or partial record) becomes its
+/// own event, and an in-flight attempt is added as a running event whose
+/// elapsed and session are live only while `driven` is true.
+pub(crate) fn timeline(run: &Run, driven: bool, now: SystemTime) -> Vec<TimelineEvent> {
+    let mut events = Vec::new();
+    let mut matched: BTreeSet<usize> = BTreeSet::new();
+    for row in &run.rows {
+        let task = task_cell(&row.task);
+        let kind = step_kind_of(run, &row.step);
+        let evidence = evidence_for_row(run, row, task);
+        if let Some((index, _)) = evidence {
+            matched.insert(index);
+        }
+        events.push(event_from_row(
+            run,
+            row,
+            task,
+            kind,
+            evidence.map(|(_, evidence)| evidence),
+        ));
+    }
+    for (index, evidence) in run.evidence.iter().enumerate() {
+        if matched.contains(&index) {
+            continue;
+        }
+        let kind = step_kind_of(run, &evidence.step);
+        let progress = LiveProgress::read(run, evidence, driven, now);
+        if evidence.outcome == "running" {
+            events.push(running_event(run, evidence, kind, progress));
+            continue;
+        }
+        // A terminal evidence with no row: an older or partial record still
+        // keeps its real attempt facts. Its recorded time is the finish when
+        // recorded, else the start.
+        let at = if !evidence.finished.trim().is_empty() {
+            evidence.finished.clone()
+        } else {
+            evidence.started.clone()
+        };
+        let (title, word) = evidence_title(kind, &evidence.outcome);
+        events.push(TimelineEvent {
+            clock: event_clock(&at),
+            at,
+            step: evidence.step.clone(),
+            task: evidence.task,
+            round: evidence.round.map(|round| round.to_string()),
+            kind,
+            word,
+            title,
+            detail: evidence_detail(run, evidence, kind, None),
+            state: outcome_state(&evidence.outcome),
+            live: false,
+            artifact: session_for(run, &evidence.step, evidence.task)
+                .map(|session| session.path.clone()),
+        });
+    }
+    events.sort_by(|left, right| {
+        let left_at = parse_stamp(&left.at);
+        let right_at = parse_stamp(&right.at);
+        match (left_at, right_at) {
+            (Some(left_at), Some(right_at)) => left_at.cmp(&right_at),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+    });
+    events
+}
+
+/// The phrase and category for one outcome word.
+fn evidence_title(kind: Option<StepKind>, outcome: &str) -> (String, &'static str) {
+    if let Some(rest) = outcome.strip_prefix("sent-back:") {
+        let (to, trigger) = rest.split_once(':').unwrap_or((rest, ""));
+        let title = if trigger.is_empty() {
+            format!("sent back to {to}")
+        } else {
+            format!("sent back to {to} ({trigger})")
+        };
+        return (title, "edge");
+    }
+    match (kind, outcome) {
+        (Some(StepKind::Gate), "passed") | (_, "passed") => ("gate passed".to_owned(), "gate"),
+        (Some(StepKind::Gate), "failed" | "gate-failed") => ("gate failed".to_owned(), "gate"),
+        (Some(StepKind::Gate), "timed-out") => ("gate timed out".to_owned(), "gate"),
+        (Some(StepKind::Gate), other) => (format!("gate {other}"), "gate"),
+        (_, "waiting") => {
+            let title = match kind {
+                Some(StepKind::Question) => "waiting for your answer".to_owned(),
+                Some(StepKind::Merge) => "waiting on the merge queue".to_owned(),
+                Some(StepKind::Harness) => "session asked a question".to_owned(),
+                _ => "waiting on you".to_owned(),
+            };
+            (title, "question")
+        }
+        (Some(StepKind::Question), "done") => ("answered".to_owned(), "question"),
+        (Some(StepKind::Merge), "done") => ("merged".to_owned(), "merge"),
+        (Some(StepKind::Cleanup), "done") => ("cleaned up".to_owned(), "cleanup"),
+        (Some(StepKind::Summary), "done") => ("summary written".to_owned(), "summary"),
+        (_, "done") => ("step done".to_owned(), "step"),
+        (_, "skipped") => ("skipped".to_owned(), "step"),
+        (_, "failed") => ("step failed".to_owned(), "step"),
+        (_, "blocked") => ("step blocked".to_owned(), "step"),
+        (_, "timed-out") => ("step timed out".to_owned(), "step"),
+        (_, "conflicted") => ("merge conflicted".to_owned(), "merge"),
+        (_, "dirty") => ("checkout was dirty".to_owned(), "merge"),
+        (_, other) => (other.to_owned(), "step"),
+    }
+}
+
+/// The recorded facts of one row event.
+fn event_from_row(
+    run: &Run,
+    row: &RunRow,
+    task: Option<u32>,
+    kind: Option<StepKind>,
+    evidence: Option<&StepEvidence>,
+) -> TimelineEvent {
+    let (title, word) = evidence_title(kind, &row.outcome);
+    let repair = repair_for_row(run, row, task);
+    let session = session_for(run, &row.step, task);
+    let state = if word == "edge" {
+        StepState::Idle
+    } else {
+        outcome_state(&row.outcome)
+    };
+    let artifact = if let Some(repair) = repair {
+        Some(repair.path.clone())
+    } else if let Some(session) = session {
+        Some(session.path.clone())
+    } else if row.outcome == "waiting" {
+        run.question
+            .as_ref()
+            .filter(|question| question.asked_by == row.step)
+            .map(|question| question.path.clone())
+    } else {
+        None
+    };
+    TimelineEvent {
+        clock: event_clock(&row.at),
+        at: row.at.clone(),
+        step: row.step.clone(),
+        task,
+        round: Some(row.attempt.clone()).filter(|round| !round.trim().is_empty() && round != "-"),
+        kind,
+        word,
+        title,
+        detail: evidence_detail(
+            run,
+            evidence.unwrap_or(&StepEvidence::default()),
+            kind,
+            repair,
+        ),
+        state,
+        live: false,
+        artifact,
+    }
+}
+
+/// The recorded facts under one event: duration/wait, exit code, session,
+/// commit and the repair's own reason.
+fn evidence_detail(
+    run: &Run,
+    evidence: &StepEvidence,
+    kind: Option<StepKind>,
+    repair: Option<&Repair>,
+) -> Option<String> {
+    let _ = run;
+    let mut parts: Vec<String> = Vec::new();
+    // The attempt's real start clock, when the evidence recorded one: a row's
+    // `at:` is when the outcome was logged, so this is the only honest start a
+    // finished attempt keeps in the canonical evidence.
+    if !evidence.started.trim().is_empty() {
+        parts.push(format!("started {}", event_clock(&evidence.started)));
+    }
+    if let Some(words) = recorded_duration(Some(evidence), kind) {
+        if kind == Some(StepKind::Question) {
+            parts.push(format!("waited {words}"));
+        } else {
+            parts.push(format!("duration {words}"));
+        }
+    }
+    if let Some(code) = evidence.exit_code {
+        parts.push(format!("exit {code}"));
+    }
+    if let Some(session) = evidence
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|session| !session.is_empty())
+    {
+        parts.push(format!("session {session}"));
+    }
+    if let Some(commit) = evidence
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|commit| !commit.is_empty())
+    {
+        parts.push(format!(
+            "commit {}",
+            commit.chars().take(12).collect::<String>()
+        ));
+    }
+    if let Some(reason) = repair.and_then(repair_reason) {
+        parts.push(reason);
+    }
+    if evidence.outcome == "running"
+        && let Some(status) = evidence
+            .progress_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|status| !status.is_empty())
+    {
+        parts.push(status.to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// One in-flight attempt as a running event.
+fn running_event(
+    run: &Run,
+    evidence: &StepEvidence,
+    kind: Option<StepKind>,
+    progress: Option<LiveProgress>,
+) -> TimelineEvent {
+    let (title, word) = match kind {
+        Some(StepKind::Gate) => ("running the gate".to_owned(), "gate"),
+        Some(StepKind::Merge) => ("merging the queue".to_owned(), "merge"),
+        Some(StepKind::Summary) => ("writing the closing report".to_owned(), "summary"),
+        Some(StepKind::Cleanup) => ("cleaning up worktrees".to_owned(), "cleanup"),
+        Some(StepKind::Question) => ("asking for your answer".to_owned(), "question"),
+        _ => ("running".to_owned(), "step"),
+    };
+    let detail = match &progress {
+        Some(progress) => progress.words(),
+        None => {
+            let mut line = format!(
+                "Last known state: started {}",
+                event_clock(&evidence.started)
+            );
+            if let Some(session) = evidence
+                .session
+                .as_deref()
+                .map(str::trim)
+                .filter(|session| !session.is_empty())
+            {
+                line.push_str(&format!(" · session {session}"));
+            }
+            if let Some(status) = evidence
+                .progress_status
+                .as_deref()
+                .map(str::trim)
+                .filter(|status| !status.is_empty())
+            {
+                line.push_str(&format!(" · {status}"));
+            }
+            if let Some(at) = evidence
+                .progress_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|at| !at.is_empty())
+            {
+                line.push_str(&format!(" at {}", event_clock(at)));
+            }
+            line.push_str(&format!(" · run is {}", run.status.as_str()));
+            line
+        }
+    };
+    TimelineEvent {
+        clock: event_clock(&evidence.started),
+        at: evidence.started.clone(),
+        step: evidence.step.clone(),
+        task: evidence.task,
+        round: evidence.round.map(|round| round.to_string()),
+        kind,
+        word,
+        title,
+        detail: Some(detail),
+        state: StepState::Running,
+        live: progress.as_ref().is_some_and(|progress| progress.live),
+        artifact: None,
+    }
+}
+
+/// The Compact view: every step (and per-task lane) with its recorded
+/// attempts, rounds, work and latest outcome.
+pub(crate) fn compact(run: &Run, events: &[TimelineEvent]) -> Vec<CompactRow> {
+    let mut order: Vec<String> = run.steps.iter().map(|step| step.id.clone()).collect();
+    for event in events {
+        if !order.contains(&event.step) {
+            order.push(event.step.clone());
+        }
+    }
+    let mut rows = Vec::new();
+    for step in order {
+        let step_view = run.steps.iter().find(|view| view.id == step);
+        let mut tasks: Vec<Option<u32>> = Vec::new();
+        if let Some(view) = step_view.filter(|view| view.per_task) {
+            let mut numbers: Vec<u32> = view.lanes.iter().map(|lane| lane.number).collect();
+            for event in events.iter().filter(|event| event.step == step) {
+                if let Some(task) = event.task
+                    && !numbers.contains(&task)
+                {
+                    numbers.push(task);
+                }
+            }
+            numbers.sort();
+            tasks.extend(numbers.into_iter().map(Some));
+        } else {
+            tasks.push(None);
+        }
+        let kind = step_kind_of(run, &step);
+        for task in tasks {
+            let matching_rows: Vec<&RunRow> = run
+                .rows
+                .iter()
+                .filter(|row| row.step == step && task_cell(&row.task) == task)
+                .collect();
+            let attempts = matching_rows
+                .iter()
+                .filter(|row| crate::store::is_attempt_row(row))
+                .count();
+            let latest = matching_rows.last().map(|row| row.outcome.clone());
+            let mut rounds: Vec<String> = Vec::new();
+            for row in &matching_rows {
+                let round = row.attempt.trim();
+                if !round.is_empty() && round != "-" && !rounds.iter().any(|known| known == round) {
+                    rounds.push(round.to_owned());
+                }
+            }
+            let recorded: u64 = run
+                .evidence
+                .iter()
+                .filter(|evidence| evidence.step == step && evidence.task == task)
+                .map(|evidence| {
+                    evidence
+                        .duration_ms
+                        .saturating_add(evidence.waited_ms.unwrap_or(0))
+                })
+                .fold(0, u64::saturating_add);
+            let state = step_view.map(|view| view.state).unwrap_or_else(|| {
+                events
+                    .iter()
+                    .rev()
+                    .find(|event| event.step == step && event.task == task)
+                    .map(|event| event.state)
+                    .unwrap_or(StepState::Idle)
+            });
+            rows.push(CompactRow {
+                step: step.clone(),
+                task,
+                kind,
+                attempts,
+                latest,
+                rounds,
+                recorded_ms: (recorded > 0).then_some(recorded),
+                state,
+            });
+        }
+    }
+    rows
+}
+
+/// One Raw record line: the row's five cells and the step/task it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawRow {
+    pub(crate) line: String,
+    pub(crate) step: Option<String>,
+    pub(crate) task: Option<u32>,
+}
+
+/// The Raw view: the run record's own log table lines, reconstructed from the
+/// scanned rows (and the front-matter facts the scan keeps), never invented.
+pub(crate) fn raw_record(run: &Run) -> Vec<RawRow> {
+    let mut lines = Vec::new();
+    lines.push(RawRow {
+        line: format!("status: {}", run.status.as_str()),
+        step: None,
+        task: None,
+    });
+    if !run.workflow.trim().is_empty() && run.workflow.trim() != "—" {
+        lines.push(RawRow {
+            line: format!("workflow: {}", run.workflow),
+            step: None,
+            task: None,
+        });
+    }
+    if let Some(budget) = run.attempt_budget {
+        lines.push(RawRow {
+            line: format!("max_attempts: {budget}"),
+            step: None,
+            task: None,
+        });
+    }
+    if !run.step.trim().is_empty() && run.step.trim() != "—" {
+        lines.push(RawRow {
+            line: format!("running: {}", run.step),
+            step: None,
+            task: None,
+        });
+    }
+    lines.push(RawRow {
+        line: "| Step | Task | Attempt | Outcome | At |".to_owned(),
+        step: None,
+        task: None,
+    });
+    for row in &run.rows {
+        lines.push(RawRow {
+            line: format!(
+                "| {} | {} | {} | {} | {} |",
+                row.step, row.task, row.attempt, row.outcome, row.at
+            ),
+            step: Some(row.step.clone()),
+            task: task_cell(&row.task),
+        });
+    }
+    lines
+}
+
 /// The task lanes a `per_task` step has in flight, as `task 02 · task 04`.
 ///
 /// A running step's row says which tasks are actually working instead of
@@ -441,6 +1095,7 @@ pub(crate) fn step_attention(run: &Run, step: &StepView) -> Option<&'static str>
         StepState::Running => Some("running"),
         StepState::Waiting => Some("waiting"),
         StepState::Failed => Some("failed"),
+        StepState::Held => Some("held"),
         StepState::Done | StepState::Idle | StepState::Skipped => None,
     }
 }
@@ -535,6 +1190,7 @@ pub(crate) fn outcome_text(
         },
         StepState::Failed => latest.unwrap_or("failed").to_owned(),
         StepState::Done => done_outcome(run, step, latest, tasks, &tasks_word),
+        StepState::Held => "held until you approve the result".to_owned(),
     }
 }
 
@@ -692,134 +1348,233 @@ impl FlowApp {
             }),
         );
 
-        if view == RailView::Steps {
-            header = header
-                .child(
-                    div()
-                        .text_size(px(theme::font_control()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .line_height(relative(1.3))
-                        .text_color(theme::text())
-                        .child("Steps"),
-                )
-                .child(
-                    div()
-                        .id("flow-rail-progress")
-                        .debug_selector(|| "flow-rail-progress".into())
-                        .role(Role::Status)
-                        .aria_label(format!("{done} / {total} done"))
-                        .test_support()
-                        .flex_shrink_0()
-                        .text_size(px(theme::font_micro()))
-                        .text_color(theme::text_muted())
-                        .child(format!("{done} / {total} done")),
-                )
-                .child(div().flex_1());
-            let graph_key = key;
-            let graph = rail_icon_button(
-                "flow-rail-mode-workflow",
-                "icons/icon-chart.svg",
-                "Show workflow",
-                cx.listener(move |this, _, _, cx| {
-                    this.view_state
-                        .set_rail_view(&graph_key, RailView::Workflow);
-                    cx.notify();
-                }),
-            );
-            header = header
-                .child(
-                    div()
-                        .debug_selector(|| "flow-rail-mode".into())
-                        .flex()
-                        .items_center()
-                        .child(graph),
-                )
-                .child(collapse);
-            content = content.child(header);
-
-            // One 4 px segment per pinned step: a real state strip, not a fill.
-            let mut segments = div()
-                .debug_selector(|| "flow-rail-segments".into())
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .w_full()
-                .px(px(theme::scaled(16.)))
-                .pt(px(theme::scaled(8.)))
-                .pb(px(theme::scaled(10.)));
-            for step in &run.steps {
-                let selector = format!("flow-rail-segment-{}", step.id);
-                let outcome = step_outcome(run, step);
-                segments = segments.child(
-                    div()
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector.clone())
-                        .role(Role::Status)
-                        .aria_label(format!("{} segment: {}", step.id, outcome))
-                        .test_support()
-                        .flex_1()
-                        .min_w(px(2.))
-                        .h(px(theme::scaled(4.)))
-                        .bg(segment_color(step.state)),
-                );
-            }
-            content = content.child(segments);
+        let timeline_mode = self.view_state.timeline_mode(&run.key);
+        let timeline_events = if view == RailView::Timeline {
+            timeline(run, self.run_active(run), SystemTime::now())
         } else {
-            let revision = run
-                .graph
-                .as_ref()
-                .map(|graph| graph.revision.to_string())
-                .or_else(|| {
-                    run.workflow
-                        .rsplit_once('@')
-                        .map(|(_, revision)| revision.trim().to_owned())
-                });
-            let meta = match revision {
-                Some(revision) => format!("{total} steps · rev {revision}"),
-                None => format!("{total} steps"),
-            };
-            header = header
-                .child(
-                    div()
-                        .text_size(px(theme::font_control()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .line_height(relative(1.3))
-                        .text_color(theme::text())
-                        .child("Workflow"),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(theme::font_micro()))
-                        .text_color(theme::text_muted())
-                        .child(meta),
-                )
-                .child(div().flex_1())
-                .child(self.render_rail_template(run, cx));
-            let steps_key = key;
-            let steps = rail_icon_button(
-                "flow-rail-mode-steps",
-                "icons/icon-list.svg",
-                "Back to steps",
-                cx.listener(move |this, _, _, cx| {
-                    this.view_state.set_rail_view(&steps_key, RailView::Steps);
-                    cx.notify();
-                }),
-            );
-            header = header
-                .child(
-                    div()
-                        .debug_selector(|| "flow-rail-mode".into())
-                        .flex()
-                        .items_center()
-                        .child(steps),
-                )
-                .child(collapse);
-            content = content.child(header);
+            Vec::new()
+        };
+
+        match view {
+            RailView::Steps => {
+                header = header
+                    .child(
+                        div()
+                            .text_size(px(theme::font_control()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(relative(1.3))
+                            .text_color(theme::text())
+                            .child("Steps"),
+                    )
+                    .child(
+                        div()
+                            .id("flow-rail-progress")
+                            .debug_selector(|| "flow-rail-progress".into())
+                            .role(Role::Status)
+                            .aria_label(format!("{done} / {total} done"))
+                            .test_support()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child(format!("{done} / {total} done")),
+                    )
+                    .child(div().flex_1());
+                let timeline_key = key.clone();
+                let timeline_button = rail_icon_button(
+                    "flow-rail-mode-timeline",
+                    "icons/icon-clock.svg",
+                    "Show timeline",
+                    cx.listener(move |this, _, _, cx| {
+                        this.view_state
+                            .set_rail_view(&timeline_key, RailView::Timeline);
+                        cx.notify();
+                    }),
+                );
+                let graph_key = key;
+                let graph = rail_icon_button(
+                    "flow-rail-mode-workflow",
+                    "icons/icon-chart.svg",
+                    "Show flow",
+                    cx.listener(move |this, _, _, cx| {
+                        this.view_state
+                            .set_rail_view(&graph_key, RailView::Workflow);
+                        cx.notify();
+                    }),
+                );
+                header = header
+                    .child(
+                        div()
+                            .debug_selector(|| "flow-rail-mode".into())
+                            .flex()
+                            .items_center()
+                            .child(timeline_button)
+                            .child(graph),
+                    )
+                    .child(collapse);
+                content = content.child(header);
+
+                // One 4 px segment per pinned step: a real state strip, not a fill.
+                let mut segments = div()
+                    .debug_selector(|| "flow-rail-segments".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .w_full()
+                    .px(px(theme::scaled(16.)))
+                    .pt(px(theme::scaled(8.)))
+                    .pb(px(theme::scaled(10.)));
+                for step in &run.steps {
+                    let selector = format!("flow-rail-segment-{}", step.id);
+                    let outcome = step_outcome(run, step);
+                    segments = segments.child(
+                        div()
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector.clone())
+                            .role(Role::Status)
+                            .aria_label(format!("{} segment: {}", step.id, outcome))
+                            .test_support()
+                            .flex_1()
+                            .min_w(px(2.))
+                            .h(px(theme::scaled(4.)))
+                            .bg(segment_color(step.state)),
+                    );
+                }
+                content = content.child(segments);
+            }
+            RailView::Workflow => {
+                let revision = run
+                    .graph
+                    .as_ref()
+                    .map(|graph| graph.revision.to_string())
+                    .or_else(|| {
+                        run.workflow
+                            .rsplit_once('@')
+                            .map(|(_, revision)| revision.trim().to_owned())
+                    });
+                let meta = match revision {
+                    Some(revision) => format!("{total} steps · rev {revision}"),
+                    None => format!("{total} steps"),
+                };
+                header = header
+                    .child(
+                        div()
+                            .text_size(px(theme::font_control()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(relative(1.3))
+                            .text_color(theme::text())
+                            .child("Flow"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child(meta),
+                    )
+                    .child(div().flex_1())
+                    .child(self.render_rail_template(run, cx));
+                let timeline_key = key.clone();
+                let timeline_button = rail_icon_button(
+                    "flow-rail-mode-timeline",
+                    "icons/icon-clock.svg",
+                    "Show timeline",
+                    cx.listener(move |this, _, _, cx| {
+                        this.view_state
+                            .set_rail_view(&timeline_key, RailView::Timeline);
+                        cx.notify();
+                    }),
+                );
+                let steps_key = key;
+                let steps = rail_icon_button(
+                    "flow-rail-mode-steps",
+                    "icons/icon-list.svg",
+                    "Back to steps",
+                    cx.listener(move |this, _, _, cx| {
+                        this.view_state.set_rail_view(&steps_key, RailView::Steps);
+                        cx.notify();
+                    }),
+                );
+                header = header
+                    .child(
+                        div()
+                            .debug_selector(|| "flow-rail-mode".into())
+                            .flex()
+                            .items_center()
+                            .child(timeline_button)
+                            .child(steps),
+                    )
+                    .child(collapse);
+                content = content.child(header);
+            }
+            RailView::Timeline => {
+                let meta = count_word(timeline_events.len(), "event");
+                header = header
+                    .child(
+                        div()
+                            .text_size(px(theme::font_control()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(relative(1.3))
+                            .text_color(theme::text())
+                            .child("Timeline"),
+                    )
+                    .child(
+                        div()
+                            .id("flow-rail-timeline-count")
+                            .debug_selector(|| "flow-rail-timeline-count".into())
+                            .role(Role::Status)
+                            .aria_label(format!("{meta} in the timeline"))
+                            .test_support()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child(meta),
+                    )
+                    .child(div().flex_1());
+                let flow_key = key.clone();
+                let flow = rail_icon_button(
+                    "flow-rail-mode-workflow",
+                    "icons/icon-chart.svg",
+                    "Show flow",
+                    cx.listener(move |this, _, _, cx| {
+                        this.view_state.set_rail_view(&flow_key, RailView::Workflow);
+                        cx.notify();
+                    }),
+                );
+                let steps_key = key;
+                let steps = rail_icon_button(
+                    "flow-rail-mode-steps",
+                    "icons/icon-list.svg",
+                    "Back to steps",
+                    cx.listener(move |this, _, _, cx| {
+                        this.view_state.set_rail_view(&steps_key, RailView::Steps);
+                        cx.notify();
+                    }),
+                );
+                header = header
+                    .child(
+                        div()
+                            .debug_selector(|| "flow-rail-mode".into())
+                            .flex()
+                            .items_center()
+                            .child(flow)
+                            .child(steps),
+                    )
+                    .child(collapse);
+                content = content.child(header);
+            }
         }
 
         if view == RailView::Workflow {
             content = content.child(self.render_rail_graph(run, selected, cx));
+        } else if view == RailView::Timeline {
+            content = content.child(self.render_timeline(
+                run,
+                &timeline_events,
+                timeline_mode,
+                selected,
+                window,
+                cx,
+            ));
         } else {
             let groups = groups(run);
             let mut list = div()
@@ -935,6 +1690,462 @@ impl FlowApp {
         root.into_any_element()
     }
 
+    /// The Timeline rail: the derived Timeline, Compact or Raw view, with its
+    /// three-way mode toggle on top.
+    fn render_timeline(
+        &self,
+        run: &Run,
+        events: &[TimelineEvent],
+        mode: TimelineMode,
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (current_step, current_task) = run.current_step_and_task();
+        let selected_task = selected.and_then(|step| {
+            let current = (current_step == step).then_some(current_task).flatten();
+            let lanes: Vec<u32> = run
+                .steps
+                .iter()
+                .find(|view| view.id == step && view.per_task)
+                .map(|view| view.lanes.iter().map(|lane| lane.number).collect())
+                .unwrap_or_default();
+            self.view_state
+                .resolve_step_task(&run.key, step, lanes, current)
+        });
+        let mut list = div()
+            .id("flow-rail-timeline")
+            .debug_selector(|| "flow-rail-timeline".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py(px(4.))
+            .child({
+                let mut modes = div()
+                    .debug_selector(|| "flow-timeline-modes".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .w_full()
+                    .px(px(theme::scaled(12.)))
+                    .py(px(theme::scaled(6.)))
+                    .border_b_1()
+                    .border_color(theme::border_light());
+                for option in TimelineMode::ALL {
+                    let key = run.key.clone();
+                    let active = option == mode;
+                    let selector = format!("flow-timeline-mode-{}", option.key());
+                    modes = modes.child(
+                        div()
+                            .id(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector.clone())
+                            .a11y_tab(format!("{} timeline", option.label()), active)
+                            .test_support()
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|style| style.bg(theme::raised()))
+                            .h(px(theme::scaled(24.)))
+                            .px(px(theme::scaled(8.)))
+                            .rounded(px(5.))
+                            .text_size(px(theme::font_micro()))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                theme::text()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .when(active, |chip| chip.bg(theme::raised()))
+                            .hover(|style| style.bg(theme::surface()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.view_state.set_timeline_mode(&key, option);
+                                cx.notify();
+                            }))
+                            .child(option.label()),
+                    );
+                }
+                modes
+            });
+        match mode {
+            TimelineMode::Timeline => {
+                if events.is_empty() {
+                    list = list.child(self.timeline_empty(
+                        "flow-timeline-empty",
+                        "No timeline events yet — run.md has no log rows and no attempt evidence.",
+                    ));
+                }
+                for (index, event) in events.iter().enumerate() {
+                    let is_selected = selected == Some(event.step.as_str())
+                        && event.task.is_none_or(|task| selected_task == Some(task));
+                    list = list.child(self.render_timeline_event(
+                        index,
+                        event,
+                        is_selected,
+                        window,
+                        cx,
+                    ));
+                }
+            }
+            TimelineMode::Compact => {
+                let rows = compact(run, events);
+                if rows.is_empty() {
+                    list = list.child(self.timeline_empty(
+                        "flow-timeline-empty",
+                        "No steps recorded in the pinned flow or the log.",
+                    ));
+                }
+                for (index, row) in rows.iter().enumerate() {
+                    let is_selected = selected == Some(row.step.as_str())
+                        && row.task.is_none_or(|task| selected_task == Some(task));
+                    list = list.child(self.render_compact_row(index, row, is_selected, window, cx));
+                }
+            }
+            TimelineMode::Raw => {
+                for (index, row) in raw_record(run).iter().enumerate() {
+                    list = list.child(self.render_raw_row(index, row, selected, window, cx));
+                }
+            }
+        }
+        list.into_any_element()
+    }
+
+    fn timeline_empty(&self, selector: &'static str, text: &'static str) -> AnyElement {
+        div()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .px(px(theme::scaled(12.)))
+            .py(px(theme::scaled(10.)))
+            .text_size(px(theme::font_sub()))
+            .text_color(theme::text_muted())
+            .child(text)
+            .into_any_element()
+    }
+
+    /// One Timeline event: its clock, state glyph, step and recorded facts. A
+    /// click selects the event's real step/task; an event with a record
+    /// document also offers Open.
+    fn render_timeline_event(
+        &self,
+        index: usize,
+        event: &TimelineEvent,
+        is_selected: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let row_selector = format!("flow-timeline-event-{index}");
+        let clock_selector = format!("flow-timeline-clock-{index}");
+        let detail_selector = format!("flow-timeline-detail-{index}");
+        let aria = format!(
+            "{} {}{} {}: {}",
+            event.clock,
+            event.step,
+            timeline_task_suffix(event.task),
+            event.title,
+            event.detail.as_deref().unwrap_or("no recorded detail")
+        );
+        let color = state_color(event.state);
+        let step_id = event.step.clone();
+        let task = event.task;
+        let clock = event.clock.clone();
+        let title_line = format!("{}{}", event.step, timeline_task_suffix(event.task));
+        let word = event.word;
+        let detail = event.detail.clone();
+        let mut row = div()
+            .id(SharedString::from(row_selector.clone()))
+            .debug_selector(move || row_selector.clone())
+            .a11y_option(aria, is_selected)
+            .test_support()
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::raised()))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_h(px(theme::scaled(40.)))
+            .pl(px(theme::scaled(14.)))
+            .pr(px(theme::scaled(10.)))
+            .py(px(theme::scaled(5.)))
+            .when(is_selected, |row| {
+                row.bg(theme::surface())
+                    .border_l_2()
+                    .border_color(theme::accent())
+            })
+            .hover(|style| style.bg(theme::surface()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_rail_step(step_id.clone(), task, window, cx);
+            }));
+        row = row.child(
+            div()
+                .id(SharedString::from(clock_selector.clone()))
+                .debug_selector(move || clock_selector.clone())
+                .test_support()
+                .flex_shrink_0()
+                .w(px(theme::scaled(54.)))
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .child(clock),
+        );
+        row = row.child(if event.live {
+            div()
+                .id(SharedString::from(format!("flow-timeline-spinner-{index}")))
+                .debug_selector({
+                    let selector = format!("flow-timeline-spinner-{index}");
+                    move || selector.clone()
+                })
+                .test_support()
+                .child(motion::spinner(
+                    SharedString::from(format!("flow-timeline-spin-{index}")),
+                    "icons/icon-spinner.svg",
+                    px(theme::icon_small()),
+                    color,
+                ))
+                .into_any_element()
+        } else {
+            icon(state_icon(event.state), px(theme::icon_small()), color).into_any_element()
+        });
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .w_full()
+                    .child(
+                        div()
+                            .truncate()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_sub()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(title_line),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child(word),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(if event.live {
+                                theme::BEHIND
+                            } else {
+                                theme::text_dim()
+                            })
+                            .child(event.title.clone()),
+                    ),
+            );
+        let detail_text = detail.unwrap_or_else(|| "—".to_owned());
+        body = body.child(
+            div()
+                .id(SharedString::from(detail_selector.clone()))
+                .debug_selector(move || detail_selector.clone())
+                .role(Role::Status)
+                .aria_label(detail_text.clone())
+                .test_support()
+                .truncate()
+                .text_size(px(theme::font_micro()))
+                .line_height(relative(1.4))
+                .text_color(theme::text_muted())
+                .child(detail_text),
+        );
+        row = row.child(body);
+        if let Some(artifact) = &event.artifact {
+            let path = artifact.clone();
+            let name = artifact
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| artifact.display().to_string());
+            let open_selector = format!("flow-timeline-open-{index}");
+            row = row.child(
+                div()
+                    .id(SharedString::from(open_selector.clone()))
+                    .debug_selector(move || open_selector.clone())
+                    .a11y_button(format!("Open {name}"))
+                    .test_support()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme::raised()))
+                    .rounded(px(5.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::accent_ink())
+                    .hover(|style| style.text_color(theme::text()))
+                    .tooltip(tooltip_text(format!("Open {name} in Documents")))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_artifact(path.clone(), window, cx);
+                    }))
+                    .child("Open"),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// One Compact row: a step/task with its recorded attempts, rounds, work
+    /// and latest outcome. A click selects that step/task.
+    fn render_compact_row(
+        &self,
+        index: usize,
+        row: &CompactRow,
+        is_selected: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("flow-timeline-compact-{index}");
+        let title = format!("{}{}", row.step, timeline_task_suffix(row.task));
+        let mut meta = kind_word(row.kind).to_owned();
+        meta.push_str(&format!(" · {}", count_word(row.attempts, "attempt")));
+        if let Some(latest) = &row.latest {
+            meta.push_str(&format!(" · {latest}"));
+        }
+        let work = match row.recorded_ms {
+            Some(ms) => format!("recorded {}", duration_ms_words(ms)),
+            None => "no recorded duration".to_owned(),
+        };
+        let rounds = (!row.rounds.is_empty()).then(|| format!("rounds {}", row.rounds.join(", ")));
+        let detail = match rounds {
+            Some(rounds) => format!("{work} · {rounds}"),
+            None => work,
+        };
+        let aria = format!("{title} {}: {detail}", meta);
+        let step_id = row.step.clone();
+        let task = row.task;
+        let color = state_color(row.state);
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .a11y_option(aria, is_selected)
+            .test_support()
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::raised()))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .min_h(px(theme::scaled(42.)))
+            .pl(px(theme::scaled(14.)))
+            .pr(px(theme::scaled(10.)))
+            .py(px(theme::scaled(5.)))
+            .when(is_selected, |row| {
+                row.bg(theme::surface())
+                    .border_l_2()
+                    .border_color(theme::accent())
+            })
+            .hover(|style| style.bg(theme::surface()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_rail_step(step_id.clone(), task, window, cx);
+            }))
+            .child(icon(state_icon(row.state), px(theme::icon_small()), color))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(theme::font_sub()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child(meta),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child(detail),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// One Raw record line. A log row is clickable and selects the step it
+    /// names; a header line is plain text.
+    fn render_raw_row(
+        &self,
+        index: usize,
+        row: &RawRow,
+        selected: Option<&str>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selector = format!("flow-timeline-raw-{index}");
+        let line = row.line.clone();
+        if let Some(step) = &row.step {
+            let step_id = step.clone();
+            let task = row.task;
+            let is_selected = selected == Some(step.as_str());
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .a11y_option(format!("Raw row {line}"), is_selected)
+                .test_support()
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|style| style.bg(theme::raised()))
+                .w_full()
+                .px(px(theme::scaled(12.)))
+                .py(px(theme::scaled(3.)))
+                .when(is_selected, |row| row.bg(theme::surface()))
+                .hover(|style| style.bg(theme::surface()))
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_micro()))
+                .line_height(relative(1.5))
+                .text_color(theme::text_dim())
+                .child(line)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_rail_step(step_id.clone(), task, window, cx);
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .test_support()
+                .w_full()
+                .px(px(theme::scaled(12.)))
+                .py(px(theme::scaled(3.)))
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_micro()))
+                .line_height(relative(1.5))
+                .text_color(theme::text_muted())
+                .child(line)
+                .into_any_element()
+        }
+    }
+
     /// The Workflow header's Template action: the repository's existing
     /// Workflow editor in Repos, with the view being left pushed for Back.
     fn render_rail_template(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
@@ -942,7 +2153,7 @@ impl FlowApp {
         div()
             .id("flow-rail-template")
             .debug_selector(|| "flow-rail-template".into())
-            .a11y_button("Template")
+            .a11y_button("Open flow")
             .test_support()
             .cursor_pointer()
             .tab_index(0)
@@ -957,9 +2168,7 @@ impl FlowApp {
             .text_size(px(theme::font_meta()))
             .text_color(theme::text_dim())
             .hover(|style| style.bg(theme::raised()))
-            .tooltip(tooltip_text(
-                "Open this repository's workflow editor in Repos.",
-            ))
+            .tooltip(tooltip_text("Open this repository's flow editor in Repos."))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_run_template(repo.clone(), window, cx);
             }))
@@ -968,7 +2177,7 @@ impl FlowApp {
                 px(theme::scaled(14.)),
                 theme::text_muted(),
             ))
-            .child("Template")
+            .child("Open flow")
             .into_any_element()
     }
 
@@ -991,7 +2200,7 @@ impl FlowApp {
                 .py(px(10.))
                 .text_size(px(theme::font_sub()))
                 .text_color(theme::text_muted())
-                .child("No pinned workflow to show.")
+                .child("No pinned flow to show.")
                 .into_any_element();
         };
         let layout = crate::ui::graph::live_layout(workflow);
@@ -1770,6 +2979,335 @@ mod tests {
         assert_eq!(step_attention(&run, &run.steps[0]), Some("failed"));
         run.steps[0].state = StepState::Skipped;
         assert_eq!(step_attention(&run, &run.steps[0]), None);
+    }
+
+    fn timeline_fixture() -> Run {
+        let graph = workflow(
+            "schema = 3\nname = \"implement\"\nrevision = 7\n\n\
+             [[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\nproduces = \"spec.md\"\n\n\
+             [[step]]\nid = \"approve-plan\"\nkind = \"question\"\ndepends_on = [\"analyze\"]\n\n\
+             [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = true\ndepends_on = [\"approve-plan\"]\n\n\
+             [[step]]\nid = \"test\"\nkind = \"gate\"\ncommand = \"cargo test\"\nper_task = true\ndepends_on = [\"code\"]\n\n\
+             [[step]]\nid = \"merge\"\nkind = \"merge\"\ndepends_on = [\"test\"]\n\n\
+             [[step]]\nid = \"cleanup\"\nkind = \"cleanup\"\ndepends_on = [\"merge\"]\n",
+        );
+        let mut run = run_with(
+            Some(graph.clone()),
+            vec![
+                step_view("analyze", StepState::Done, StepKind::Harness, false),
+                step_view("approve-plan", StepState::Done, StepKind::Question, false),
+                step_view("code", StepState::Done, StepKind::Harness, true),
+                step_view("test", StepState::Failed, StepKind::Gate, true),
+                step_view("merge", StepState::Done, StepKind::Merge, false),
+                step_view("cleanup", StepState::Done, StepKind::Cleanup, false),
+            ],
+        );
+        run.status = RunState::Blocked;
+        run.step = "test@01".to_owned();
+        run.rows = vec![
+            row("analyze", "-", "done", "2026-11-21T11:00:00Z"),
+            row("approve-plan", "-", "waiting", "2026-11-21T11:01:00Z"),
+            row("approve-plan", "-", "done", "2026-11-21T11:02:00Z"),
+            row("code", "01", "done", "2026-11-21T11:03:00Z"),
+            row("test", "01", "passed", "2026-11-21T11:04:00Z"),
+            row(
+                "test",
+                "01",
+                "sent-back:code:gate_passed",
+                "2026-11-21T11:05:00Z",
+            ),
+            row("code", "01", "done", "2026-11-21T11:06:00Z"),
+            row("test", "01", "failed", "2026-11-21T11:08:00Z"),
+            row("merge", "01", "done", "2026-11-21T11:10:00Z"),
+            row("cleanup", "-", "done", "2026-11-21T11:12:00Z"),
+        ];
+        // The edge row's attempt cell is the durable round: the second code
+        // attempt and the second test attempt land on 2.
+        run.rows[6].attempt = "2".to_owned();
+        run.rows[7].attempt = "2".to_owned();
+        run.evidence = vec![
+            StepEvidence {
+                step: "analyze".to_owned(),
+                task: None,
+                kind: "harness".to_owned(),
+                attempt: 1,
+                round: Some(1),
+                outcome: "done".to_owned(),
+                started: "2026-11-21T11:00:00Z".to_owned(),
+                finished: "2026-11-21T11:02:00Z".to_owned(),
+                duration_ms: 120_000,
+                session: Some("ses_a".to_owned()),
+                ..StepEvidence::default()
+            },
+            StepEvidence {
+                step: "approve-plan".to_owned(),
+                task: None,
+                kind: "question".to_owned(),
+                attempt: 1,
+                round: Some(1),
+                outcome: "done".to_owned(),
+                waited_ms: Some(30_000),
+                ..StepEvidence::default()
+            },
+            StepEvidence {
+                step: "code".to_owned(),
+                task: Some(1),
+                kind: "harness".to_owned(),
+                attempt: 2,
+                round: Some(2),
+                outcome: "done".to_owned(),
+                duration_ms: 60_000,
+                session: Some("ses_code".to_owned()),
+                ..StepEvidence::default()
+            },
+            StepEvidence {
+                step: "test".to_owned(),
+                task: Some(1),
+                kind: "gate".to_owned(),
+                attempt: 1,
+                round: Some(1),
+                outcome: "passed".to_owned(),
+                duration_ms: 5_000,
+                exit_code: Some(0),
+                ..StepEvidence::default()
+            },
+            StepEvidence {
+                step: "test".to_owned(),
+                task: Some(1),
+                kind: "gate".to_owned(),
+                attempt: 2,
+                round: Some(2),
+                outcome: "failed".to_owned(),
+                duration_ms: 10_000,
+                exit_code: Some(1),
+                output: Some("assertion failed".to_owned()),
+                ..StepEvidence::default()
+            },
+            StepEvidence {
+                step: "merge".to_owned(),
+                task: Some(1),
+                kind: "merge".to_owned(),
+                attempt: 1,
+                round: Some(1),
+                outcome: "done".to_owned(),
+                duration_ms: 2_000,
+                commit: Some("abc123def4567890".to_owned()),
+                ..StepEvidence::default()
+            },
+        ];
+        run.repairs = vec![Repair {
+            step: "test".to_owned(),
+            task: Some("01".to_owned()),
+            attempt: "2".to_owned(),
+            of: "3".to_owned(),
+            outcome: "failed".to_owned(),
+            at: "2026-11-21T11:08:00Z".to_owned(),
+            summary: "cargo test failed on task 01".to_owned(),
+            path: PathBuf::from("/tmp/repo/.scratch/demo/repairs/01.md"),
+        }];
+        run.sessions = vec![Session {
+            session: "ses_a".to_owned(),
+            harness: "opencode".to_owned(),
+            step: "analyze".to_owned(),
+            task: None,
+            attempt: "1".to_owned(),
+            status: "done".to_owned(),
+            updated: "2026-11-21T11:02:00Z".to_owned(),
+            text: "analyzed".to_owned(),
+            path: PathBuf::from("/tmp/repo/.scratch/demo/sessions/analyze.md"),
+        }];
+        run
+    }
+
+    #[test]
+    fn the_timeline_derives_rows_evidence_edges_repairs_and_merges_in_order() {
+        let run = timeline_fixture();
+        let events = timeline(&run, false, SystemTime::UNIX_EPOCH);
+        assert_eq!(events.len(), 10, "one event per row: {events:#?}");
+        for pair in events.windows(2) {
+            assert!(pair[0].at <= pair[1].at, "chronological: {pair:?}");
+        }
+        assert_eq!(events[0].step, "analyze");
+        assert_eq!(events[0].title, "step done");
+        let first = events[0].detail.as_deref().unwrap_or_default();
+        assert!(first.contains("duration 2m 00s"), "{first}");
+        assert!(first.contains("session ses_a"), "{first}");
+        assert_eq!(events[0].artifact, run.sessions[0].path.clone().into());
+        assert_eq!(events[0].clock.len(), 8, "HH:MM:SS: {}", events[0].clock);
+
+        // A question's waiting row is its own event, and its answer carries the
+        // wait the evidence recorded.
+        assert_eq!(events[1].word, "question");
+        assert_eq!(events[1].title, "waiting for your answer");
+        assert_eq!(events[1].detail, None, "the waiting row borrows nothing");
+        assert_eq!(events[2].title, "answered");
+        assert!(
+            events[2]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("waited 30s")),
+            "{:?}",
+            events[2].detail
+        );
+
+        // The earlier code attempt has no archived evidence in `steps/`; its
+        // duration is absent rather than borrowed from the later attempt.
+        assert_eq!(events[3].step, "code");
+        assert_eq!(
+            events[3].detail, None,
+            "no invented duration: {:?}",
+            events[3].detail
+        );
+
+        // The edge row names its target and trigger.
+        assert_eq!(events[5].word, "edge");
+        assert_eq!(events[5].title, "sent back to code (gate_passed)");
+
+        // The failed gate carries exit code, duration and the repair's reason.
+        let failed = &events[7];
+        assert_eq!(failed.step, "test");
+        assert_eq!(failed.state, StepState::Failed);
+        assert_eq!(failed.title, "gate failed");
+        let detail = failed.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("duration 10s"), "{detail}");
+        assert!(detail.contains("exit 1"), "{detail}");
+        assert!(detail.contains("cargo test failed on task 01"), "{detail}");
+        assert_eq!(failed.artifact, Some(run.repairs[0].path.clone()));
+
+        // The merge names the landed commit; cleanup names what it did.
+        assert_eq!(events[8].title, "merged");
+        assert!(
+            events[8]
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("commit abc123def456")),
+            "{:?}",
+            events[8].detail
+        );
+        assert_eq!(events[9].title, "cleaned up");
+    }
+
+    #[test]
+    fn the_timeline_works_for_done_blocked_paused_and_held_runs_without_inventing_data() {
+        for (status, held) in [
+            (RunState::Done, false),
+            (RunState::Blocked, false),
+            (RunState::Paused, false),
+            (RunState::Blocked, true),
+        ] {
+            let mut run = timeline_fixture();
+            run.status = status;
+            run.held_result = held;
+            let events = timeline(&run, false, SystemTime::UNIX_EPOCH);
+            assert_eq!(
+                events.len(),
+                10,
+                "the record's rows derive in {status:?} (held {held})"
+            );
+            assert!(events.iter().all(|event| !event.live));
+        }
+
+        // An old record with no evidence keeps its rows and shows missing time
+        // or duration as absent/`—`, never a made-up span.
+        let mut old = bare_run();
+        old.status = RunState::Done;
+        old.rows = vec![
+            row("code", "01", "done", "2026-11-21T11:00:00Z"),
+            row("test", "-", "passed", "not a stamp"),
+        ];
+        let events = timeline(&old, false, SystemTime::UNIX_EPOCH);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].detail, None);
+        assert_eq!(events[0].artifact, None);
+        assert_eq!(events[1].clock, "—", "an unreadable stamp is a dash");
+        assert_eq!(events[1].state, StepState::Done);
+    }
+
+    #[test]
+    fn compact_groups_by_step_and_attempts_and_raw_replays_the_log_table() {
+        let run = timeline_fixture();
+        let events = timeline(&run, false, SystemTime::UNIX_EPOCH);
+        let rows = compact(&run, &events);
+        let test = rows
+            .iter()
+            .find(|row| row.step == "test" && row.task == Some(1))
+            .expect("the test task's compact row");
+        assert_eq!(test.attempts, 2);
+        assert_eq!(test.rounds, vec!["1".to_owned(), "2".to_owned()]);
+        assert_eq!(test.latest.as_deref(), Some("failed"));
+        assert_eq!(
+            test.recorded_ms,
+            Some(15_000),
+            "the recorded durations of both evidence attempts"
+        );
+        assert_eq!(test.state, StepState::Failed);
+        let analysis = rows
+            .iter()
+            .find(|row| row.step == "analyze")
+            .expect("analyze's row");
+        assert_eq!(analysis.attempts, 1);
+        assert_eq!(analysis.recorded_ms, Some(120_000));
+
+        let raw = raw_record(&run);
+        assert!(raw[0].line.starts_with("status: "), "{:?}", raw[0].line);
+        assert!(
+            raw.iter()
+                .any(|row| row.line == "| test | 01 | 2 | failed | 2026-11-21T11:08:00Z |"),
+            "{:?}",
+            raw.iter().map(|row| &row.line).collect::<Vec<_>>()
+        );
+        let failed_row = raw
+            .iter()
+            .find(|row| row.line.starts_with("| test | 01 | 2 | failed"))
+            .expect("raw failed row");
+        assert_eq!(failed_row.step.as_deref(), Some("test"));
+        assert_eq!(failed_row.task, Some(1));
+    }
+
+    #[test]
+    fn a_running_attempt_is_live_only_with_a_driver_and_names_the_session_and_state() {
+        let mut run = timeline_fixture();
+        run.status = RunState::Running;
+        run.step = "test@01".to_owned();
+        run.evidence.push(StepEvidence {
+            step: "code".to_owned(),
+            task: Some(2),
+            kind: "harness".to_owned(),
+            attempt: 1,
+            round: Some(1),
+            outcome: "running".to_owned(),
+            started: "2026-11-21T11:20:00Z".to_owned(),
+            finished: String::new(),
+            session: Some("ses_live".to_owned()),
+            progress_status: Some("busy".to_owned()),
+            progress_at: Some("2026-11-21T11:21:00Z".to_owned()),
+            ..StepEvidence::default()
+        });
+        let now = parse_stamp("2026-11-21T11:24:00Z").expect("stamp");
+        let live_events = timeline(&run, true, now);
+        let running = live_events
+            .iter()
+            .find(|event| event.step == "code" && event.task == Some(2))
+            .expect("the running event");
+        assert!(running.live, "a driven running attempt is live");
+        assert_eq!(running.state, StepState::Running);
+        let detail = running.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("Started "), "{detail}");
+        assert!(detail.contains("elapsed 4m 00s"), "{detail}");
+        assert!(detail.contains("session ses_live"), "{detail}");
+        assert!(detail.contains("busy"), "{detail}");
+
+        // Without a driver the same record shows history, not live motion.
+        let stale_events = timeline(&run, false, now);
+        let stale = stale_events
+            .iter()
+            .find(|event| event.step == "code" && event.task == Some(2))
+            .expect("the stale running event");
+        assert!(!stale.live);
+        let detail = stale.detail.as_deref().unwrap_or_default();
+        assert!(detail.starts_with("Last known state:"), "{detail}");
+        assert!(detail.contains("no live worker drives it"), "{detail}");
+        assert!(!detail.contains("elapsed"), "{detail}");
     }
 
     #[test]

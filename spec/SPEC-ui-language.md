@@ -2,10 +2,17 @@
 
 Status: implemented (2026-12-24; altı açık soru önerildiği gibi yanıtlandı)
 Date: 2026-12-24
-Audit source: [`../reports/ui-audit/00-synthesis.md`](../reports/ui-audit/00-synthesis.md) ve
-üç kol denetimi (`01-runs-board`, `02-run-pages`, `03-shell-repos-settings`).
-Reference: [`../reports/ui-audit/reference-warp-station.md`](../reports/ui-audit/reference-warp-station.md)
-(warp-station desen kimlikleri `A1`–`I2`).
+Audit source: `reports/ui-audit/` (bu ağaçta `findings/` ve `screens/` dizinleri
+boş; `00-synthesis.md` ve `reference-warp-station.md` bulunmuyor) ve üç kol
+denetimi (`01-runs-board`, `02-run-pages`, `03-shell-repos-settings`).
+Reference: `reports/ui-audit/reference-warp-station.md` (warp-station desen
+kimlikleri `A1`–`I2`; dosya bu ağaçta yok).
+
+**Amended 2026-12-27:** ürün denetimi sonrası görünen terimler güncellendi —
+title bar attention girişi `N needs you` (Waiting on you + Blocked tek sayı),
+repo kapsamı `Repos with work`, board varsayılanı `Attention First`. Aşağıdaki
+S1 ve terim tablosundaki eski `need attention` / `waiting on you` ifadeleri
+tarihsel karar metnidir; güncel sözleşme README ve `SPEC-runs-shell`'dir.
 
 Bu bir **delta spec** değil, uygulamanın tamamını kesen yeni bir sözleşmedir: mevcut
 `SPEC.md` ve `spec/SPEC-*.md` modülleri "ne inşa edildi"yi anlatıyor; bu spec "hangi kelime,
@@ -164,7 +171,7 @@ Bu spec'in her kuralı bir probe ister:
 | Kapı sorusu | `question`, `approval`, `result gate` | **gate** (soru tipi: **approval**) |
 | Kapının tarttığı belge | `brief`, `summary`, `Primary document` | belgenin kendi adı (`summary.md`) |
 | Birikmiş defter | `Changed files` (içinde `.scratch/`) | **Run artifacts** (Changed files'tan ayrı) |
-| Benden beklenen | `need attention`, `need you`, `waiting on you` | **need attention** (sayı: `need_you`) |
+| Benden beklenen | `need attention`, `need you`, `waiting on you` | **needs you** (sayı: `needs_you`; 2026-12-27 amendment) |
 
 ## Success Criteria
 

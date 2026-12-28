@@ -96,7 +96,10 @@ impl FlowApp {
             if split_bands {
                 let (label, selector) = match self.repo_filter {
                     store::RepoFilter::All => ("Repositories", "flow-list-band-repositories"),
-                    store::RepoFilter::Attention => ("Needs attention", "flow-list-band-attention"),
+                    store::RepoFilter::Attention => (
+                        store::RepoFilter::Attention.label(),
+                        "flow-list-band-attention",
+                    ),
                     store::RepoFilter::Favorites => ("Favorites", "flow-list-band-favorites"),
                     store::RepoFilter::Archive => ("Archive", "flow-list-band-archive"),
                 };
@@ -112,7 +115,7 @@ impl FlowApp {
             } else {
                 match self.repo_filter {
                     store::RepoFilter::All => "No repositories yet.",
-                    store::RepoFilter::Attention => "No repository needs attention.",
+                    store::RepoFilter::Attention => "No repository has work yet.",
                     store::RepoFilter::Favorites => "No favorites yet.",
                     store::RepoFilter::Archive => "No archived repositories.",
                 }
@@ -543,6 +546,7 @@ impl FlowApp {
             .rounded(px(6.))
             .cursor_pointer()
             .tab_index(0)
+            .track_focus(&self.repo_sort_focus)
             .focus_visible(|style| style.bg(theme::raised()))
             .text_size(px(theme::font_row_meta()))
             .font_weight(FontWeight::MEDIUM)
@@ -609,10 +613,23 @@ impl FlowApp {
             .on_prepaint(move |bounds, _, _| {
                 *anchor.borrow_mut() = Some(bounds);
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.repo_sort_open = !open;
                 this.repo_menu = None;
+                window.focus(&this.repo_sort_focus, cx);
                 cx.notify();
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(
+                    event.keystroke.key.as_str(),
+                    "enter" | "space" | " " | "down"
+                ) {
+                    this.repo_sort_open = true;
+                    this.repo_menu = None;
+                    window.focus(&this.repo_sort_focus, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
             }));
         if compact {
             trigger = trigger
@@ -686,6 +703,7 @@ impl FlowApp {
                     .debug_selector(move || selector.clone())
                     .a11y_toggle(sort.label(), active)
                     .cursor_pointer()
+                    .tab_index(0)
                     .rounded(px(6.))
                     .h(px(32.))
                     .px(px(8.))
@@ -695,12 +713,29 @@ impl FlowApp {
                     .text_size(px(theme::font_control()))
                     .text_color(theme::text())
                     .hover(|row| row.bg(theme::HOVER))
+                    .focus_visible(|row| row.bg(theme::HOVER))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.repo_sort = sort;
                         this.repo_sort_open = false;
                         store::Settings::update(|saved| saved.repo_sort = sort);
+                        window.focus(&this.repo_sort_focus, cx);
                         cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.repo_sort_open = false;
+                            window.focus(&this.repo_sort_focus, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            this.repo_sort = sort;
+                            this.repo_sort_open = false;
+                            store::Settings::update(|saved| saved.repo_sort = sort);
+                            window.focus(&this.repo_sort_focus, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
                     }))
                     .child(sort.label())
                     .when(active, |row| row.child("↓")),
@@ -798,6 +833,7 @@ impl FlowApp {
         if self.repo_sort_open {
             if event.keystroke.key == "escape" {
                 self.repo_sort_open = false;
+                window.focus(&self.repo_sort_focus, cx);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -1054,7 +1090,7 @@ impl FlowApp {
 }
 
 /// The header's counts. Only active (non-archived) repositories feed the
-/// summary and the All / Needs attention / Favorites segments; Archive has
+/// summary and the All / Repos with work / Favorites segments; Archive has
 /// its own segment.
 pub(crate) struct RepoTotals {
     pub(crate) active: usize,

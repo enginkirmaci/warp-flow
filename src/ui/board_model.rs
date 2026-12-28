@@ -82,6 +82,9 @@ pub(crate) enum EmptyReason {
     /// is the scope path, so the sentence can name it rather than promise it
     /// runs.
     UnknownScope { name: String },
+    /// The Attention First lens found runs in the selected scope, but none in
+    /// the two lanes that need a person.
+    NoAttention,
     /// A query matched no card in the selected scope.
     Search,
     /// The active filter passed no run in the selected scope.
@@ -101,6 +104,7 @@ impl EmptyReason {
             Self::UnknownScope { name } => {
                 format!("This repository is not in the current scan: {name}")
             }
+            Self::NoAttention => "Nothing needs you right now.".to_owned(),
             Self::Search => "No run matches this search.".to_owned(),
             Self::Filter => "No runs match this filter.".to_owned(),
             Self::NoArchived => "No archived runs.".to_owned(),
@@ -139,9 +143,41 @@ pub(crate) fn board_active<'a>(
     query: &str,
     archived: &[PathBuf],
 ) -> Board<'a> {
+    board_lens(snapshot, scope, filter, false, query, archived)
+}
+
+/// The two lanes the Attention First board shows: the states that need a
+/// person, in workflow order. The default lens narrows the board to these so
+/// the first paint at a laptop width spends its width on the runs waiting for
+/// a person instead of empty earlier lanes.
+const ATTENTION_LANES: [Column; 2] = [Column::Waiting, Column::Blocked];
+const ALL_LANES: [Column; 7] = Column::ALL;
+
+/// The lanes a board lens draws, in order: the two attention lanes for
+/// Attention First, otherwise the full seven-lane workflow order.
+pub(crate) fn board_lanes(attention_first: bool) -> &'static [Column] {
+    if attention_first {
+        &ATTENTION_LANES
+    } else {
+        &ALL_LANES
+    }
+}
+
+/// [`board_active`] with the Attention First lens as view state. `attention_first`
+/// narrows the cards to Waiting + Blocked and the renderer to those two lanes;
+/// `filter` is the ordinary filter from the same menu. The window keeps the two
+/// mutually exclusive, so `attention_first` wins when both are set.
+pub(crate) fn board_lens<'a>(
+    snapshot: &'a Snapshot,
+    scope: Option<&Path>,
+    filter: RunFilter,
+    attention_first: bool,
+    query: &str,
+    archived: &[PathBuf],
+) -> Board<'a> {
     let query = query.trim();
-    let narrowed = filter != RunFilter::All || !query.is_empty();
-    let archived_lens = filter == RunFilter::Archived;
+    let narrowed = attention_first || filter != RunFilter::All || !query.is_empty();
+    let archived_lens = filter == RunFilter::Archived && !attention_first;
     // Ordinary lenses leave an archived run out; the archived lens reads only
     // archived runs, in the lanes they still have. It is a lens over the same
     // board, never an eighth lane.
@@ -152,7 +188,14 @@ pub(crate) fn board_active<'a>(
             !run.archived
         }
     };
-    let passes = |run: &Run| eligible(run) && (archived_lens || filter.passes(run.column));
+    let lane_passes = |column: Column| {
+        if attention_first {
+            column.is_attention()
+        } else {
+            archived_lens || filter.passes(column)
+        }
+    };
+    let passes = |run: &Run| eligible(run) && lane_passes(run.column);
     let mut board = Board {
         rows: Vec::new(),
         visible: 0,
@@ -162,6 +205,7 @@ pub(crate) fn board_active<'a>(
     let mut scope_runs = 0usize;
     let mut filtered_runs = 0usize;
     let mut archived_runs = 0usize;
+    let mut attention_runs = 0usize;
 
     for repo in snapshot.repos.iter().filter(|repo| match scope {
         Some(path) => repo.path == path,
@@ -169,11 +213,16 @@ pub(crate) fn board_active<'a>(
     }) {
         scope_runs += repo.runs.iter().filter(|run| eligible(run)).count();
         archived_runs += repo.runs.iter().filter(|run| run.archived).count();
+        attention_runs += repo
+            .runs
+            .iter()
+            .filter(|run| eligible(run) && run.column.is_attention())
+            .count();
         filtered_runs += repo.runs.iter().filter(|run| passes(run)).count();
 
         let cells: [Vec<BoardCard<'a>>; 7] = std::array::from_fn(|index| {
             let column = Column::ALL[index];
-            if !archived_lens && !filter.passes(column) {
+            if !lane_passes(column) {
                 return Vec::new();
             }
             repo.runs
@@ -236,6 +285,8 @@ pub(crate) fn board_active<'a>(
         } else {
             EmptyReason::NoRuns
         })
+    } else if attention_first && attention_runs == 0 {
+        Some(EmptyReason::NoAttention)
     } else if filtered_runs == 0 {
         Some(EmptyReason::Filter)
     } else {

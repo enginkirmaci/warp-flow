@@ -126,6 +126,61 @@ fn seed_question(
     .expect("question file");
 }
 
+/// A waiting typed question step (`ask = "select" | "multi" | "text"`) with its
+/// real open question file, workflow pin, run record and spec, so a probe drives
+/// the actual card against the actual store for that shape.
+///
+/// Returns the repository path and the question file the person answers.
+fn seed_typed_question(
+    home: &Path,
+    ask: &str,
+    options: &[&str],
+    title: &str,
+) -> (PathBuf, PathBuf) {
+    let repo = seed_repo(home);
+    let id = "run-typed";
+    seed_spec(&repo, id, title, "Body.");
+    let options_toml = if options.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "options = [{}]\n",
+            options
+                .iter()
+                .map(|option| format!("{option:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let step =
+        format!("[[step]]\nid = \"choose\"\nkind = \"question\"\nask = \"{ask}\"\n{options_toml}");
+    seed_workflow(&repo, id, &step);
+    seed_run(
+        &repo,
+        id,
+        "waiting",
+        "choose",
+        &[("choose", "-", 1, "waiting", "2026-11-21T12:00:00Z")],
+    );
+    let dir = issue_dir(&repo, id).join("questions");
+    fs::create_dir_all(&dir).expect("questions folder");
+    let options_front = if options.is_empty() {
+        String::new()
+    } else {
+        format!("options: {}\n", options.join(", "))
+    };
+    let question = dir.join("01.md");
+    fs::write(
+        &question,
+        format!(
+            "---\nkind: {ask}\n{options_front}asked_by: choose\nstate: open\n---\n\n\
+             # Question 01: {title}\n\nPick what keeps the probe honest.\n"
+        ),
+    )
+    .expect("question file");
+    (repo, question)
+}
+
 fn seed_task(repo: &Path, id: &str, number: u32, title: &str, status: &str, branch: Option<&str>) {
     let dir = issue_dir(repo, id).join("issues");
     std::fs::create_dir_all(&dir).expect("issues folder");
@@ -336,7 +391,13 @@ fn open_app(
         page = Some(cx.entity());
         app
     });
-    (handle, page.expect("the window entity exists"))
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    (handle, page)
 }
 
 fn settle(cx: &mut VisualTestContext) {
@@ -368,6 +429,23 @@ fn click(cx: &mut VisualTestContext, name: &str) {
         y: bounds.origin.y + bounds.size.height / 2.,
     };
     cx.simulate_click(center, Modifiers::default());
+    settle(cx);
+}
+
+/// Press one key as a real keyboard sends it: navigation keys are complete on
+/// key down, while a button activation (Space/Enter) is completed by the
+/// matching key up.
+fn press_key(cx: &mut VisualTestContext, key: &str) {
+    cx.simulate_keystrokes(key);
+    match key {
+        "space" => cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").expect("the key parses"),
+        }),
+        "enter" => cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").expect("the key parses"),
+        }),
+        _ => {}
+    }
     settle(cx);
 }
 
@@ -986,8 +1064,293 @@ fn a_generic_select_question_keeps_its_controls_without_a_brief(cx: &mut TestApp
     click(cx, "flow-answer-option-1");
     let text = fs::read_to_string(repo.join(".scratch/run-select/questions/01.md"))
         .expect("the question file");
+    assert!(
+        text.contains("state: open") && !text.contains("answer:"),
+        "choosing a row alone does not answer; the Answer button does:\n{text}"
+    );
+    click(cx, "flow-answer-submit");
+    let text = fs::read_to_string(repo.join(".scratch/run-select/questions/01.md"))
+        .expect("the question file");
     assert!(text.contains("answer: drop the rail"), "{text}");
     assert!(text.contains("state: answered"), "{text}");
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_select_question_chooses_one_row_and_writes_it_only_on_answer(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("typed-select");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let options = ["Keep the rail", "Drop the rail"];
+    let (repo, question) =
+        seed_typed_question(&home, "select", &options, "Which rail should survive?");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-typed");
+
+    assert!(
+        cx.debug_bounds("flow-answer-option-0").is_some()
+            && cx.debug_bounds("flow-answer-option-1").is_some(),
+        "select renders one list of option rows"
+    );
+    assert!(
+        cx.debug_bounds("flow-answer-field").is_none()
+            && cx.debug_bounds("flow-answer-area").is_none(),
+        "select answers through its rows, not a text field"
+    );
+    assert!(
+        cx.debug_bounds("flow-question-options").is_some(),
+        "the option rows are one named options group"
+    );
+    assert_eq!(
+        role_of(cx, "Keep the rail"),
+        Some(Role::RadioButton),
+        "AT sees a single-choice radio row"
+    );
+    assert_eq!(role_of(cx, "Drop the rail"), Some(Role::RadioButton));
+    assert!(
+        has_label(cx, "Choose an option before answering."),
+        "the disabled Answer says why: {:?}",
+        labels(cx)
+    );
+
+    // Pressing Answer before choosing does not write an answer.
+    click(cx, "flow-answer-submit");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(
+        text.contains("state: open") && !text.contains("answer:"),
+        "an unanswered select writes nothing:\n{text}"
+    );
+    assert!(cx.debug_bounds("flow-answer-error").is_some());
+
+    // Choosing a second row replaces the choice; choosing alone never submits.
+    click(cx, "flow-answer-option-1");
+    click(cx, "flow-answer-option-0");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(
+        text.contains("state: open") && !text.contains("answer:"),
+        "choosing a row waits for Answer:\n{text}"
+    );
+    assert!(
+        !has_label(cx, "Choose an option before answering."),
+        "the reason clears once a valid option is chosen"
+    );
+    click(cx, "flow-answer-submit");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(text.contains("answer: Keep the rail"), "{text}");
+    assert!(text.contains("state: answered"), "{text}");
+    assert!(
+        cx.debug_bounds("flow-answer-pending").is_some(),
+        "the card stays until the next scan"
+    );
+    advance_scan(cx);
+    assert!(cx.debug_bounds("flow-run-question").is_none());
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_select_question_is_keyboard_operable_and_returns_focus_when_closed(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("typed-select-keyboard");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, question) = seed_typed_question(
+        &home,
+        "select",
+        &["Keep the rail", "Drop the rail"],
+        "Which rail should survive?",
+    );
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-typed");
+    let (title, _, _) = page.read_with(cx, |page, _| page.question_focus_for_probe());
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        title,
+        "a new question focuses its title for announcement"
+    );
+
+    // Title -> first option row; Space selects it without submitting; Tab
+    // walks on to the Answer button and Enter submits.
+    press_key(cx, "tab");
+    press_key(cx, "space");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(
+        text.contains("state: open") && !text.contains("answer:"),
+        "keyboard selection does not bypass Answer:\n{text}"
+    );
+    press_key(cx, "tab");
+    press_key(cx, "tab");
+    press_key(cx, "enter");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(text.contains("answer: Keep the rail"), "{text}");
+    assert!(text.contains("state: answered"), "{text}");
+
+    advance_scan(cx);
+    assert!(cx.debug_bounds("flow-run-question").is_none());
+    let run_focus = page.read_with(cx, |page, _| page.run_focus_handle());
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(run_focus),
+        "closing the card returns focus to the run pane"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_multi_question_toggles_options_and_writes_them_in_option_order(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("typed-multi");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let options = ["Keep the rail", "Add tests", "Drop the rail"];
+    let (repo, question) =
+        seed_typed_question(&home, "multi", &options, "Which changes should land?");
+
+    let (handle, _page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-typed");
+
+    assert_eq!(
+        role_of(cx, "Keep the rail"),
+        Some(Role::CheckBox),
+        "AT sees a checkbox row for multi"
+    );
+    assert_eq!(role_of(cx, "Add tests"), Some(Role::CheckBox));
+    assert!(
+        has_label(cx, "Choose at least one option before answering."),
+        "the disabled Answer says why: {:?}",
+        labels(cx)
+    );
+
+    // Tick in reverse order and toggle one twice: the canonical answer lists
+    // the chosen options in declaration order, each once.
+    click(cx, "flow-answer-option-2");
+    click(cx, "flow-answer-option-0");
+    click(cx, "flow-answer-option-1");
+    click(cx, "flow-answer-option-1");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(
+        text.contains("state: open") && !text.contains("answer:"),
+        "ticking alone does not answer:\n{text}"
+    );
+    click(cx, "flow-answer-submit");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(
+        text.contains("answer: Keep the rail, Drop the rail"),
+        "multi writes its subset, comma-separated in option order:\n{text}"
+    );
+    assert!(text.contains("state: answered"), "{text}");
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_multi_question_is_keyboard_toggleable_and_answerable(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("typed-multi-keyboard");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, question) = seed_typed_question(
+        &home,
+        "multi",
+        &["Keep the rail", "Drop the rail"],
+        "Which changes should land?",
+    );
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-typed");
+    let (title, _, _) = page.read_with(cx, |page, _| page.question_focus_for_probe());
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        title,
+        "the title is the first focus stop"
+    );
+
+    // Tab -> option 0, Space toggles it; Tab -> option 1, Space toggles it;
+    // Tab -> Answer, Enter submits the two ticked options.
+    press_key(cx, "tab");
+    press_key(cx, "space");
+    press_key(cx, "tab");
+    press_key(cx, "space");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(
+        text.contains("state: open") && !text.contains("answer:"),
+        "keyboard toggles wait for Answer:\n{text}"
+    );
+    press_key(cx, "tab");
+    press_key(cx, "enter");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(
+        text.contains("answer: Keep the rail, Drop the rail"),
+        "keyboard toggles write the same canonical answer:\n{text}"
+    );
+    assert!(text.contains("state: answered"), "{text}");
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn a_text_question_renders_a_text_area_and_writes_the_typed_answer(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("typed-text");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, question) = seed_typed_question(&home, "text", &[], "What should change?");
+
+    let (handle, page) = open_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+    click(cx, "flow-card-repo-a-run-typed");
+
+    assert!(
+        cx.debug_bounds("flow-answer-area").is_some(),
+        "text renders the multi-line area"
+    );
+    assert!(
+        cx.debug_bounds("flow-answer-field").is_none()
+            && cx.debug_bounds("flow-answer-option-0").is_none(),
+        "text does not reuse the single-line field or option rows"
+    );
+    assert!(
+        has_label(cx, "Write an answer before answering."),
+        "the disabled Answer says why: {:?}",
+        labels(cx)
+    );
+    // The text area is the next keyboard stop after the title: Tab lands in
+    // it, so typing needs no pointer.
+    press_key(cx, "tab");
+    cx.simulate_input("  looks good, ship it  ");
+    settle(cx);
+    assert!(
+        !has_label(cx, "Write an answer before answering."),
+        "typing clears the reason"
+    );
+    click(cx, "flow-answer-submit");
+    let text = fs::read_to_string(&question).expect("the question file");
+    assert!(
+        text.contains("answer: looks good, ship it"),
+        "the trimmed text is written as the answer:\n{text}"
+    );
+    assert!(text.contains("state: answered"), "{text}");
+    assert_eq!(
+        page.read_with(cx, |page, cx| page.answer_area_draft_for_probe(cx)),
+        "",
+        "the text area is cleared once the answer is sent"
+    );
+    advance_scan(cx);
+    assert!(cx.debug_bounds("flow-run-question").is_none());
 
     cleanup(home);
 }
@@ -1030,7 +1393,7 @@ fn open_brief_shows_real_plan_files_and_closes_through_one_history_step(cx: &mut
     assert!(
         labels
             .iter()
-            .any(|label| label.contains("workflow implement@3")),
+            .any(|label| label.contains("flow implement@3")),
         "the brief names the live workflow provenance: {labels:?}"
     );
     assert!(

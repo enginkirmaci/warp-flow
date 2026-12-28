@@ -85,17 +85,22 @@ pub enum RailView {
     Steps,
     /// The pinned workflow's graph, read-only.
     Workflow,
+    /// The derived chronological ledger of the run: items, waits, gate
+    /// outcomes, questions, edge rounds and merges, built only from the
+    /// record and the pinned graph.
+    Timeline,
 }
 
 impl RailView {
     /// Every rail view, in the header toggle's order.
-    pub const ALL: [Self; 2] = [Self::Steps, Self::Workflow];
+    pub const ALL: [Self; 3] = [Self::Steps, Self::Workflow, Self::Timeline];
 
     /// A stable key for debug selectors and history state.
     pub fn key(self) -> &'static str {
         match self {
             Self::Steps => "steps",
             Self::Workflow => "workflow",
+            Self::Timeline => "timeline",
         }
     }
 
@@ -103,7 +108,44 @@ impl RailView {
     pub fn label(self) -> &'static str {
         match self {
             Self::Steps => "Steps",
-            Self::Workflow => "Workflow",
+            Self::Workflow => "Flow",
+            Self::Timeline => "Timeline",
+        }
+    }
+}
+
+/// How the Timeline rail presents the run's derived events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TimelineMode {
+    /// Every derived event in chronological order.
+    #[default]
+    Timeline,
+    /// The run condensed by step and round: one row per step with its
+    /// recorded attempts, outcome and recorded work.
+    Compact,
+    /// The record's own log rows, raw.
+    Raw,
+}
+
+impl TimelineMode {
+    /// Every mode, in the sub-toggle's order.
+    pub const ALL: [Self; 3] = [Self::Timeline, Self::Compact, Self::Raw];
+
+    /// A stable key for debug selectors and history state.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Timeline => "timeline",
+            Self::Compact => "compact",
+            Self::Raw => "raw",
+        }
+    }
+
+    /// The sub-toggle's word.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Timeline => "Timeline",
+            Self::Compact => "Compact",
+            Self::Raw => "Raw",
         }
     }
 }
@@ -126,8 +168,10 @@ pub struct RunSelection {
     selected_file: Option<String>,
     /// The issue-folder document selected in Documents.
     selected_document: Option<PathBuf>,
-    /// The rail header's Steps/Workflow choice.
+    /// The rail header's Steps/Workflow/Timeline choice.
     rail_view: RailView,
+    /// The Timeline rail's presentation mode.
+    timeline_mode: TimelineMode,
     /// The step groups whose rows are open.
     expanded_groups: BTreeSet<String>,
     /// The per-task steps whose task-lane rows a person explicitly opened or
@@ -201,9 +245,19 @@ impl RunSelection {
         self.rail_view
     }
 
-    /// Switch the rail between Steps and Workflow for this run.
+    /// Switch the rail between Steps, Workflow and Timeline for this run.
     pub fn set_rail_view(&mut self, view: RailView) {
         self.rail_view = view;
+    }
+
+    /// The Timeline rail's presentation mode for this run.
+    pub fn timeline_mode(&self) -> TimelineMode {
+        self.timeline_mode
+    }
+
+    /// Set the Timeline rail's presentation mode for this run.
+    pub fn set_timeline_mode(&mut self, mode: TimelineMode) {
+        self.timeline_mode = mode;
     }
 
     /// Whether the step group is expanded.
@@ -415,9 +469,21 @@ impl ViewState {
             .unwrap_or_default()
     }
 
-    /// Switch the rail between Steps and Workflow for one run.
+    /// Switch the rail between Steps, Workflow and Timeline for one run.
     pub fn set_rail_view(&mut self, key: &RunKey, view: RailView) {
         self.run_mut(key).set_rail_view(view);
+    }
+
+    /// The Timeline rail's presentation mode for one run.
+    pub fn timeline_mode(&self, key: &RunKey) -> TimelineMode {
+        self.run(key)
+            .map(RunSelection::timeline_mode)
+            .unwrap_or_default()
+    }
+
+    /// Set the Timeline rail's presentation mode for one run.
+    pub fn set_timeline_mode(&mut self, key: &RunKey, mode: TimelineMode) {
+        self.run_mut(key).set_timeline_mode(mode);
     }
 
     /// Whether a step group is expanded in one run.
@@ -706,10 +772,36 @@ mod tests {
         );
         assert_eq!(RunTab::default(), RunTab::Run);
 
-        assert_eq!(RailView::ALL, [RailView::Steps, RailView::Workflow]);
-        assert_eq!(RailView::ALL.map(RailView::label), ["Steps", "Workflow"]);
-        assert_eq!(RailView::ALL.map(RailView::key), ["steps", "workflow"]);
+        assert_eq!(
+            RailView::ALL,
+            [RailView::Steps, RailView::Workflow, RailView::Timeline]
+        );
+        assert_eq!(
+            RailView::ALL.map(RailView::label),
+            ["Steps", "Flow", "Timeline"]
+        );
+        assert_eq!(
+            RailView::ALL.map(RailView::key),
+            ["steps", "workflow", "timeline"]
+        );
         assert_eq!(RailView::default(), RailView::Steps);
+        assert_eq!(
+            TimelineMode::ALL,
+            [
+                TimelineMode::Timeline,
+                TimelineMode::Compact,
+                TimelineMode::Raw
+            ]
+        );
+        assert_eq!(
+            TimelineMode::ALL.map(TimelineMode::label),
+            ["Timeline", "Compact", "Raw"]
+        );
+        assert_eq!(
+            TimelineMode::ALL.map(TimelineMode::key),
+            ["timeline", "compact", "raw"]
+        );
+        assert_eq!(TimelineMode::default(), TimelineMode::Timeline);
     }
 
     #[test]

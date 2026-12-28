@@ -17,13 +17,13 @@ modules plug into.
 Success: a person can go from an empty app to a repository with several flows
 through the real pages; navigation/Back restores the right repository, flow and
 screen; scans refresh cards without resetting an in-progress composer or
-selection; existing Runs/Template hand-offs keep working.
+selection; existing Runs/Open flow hand-offs keep working.
 
 ## Current behavior
 
 - `Section::Repos.screen()` is `Screen::Workflow`; `render_repo_detail` shows a
   head (name, path, Open in Station) and always renders the single editable
-  workflow editor. Selecting a repository on the Runs board opens this editor.
+  flow editor. Selecting a repository on the Runs board opens this editor.
 - Repos list rows/header count gates from the one template; `repos.rs` has the
   add popover. `refresh_screens` re-syncs the editor on each scan; `ViewSnapshot`
   carries no flow or Add-page identity.
@@ -42,7 +42,7 @@ selection; existing Runs/Template hand-offs keep working.
   counts stay unfiltered totals.
 - The header is compact and focused: title `Repositories` with Add and Refresh
   icons on one row, then Warp Station's segmented scope control — `All`,
-  `Needs attention`, `Favorites` and `Archive` in one trough with live counts,
+  `Repos with work`, `Favorites` and `Archive` in one trough with live counts,
   all four segments always drawn (a zero count included, so the control keeps
   its shape). It is single-select; pressing the active `Favorites` or `Archive`
   segment leaves it for `All`. A compact icon trigger at the end of that row
@@ -92,10 +92,10 @@ selection; existing Runs/Template hand-offs keep working.
 ### Repository flow view (Benim)
 
 - Detail head (self-rendered by the repository flow view; the old repository
-  head is kept only for the flow-scoped editor): a plain **Back to repositories**
+  head is kept only for the flow-scoped editor): a plain **Back to runs**
   link, the repository name as page title, a meta line with a flow glyph and
   `N flows`, and the primary **New flow** action at the right while the composer
-  is closed. **Back to repositories** lands on the Runs board with All Repos
+  is closed. **Back to runs** lands on the Runs board with All Repos
   scope; title-bar Back restores the repository flow view.
 - Below the head, the compact **repository strip** from `repo-facts` (not a
   titled "Repository facts" card): row one has the folder glyph and path, branch,
@@ -130,13 +130,13 @@ selection; existing Runs/Template hand-offs keep working.
   when they still exist. Newly added flows appear without waiting for
   an arbitrary long poll; a store/scan trigger after Add is acceptable as long
   as the result is visible immediately in the UX (probe covers it).
-- A card opens the **flow-scoped workflow editor** directly for that exact
+- A card opens the **flow-scoped flow editor** directly for that exact
   flow; the separate read-only Flow detail page was removed in the
-  simplification pass. The editor draws a **Back to flows** head with the flow
-  name and repository/steps/gates meta, a **Workflow diagram** heading above its
-  graph, and the existing editor inspector. **Back to flows** consumes the
+  simplification pass. The editor draws a **Back to <repo>** head with the
+  flow name and repository/steps/gates meta, a **Flow diagram** heading above
+  its graph, and the existing editor inspector. **Back to <repo>** consumes the
   entry pushed when the editor opened (or opens the flow view as a new stop
-  when the editor came from the Run rail's Template); title-bar Back restores
+  when the editor came from the Run rail's Open flow); title-bar Back restores
   the prior view. A flow that disappears while open transitions to the editor's
   honest unreadable state or back to the list, never a crash or a stale graph.
   The read-only graph/inspector body from `flow-views` remains the example
@@ -174,20 +174,20 @@ repository landing.
 ### Routing, history and search
 
 - Repos' default is the repository flow view, not the editor.
-  `Screen::Workflow` remains the editor for a flow/Template hand-off; Flow
-  detail has its own route/screen state. Exact screen/overlay variants and
+  `Screen::Workflow` remains the editor for a flow/Open flow hand-off; the
+  removed Flow detail page has no route/screen state of its own. Exact screen/overlay variants and
   state storage are chosen in Plan and owned by this integration module.
 - `ViewSnapshot`/history records the selected repository, the flow identity for
   flow-scoped editor, and the Add-page overlay so Back/Alt← restores the prior
   view, scroll/selection where the existing model supports it. Opening Repos
   lands on the flow view (or Add page when invoked); it no longer jumps straight
-  into the editor. From the repository flow view, **Back to repositories**
+  into the editor. From the repository flow view, **Back to runs**
   opens the Runs board All Repos with one history push; the Repos list has no
   All Repos row. The Add page's **Back to repositories** breadcrumb does the
   same without a second push, while Cancel/Escape restore the page's prior
   view.
 - Board/run navigation to a repository opens the flow view. The Run rail's
-  **Template** action still opens the editor and Back restores the run: the
+  **Open flow** action still opens the editor and Back restores the run: the
   editor opens the repository flow matching the run's workflow name when one
   exists, otherwise the repository default (existing legacy case unchanged).
   Run pins are never edited from this hand-off.
@@ -218,7 +218,7 @@ contracts; existing scan/store/history. No new dependency.
 src/ui/repo_flows.rs        new repository flow view: head/strip/cards/New flow
 src/ui/repos.rs             list header/row metadata and Add entry
 src/ui/window.rs            Repos routes, view state, history capture/restore,
-                            refresh, Template/flow detail/editor hand-offs,
+                            refresh, Open flow/editor hand-offs,
                             search-focus guard
 src/ui/detail.rs            repository detail head/frame integration
 src/ui/screens/mod.rs       screen variants/payloads/handlers
@@ -257,7 +257,7 @@ add their files and module-owned changes, not shared router edits.
   render real seeded flows; New flow opens above the cards; adding a flow makes
   its card appear; a card opens the editor and edits the named flow
   and Back restores; Repos default is not the editor; board repo navigation and
-  Run rail Template still work; Back/Alt← restores repo/flow/screen; switching
+  Run rail Open flow still work; Back/Alt← restores repo/flow/screen; switching
   repositories resets/retains state as specified; a removed flow while open
   degrades honestly.
 - Scan/refresh probe: a named-flow file change updates cards; composer prompt/
@@ -266,7 +266,7 @@ add their files and module-owned changes, not shared router edits.
 - Search/list probe: repository list still filters; Ctrl-K does not steal Add
   page/composer focus; no flow search is fabricated.
 - Update existing `screens_probe`, `repo_refresh_probe`, `board_probe`,
-  `run_workspace_probe` (Template), `history_probe`/`status_probe`,
+  `run_workspace_probe` (Open flow), `history_probe`/`status_probe`,
   `list_layout_probe` and `search_probe` expectations that assert the old
   Repos→Workflow route, replacing invariants deliberately. Both suites, clippy
   and fmt pass.
@@ -276,7 +276,7 @@ add their files and module-owned changes, not shared router edits.
 - **Always:** keep the repository list's existing behavior; use `flow-store`
   flow counts and cards; keep the composer/draft transient state across scans;
   push/capture history for Add, editor and repo selection; keep
-  Run pins untouched; preserve run Template/Back behavior; use distinct
+  Run pins untouched; preserve run Open flow/Back behavior; use distinct
   selectors and accessible names.
 - **Ask first:** changing Repos list semantics beyond flow counts, adding a
   search over flows, changing existing Run/Board navigation contract beyond the
@@ -285,7 +285,7 @@ add their files and module-owned changes, not shared router edits.
 - **Never:** open the editor directly as the Repos default; read `.flow`/git/
   README in render; reset a draft/prompt/selection on a scan tick; let Add or
   compose write from the flow view itself; fabricate flow cards, counts,
-  compat states or facts; break existing run Template/Back or Board repo
+  compat states or facts; break existing run Open flow/Back or Board repo
   navigation.
 
 ## Success Criteria
@@ -298,16 +298,17 @@ add their files and module-owned changes, not shared router edits.
    README; broken flows are honest; composer/draft and selection survive
    unrelated refreshes.
 3. Routing/history works for Add, flow view and flow-scoped editor;
-   board navigation opens the flow view; Run rail Template still opens and
+   board navigation opens the flow view; Run rail Open flow still opens and
    returns correctly; Ctrl-K focus, list search and empty states behave.
 4. Existing single-flow/run behavior is preserved; both suites, clippy and fmt
    pass.
 
 ## Out of Scope (Deferred)
 
-- Flow search/filter, flow deletion/rename/reorder, drag-and-drop cards, and a
-  second Repos list for flows.
+- Flow search/filter, flow reorder, drag-and-drop cards, and a second Repos
+  list for flows. Flow deletion/rename/duplicate/export/import were added
+  later in the flow lifecycle.
 - Redesigning Runs/board/Settings/About beyond routing needed for the
-  repository flow view and Template hand-off.
+  repository flow view and Open flow hand-off.
 - Changing scan cadence or the board door payload unless a flow-summary field
   is explicitly approved by the store spec.

@@ -440,6 +440,7 @@ pub(super) fn read_tasks(
                         title: task.title.clone(),
                         intent: task_intent(&task.path),
                         status: task.status,
+                        skipped: task.skipped.clone(),
                         blocked_by: task.blocked_by.clone(),
                         branch: task.branch.clone(),
                         worktree,

@@ -13,7 +13,11 @@
 //! a prompt alone is the answer `no`: it sends the plan back to analyze; the
 //! other approvals require a chosen side. The two shipped human gates get
 //! their approved copy; other approvals derive their consequence text from the
-//! pinned graph. Non-approval kinds keep the existing generic controls.
+//! pinned graph. A typed question (`select`, `multi`, `text`, ADR-0034) renders
+//! its one control — a single-choice option list, a checkbox group or a
+//! multi-line text area — and writes the answer the engine validates for that
+//! shape only when the Answer button is pressed. A harness step's own free-text
+//! question keeps the generic field.
 //!
 //! The Open brief dialog is the read-only evidence behind the two shipped
 //! gates: real planning documents for `approve-plan`, `summary.md` and the
@@ -782,15 +786,18 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_approve = question.kind == "approve";
+        let is_select = question.kind == "select";
+        let is_multi = question.kind == "multi";
+        let is_text = question.kind == "text";
         let selected = approve_side(question, &self.run_ui.multi);
         let pending = self.run_ui.answer_pending.as_ref() == Some(&question.path);
         let typed = self.answer_field.read(cx).value().to_string();
+        let typed_area = self.answer_area.read(cx).value().to_string();
         let picked = picked_option(question, &self.run_ui.multi);
-        let ticked = self
-            .run_ui
-            .multi
+        let ticked = question
+            .options
             .iter()
-            .any(|choice| question.options.iter().any(|option| option == choice));
+            .any(|option| self.run_ui.multi.contains(option));
         let copy = is_approve.then(|| approve_copy(run, question));
         // A plan prompt is itself the answer `no`: typing what should change
         // and pressing the prompt action sends the plan back to analyze
@@ -801,8 +808,26 @@ impl FlowApp {
             && !typed.trim().is_empty();
         let answer_enabled = if is_approve {
             (selected.is_some() || plan_prompt) && !pending
+        } else if is_select {
+            !pending && picked.is_some()
+        } else if is_multi {
+            !pending && ticked
+        } else if is_text {
+            !pending && !typed_area.trim().is_empty()
         } else {
             !pending && (picked.is_some() || ticked || !typed.trim().is_empty())
+        };
+        // A disabled Answer explains itself in the card, so a person, keyboard
+        // user or screen reader knows what is missing. Approve keeps its
+        // existing helper copy.
+        let disabled_reason: Option<&'static str> = if is_approve || answer_enabled || pending {
+            None
+        } else if is_select {
+            Some("Choose an option before answering.")
+        } else if is_multi {
+            Some("Choose at least one option before answering.")
+        } else {
+            Some("Write an answer before answering.")
         };
 
         // The question band is the E2 focus: a full-bleed band of the main
@@ -1074,17 +1099,17 @@ impl FlowApp {
                 "select" if !question.options.is_empty() => {
                     for (index, option) in question.options.iter().enumerate() {
                         let picked_here = picked == Some(option.as_str());
-                        let question = question.clone();
                         let choice = option.clone();
                         let on_click = cx.listener(
-                            move |this, _, window: &mut Window, cx: &mut Context<Self>| {
+                            move |this, _, _window: &mut Window, cx: &mut Context<Self>| {
                                 if this.run_ui.answer_pending.is_some() {
                                     return;
                                 }
                                 this.run_ui.abandon_confirm = None;
                                 this.run_ui.multi.clear();
                                 this.run_ui.multi.push(choice.clone());
-                                this.submit_answer(question.clone(), choice.clone(), window, cx);
+                                this.run_ui.answer_error = None;
+                                cx.notify();
                             },
                         );
                         option_elements.push(option_row(
@@ -1107,6 +1132,7 @@ impl FlowApp {
                                 }
                                 this.run_ui.abandon_confirm = None;
                                 this.toggle_multi(choice.clone());
+                                this.run_ui.answer_error = None;
                                 cx.notify();
                             },
                         );
@@ -1125,10 +1151,27 @@ impl FlowApp {
         if !option_elements.is_empty() {
             let as_row = (2..=3).contains(&option_elements.len());
             let mut options = if as_row {
-                div().flex().flex_row().items_stretch().gap(px(6.)).w_full()
+                div()
+                    .id("flow-question-options")
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .gap(px(6.))
+                    .w_full()
             } else {
-                div().flex().flex_col().gap(px(6.)).w_full()
+                div()
+                    .id("flow-question-options")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w_full()
             };
+            if !is_approve {
+                options = options
+                    .debug_selector(|| "flow-question-options".into())
+                    .role(Role::Group)
+                    .aria_label("Options");
+            }
             for option in option_elements {
                 options = options.child(if as_row {
                     div().flex_1().min_w_0().child(option).into_any_element()
@@ -1157,6 +1200,9 @@ impl FlowApp {
                 } else if needs_side {
                     this.run_ui.answer_error = Some("Choose a side before answering.".to_owned());
                     cx.notify();
+                } else if let Some(reason) = disabled_reason {
+                    this.run_ui.answer_error = Some(reason.to_owned());
+                    cx.notify();
                 }
             },
         );
@@ -1171,6 +1217,32 @@ impl FlowApp {
             ),
         );
 
+        // The shape decides the input: select and multi answer through their
+        // option rows alone; text gets its own multi-line area; approve and a
+        // harness free-text question keep the existing single-line field.
+        let answer_input: AnyElement = match question.kind.as_str() {
+            "select" | "multi" => div().flex_1().into_any_element(),
+            "text" => div()
+                .flex_1()
+                .min_w_0()
+                .child(warpui_kit_core::field::area(
+                    "flow-answer-area",
+                    &self.answer_area,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+            _ => div()
+                .flex_1()
+                .min_w_0()
+                .child(warpui_kit_core::field::text(
+                    "flow-answer-field",
+                    &self.answer_field,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
+        };
         card = card.child(
             div()
                 .flex()
@@ -1178,12 +1250,7 @@ impl FlowApp {
                 .gap(px(8.))
                 .w_full()
                 .pt(px(theme::scaled(12.)))
-                .child(div().flex_1().min_w_0().child(warpui_kit_core::field::text(
-                    "flow-answer-field",
-                    &self.answer_field,
-                    window,
-                    cx,
-                )))
+                .child(answer_input)
                 .child(answer),
         );
         if !helper.is_empty() {
@@ -1200,6 +1267,21 @@ impl FlowApp {
                     .line_height(relative(1.45))
                     .text_color(theme::text_muted())
                     .child(helper),
+            );
+        }
+        if let Some(reason) = disabled_reason {
+            card = card.child(
+                div()
+                    .id("flow-answer-reason")
+                    .debug_selector(|| "flow-answer-reason".into())
+                    .role(Role::Status)
+                    .aria_label(reason)
+                    .test_support()
+                    .w_full()
+                    .pt(px(theme::scaled(6.)))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(reason),
             );
         }
         if let Some(error) = &self.run_ui.answer_error {
@@ -1275,8 +1357,10 @@ impl FlowApp {
     // ---- answering ----------------------------------------------------------
 
     /// The answer the card's primary sends: for an approval the chosen literal
-    /// `yes`/`no` (plus the optional `: note`), else the old generic contract
-    /// of ticked options, typed text or the chosen option.
+    /// `yes`/`no` (plus the optional `: note`), for a `select` the chosen
+    /// option, for a `multi` the ticked options in declaration order separated
+    /// by commas, for a `text` the trimmed text area, and for a harness
+    /// free-text question the old generic contract.
     fn answer_from_card(
         &mut self,
         question: Question,
@@ -1284,48 +1368,90 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) {
         let typed = self.answer_field.read(cx).value().trim().to_owned();
-        if question.kind == "approve" {
-            let side = match approve_side(&question, &self.run_ui.multi) {
-                Some(side) => side.to_owned(),
-                None if gate_kind(&question) == GateKind::Plan && !typed.is_empty() => {
-                    "no".to_owned()
-                }
-                None => {
-                    self.run_ui.answer_error = Some("Choose a side before answering.".to_owned());
+        match question.kind.as_str() {
+            "approve" => {
+                let side = match approve_side(&question, &self.run_ui.multi) {
+                    Some(side) => side.to_owned(),
+                    None if gate_kind(&question) == GateKind::Plan && !typed.is_empty() => {
+                        "no".to_owned()
+                    }
+                    None => {
+                        self.run_ui.answer_error =
+                            Some("Choose a side before answering.".to_owned());
+                        cx.notify();
+                        return;
+                    }
+                };
+                let answer = if typed.is_empty() {
+                    side
+                } else {
+                    format!("{side}: {typed}")
+                };
+                self.run_ui.abandon_confirm = None;
+                self.submit_answer(question, answer, window, cx);
+            }
+            "select" => {
+                let Some(option) = picked_option(&question, &self.run_ui.multi).map(str::to_owned)
+                else {
+                    self.run_ui.answer_error =
+                        Some("Choose an option before answering.".to_owned());
+                    cx.notify();
+                    return;
+                };
+                self.run_ui.abandon_confirm = None;
+                self.submit_answer(question, option, window, cx);
+            }
+            "multi" => {
+                // The canonical answer lists the ticked options in declaration
+                // order, not the order they were clicked.
+                let picked: Vec<String> = question
+                    .options
+                    .iter()
+                    .filter(|option| self.run_ui.multi.contains(option))
+                    .cloned()
+                    .collect();
+                if picked.is_empty() {
+                    self.run_ui.answer_error =
+                        Some("Choose at least one option before answering.".to_owned());
                     cx.notify();
                     return;
                 }
-            };
-            let answer = if typed.is_empty() {
-                side
-            } else {
-                format!("{side}: {typed}")
-            };
-            self.run_ui.abandon_confirm = None;
-            self.submit_answer(question, answer, window, cx);
-            return;
+                self.run_ui.abandon_confirm = None;
+                self.submit_answer(question, picked.join(", "), window, cx);
+            }
+            "text" => {
+                let answer = self.answer_area.read(cx).value().trim().to_owned();
+                if answer.is_empty() {
+                    self.run_ui.answer_error = Some("Write an answer before answering.".to_owned());
+                    cx.notify();
+                    return;
+                }
+                self.run_ui.abandon_confirm = None;
+                self.submit_answer(question, answer, window, cx);
+            }
+            _ => {
+                let picked: Vec<String> = self
+                    .run_ui
+                    .multi
+                    .iter()
+                    .filter(|choice| question.options.iter().any(|option| option == *choice))
+                    .cloned()
+                    .collect();
+                let answer = if !typed.is_empty() {
+                    typed
+                } else {
+                    picked.first().cloned().unwrap_or_default()
+                };
+                if answer.trim().is_empty() {
+                    self.run_ui.answer_error =
+                        Some("Pick an option or write an answer.".to_owned());
+                    cx.notify();
+                    return;
+                }
+                self.run_ui.abandon_confirm = None;
+                self.submit_answer(question, answer, window, cx);
+            }
         }
-        let picked: Vec<String> = self
-            .run_ui
-            .multi
-            .iter()
-            .filter(|choice| question.options.iter().any(|option| option == *choice))
-            .cloned()
-            .collect();
-        let answer = if question.kind == "multi" && !picked.is_empty() {
-            picked.join(", ")
-        } else if !typed.is_empty() {
-            typed
-        } else {
-            picked.first().cloned().unwrap_or_default()
-        };
-        if answer.trim().is_empty() {
-            self.run_ui.answer_error = Some("Pick an option or write an answer.".to_owned());
-            cx.notify();
-            return;
-        }
-        self.run_ui.abandon_confirm = None;
-        self.submit_answer(question, answer, window, cx);
     }
 
     /// Tick or untick one `multi` choice.
@@ -1493,7 +1619,7 @@ impl FlowApp {
             };
             let title = brief.scope.title().to_owned();
             let provenance = format!(
-                "Read live from {} · workflow {} · asked by {}",
+                "Read live from {} · flow {} · asked by {}",
                 store::display_path(&brief.issue),
                 brief.workflow,
                 brief.asked_by
@@ -1827,11 +1953,20 @@ fn option_row(
                 .line_height(relative(1.45))
                 .child(label.to_owned()),
         );
-    let row = if multi {
-        row.a11y_toggle(label.to_owned(), picked)
-    } else {
-        row.a11y_button(label.to_owned())
-    };
+    // AT sees a checkbox group for `multi` and a single-choice radio group for
+    // `select`; the row carries its own label and checked state.
+    let row = row
+        .role(if multi {
+            Role::CheckBox
+        } else {
+            Role::RadioButton
+        })
+        .aria_label(label.to_owned())
+        .aria_toggled(if picked {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        });
     row.test_support().into_any_element()
 }
 

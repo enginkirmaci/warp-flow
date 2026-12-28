@@ -441,6 +441,369 @@ pub fn clear_flow_agent(workflow: &mut Workflow, agent: &str) {
     }
 }
 
+/// Why a harness step would run outside its flow's agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutsideReason {
+    /// The step names no agent, so it would run as the harness default.
+    Unassigned,
+    /// The step names a different agent manually.
+    ManualAgent(String),
+}
+
+/// One harness step that would run outside the flow agent if saved as edited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutsideStep {
+    /// The harness step's id.
+    pub step: String,
+    /// Why the step would run outside the flow's agent.
+    pub reason: OutsideReason,
+}
+
+/// The change an edited graph implies for its flow's committed agent policy.
+///
+/// The committed policy and the working graph are compared without mutating
+/// either: the editor shows this delta before Save and a person chooses
+/// explicitly whether to sync the policy, remove isolation, or leave the graph
+/// unsaved. Never applied silently, because moving a step into or out of the
+/// flow agent changes which agent runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolicyDelta {
+    /// The flow agent the committed policy names.
+    pub agent: String,
+    /// Harness steps the policy does not assign that syncing would add to the
+    /// flow agent, in graph order.
+    pub add: Vec<String>,
+    /// Policy-assigned steps that syncing would remove from the flow agent
+    /// because they were deleted, re-kinded, or moved to another manual agent,
+    /// in policy order.
+    pub remove: Vec<String>,
+    /// Harness steps that would run outside the flow agent if saved as edited,
+    /// in graph order.
+    pub outside: Vec<OutsideStep>,
+}
+
+impl PolicyDelta {
+    /// Whether the graph and its committed policy require a resolution.
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.remove.is_empty() && self.outside.is_empty()
+    }
+
+    /// Whether any step would run outside the flow agent.
+    pub fn has_outside(&self) -> bool {
+        !self.outside.is_empty()
+    }
+}
+
+/// Compare a committed policy with an edited graph.
+///
+/// The delta names three things:
+/// - `add`: harness steps the explicit policy sync assigns to the flow agent
+///   (steps naming the flow agent a policy does not list, and unassigned
+///   harness steps a new graph edit created);
+/// - `remove`: policy steps the sync drops because the edited graph deleted
+///   them, re-kinded them away from a harness step, or gave them another
+///   manual agent;
+/// - `outside`: harness steps that would run outside the flow agent if saved
+///   as edited: unassigned steps (the harness default) and steps naming another
+///   agent.
+///
+/// A policy-assigned step whose `agent` was cleared appears in `outside` and
+/// is restored by [`sync_policy_to_flow`], not removed from the policy.
+pub fn policy_delta(policy: &Policy, workflow: &Workflow) -> PolicyDelta {
+    let agent = policy.agent.as_str();
+    let assigned = |id: &str| policy.steps.iter().any(|step| step == id);
+    let mut add = Vec::new();
+    let mut outside = Vec::new();
+
+    for step in &workflow.steps {
+        if step.kind != StepKind::Harness {
+            continue;
+        }
+        match step.declared_agent() {
+            Some(name) if name == agent => {
+                if !assigned(&step.id) {
+                    add.push(step.id.clone());
+                }
+            }
+            Some(other) => {
+                outside.push(OutsideStep {
+                    step: step.id.clone(),
+                    reason: OutsideReason::ManualAgent(other.to_owned()),
+                });
+            }
+            None => {
+                if !assigned(&step.id) {
+                    add.push(step.id.clone());
+                }
+                outside.push(OutsideStep {
+                    step: step.id.clone(),
+                    reason: OutsideReason::Unassigned,
+                });
+            }
+        }
+    }
+
+    let mut remove = Vec::new();
+    for id in &policy.steps {
+        match workflow.steps.iter().find(|step| step.id == *id) {
+            None => remove.push(id.clone()),
+            Some(step) if step.kind != StepKind::Harness => remove.push(id.clone()),
+            Some(step) => match step.declared_agent() {
+                Some(name) if name != agent => remove.push(id.clone()),
+                _ => {}
+            },
+        }
+    }
+
+    PolicyDelta {
+        agent: policy.agent.clone(),
+        add,
+        remove,
+        outside,
+    }
+}
+
+/// The graph and policy an explicit **Update policy to match flow** would save.
+///
+/// The graph keeps any manual agent a person picked for a step outside the
+/// flow agent; unassigned and flow-agent steps join the flow agent; the policy
+/// gains the joining steps and drops the ones that left. Both are validated
+/// together before they are returned, so the caller never writes a pair the
+/// engine would refuse. Syncing a policy that would assign no steps (for
+/// example the flow's last harness step was removed) is refused with the
+/// reason; **Remove isolation** is the resolution for that case.
+///
+/// # Errors
+///
+/// [`Error::Flow`] or [`Error::Workflow`] when the synced pair would not be
+/// valid.
+pub fn sync_policy_to_flow(policy: &Policy, workflow: &Workflow) -> Result<(Workflow, Policy)> {
+    let delta = policy_delta(policy, workflow);
+    let joining: BTreeSet<&str> = delta
+        .add
+        .iter()
+        .map(String::as_str)
+        .chain(
+            delta
+                .outside
+                .iter()
+                .filter(|entry| matches!(entry.reason, OutsideReason::Unassigned))
+                .map(|entry| entry.step.as_str()),
+        )
+        .collect();
+    let leaving: BTreeSet<&str> = delta.remove.iter().map(String::as_str).collect();
+
+    let mut next_workflow = workflow.clone();
+    for step in &mut next_workflow.steps {
+        if step.kind == StepKind::Harness && joining.contains(step.id.as_str()) {
+            step.agent = Some(policy.agent.clone());
+        }
+    }
+
+    let mut next_policy = policy.clone();
+    next_policy
+        .steps
+        .retain(|step| !leaving.contains(step.as_str()));
+    for id in &delta.add {
+        if !next_policy.steps.iter().any(|existing| existing == id) {
+            next_policy.steps.push(id.clone());
+        }
+    }
+
+    next_workflow.validate()?;
+    next_policy.validate(&next_workflow, &next_workflow.name)?;
+    Ok((next_workflow, next_policy))
+}
+
+/// A read-only warning that a flow's harness steps would fall back to the
+/// harness default agent on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackWarning {
+    /// The harness step ids assigned to the flow agent that would run as the
+    /// harness default instead.
+    pub steps: Vec<String>,
+    /// Why the flow agent would not run them.
+    pub reason: String,
+    /// What a person can do about it before starting the run.
+    pub fix: String,
+}
+
+/// Whether a session started now would fall back to the harness default agent
+/// for the steps `policy` assigns, without touching the machine.
+///
+/// This is the read-only pre-session check: it reports the same conditions
+/// that make dispatch fall back — the agent has not been approved on this
+/// machine, or the install plan cannot be built (`plan` fails or would install
+/// no harness definition at all). It never approves, materializes or writes
+/// anything. `None` means the agent is approved and its plan can install it.
+pub fn pre_session_fallback(policy: &Policy, repo_root: &Path) -> Option<FallbackWarning> {
+    pre_session_fallback_with_env(policy, repo_root, &materialize::MachineEnv::local())
+}
+
+/// [`pre_session_fallback`] against an explicit machine environment.
+///
+/// Probe and preflight code paths use this to avoid touching the real machine.
+pub fn pre_session_fallback_with_env(
+    policy: &Policy,
+    repo_root: &Path,
+    env: &materialize::MachineEnv,
+) -> Option<FallbackWarning> {
+    if policy.steps.is_empty() {
+        return None;
+    }
+    let steps = policy.steps.clone();
+    let install_fix = format!(
+        "Install the flow's agent `{}` on this machine from Agent isolation (Install), fix the \
+         policy or machine problem above, or remove isolation.",
+        policy.agent
+    );
+    if !materialize::is_approved(env, &policy.agent) {
+        let declined = materialize::is_declined(env, &policy.agent);
+        let reason = if declined {
+            format!(
+                "this machine has declined the flow's agent `{}`; its harness step(s) would run \
+                 as the harness's default agent instead",
+                policy.agent
+            )
+        } else {
+            format!(
+                "this machine has not approved the flow's agent `{}`; its harness step(s) would \
+                 run as the harness's default agent instead",
+                policy.agent
+            )
+        };
+        return Some(FallbackWarning {
+            steps,
+            reason,
+            fix: install_fix,
+        });
+    }
+    match materialize::plan(policy, repo_root, env) {
+        Err(error) => Some(FallbackWarning {
+            steps,
+            reason: format!(
+                "the install plan for the flow's agent `{}` fails ({error}); its harness step(s) \
+                 would run as the harness's default agent instead",
+                policy.agent
+            ),
+            fix: install_fix,
+        }),
+        Ok(plan) if plan.opencode.is_none() && plan.dsh.is_none() => Some(FallbackWarning {
+            steps,
+            reason: format!(
+                "the install plan for the flow's agent `{}` would install no harness definition \
+                 on this machine ({}); its harness step(s) would run as the harness's default \
+                 agent instead",
+                policy.agent,
+                plan.caveats.join("; ")
+            ),
+            fix: install_fix,
+        }),
+        Ok(plan) if plan.dsh.is_some() && !command_on_path("dsh") => Some(FallbackWarning {
+            steps,
+            reason: format!(
+                "the DSH install command `dsh` is not on PATH, so the install plan for the \
+                 flow's agent `{}` cannot run; its harness step(s) would run as the harness's \
+                 default agent instead",
+                policy.agent
+            ),
+            fix: install_fix,
+        }),
+        Ok(_) => None,
+    }
+}
+
+/// Whether an executable named `name` is on `PATH`; read-only and side-effect
+/// free, so the pre-session check can predict a missing install command without
+/// running it.
+fn command_on_path(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    std::env::split_paths(&path).any(|folder| {
+        folder
+            .join(&file)
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+    })
+}
+
+/// The pre-session fallback warning for an issue folder's pinned flow and
+/// pinned policy.
+///
+/// Reads `<issue>/workflow.toml` and `<issue>/agents/<agent>.toml` without
+/// changing either. A missing pin, a broken/unreadable pin, or a policy that
+/// does not match its pinned flow returns `None`: those runs are refused by
+/// `prepare`, not silently fallen back.
+pub fn pre_session_fallback_for_issue(issue: &Path) -> Option<FallbackWarning> {
+    pre_session_fallback_for_issue_with_env(issue, &materialize::MachineEnv::local())
+}
+
+/// [`pre_session_fallback_for_issue`] against an explicit machine environment.
+pub fn pre_session_fallback_for_issue_with_env(
+    issue: &Path,
+    env: &materialize::MachineEnv,
+) -> Option<FallbackWarning> {
+    let workflow = Workflow::read(layout::pinned_workflow(issue)).ok()?;
+    let policy = read_one_pinned_policy(issue)?;
+    if policy.validate(&workflow, &workflow.name).is_err() {
+        return None;
+    }
+    let repo_root = repository_root_for_issue(issue);
+    pre_session_fallback_with_env(&policy, &repo_root, env)
+}
+
+/// Read the single pinned policy beside an issue's pinned workflow, if one is
+/// present and valid. Multiple policies or a broken one are a `prepare`
+/// refusal, not a fallback condition.
+fn read_one_pinned_policy(issue: &Path) -> Option<Policy> {
+    let folder = layout::pinned_agents_dir(issue);
+    let entries = fs::read_dir(&folder).ok()?;
+    let mut policies = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".toml") {
+            continue;
+        }
+        let policy = Policy::read(&path).ok()?;
+        if path.file_stem().and_then(|stem| stem.to_str()) != Some(policy.agent.as_str()) {
+            return None;
+        }
+        policies.push(policy);
+    }
+    match policies.as_slice() {
+        [policy] => Some(policy.clone()),
+        _ => None,
+    }
+}
+
+/// The repository root an issue folder belongs to: the nearest ancestor with
+/// a `.flow` folder or a `.git` entry, or the repository above `.scratch`.
+fn repository_root_for_issue(issue: &Path) -> PathBuf {
+    for ancestor in issue.ancestors().skip(1) {
+        if layout::dir(ancestor).is_dir() || ancestor.join(".git").exists() {
+            return ancestor.to_path_buf();
+        }
+        if ancestor.file_name().and_then(|name| name.to_str()) == Some(".scratch")
+            && let Some(repo) = ancestor.parent()
+        {
+            return repo.to_path_buf();
+        }
+    }
+    issue.to_path_buf()
+}
+
 /// A lowercase `[a-z0-9]` slug with single hyphens, or `fallback` when the
 /// text has no usable character.
 fn slug(text: &str, fallback: &str) -> String {
@@ -1651,5 +2014,322 @@ command = "true"
         let error = remove_policy_and_flow(dir.path(), &FlowRef::Legacy, &removed, AGENT)
             .expect_err("a second removal finds no policy");
         assert!(error.to_string().contains("no agent policy"), "{error}");
+    }
+
+    #[test]
+    fn a_policy_delta_names_steps_to_add_remove_and_outside_steps() {
+        let workflow = flow_with_agent("example", AGENT);
+        let mut policy = policy_for("example", AGENT, &["code", "review"]);
+        let delta = policy_delta(&policy, &workflow);
+        assert!(delta.is_empty(), "{delta:?}");
+
+        let mut edited = workflow.clone();
+        edited.steps.remove(1); // remove `review`
+        edited.steps[1].kind = StepKind::Gate; // `check` was already a gate; keep it
+        edited.steps[0].agent = None; // policy still assigns `code`
+        let mut extra = edited.steps[0].clone();
+        extra.id = "extra".to_owned();
+        extra.kind = StepKind::Harness;
+        extra.agent = None;
+        edited.steps.push(extra);
+        let mut manual = edited.steps[0].clone();
+        manual.id = "manual".to_owned();
+        manual.agent = Some("other-agent".to_owned());
+        edited.steps.push(manual);
+
+        let delta = policy_delta(&policy, &edited);
+        assert_eq!(delta.agent, AGENT);
+        assert_eq!(delta.add, vec!["extra".to_owned()]);
+        assert_eq!(delta.remove, vec!["review".to_owned()]);
+        assert_eq!(
+            delta.outside,
+            vec![
+                OutsideStep {
+                    step: "code".to_owned(),
+                    reason: OutsideReason::Unassigned,
+                },
+                OutsideStep {
+                    step: "extra".to_owned(),
+                    reason: OutsideReason::Unassigned,
+                },
+                OutsideStep {
+                    step: "manual".to_owned(),
+                    reason: OutsideReason::ManualAgent("other-agent".to_owned()),
+                },
+            ]
+        );
+
+        // A re-kinded policy step leaves the policy; a manual other agent on
+        // a policy step also leaves it.
+        let mut rekinded = workflow.clone();
+        rekinded.steps[1].kind = StepKind::Summary;
+        rekinded.steps[1].skill = None;
+        rekinded.steps[1].agent = None;
+        rekinded.steps[1].produces = Some("summary.md".to_owned());
+        rekinded.steps[0].agent = Some("other-agent".to_owned());
+        let delta = policy_delta(&policy, &rekinded);
+        assert!(delta.add.is_empty());
+        assert_eq!(delta.remove, vec!["code".to_owned(), "review".to_owned()]);
+        assert!(delta.outside.iter().any(|entry| {
+            entry.step == "code"
+                && matches!(&entry.reason, OutsideReason::ManualAgent(other) if other == "other-agent")
+        }));
+
+        policy.steps.clear();
+        let delta = policy_delta(&policy, &workflow);
+        assert_eq!(delta.add, vec!["code".to_owned(), "review".to_owned()]);
+        assert!(delta.remove.is_empty());
+    }
+
+    #[test]
+    fn syncing_the_policy_updates_both_sides_and_keeps_manual_agents() {
+        let dir = TempDir::new();
+        let workflow = flow_with_agent("example", AGENT);
+        let created = create_flow_with_policy(
+            dir.path(),
+            &workflow,
+            &policy_for("example", AGENT, &["code", "review"]),
+        )
+        .expect("create");
+        let mut edited = created.flow.workflow.clone();
+        edited.revision = created.flow.workflow.revision;
+        // `review` becomes a gate, `code` loses its agent, `extra` joins and
+        // `manual` names another agent explicitly.
+        edited.steps[1].kind = StepKind::Gate;
+        edited.steps[1].skill = None;
+        edited.steps[1].agent = None;
+        edited.steps[1].command = Some("true".to_owned());
+        edited.steps[0].agent = None;
+        let mut extra = edited.steps[0].clone();
+        extra.id = "extra".to_owned();
+        extra.kind = StepKind::Harness;
+        extra.agent = None;
+        edited.steps.push(extra);
+        let mut manual = edited.steps[0].clone();
+        manual.id = "manual".to_owned();
+        manual.kind = StepKind::Harness;
+        manual.agent = Some("other-agent".to_owned());
+        edited.steps.push(manual);
+
+        let (synced_workflow, synced_policy) =
+            sync_policy_to_flow(&created.policy, &edited).expect("syncing succeeds");
+        assert_eq!(synced_workflow.steps[0].agent.as_deref(), Some(AGENT));
+        assert_eq!(synced_workflow.steps[1].kind, StepKind::Gate);
+        assert_eq!(synced_workflow.steps[1].agent, None);
+        assert_eq!(
+            synced_workflow
+                .steps
+                .iter()
+                .find(|step| step.id == "extra")
+                .and_then(|step| step.agent.as_deref()),
+            Some(AGENT)
+        );
+        assert_eq!(
+            synced_workflow
+                .steps
+                .iter()
+                .find(|step| step.id == "manual")
+                .and_then(|step| step.agent.as_deref()),
+            Some("other-agent")
+        );
+        assert_eq!(
+            synced_policy.steps,
+            vec!["code".to_owned(), "extra".to_owned()]
+        );
+        synced_policy
+            .validate(&synced_workflow, "example")
+            .expect("the synced pair agrees");
+        let residual = policy_delta(&synced_policy, &synced_workflow);
+        assert!(
+            residual.add.is_empty() && residual.remove.is_empty(),
+            "no add or remove remains: {residual:?}"
+        );
+        assert_eq!(
+            residual.outside,
+            vec![OutsideStep {
+                step: "manual".to_owned(),
+                reason: OutsideReason::ManualAgent("other-agent".to_owned()),
+            }]
+        );
+
+        let saved = save_policy_and_flow(
+            dir.path(),
+            &FlowRef::Legacy,
+            &synced_workflow,
+            &synced_policy,
+        )
+        .expect("save the synced pair");
+        assert_eq!(saved.workflow.revision, 2);
+        assert_eq!(saved.policy.revision, 2);
+        let on_disk_workflow =
+            Workflow::read(layout::workflow_file(dir.path())).expect("saved flow");
+        let on_disk_policy = Policy::read(policy_path(dir.path(), AGENT)).expect("saved policy");
+        assert_eq!(on_disk_workflow.revision, 2);
+        assert_eq!(on_disk_policy.revision, 2);
+        assert_eq!(
+            on_disk_workflow
+                .steps
+                .iter()
+                .find(|step| step.id == "extra")
+                .and_then(|step| step.agent.as_deref()),
+            Some(AGENT)
+        );
+        assert_eq!(
+            on_disk_policy.steps,
+            vec!["code".to_owned(), "extra".to_owned()]
+        );
+
+        // A manual other agent on a policy step leaves the policy when synced.
+        let mut manual_on_policy = created.flow.workflow.clone();
+        manual_on_policy.revision = 1;
+        manual_on_policy.steps[0].agent = Some("other-agent".to_owned());
+        let (manual_flow, manual_policy) =
+            sync_policy_to_flow(&created.policy, &manual_on_policy).expect("manual stays outside");
+        assert_eq!(manual_flow.steps[0].agent.as_deref(), Some("other-agent"));
+        assert_eq!(manual_policy.steps, vec!["review".to_owned()]);
+        manual_policy
+            .validate(&manual_flow, "example")
+            .expect("a manual step outside the policy is allowed");
+    }
+
+    #[test]
+    fn syncing_refuses_a_policy_that_would_assign_no_steps() {
+        let workflow = Workflow::parse(
+            r#"schema = 3
+name = "example"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "warp-flow-demo-flow-7f3a01"
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+"#,
+        )
+        .expect("parse");
+        let policy = policy_for("example", AGENT, &["code"]);
+        let mut edited = workflow;
+        edited.steps[0].kind = StepKind::Gate;
+        edited.steps[0].skill = None;
+        edited.steps[0].agent = None;
+        edited.steps[0].command = Some("true".to_owned());
+        let error = sync_policy_to_flow(&policy, &edited).expect_err("no steps left");
+        assert!(error.to_string().contains("assigns no steps"), "{error}");
+    }
+
+    fn scratch_machine(dir: &TempDir, with_harnesses: bool) -> (materialize::MachineEnv, PathBuf) {
+        let home = dir.path().join("home");
+        let dsh_home = home.join(".dsh");
+        let opencode_config = home.join(".config/opencode");
+        let warp_flow_home = home.join(".warp/flow");
+        if with_harnesses {
+            fs::create_dir_all(&opencode_config).expect("OpenCode config folder");
+        }
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).expect("repo folder");
+        (
+            materialize::MachineEnv {
+                home,
+                dsh_home,
+                opencode_config,
+                warp_flow_home,
+            },
+            repo,
+        )
+    }
+
+    #[test]
+    fn pre_session_fallback_reports_unapproved_and_declined_steps_read_only() {
+        let dir = TempDir::new();
+        let (env, repo) = scratch_machine(&dir, true);
+        let policy = policy_for("example", AGENT, &["code", "review"]);
+        assert!(!materialize::state_path(&env, AGENT).exists());
+        let warning = pre_session_fallback_with_env(&policy, &repo, &env)
+            .expect("unapproved agent falls back");
+        assert_eq!(warning.steps, vec!["code".to_owned(), "review".to_owned()]);
+        assert!(
+            warning.reason.contains("not approved"),
+            "{}",
+            warning.reason
+        );
+        assert!(warning.reason.contains(AGENT), "{}", warning.reason);
+        assert!(warning.fix.contains("Install"), "{}", warning.fix);
+        assert!(
+            !materialize::state_path(&env, AGENT).exists(),
+            "the check never approves"
+        );
+        assert!(!materialize::opencode_agent_path(&env, AGENT).exists());
+        assert!(!materialize::agent_dir(&env, AGENT).exists());
+
+        materialize::decline(&env, &policy, &repo).expect("decline");
+        let warning =
+            pre_session_fallback_with_env(&policy, &repo, &env).expect("declined agent falls back");
+        assert!(warning.reason.contains("declined"), "{}", warning.reason);
+    }
+
+    #[test]
+    fn pre_session_fallback_reports_a_failing_plan_and_clears_when_ready() {
+        let dir = TempDir::new();
+        let (env, repo) = scratch_machine(&dir, true);
+        let policy = policy_for("example", AGENT, &["code", "review"]);
+        materialize::approve(&env, &policy, &repo).expect("approve");
+        assert!(
+            pre_session_fallback_with_env(&policy, &repo, &env).is_none(),
+            "an approved policy with an installable plan is ready"
+        );
+
+        let mut missing_skill = policy.clone();
+        missing_skill.skills = vec!["ghost".to_owned()];
+        let warning = pre_session_fallback_with_env(&missing_skill, &repo, &env)
+            .expect("a failing plan falls back");
+        assert!(warning.reason.contains("plan"), "{}", warning.reason);
+        assert!(warning.reason.contains("ghost"), "{}", warning.reason);
+        assert_eq!(warning.steps, policy.steps);
+
+        let bare = TempDir::new();
+        let (bare_env, bare_repo) = scratch_machine(&bare, false);
+        materialize::approve(&bare_env, &policy, &bare_repo).expect("approve");
+        let warning = pre_session_fallback_with_env(&policy, &bare_repo, &bare_env)
+            .expect("a machine with no harness definition installed falls back");
+        assert!(
+            warning.reason.contains("no harness definition"),
+            "{}",
+            warning.reason
+        );
+    }
+
+    #[test]
+    fn pre_session_fallback_for_issue_reads_the_pinned_flow_and_policy() {
+        let dir = TempDir::new();
+        let (env, repo) = scratch_machine(&dir, true);
+        fs::create_dir_all(layout::dir(&repo)).expect(".flow");
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(layout::pinned_agents_dir(&issue)).expect("pinned agents");
+        let workflow = flow_with_agent("example", AGENT);
+        workflow
+            .write(layout::pinned_workflow(&issue))
+            .expect("pin workflow");
+        let policy = policy_for("example", AGENT, &["code", "review"]);
+        fs::write(
+            layout::pinned_policy(&issue, AGENT),
+            policy.to_toml().expect("policy toml"),
+        )
+        .expect("pin policy");
+        let warning = pre_session_fallback_for_issue_with_env(&issue, &env)
+            .expect("the pinned policy is unapproved on this machine");
+        assert_eq!(warning.steps, vec!["code".to_owned(), "review".to_owned()]);
+        materialize::approve(&env, &policy, &repo).expect("approve");
+        assert!(
+            pre_session_fallback_for_issue_with_env(&issue, &env).is_none(),
+            "approved pinned policy is ready"
+        );
+        assert!(
+            pre_session_fallback_for_issue_with_env(&repo.join(".scratch/other"), &env).is_none()
+        );
     }
 }

@@ -76,6 +76,26 @@ fn shortcut_groups() -> Vec<Group> {
                     SharedString::from("Focus the title-bar search"),
                 ),
                 (
+                    SharedString::from("Ctrl+P"),
+                    SharedString::from("Open the command palette"),
+                ),
+                (
+                    SharedString::from("Ctrl+Shift+A"),
+                    SharedString::from("Open the action panel for the selected item"),
+                ),
+                (
+                    SharedString::from("Ctrl+1"),
+                    SharedString::from("Open the Runs section"),
+                ),
+                (
+                    SharedString::from("Ctrl+2"),
+                    SharedString::from("Open the Repos section"),
+                ),
+                (
+                    SharedString::from("Ctrl+3"),
+                    SharedString::from("Open the Settings section"),
+                ),
+                (
                     SharedString::from("Ctrl+\\"),
                     SharedString::from("Fold the list pane away, or bring it back"),
                 ),
@@ -123,6 +143,13 @@ fn shortcut_groups() -> Vec<Group> {
             vec![(
                 SharedString::from("Esc"),
                 SharedString::from("Close the run and go back to the list"),
+            )],
+        ),
+        Group::new(
+            "Flow editor",
+            vec![(
+                SharedString::from("Ctrl+S"),
+                SharedString::from("Save the flow editor's unsaved changes"),
             )],
         ),
     ]

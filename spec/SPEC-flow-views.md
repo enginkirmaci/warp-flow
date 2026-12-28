@@ -9,15 +9,16 @@ Umbrella: [`../SPEC-repositories.md`](../SPEC-repositories.md) · Map:
 
 Give the example preview and the flow-scoped editor a shared read-only **flow
 body** (formerly the routed Flow detail page, removed in the simplification
-pass) with the existing workflow diagram, a loops legend and a complete step inspector, and make the existing
-workflow editor open, reload and save a selected flow rather than only the
+pass) with the existing flow diagram, a loops legend and a complete step inspector, and make the existing
+flow editor open, reload and save a selected flow rather than only the
 single legacy template. The read-only presentation is shared with the example
 preview and draft surfaces so facts and wording cannot drift.
 
-Success: a flow card opens the detail; a diagram node can be selected and its
-complete facts are shown without any editing control; declared loops in the
-legend match the painted diagram; broken/missing flows are honest; and the
-hand-off to the editor edits the right `.flow` file with existing revision rules.
+Success: a flow card opens the flow-scoped editor; the shared read-only body
+(example preview) lets a diagram node be selected and shows its complete facts
+without any editing control; declared loops in the legend match the painted
+diagram; broken/missing flows are honest; and the editor edits the right
+`.flow` file with existing revision rules.
 
 ## Current behavior
 
@@ -31,32 +32,31 @@ hand-off to the editor edits the right `.flow` file with existing revision rules
   selectors. The editor's inspector edits state and shows only a subset.
 - `WorkflowScreen::path()` resolves the legacy repo template (or a run pin);
   there is no flow id/path identity in its same-file/reload logic. The Run rail
-  Template action opens the repository editor.
+  **Open flow** action opens the repository editor.
 - No flow facts strip or loops legend exists for a repository flow.
 
 ## New behavior
 
-### Flow detail read-only body (preview) — revised
+### Shared read-only flow body (preview) — revised
 
 - In the simplification pass the separate routed Flow detail page was removed:
   repository flow cards open the flow-scoped editor directly. The read-only
   body described below remains as the shared example-preview component in
   `flow-compose`; it is not a routed screen and has no page header/actions.
-- The routed screen, had it existed, identifies its flow via the `flow-store`
-  flow reference/id and repository; it does not build paths or choose defaults
-  itself.
+- The shared body identifies its flow via the `flow-store` flow reference/id
+  and repository supplied by its caller; it does not build paths or choose
+  defaults itself.
 - It reads loaded flow data from the store snapshot (flow summaries include the
   parsed graph when valid) or an explicit background load; no filesystem/git
   reads in render. Preserve the selected step and scroll position across scan
   refreshes when the step still exists; select a deterministic readable step
   when the flow changes or the previous selection disappears.
-- Header: a plain **Back to flows** link, the flow name as title, and one meta
-  line with a repository glyph, repository name and `N steps · M gates`
-  (`N steps · no gates` when none). **Open in workflow editor** stays at the
-  right. The transient `from <based_on>` suffix is shown only when a caller
-  supplies it; `based_on` is not a persisted flow-file fact in V1. The old
-  subtitle/path row and the separate flow-facts strip are removed.
-- Body (wide layout): a quiet **Workflow diagram** heading with the hint
+- The read-only body carries no page header, Back link or editor hand-off of
+  its own: the caller (`flow-compose` example preview) supplies the header and
+  its Close / Use actions. The transient `from <based_on>` suffix is shown only
+  when a caller supplies it; `based_on` is not a persisted flow-file fact in
+  V1. The old subtitle/path row and the separate flow-facts strip are removed.
+- Body (wide layout): a quiet **Flow diagram** heading with the hint
   "Arrows read downwards; accent arrows loop back", then the workflow diagram
   using the existing `ui::graph` layout/route/diagram, with the same
   translatable/accessible node treatment and scrolling/clamping policy as the
@@ -94,9 +94,9 @@ hand-off to the editor edits the right `.flow` file with existing revision rules
 ### Flow-scoped editor
 
 - The editor is now the direct destination of a repository flow card. Its
-  repository-page wrapper draws the design header: **Back to flows**, the flow
-  name, repository/steps/gates meta, and the graph column gets a **Workflow
-  diagram** heading with the hint "Arrows read downwards; accent arrows loop
+  page head draws **Back to <repo>**, the flow name and the
+  repository/steps/gates meta, and the graph column gets a **Flow diagram**
+  heading with the hint "Arrows read downwards; accent arrows loop
   back". Flow facts stay in the existing editor head/path line; the editor's
   own Save/Add/Remove/Revisions controls stay unchanged.
 - `WorkflowScreen` gains a flow-scoped entry point (for example
@@ -108,18 +108,17 @@ hand-off to the editor edits the right `.flow` file with existing revision rules
 - `show_repository`/legacy behavior still opens the repository's default flow
   (resolving through `flow-store`); opening a repo with no legacy slot and a
   sole named flow opens that flow; multiple named flows without a legacy flow
-  are chosen only through the flow detail/editor hand-off, not an arbitrary
+  are chosen only through a flow card's editor hand-off, not an arbitrary
   default.
 - The editor's header/facts identifies the flow and file (e.g. its path/
   revision) so a person can tell which flow is being edited. Existing selectors
-  (`flow-workflow-*`) and run read-only mode behavior remain stable; the flow
-  detail uses distinct selectors.
-- **Open in workflow editor** from Flow detail routes to the editor for that
-  flow and Back returns to the detail/list as history dictates. Saving a named
-  flow writes only that file through the engine's revision rules; run pins are
-  never touched.
-- The existing Run rail **Template** hand-off keeps opening the repository's
-  editor for a run; when the run's workflow name identifies a repository flow,
+  (`flow-workflow-*`) and run read-only mode behavior remain stable; the shared
+  read-only body uses distinct selectors.
+- A flow card opens the editor for that flow and **Back to <repo>** returns to
+  the flow view/list as history dictates. Saving a named flow writes only that
+  file through the engine's revision rules; run pins are never touched.
+- The existing Run rail **Open flow** hand-off keeps opening the repository's
+  editor for a run; when the run's flow name identifies a repository flow,
   the editor opens that flow, otherwise the repository default (legacy
   behavior). It must not break existing run-rail Back restoration.
 
@@ -182,8 +181,8 @@ run/flow store semantics. Shared shell routing files have one integration owner
   selection across refresh; distinct preview selector prefix.
 - Editor probe: `show_flow` opens the right named file, saves only that file
   with revision append, preserves dirty/external-edit/broken-file guards, opens
-  from the detail hand-off and returns; existing workflow screen tests remain
-  meaningful. `run_workspace_probe` Template still reaches the editor and Back
+  from the flow card's editor hand-off and returns; existing workflow screen tests remain
+  meaningful. `run_workspace_probe` Open flow still reaches the editor and Back
   restores the run.
 - Update `screens_probe` routing expectations intentionally (Repos no longer
   opens the editor directly). Both suites, clippy and fmt pass.
@@ -196,12 +195,12 @@ run/flow store semantics. Shared shell routing files have one integration owner
   pins untouched; keep accessibility and debug selectors distinct.
 - **Ask first:** adding graph interactions (zoom/pan/edge selection), changing
   the graph layout/rendering contract, showing or persisting `based_on`, or
-  editing flow files from Flow detail. Changing `WorkflowScreen` read-only run
+  editing flow files from the read-only preview body. Changing `WorkflowScreen` read-only run
   behavior requires care and is outside this module.
 - **Never:** put edit/save/kind/dependency controls in the read-only preview body; invent step
   states or run states; silently default an ambiguous flow; edit a pinned run
   copy from the repository editor; read `.flow`/git in a render function; break
-  the existing editor's save guards or run Template hand-off.
+  the existing editor's save guards or run Open flow hand-off.
 
 ## Success Criteria
 
@@ -211,13 +210,16 @@ run/flow store semantics. Shared shell routing files have one integration owner
    edges; no editing controls; broken/missing flows show an honest error.
 2. The read-only diagram/inspector/legend is reused by the example preview via a
    selector prefix, with no duplicated formatting.
-3. `Open in workflow editor` opens the selected named/legacy flow; edits save it
+3. A flow card and the Run rail's **Open flow** open the selected named/legacy
+   flow; edits save it
    at the correct path with existing revision/dirty/validation rules and never
-   touch a run pin; Back/Template behavior remains correct.
+   touch a run pin; Back behavior remains correct.
 4. Both test suites, clippy and fmt pass; unrelated Repos/Run behavior remains.
 
 ## Out of Scope (Deferred)
 
-- Editing in Flow detail, graph zoom/pan/edge labels, persisted `based_on`,
-  flow deletion/rename, and run-state visualization on the repository graph.
+- Editing in the read-only preview body, graph zoom/pan/edge labels, persisted
+  `based_on`, and run-state visualization on the repository graph. Flow
+  deletion/rename/duplicate/export/import were added later in the flow
+  lifecycle.
 - Repository flow cards, inline composer, example picker chrome and Add page.

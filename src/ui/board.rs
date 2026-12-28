@@ -38,7 +38,9 @@ use warpui_kit_core::{controls, icon, motion};
 
 use crate::store::{Column, RunFilter, RunKey};
 use crate::theme;
-use crate::ui::board_model::{Board, BoardCard, BoardRow, board_active, scope_name};
+use crate::ui::board_model::{
+    Board, BoardCard, BoardRow, EmptyReason, board_lanes, board_lens, scope_name,
+};
 use crate::ui::plural;
 use crate::ui::runs::state_hue;
 use crate::ui::screens::Screen;
@@ -52,8 +54,6 @@ pub(crate) const CARD_MIN_WIDTH: f32 = 210.;
 pub(crate) const REPO_COLUMN_WIDTH: f32 = 160.;
 /// The horizontal inset of a cell; a card fills the lane less this on each side.
 const CELL_PAD: f32 = 8.;
-/// The seven lanes plus the repository column at their minimum.
-const MIN_BOARD_WIDTH: f32 = REPO_COLUMN_WIDTH + 7. * LANE_MIN_WIDTH;
 /// The filter menu's width and its row height.
 const FILTER_MENU_WIDTH: f32 = 200.;
 const MENU_ROW_HEIGHT: f32 = 32.;
@@ -92,10 +92,12 @@ impl FlowApp {
                     .unwrap_or_else(|| scope_name(path))
             })
             .unwrap_or_else(|| "All Repos".to_owned());
-        let model = board_active(
+        let lanes = board_lanes(self.attention_first);
+        let model = board_lens(
             &self.snapshot,
             self.selected_repo.as_deref(),
             self.filter,
+            self.attention_first,
             &self.query,
             &self.settings.archived,
         );
@@ -116,12 +118,13 @@ impl FlowApp {
         // scroll offset, so it stays at the board's left edge while the lane
         // header and cells move under it.
         let sticky_left = -self.board_scroll.offset().x;
-        let mut lane_counts = [0usize; 7];
-        for row in &model.rows {
-            for (index, cell) in row.cells.iter().enumerate() {
-                lane_counts[index] += cell.len();
-            }
-        }
+        let lane_counts: Vec<(Column, usize)> = lanes
+            .iter()
+            .map(|column| {
+                let count = model.rows.iter().map(|row| row.cell(*column).len()).sum();
+                (*column, count)
+            })
+            .collect();
 
         let mut root = div()
             .id("flow-board")
@@ -144,21 +147,57 @@ impl FlowApp {
             )
             .child(self.render_board_header(&scope_title, &model, cx));
 
-        if let Some(reason) = model.empty {
+        if let Some(reason) = model.empty.clone() {
             let message = reason.message();
-            root = root.child(
-                div()
-                    .id("flow-board-empty")
-                    .debug_selector(|| "flow-board-empty".into())
-                    .role(gpui::Role::Status)
-                    .aria_label(message.clone())
-                    .test_support()
-                    .px(px(theme::scaled(24.)))
-                    .pb(px(theme::scaled(16.)))
-                    .text_size(px(theme::font_body()))
-                    .text_color(theme::text_muted())
-                    .child(message),
-            );
+            let mut empty = div()
+                .id("flow-board-empty")
+                .debug_selector(|| "flow-board-empty".into())
+                .role(gpui::Role::Status)
+                .aria_label(message.clone())
+                .test_support()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(theme::scaled(24.)))
+                .pb(px(theme::scaled(16.)))
+                .text_size(px(theme::font_body()))
+                .text_color(theme::text_muted())
+                .child(message);
+            if reason == EmptyReason::NoAttention {
+                // The default lens has nothing to show: say so and put the
+                // one-step way to the full seven-lane board right beside the
+                // sentence, so an empty attention board is never a dead end.
+                empty = empty.child(
+                    div()
+                        .id("flow-board-empty-all-runs")
+                        .debug_selector(|| "flow-board-empty-all-runs".into())
+                        .a11y_button("Show all runs")
+                        .test_support()
+                        .track_focus(&self.empty_all_runs_focus)
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .h(px(theme::scaled(28.)))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .text_size(px(theme::font_control()))
+                        .text_color(theme::text())
+                        .hover(|style| style.bg(theme::raised()))
+                        .focus_visible(|style| style.bg(theme::raised()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_filter(RunFilter::All, cx);
+                        }))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                                this.set_filter(RunFilter::All, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child("Show all runs"),
+                );
+            }
+            root = root.child(empty);
         }
 
         // One scroller moves the lane header row and every repository row on
@@ -166,12 +205,13 @@ impl FlowApp {
         // header corner, so the header row scrolls with the cells.
         //
         // One grid: the header row and every data row are `w_full` rows inside
-        // one content that is at least `MIN_BOARD_WIDTH` wide, and each of them
-        // lays its repository spacer and its seven lanes out with the one rule
-        // in [`lane_cell`]. A row can therefore never give a lane a
+        // one content that is at least the displayed lanes' minimum width
+        // wide, and each of them lays its repository spacer and its lanes out
+        // with the one rule in [`lane_cell`]. A row can therefore never give a lane a
         // different width from the row above it, so a header's count stays over
         // the cards it counts even when the board overflows.
-        let mut content = div().flex().flex_col().w_full().min_w(px(MIN_BOARD_WIDTH));
+        let min_width = REPO_COLUMN_WIDTH + LANE_MIN_WIDTH * lanes.len() as f32;
+        let mut content = div().flex().flex_col().w_full().min_w(px(min_width));
 
         let mut header_row = div()
             .debug_selector(|| "flow-board-lanes".into())
@@ -180,14 +220,15 @@ impl FlowApp {
             .border_b_1()
             .border_color(theme::hairline())
             .child(div().w(px(REPO_COLUMN_WIDTH)).flex_shrink_0());
-        for (index, column) in Column::ALL.into_iter().enumerate() {
-            header_row = header_row.child(render_lane_header(column, lane_counts[index]));
+        for (column, count) in &lane_counts {
+            header_row = header_row.child(render_lane_header(*column, *count));
         }
         header_row = header_row.child(corner_cell(sticky_left));
         content = content.child(header_row);
 
         for row in &model.rows {
-            content = content.child(self.render_board_row(row, &cursor, focused, sticky_left, cx));
+            content =
+                content.child(self.render_board_row(row, lanes, &cursor, focused, sticky_left, cx));
         }
 
         let scroller = div()
@@ -316,7 +357,8 @@ impl FlowApp {
     }
 
     /// The filter menu: All runs, Needs you, Running, Landed and Archived
-    /// runs, plus Clear filters while a filter is active.
+    /// runs, with Attention First as the default lens and Clear filters while
+    /// an ordinary filter is active.
     fn filter_button(&self, cx: &mut Context<Self>) -> AnyElement {
         // The popover's mouse-down-out closes the menu before the trigger's
         // click lands, so the click uses the state the trigger was drawn with.
@@ -325,16 +367,35 @@ impl FlowApp {
         // The trigger says it filters runs (`Show: All runs`) and keeps the
         // outlined menu shape, so it cannot be mistaken for the Runs list's
         // quiet repository scope chips a pane to its left.
-        let shown = self.filter.trigger_label();
+        let shown = if self.attention_first {
+            "Show: Attention First".to_owned()
+        } else {
+            self.filter.trigger_label()
+        };
+        let glyph = if self.attention_first {
+            "icons/icon-shield.svg"
+        } else {
+            self.filter.icon()
+        };
         let trigger = menu_trigger(
             "flow-runs-filter",
             format!("Filter the runs: {}", shown),
             shown,
-            self.filter.icon(),
+            glyph,
         )
+        .track_focus(&self.filter_focus)
+        .tab_index(0)
+        .focus_visible(|style| style.bg(theme::raised()))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.filter_open = !was_open;
             cx.notify();
+        }))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                this.filter_open = !this.filter_open;
+                cx.notify();
+                cx.stop_propagation();
+            }
         }))
         .test_support();
         div()
@@ -352,6 +413,7 @@ impl FlowApp {
     /// The filter menu's card: All runs, Needs you, Running, Landed and
     /// Archived runs, plus Clear filters while a filter is active.
     fn render_filter_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let attention = self.attention_first;
         let mut menu = controls::popover_card()
             .id("flow-filter-menu")
             .debug_selector(|| "flow-filter-menu".into())
@@ -364,16 +426,67 @@ impl FlowApp {
                 this.filter_open = false;
                 cx.notify();
             }));
-        for filter in RunFilter::ALL {
+        menu = menu.child(menu_option(
+            "flow-filter-attention-first",
+            "Attention First",
+            "icons/icon-shield.svg",
+            attention,
+            cx.listener(move |this, _, window, cx| {
+                this.filter_open = false;
+                this.set_attention_first(true, cx);
+                window.focus(&this.filter_focus, cx);
+            }),
+            cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.filter_open = false;
+                    this.set_attention_first(true, cx);
+                    window.focus(&this.filter_focus, cx);
+                    cx.stop_propagation();
+                }
+            }),
+            None,
+        ));
+        menu = menu.child(menu_option(
+            "flow-filter-all",
+            RunFilter::All.label(),
+            RunFilter::All.icon(),
+            !attention && self.filter == RunFilter::All,
+            cx.listener(|this, _, window, cx| {
+                this.filter_open = false;
+                this.set_filter(RunFilter::All, cx);
+                window.focus(&this.filter_focus, cx);
+            }),
+            cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.filter_open = false;
+                    this.set_filter(RunFilter::All, cx);
+                    window.focus(&this.filter_focus, cx);
+                    cx.stop_propagation();
+                }
+            }),
+            Some(&self.filter_all_focus),
+        ));
+        for filter in RunFilter::ALL.into_iter().filter(|f| *f != RunFilter::All) {
+            let selected = !attention && self.filter == filter;
             menu = menu.child(menu_option(
                 &format!("flow-filter-{}", filter.key()),
                 filter.label(),
                 filter.icon(),
-                self.filter == filter,
-                cx.listener(move |this, _, _, cx| {
+                selected,
+                cx.listener(move |this, _, window, cx| {
                     this.filter_open = false;
                     this.set_filter(filter, cx);
+                    window.focus(&this.filter_focus, cx);
                 }),
+                cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        this.filter_open = false;
+                        this.set_filter(filter, cx);
+                        window.focus(&this.filter_focus, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+                None,
             ));
         }
         if self.filter != RunFilter::All {
@@ -382,10 +495,20 @@ impl FlowApp {
                 "Clear filters",
                 "icons/icon-close.svg",
                 false,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.filter_open = false;
                     this.set_filter(RunFilter::All, cx);
+                    window.focus(&this.filter_focus, cx);
                 }),
+                cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        this.filter_open = false;
+                        this.set_filter(RunFilter::All, cx);
+                        window.focus(&this.filter_focus, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+                None,
             ));
         }
         menu.into_any_element()
@@ -396,6 +519,7 @@ impl FlowApp {
     fn render_board_row(
         &self,
         row: &BoardRow<'_>,
+        lanes: &[Column],
         cursor: &Option<RunKey>,
         focused: bool,
         sticky_left: Pixels,
@@ -411,7 +535,7 @@ impl FlowApp {
             .border_color(theme::hairline())
             // The layout spacer the sticky repository cell paints over.
             .child(div().w(px(REPO_COLUMN_WIDTH)).flex_shrink_0());
-        for column in Column::ALL {
+        for column in lanes.iter().copied() {
             let cards = row.cell(column);
             let cell_selector = format!("flow-board-cell-{}-{}", row.repo.name, column.key());
             let keys: Vec<RunKey> = cards.iter().map(|card| card.run.key.clone()).collect();
@@ -750,6 +874,12 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.filter_open && event.keystroke.key == "escape" {
+            self.filter_open = false;
+            window.focus(&self.filter_focus, cx);
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "tab" {
             if let Some(direction) = pane_nav::direction(event)
                 && self
@@ -788,10 +918,11 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let model = board_active(
+        let model = board_lens(
             &self.snapshot,
             self.selected_repo.as_deref(),
             self.filter,
+            self.attention_first,
             &self.query,
             &self.settings.archived,
         );
@@ -1104,10 +1235,15 @@ impl FlowApp {
     /// readable ink, so the lanes an overflow hides are named where the eye
     /// ends rather than only beyond the right edge. Choosing a chip scrolls
     /// that lane's column into the viewport.
-    fn render_lane_index(&self, lane_counts: &[usize; 7], cx: &mut Context<Self>) -> AnyElement {
+    fn render_lane_index(
+        &self,
+        lane_counts: &[(Column, usize)],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let viewport = self.board_scroll.bounds();
         let offset = self.board_scroll.offset();
         let laid_out = viewport.size.width > px(0.);
+        let cursor = (*self.lane_cursor.borrow()).min(lane_counts.len().saturating_sub(1));
         // The board's lane columns in viewport coordinates: the sticky
         // repository column covers the first `REPO_COLUMN_WIDTH` of the
         // viewport, because it paints over whatever scrolls beneath it.
@@ -1120,6 +1256,9 @@ impl FlowApp {
             .role(gpui::Role::Group)
             .aria_label("Lanes")
             .test_support()
+            .track_focus(&self.lane_index_focus)
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::raised()))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1129,14 +1268,44 @@ impl FlowApp {
             .border_t_1()
             .border_color(theme::hairline())
             .text_size(px(theme::font_meta()))
-            .text_color(theme::text_muted());
-        for (index, column) in Column::ALL.into_iter().enumerate() {
-            let count = lane_counts[index];
+            .text_color(theme::text_muted())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let lanes = board_lanes(this.attention_first);
+                if lanes.is_empty() {
+                    return;
+                }
+                let mut cursor = (*this.lane_cursor.borrow()).min(lanes.len() - 1);
+                let key = event.keystroke.key.as_str();
+                let next = match key {
+                    "right" | "down" => Some((cursor + 1).min(lanes.len() - 1)),
+                    "left" | "up" => Some(cursor.saturating_sub(1)),
+                    "home" => Some(0),
+                    "end" => Some(lanes.len() - 1),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    if next != cursor {
+                        cursor = next;
+                        *this.lane_cursor.borrow_mut() = cursor;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if matches!(key, "enter" | "space" | " ") {
+                    this.reveal_lane(lanes[cursor]);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }));
+        for (index, (column, count)) in lane_counts.iter().enumerate() {
+            let column = *column;
+            let count = *count;
             let left = lane_left(index);
             let clipped = laid_out
                 && (left < viewport.left() + px(REPO_COLUMN_WIDTH) - px(1.)
                     || left + px(LANE_MIN_WIDTH) > viewport.right() + px(1.));
-            row = row.child(self.render_lane_chip(column, count, clipped, cx));
+            row = row.child(self.render_lane_chip(column, count, clipped, index == cursor, cx));
         }
         row.into_any_element()
     }
@@ -1149,6 +1318,7 @@ impl FlowApp {
         column: Column,
         count: usize,
         clipped: bool,
+        cursor: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selector = format!("flow-board-lane-index-{}", column.key());
@@ -1174,6 +1344,7 @@ impl FlowApp {
             .px(px(8.))
             .rounded(px(6.))
             .cursor_pointer()
+            .when(cursor, |chip| chip.bg(theme::accent_soft()))
             .hover(|style| style.bg(theme::raised()))
             .tooltip(tooltip_text(format!("Show the {} lane", column.label())))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1211,7 +1382,8 @@ impl FlowApp {
     /// the lane's left edge is one [`LANE_MIN_WIDTH`] per lane past the
     /// repository column of the board's content.
     pub(crate) fn reveal_lane(&mut self, column: Column) {
-        let Some(index) = Column::ALL.iter().position(|lane| *lane == column) else {
+        let lanes = board_lanes(self.attention_first);
+        let Some(index) = lanes.iter().position(|lane| *lane == column) else {
             return;
         };
         let viewport = self.board_scroll.bounds();
@@ -1303,16 +1475,19 @@ pub(crate) fn menu_option(
     glyph: &'static str,
     selected: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
+    on_key: impl Fn(&KeyDownEvent, &mut Window, &mut gpui::App) + 'static,
+    focus: Option<&gpui::FocusHandle>,
+) -> AnyElement {
     let selector = selector.to_owned();
     let debug = selector.clone();
     let label = label.to_owned();
-    div()
+    let row = div()
         .id(SharedString::from(selector))
         .debug_selector(move || debug.clone())
         .role(gpui::Role::MenuItem)
         .aria_label(label.clone())
         .cursor_pointer()
+        .tab_index(0)
         .flex()
         .items_center()
         .gap(px(10.))
@@ -1324,8 +1499,10 @@ pub(crate) fn menu_option(
         .text_color(theme::text())
         .when(selected, |row| row.bg(theme::accent_soft()))
         .hover(|style| style.bg(theme::HOVER))
+        .focus_visible(|style| style.bg(theme::raised()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
+        .on_key_down(on_key)
         .child(
             div()
                 .flex_shrink_0()
@@ -1350,7 +1527,11 @@ pub(crate) fn menu_option(
                         theme::accent_ink(),
                     ))
                 }),
-        )
+        );
+    match focus {
+        Some(focus) => row.track_focus(focus).test_support().into_any_element(),
+        None => row.test_support().into_any_element(),
+    }
 }
 
 #[cfg(test)]

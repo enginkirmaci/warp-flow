@@ -21,7 +21,7 @@ recorded below before any module spec was written.
 | `flow-run` | Make the new flow set usable by runs: flow picker on the New run page (pre-pin only), Host start/pin pass-through, CLI `--flow`, and refusal to switch an already pinned flow. | `flow-store` |
 | `repos-add` | Add repository as a page in the detail pane: the list `+` and the empty state open it; folder field and validation, live repository facts preview, Add writes settings and lands on the repository view. Replaces the add popover. | `repo-facts` |
 | `agent-author` | Warp Agent flow authoring backend: core prompt composition using the existing `warp-flow-example-flow` skill and the optional existing workflow as example; external protocol-4 session (the host is started only on an explicit Draft action); isolated temporary draft checkout; parse/validate the TOML artifact; background worker with progress, cancel, timeout and cleanup. The real repository is untouched until Add. No UI. | `flow-store` |
-| `flow-views` | Flow-level views: the shared read-only flow body (existing `ui::graph` diagram, loops legend from `Workflow::edges()`, complete read-only step inspector, flow facts; used by the example preview) and the flow-scoped workflow editor opened directly from a flow card (load/reload/save a named flow). | `flow-store` |
+| `flow-views` | Flow-level views: the shared read-only flow body (existing `ui::graph` diagram, loops legend from `Workflow::edges()`, complete read-only step inspector, flow facts; used by the example preview) and the flow-scoped flow editor opened directly from a flow card (load/reload/save a named flow). | `flow-store` |
 | `flow-compose` | Benim's inline New flow and draft UI inside the repository view: prompt, existing-workflow example picker across repositories (`repo / flow`) with View preview, Warp Agent draft card, Add flow / Discard; writes the new flow through `flow-store`. No skill or built-in example picker. Reuses `flow-views` for the preview. | `flow-store`, `agent-author`, `flow-views` |
 | `repos-flows` | Benim's Repositories surface and integration: repository facts strip, flow cards, inline compose placement, card → flow detail, routing/history/Back, search-focus handling; integrates `repos-add`, `repo-facts`, `flow-compose` and `flow-views`. Single owner of shared shell files for the landing waves. | `repos-add`, `repo-facts`, `flow-compose`, `flow-views` |
 
@@ -45,8 +45,8 @@ Build order:
   protocol. Existing `.flow/workflow.toml` is untouched and is the default
   flow; the first flow of a fresh repo writes that same legacy path; extra
   flows use `.flow/<id>.toml` with `Workflow.name == id`. No manifest. Flow
-  ids/names are validated in the engine; collisions and reserved
-  `workflow.toml` are refused. An explicit flow is resolved only while an
+  ids/names are validated in the engine; collisions and the reserved
+  `workflow` id are refused. An explicit flow is resolved only while an
   issue is unpinned; a pinned run always reads `<issue>/workflow.toml`.
 - **Repository facts** are provided inside Warp Flow from local probes; no
   network/`gh` dependency in V1. Owner comes from the remote URL, language and

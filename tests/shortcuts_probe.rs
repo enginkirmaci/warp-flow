@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard};
 use gpui::{TestAppContext, VisualTestContext, px, size};
 use warp_flow::app::Launch;
 use warp_flow::theme;
+use warp_flow::ui::shortcuts::shortcut_rows_for_probe;
 use warp_flow::ui::window::{FlowApp, ShowShortcuts};
 
 static HOME_LOCK: Mutex<()> = Mutex::new(());
@@ -77,6 +78,28 @@ fn the_help_button_and_the_action_open_the_sheet(cx: &mut TestAppContext) {
         cx.debug_bounds("flow-shortcuts").is_some(),
         "Ctrl+/ opens the sheet through the action"
     );
+
+    // The shell's section keys, the global command palette and the action
+    // panel ride the sheet's one list; Ctrl+K keeps its old row and label.
+    let rows = shortcut_rows_for_probe();
+    for (keys, description) in [
+        ("Ctrl+K", "Focus the title-bar search"),
+        ("Ctrl+P", "Open the command palette"),
+        (
+            "Ctrl+Shift+A",
+            "Open the action panel for the selected item",
+        ),
+        ("Ctrl+1", "Open the Runs section"),
+        ("Ctrl+2", "Open the Repos section"),
+        ("Ctrl+3", "Open the Settings section"),
+    ] {
+        assert!(
+            rows.iter()
+                .any(|(row_keys, row_description)| row_keys == keys
+                    && row_description == description),
+            "the sheet lists {keys}: {rows:?}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&home);
 }

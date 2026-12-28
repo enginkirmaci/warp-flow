@@ -75,6 +75,177 @@ pub enum StepKind {
     Cleanup,
 }
 
+/// The question shape a question step asks when it omits `ask` (ADR-0034).
+pub const DEFAULT_QUESTION_ASK: &str = "approve";
+
+/// Every question shape a `kind = "question"` step may declare, in the order
+/// the editor offers them.
+pub const QUESTION_ASKS: [&str; 4] = ["approve", "select", "multi", "text"];
+
+/// The most options a `select` or `multi` question may offer.
+pub const MAX_QUESTION_OPTIONS: usize = 20;
+
+/// The longest option value, in Unicode scalar values.
+pub const MAX_QUESTION_OPTION_CHARS: usize = 120;
+
+/// The longest free-text answer a `text` question accepts, in Unicode scalar
+/// values.
+pub const MAX_TEXT_ANSWER_CHARS: usize = 4000;
+
+/// How a question step asks its question (ADR-0034).
+///
+/// `approve` is the historical yes/no approval; `select` picks exactly one
+/// option; `multi` picks one or more options; `text` takes free text. Only an
+/// approval has `yes`/`no` answers, so only an approval can raise an
+/// `answer_yes`/`answer_no` edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionAsk {
+    /// The existing yes/no approval with `options: yes, no`.
+    Approve,
+    /// Pick exactly one declared option.
+    Select,
+    /// Pick one or more declared options.
+    Multi,
+    /// Write non-empty text.
+    Text,
+}
+
+impl QuestionAsk {
+    /// The word the file writes for this shape.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Select => "select",
+            Self::Multi => "multi",
+            Self::Text => "text",
+        }
+    }
+
+    /// Parse one of the four shape words.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "approve" => Some(Self::Approve),
+            "select" => Some(Self::Select),
+            "multi" => Some(Self::Multi),
+            "text" => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    /// Whether the shape asks for something other than yes/no, and so has no
+    /// `answer_yes`/`answer_no` vocabulary and no outgoing answer edge.
+    pub fn is_typed(self) -> bool {
+        !matches!(self, Self::Approve)
+    }
+
+    /// Whether the shape carries a declared `options` list.
+    pub fn takes_options(self) -> bool {
+        matches!(self, Self::Select | Self::Multi)
+    }
+}
+
+/// How serious a collected workflow diagnostic is.
+///
+/// Ordering is deliberate: `Error` sorts before `Warning` and `Info`, so
+/// sorting a collected list puts the blocking findings first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    /// Blocking: the flow must not be saved or run until this is fixed.
+    Error,
+    /// Advisory: the flow can run, but something is likely wrong.
+    Warning,
+    /// Contextual note; never blocks.
+    Info,
+}
+
+impl Severity {
+    /// The lowercase word text surfaces print for this severity.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        }
+    }
+
+    /// Whether a finding at this severity blocks saving or starting.
+    pub fn is_blocking(self) -> bool {
+        matches!(self, Self::Error)
+    }
+}
+
+/// One collected validation or lint finding.
+///
+/// [`Workflow::validate`] still stops at the first refusal (the engine's
+/// historical contract); [`Workflow::diagnostics`] collects every finding with
+/// a stable machine code, the thing it is about, a human reason and a concrete
+/// fix hint. The check surfaces and the CLI render these directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// Stable machine identity for the kind of finding, such as
+    /// `replace-placeholder` or `edge-non-ancestor`.
+    pub code: &'static str,
+    /// How serious the finding is.
+    pub severity: Severity,
+    /// What the finding is about: a step id, an artifact path, a flow id or a
+    /// key. May be empty for a graph-wide finding.
+    pub subject: String,
+    /// The human-readable reason.
+    pub message: String,
+    /// What a person can do about it.
+    pub fix: String,
+}
+
+impl Diagnostic {
+    /// A blocking finding.
+    pub fn error(
+        code: &'static str,
+        subject: impl Into<String>,
+        message: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            severity: Severity::Error,
+            subject: subject.into(),
+            message: message.into(),
+            fix: fix.into(),
+        }
+    }
+
+    /// An advisory finding.
+    pub fn warning(
+        code: &'static str,
+        subject: impl Into<String>,
+        message: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            severity: Severity::Warning,
+            subject: subject.into(),
+            message: message.into(),
+            fix: fix.into(),
+        }
+    }
+
+    /// An informational finding.
+    pub fn info(
+        code: &'static str,
+        subject: impl Into<String>,
+        message: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            severity: Severity::Info,
+            subject: subject.into(),
+            message: message.into(),
+            fix: fix.into(),
+        }
+    }
+}
+
 /// The skill that marks a review step.
 pub const REVIEW_SKILL: &str = "review";
 
@@ -159,7 +330,15 @@ pub struct Step {
     /// Whether the step runs once per ready task rather than once per run.
     #[serde(default)]
     pub per_task: bool,
-    /// A merge step's mode: `local` today. Unset means `local`.
+    /// How a question step asks its question (ADR-0034): `approve`, `select`,
+    /// `multi` or `text`. Unset means `approve`; any other word is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<String>,
+    /// The options a `select` or `multi` question offers, in order. Required
+    /// for those shapes and refused on an `approve` or `text` question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    /// A merge step's mode: `local` or `pr` (ADR-0035). Unset means `local`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Whether a merge step may push. Unset means it may not.
@@ -343,6 +522,15 @@ fn declared(value: Option<&str>) -> Option<&str> {
     value.filter(|name| !name.trim().is_empty())
 }
 
+/// Whether a gate command is still an unfilled `REPLACE:` placeholder.
+///
+/// Leading whitespace is ignored so a hand-indented command is still caught;
+/// the placeholder is the shipped menu's and the example guide's convention
+/// (`command = "REPLACE: the repository's test command"`).
+pub fn is_placeholder_command(command: &str) -> bool {
+    command.trim_start().starts_with("REPLACE:")
+}
+
 /// Whether `name` is a valid harness agent name.
 ///
 /// A valid name starts with an ASCII letter or digit and continues with ASCII
@@ -362,6 +550,20 @@ pub(crate) fn is_valid_agent_name(name: &str) -> bool {
 }
 
 impl Step {
+    /// The merge mode this step declares: `local` when `mode` is omitted.
+    ///
+    /// The engine knows two modes: `local` lands the task branch on `main`
+    /// itself, and `pr` pushes the branch and waits for a person to merge a
+    /// pull request (ADR-0035). Validation refuses any other word.
+    pub fn merge_mode(&self) -> &str {
+        self.mode.as_deref().unwrap_or("local")
+    }
+
+    /// Whether this is a merge step in PR mode.
+    pub fn is_pr_merge(&self) -> bool {
+        self.kind == StepKind::Merge && self.merge_mode() == "pr"
+    }
+
     /// The harness this step declares, with an empty value read as unset.
     pub(crate) fn declared_harness(&self) -> Option<&str> {
         declared(self.harness.as_deref())
@@ -383,12 +585,42 @@ impl Step {
         declared(self.agent.as_deref()).map(str::trim)
     }
 
+    /// The question shape this step declares: `approve` when `ask` is omitted,
+    /// and `None` when `ask` names a shape this engine does not know.
+    pub fn question_ask(&self) -> Option<QuestionAsk> {
+        QuestionAsk::parse(self.ask.as_deref().unwrap_or(DEFAULT_QUESTION_ASK))
+    }
+
     /// The steps this one names, with an omitted set read as empty.
     ///
     /// This is what the *file* says. [`Workflow::dependencies`] is what the run
     /// waits for, which for an omitted set is every step declared before it.
     pub fn named_dependencies(&self) -> &[String] {
         self.depends_on.as_deref().unwrap_or_default()
+    }
+
+    /// Which of a gate's command fields still carries an unfilled `REPLACE:`
+    /// placeholder, if any.
+    ///
+    /// The shipped default menu and the flow-example skeleton write
+    /// language-neutral `REPLACE: ...` commands; they are deliberately valid
+    /// while a disabled gate is parked, but an enabled gate that would run one
+    /// is refused by [`Workflow::validate`] at Save and Add.
+    pub fn placeholder_command(&self) -> Option<&'static str> {
+        if self.kind != StepKind::Gate {
+            return None;
+        }
+        if self.command.as_deref().is_some_and(is_placeholder_command) {
+            return Some("command");
+        }
+        if self
+            .command_windows
+            .as_deref()
+            .is_some_and(is_placeholder_command)
+        {
+            return Some("command_windows");
+        }
+        None
     }
 
     /// This step as a runnable gate.
@@ -546,7 +778,8 @@ impl Workflow {
     ///
     /// A save that changes nothing is not a revision: this function compares
     /// the graph it would write with the one on disk — the steps, the schema,
-    /// the name and the parallelism budget — and returns the graph on disk
+    /// the name, the parallelism budget, the repo-map settings, the `[env]`
+    /// table and the retired reviewer switch — and returns the graph on disk
     /// unchanged when they match, so the file keeps its revision and its bytes.
     ///
     /// The next revision is derived from the file this save reads, never from
@@ -575,7 +808,11 @@ impl Workflow {
             let unchanged = current.steps == self.steps
                 && current.schema == self.schema
                 && current.name == self.name
-                && current.max_parallel == self.max_parallel;
+                && current.max_parallel == self.max_parallel
+                && current.repo_map_cmd == self.repo_map_cmd
+                && current.repo_map == self.repo_map
+                && current.env == self.env
+                && current.reviewer_read_only == self.reviewer_read_only;
             if unchanged {
                 return Ok(current.clone());
             }
@@ -618,7 +855,11 @@ impl Workflow {
     ///   continues with ASCII letters, digits, `.`, `_` or `-` and is at most
     ///   64 characters (surrounding whitespace and an empty value count as
     ///   unset), a merge policy lives on a merge step, a cleanup step is not
-    ///   per task and carries nothing to run, a step declares each trigger at
+    ///   per task and carries nothing to run, `ask` and `options` live only on
+    ///   a question step (`ask` is one of `approve`, `select`, `multi` or
+    ///   `text`, `options` is required, unique and bounded for `select` and
+    ///   `multi` and refused for `approve` and `text`, and a typed question
+    ///   carries no `answer_yes`/`answer_no` edge), a step declares each trigger at
     ///   most once across its edges, the step a merge names as its conflict or
     ///   gate-failure step has the shape ADR-0020 and ADR-0024 require and is
     ///   named by at most one merge across both roles, and there is no cycle.
@@ -873,10 +1114,19 @@ impl Workflow {
                 }
                 if let Some(mode) = step.mode.as_deref()
                     && mode != "local"
+                    && mode != "pr"
                 {
-                    return Err(Error::Unsupported(
-                        "the `pr` merge mode is not implemented yet; use `mode = \"local\"`",
-                    ));
+                    return Err(Error::Workflow(format!(
+                        "merge step `{}` has unknown mode `{mode}`; use `local` or `pr`",
+                        step.id
+                    )));
+                }
+                if step.merge_mode() == "pr" && step.push {
+                    return Err(Error::Workflow(format!(
+                        "merge step `{}` sets `mode = \"pr\"` and `push = true`; PR mode pushes \
+                         the task branch itself, so `push` is refused with `mode = \"pr\"`",
+                        step.id
+                    )));
                 }
             } else if step.mode.is_some() || step.push {
                 return Err(Error::Workflow(format!(
@@ -889,6 +1139,9 @@ impl Workflow {
                     "step `{}` carries a skill but is not a harness step",
                     step.id
                 )));
+            }
+            if let Some(finding) = question_shape_findings(step).into_iter().next() {
+                return Err(Error::Workflow(finding.message));
             }
             for dependency in step.named_dependencies() {
                 if !by_id.contains_key(dependency.as_str()) {
@@ -1072,6 +1325,1219 @@ impl Workflow {
             }
         }
         Ok(())
+    }
+
+    /// Refuse unfilled `REPLACE:` placeholders on enabled gate steps.
+    ///
+    /// Kept apart from [`Workflow::validate`]: the shipped example skeleton in
+    /// `docs/flow-example/workflow.toml` deliberately has enabled gates carrying
+    /// placeholders, and the engine still validates it as an authoring
+    /// template. Save, Add flow and the editor's enable switch call this check
+    /// so a real flow can never keep a placeholder.
+    pub fn validate_no_placeholders(&self) -> Result<()> {
+        for step in self.enabled_steps() {
+            if let Some(field) = step.placeholder_command() {
+                return Err(Error::Workflow(format!(
+                    "gate step `{}` still has an unfilled REPLACE: placeholder in `{field}`; \
+                     write the repository's own command before saving or adding the flow",
+                    step.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every validation and lint finding for this workflow, collected instead
+    /// of stopping at the first refusal.
+    ///
+    /// Validation findings are the reasons [`Workflow::validate`] would refuse
+    /// the graph, one per problem where possible, with the same human reason
+    /// and a fix hint. Lint findings add checks the engine tolerates but a
+    /// flow author needs to see: unfilled `REPLACE:` placeholders on enabled
+    /// gates, `timeout_secs = 0`, duplicate gate commands, `produces`
+    /// collisions or overwrites of `run.md`/`workflow.toml`, edges to
+    /// non-ancestors, steps that can never become ready, per-task gates off
+    /// the merge path and `=` in step ids.
+    ///
+    /// The result is sorted blocking findings first, then warnings, then
+    /// notes, preserving collection order within a severity. A graph with a
+    /// blocking finding is not lint-clean even when [`Workflow::validate`]
+    /// accepts it (an enabled placeholder, for example, is accepted for the
+    /// shipped authoring skeleton but must be filled before a run).
+    ///
+    /// This is a read-only pass over the in-memory graph: it reads no files
+    /// and starts nothing.
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        self.collect_diagnostics(&mut out);
+        // Safety net: the collected pass mirrors every validate check, but if
+        // a future validate rule is added without a matching collector, the
+        // first refusal still appears as a blocking diagnostic.
+        if let Err(error) = self.validate() {
+            let reason = workflow_error_reason(&error);
+            if !out
+                .iter()
+                .any(|finding| finding.severity == Severity::Error && finding.message == reason)
+            {
+                out.push(Diagnostic::error(
+                    "workflow-invalid",
+                    self.name.clone(),
+                    reason,
+                    "fix the workflow fields named in the message",
+                ));
+            }
+        }
+        out.sort_by_key(|finding| finding.severity);
+        out
+    }
+
+    /// Alias for [`Workflow::diagnostics`], the flow lint entry point.
+    pub fn lint(&self) -> Vec<Diagnostic> {
+        self.diagnostics()
+    }
+
+    /// Collect validation and lint findings into `out`.
+    fn collect_diagnostics(&self, out: &mut Vec<Diagnostic>) {
+        if self.schema != SCHEMA {
+            out.push(Diagnostic::error(
+                "schema-unsupported",
+                self.name.clone(),
+                format!(
+                    "schema {} is not supported; this engine understands schema {SCHEMA}",
+                    self.schema
+                ),
+                format!("set `schema = {SCHEMA}`, the only schema this engine reads"),
+            ));
+        }
+        if self.steps.is_empty() {
+            out.push(Diagnostic::error(
+                "empty-graph",
+                self.name.clone(),
+                "the graph has no steps",
+                "add at least one `[[step]]` with `id` and `kind`",
+            ));
+        }
+        if let Err(error) = crate::repo_map::validate_workflow(self) {
+            out.push(Diagnostic::error(
+                "repo-map-invalid",
+                "repo_map",
+                workflow_error_reason(&error),
+                "fix the `repo_map` fields named in the message",
+            ));
+        }
+        if self.max_parallel == 0 {
+            out.push(Diagnostic::error(
+                "max-parallel-zero",
+                self.name.clone(),
+                "max_parallel is 0; a run needs to be able to start at least one step",
+                "set `max_parallel` to 1 or more (or remove it for the default 2)",
+            ));
+        }
+        for (key, value) in &self.env {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                out.push(Diagnostic::error(
+                    "env-key-invalid",
+                    key.clone(),
+                    format!("workflow env key `{key}` is empty or contains `=` or a NUL byte"),
+                    "rename the `[env]` key so it is non-empty and has no `=` or NUL byte",
+                ));
+            }
+            if value.contains('\0') {
+                out.push(Diagnostic::error(
+                    "env-value-nul",
+                    key.clone(),
+                    format!("workflow env value for `{key}` contains a NUL byte"),
+                    "remove the NUL byte from the `[env]` value",
+                ));
+            }
+        }
+
+        // STRUCTURAL: the graph's shape, for every step whether or not it runs.
+        let mut by_id: BTreeMap<&str, &Step> = BTreeMap::new();
+        for step in &self.steps {
+            if step.id.trim().is_empty() {
+                out.push(Diagnostic::error(
+                    "step-id-empty",
+                    step.id.clone(),
+                    "a step has an empty id",
+                    "give every step a non-empty id; the id names its rows and session files",
+                ));
+            }
+            if let Some(bad) = step.id.chars().find(|character| {
+                character.is_control()
+                    || character.is_whitespace()
+                    || matches!(character, '|' | '@' | ',' | ':' | '/' | '\\')
+            }) {
+                out.push(Diagnostic::error(
+                    "step-id-character",
+                    step.id.clone(),
+                    format!(
+                        "step id `{}` contains `{bad}`; an id may not contain whitespace, `|`, \
+                         `@`, `,`, `:`, `/` or `\\`, because `run.md` and the edge keys use them \
+                         as separators and the session paths use them as folders",
+                        step.id
+                    ),
+                    "rename the step id using letters, digits, `.`, `_` or `-`",
+                ));
+            }
+            if !step.id.is_empty()
+                && (step.id == "Step" || step.id.chars().all(|character| character == '-'))
+            {
+                out.push(Diagnostic::error(
+                    "step-id-reserved",
+                    step.id.clone(),
+                    format!(
+                        "step id `{}` collides with a `run.md` log-table marker (`Step` or a row \
+                         of `-`); a resume would not read this step's rows back",
+                        step.id
+                    ),
+                    "rename the step id; `Step` and all-dash ids collide with `run.md`'s log table",
+                ));
+            }
+            if let Some(produces) = step.produces.as_deref() {
+                let path = Path::new(produces);
+                if produces.trim().is_empty()
+                    || path.is_absolute()
+                    || path.components().any(|component| {
+                        matches!(
+                            component,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    out.push(Diagnostic::error(
+                        "produces-path-invalid",
+                        step.id.clone(),
+                        format!(
+                            "step `{}` produces `{produces}`, which must be a relative path inside \
+                             the issue folder (no `..`, no absolute path)",
+                            step.id
+                        ),
+                        "use a relative path inside the issue folder with no `..` or leading `/`",
+                    ));
+                }
+            }
+            if by_id.insert(step.id.as_str(), step).is_some() {
+                out.push(Diagnostic::error(
+                    "duplicate-step-id",
+                    step.id.clone(),
+                    format!("duplicate step id `{}`", step.id),
+                    "rename one of the steps so every step id is unique; `depends_on` and `run.md` name steps by id",
+                ));
+            }
+        }
+
+        for step in &self.steps {
+            if step.kind == StepKind::Cleanup {
+                if step.per_task {
+                    out.push(Diagnostic::error(
+                        "cleanup-per-task",
+                        step.id.clone(),
+                        format!(
+                            "cleanup step `{}` must not be per_task; a run cleans up once, after \
+                             every task",
+                            step.id
+                        ),
+                        format!("set `per_task = false` on cleanup step `{}`", step.id),
+                    ));
+                }
+                let carried = [
+                    ("command", step.command.is_some()),
+                    ("command_windows", step.command_windows.is_some()),
+                    ("skill", step.skill.is_some()),
+                    ("harness", step.declared_harness().is_some()),
+                    ("model", step.declared_model().is_some()),
+                    ("effort", step.declared_effort().is_some()),
+                    ("mode", step.mode.is_some()),
+                    ("push", step.push),
+                    ("produces", step.produces.is_some()),
+                    ("edges", !step.edges.is_empty()),
+                    ("on_conflict", step.on_conflict.is_some()),
+                    ("on_gate_failed", step.on_gate_failed.is_some()),
+                ];
+                for (field, carried) in carried {
+                    if carried {
+                        out.push(Diagnostic::error(
+                            "cleanup-carries-field",
+                            step.id.clone(),
+                            format!(
+                                "cleanup step `{}` carries `{field}`; a cleanup step is the \
+                                 engine's own housekeeping and declares nothing to run",
+                                step.id
+                            ),
+                            format!("remove `{field}` from cleanup step `{}`", step.id),
+                        ));
+                    }
+                }
+            }
+            if step.kind == StepKind::Summary {
+                if step.per_task {
+                    out.push(Diagnostic::error(
+                        "summary-per-task",
+                        step.id.clone(),
+                        format!(
+                            "summary step `{}` must not be per_task; a run writes one closing \
+                             report, after every task",
+                            step.id
+                        ),
+                        format!("set `per_task = false` on summary step `{}`", step.id),
+                    ));
+                }
+                let carried = [
+                    ("command", step.command.is_some()),
+                    ("command_windows", step.command_windows.is_some()),
+                    ("skill", step.skill.is_some()),
+                    ("harness", step.declared_harness().is_some()),
+                    ("model", step.declared_model().is_some()),
+                    ("effort", step.declared_effort().is_some()),
+                    ("mode", step.mode.is_some()),
+                    ("push", step.push),
+                    ("edges", !step.edges.is_empty()),
+                    ("on_conflict", step.on_conflict.is_some()),
+                    ("on_gate_failed", step.on_gate_failed.is_some()),
+                ];
+                for (field, carried) in carried {
+                    if carried {
+                        out.push(Diagnostic::error(
+                            "summary-carries-field",
+                            step.id.clone(),
+                            format!(
+                                "summary step `{}` carries `{field}`; a summary step is the \
+                                 engine's own deterministic report and declares nothing to run",
+                                step.id
+                            ),
+                            format!("remove `{field}` from summary step `{}`", step.id),
+                        ));
+                    }
+                }
+                if step.produces.as_deref().is_some_and(|path| {
+                    path.trim().is_empty() || path.contains('\n') || path.contains('\r')
+                }) {
+                    out.push(Diagnostic::error(
+                        "summary-produces-invalid",
+                        step.id.clone(),
+                        format!(
+                            "summary step `{}` produces an empty or multi-line path",
+                            step.id
+                        ),
+                        "remove `produces` to use `summary.md`, or write one relative file name",
+                    ));
+                }
+            }
+            if step.kind != StepKind::Gate && step.command.is_some() {
+                out.push(Diagnostic::error(
+                    "non-gate-field",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` carries a command but is not a gate step",
+                        step.id
+                    ),
+                    format!(
+                        "remove `command` or set `kind = \"gate\"` on step `{}`",
+                        step.id
+                    ),
+                ));
+            }
+            if step.kind != StepKind::Gate && step.command_windows.is_some() {
+                out.push(Diagnostic::error(
+                    "non-gate-field",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` carries a command_windows but is not a gate step",
+                        step.id
+                    ),
+                    format!(
+                        "remove `command_windows` or set `kind = \"gate\"` on step `{}`",
+                        step.id
+                    ),
+                ));
+            }
+            if step.kind != StepKind::Gate && (step.cwd.is_some() || step.timeout_secs.is_some()) {
+                let field = if step.cwd.is_some() {
+                    "cwd"
+                } else {
+                    "timeout_secs"
+                };
+                out.push(Diagnostic::error(
+                    "non-gate-field",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` carries `{field}` but is not a gate step",
+                        step.id
+                    ),
+                    format!(
+                        "remove `{field}` or set `kind = \"gate\"` on step `{}`",
+                        step.id
+                    ),
+                ));
+            }
+            if step.kind == StepKind::Gate
+                && let Some(cwd) = step.cwd.as_deref()
+            {
+                let path = Path::new(cwd);
+                if cwd.trim().is_empty()
+                    || path.is_absolute()
+                    || path.components().any(|component| {
+                        matches!(
+                            component,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    out.push(Diagnostic::error(
+                        "gate-cwd-invalid",
+                        step.id.clone(),
+                        format!(
+                            "gate step `{}` has cwd `{cwd}`, which must be a relative path inside \
+                             the measured tree (no `..`, no absolute path)",
+                            step.id
+                        ),
+                        "use a relative folder inside the measured tree with no `..` or leading `/`",
+                    ));
+                }
+            }
+            if step.kind != StepKind::Harness
+                && (step.declared_harness().is_some()
+                    || step.declared_model().is_some()
+                    || step.declared_effort().is_some()
+                    || step.declared_agent().is_some())
+            {
+                out.push(Diagnostic::error(
+                    "non-harness-field",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` names a harness, model, effort or agent but is not a harness \
+                         step",
+                        step.id
+                    ),
+                    format!(
+                        "remove `harness`/`model`/`effort`/`agent` or set `kind = \"harness\"` on \
+                         step `{}`",
+                        step.id
+                    ),
+                ));
+            }
+            if let Some(agent) = step.declared_agent()
+                && !is_valid_agent_name(agent)
+            {
+                out.push(Diagnostic::error(
+                    "agent-name-invalid",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` names the agent `{agent}`, which is not a valid agent name; use \
+                         ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, at \
+                         most {MAX_AGENT_NAME_LEN} characters",
+                        step.id
+                    ),
+                    "use ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, at most 64 characters",
+                ));
+            }
+            if step.kind == StepKind::Merge {
+                if !step.per_task {
+                    out.push(Diagnostic::error(
+                        "merge-not-per-task",
+                        step.id.clone(),
+                        format!(
+                            "merge step `{}` must be per_task, because a branch belongs to one \
+                             task",
+                            step.id
+                        ),
+                        format!("set `per_task = true` on merge step `{}`", step.id),
+                    ));
+                }
+                if step.skill.is_some() {
+                    out.push(Diagnostic::error(
+                        "merge-carries-skill",
+                        step.id.clone(),
+                        format!("merge step `{}` carries no skill", step.id),
+                        format!("remove `skill` from merge step `{}`", step.id),
+                    ));
+                }
+                if let Some(mode) = step.mode.as_deref()
+                    && mode != "local"
+                    && mode != "pr"
+                {
+                    out.push(Diagnostic::error(
+                        "merge-mode-unknown",
+                        step.id.clone(),
+                        format!(
+                            "merge step `{}` has unknown mode `{mode}`; use `local` or `pr`",
+                            step.id
+                        ),
+                        format!(
+                            "set `mode = \"local\"` or `mode = \"pr\"` on merge step `{}`",
+                            step.id
+                        ),
+                    ));
+                }
+                if step.merge_mode() == "pr" && step.push {
+                    out.push(Diagnostic::error(
+                        "merge-mode-push-conflict",
+                        step.id.clone(),
+                        format!(
+                            "merge step `{}` sets `mode = \"pr\"` and `push = true`; PR mode \
+                             pushes the task branch itself",
+                            step.id
+                        ),
+                        format!(
+                            "remove `push` (or set `push = false`) on merge step `{}`, or use \
+                             `mode = \"local\"`",
+                            step.id
+                        ),
+                    ));
+                }
+            } else if step.mode.is_some() || step.push {
+                out.push(Diagnostic::error(
+                    "non-merge-policy",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` carries a merge policy but is not a merge step",
+                        step.id
+                    ),
+                    format!(
+                        "remove `mode`/`push` or set `kind = \"merge\"` with `per_task = true` on \
+                         step `{}`",
+                        step.id
+                    ),
+                ));
+            }
+            if step.kind != StepKind::Harness && step.skill.is_some() {
+                out.push(Diagnostic::error(
+                    "non-harness-skill",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` carries a skill but is not a harness step",
+                        step.id
+                    ),
+                    format!(
+                        "remove `skill` or set `kind = \"harness\"` on step `{}`",
+                        step.id
+                    ),
+                ));
+            }
+            out.extend(question_shape_findings(step));
+            for dependency in step.named_dependencies() {
+                if !by_id.contains_key(dependency.as_str()) {
+                    out.push(Diagnostic::error(
+                        "unknown-dependency",
+                        step.id.clone(),
+                        format!("step `{}` depends on unknown step `{dependency}`", step.id),
+                        format!(
+                            "fix step `{}`'s `depends_on` to name a step in this workflow, or \
+                             add the missing step `{dependency}`",
+                            step.id
+                        ),
+                    ));
+                }
+            }
+            if step
+                .named_dependencies()
+                .iter()
+                .any(|dependency| dependency == &step.id)
+            {
+                out.push(Diagnostic::error(
+                    "self-dependency",
+                    step.id.clone(),
+                    format!("step `{}` depends on itself", step.id),
+                    format!("remove `{}` from its own `depends_on`", step.id),
+                ));
+            }
+        }
+
+        if let Err(error) = self.check_acyclic() {
+            out.push(Diagnostic::error(
+                "cycle",
+                self.name.clone(),
+                workflow_error_reason(&error),
+                "remove one dependency in the cycle so the run can start",
+            ));
+        }
+
+        let mut repair_named_by: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+        for step in &self.steps {
+            if let Some(target) = step.on_conflict.as_deref() {
+                self.collect_repair_diagnostics(
+                    step,
+                    target,
+                    "conflict",
+                    &mut repair_named_by,
+                    out,
+                );
+            }
+            if let Some(target) = step.on_gate_failed.as_deref() {
+                self.collect_repair_diagnostics(
+                    step,
+                    target,
+                    "gate-failure",
+                    &mut repair_named_by,
+                    out,
+                );
+            }
+        }
+
+        for step in &self.steps {
+            for edge in &step.edges {
+                if edge.to == step.id {
+                    out.push(Diagnostic::error(
+                        "edge-self",
+                        step.id.clone(),
+                        format!("step `{}` has an edge back to itself", step.id),
+                        "point the edge at an earlier step instead of the sender itself",
+                    ));
+                }
+                if self.step(&edge.to).is_none() {
+                    out.push(Diagnostic::error(
+                        "edge-unknown-target",
+                        step.id.clone(),
+                        format!(
+                            "step `{}` has an edge to `{}`, which is not in the graph",
+                            step.id, edge.to
+                        ),
+                        format!(
+                            "add step `{}` or point the edge at a step that exists",
+                            edge.to
+                        ),
+                    ));
+                }
+                if step.kind == StepKind::Merge {
+                    out.push(Diagnostic::error(
+                        "edge-merge",
+                        step.id.clone(),
+                        format!(
+                            "merge step `{}` has an edge to `{}`; a merge either lands or fails",
+                            step.id, edge.to
+                        ),
+                        format!("remove the edge to `{}`; a merge is a barrier", edge.to),
+                    ));
+                }
+                if step.kind == StepKind::Cleanup {
+                    out.push(Diagnostic::error(
+                        "edge-cleanup",
+                        step.id.clone(),
+                        format!(
+                            "cleanup step `{}` has an edge to `{}`; the run's housekeeping runs \
+                             once, at the close",
+                            step.id, edge.to
+                        ),
+                        format!(
+                            "remove the edge to `{}`; cleanup runs once at the close",
+                            edge.to
+                        ),
+                    ));
+                }
+                if edge.max == Some(0) {
+                    out.push(Diagnostic::error(
+                        "edge-budget-zero",
+                        step.id.clone(),
+                        format!(
+                            "step `{}` has an edge to `{}` with a budget of 0; an edge needs a \
+                             budget of at least 1",
+                            step.id, edge.to
+                        ),
+                        "set `max = 1` or more, or remove the edge",
+                    ));
+                }
+                if !edge.when.fits(step.kind) {
+                    out.push(Diagnostic::error(
+                        "edge-trigger-mismatch",
+                        step.id.clone(),
+                        format!(
+                            "step `{}` is a {} step, so it can never raise `{}`; that trigger \
+                             belongs to a {} step",
+                            step.id,
+                            kind_word(step.kind),
+                            edge.when.as_str(),
+                            trigger_owner(edge.when)
+                        ),
+                        format!(
+                            "move the edge to a {} step or use a trigger a {} can raise",
+                            trigger_owner(edge.when),
+                            kind_word(step.kind)
+                        ),
+                    ));
+                }
+                if matches!(edge.when, Trigger::VerdictChanges | Trigger::VerdictReady)
+                    && step.produces.is_none()
+                {
+                    out.push(Diagnostic::error(
+                        "edge-verdict-no-artifact",
+                        step.id.clone(),
+                        format!(
+                            "step `{}` has a `{}` edge but writes no artifact; the verdict travels \
+                             in the file it produces",
+                            step.id,
+                            edge.when.as_str()
+                        ),
+                        "add a `produces` path so the verdict file exists",
+                    ));
+                }
+            }
+            let mut seen = BTreeSet::new();
+            for edge in &step.edges {
+                if !seen.insert(edge.key()) {
+                    out.push(Diagnostic::error(
+                        "edge-duplicate",
+                        step.id.clone(),
+                        format!(
+                            "step `{}` declares the edge `{}` twice",
+                            step.id,
+                            edge.key()
+                        ),
+                        "remove one of the duplicate edges",
+                    ));
+                }
+            }
+            let mut triggers = BTreeSet::new();
+            for edge in &step.edges {
+                if !triggers.insert(edge.when.as_str()) {
+                    out.push(Diagnostic::error(
+                        "edge-duplicate-trigger",
+                        step.id.clone(),
+                        format!(
+                            "step `{}` declares the trigger `{}` twice; the scheduler takes the \
+                             first edge for a trigger, so the second could never fire",
+                            step.id,
+                            edge.when.as_str()
+                        ),
+                        "keep one edge per trigger",
+                    ));
+                }
+            }
+        }
+
+        for step in self.enabled_steps() {
+            if step.kind == StepKind::Harness
+                && step
+                    .skill
+                    .as_deref()
+                    .is_none_or(|skill| skill.trim().is_empty())
+            {
+                out.push(Diagnostic::error(
+                    "harness-no-skill",
+                    step.id.clone(),
+                    format!("harness step `{}` has no skill", step.id),
+                    format!(
+                        "add a shipped `skill` to step `{}` or set `enabled = false`",
+                        step.id
+                    ),
+                ));
+            }
+            if step.kind == StepKind::Gate
+                && step
+                    .command
+                    .as_deref()
+                    .is_none_or(|command| command.trim().is_empty())
+            {
+                out.push(Diagnostic::error(
+                    "gate-no-command",
+                    step.id.clone(),
+                    format!("gate step `{}` has no command", step.id),
+                    format!(
+                        "add the repository's check command to `command` on step `{}`, or set \
+                         `enabled = false`",
+                        step.id
+                    ),
+                ));
+            }
+            if step.kind == StepKind::Gate
+                && step
+                    .command_windows
+                    .as_deref()
+                    .is_some_and(|command| command.trim().is_empty())
+            {
+                out.push(Diagnostic::error(
+                    "gate-blank-windows-command",
+                    step.id.clone(),
+                    format!(
+                        "gate step `{}` has a blank command_windows; remove it or write the \
+                         Windows command",
+                        step.id
+                    ),
+                    format!(
+                        "write the Windows command or remove `command_windows` on step `{}`",
+                        step.id
+                    ),
+                ));
+            }
+            if step.declared_effort().is_some() && step.declared_model().is_none() {
+                out.push(Diagnostic::error(
+                    "effort-without-model",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` names an effort but no model; an effort is one of a model's \
+                         variants",
+                        step.id
+                    ),
+                    format!(
+                        "set `model` beside `effort` on step `{}`, or remove `effort`",
+                        step.id
+                    ),
+                ));
+            }
+        }
+
+        self.collect_lint_findings(out);
+    }
+
+    /// Collect the lint findings beyond the validation contract.
+    fn collect_lint_findings(&self, out: &mut Vec<Diagnostic>) {
+        let enabled: Vec<&Step> = self.enabled_steps().collect();
+        // REPLACE placeholders and zero timeouts on enabled gates.
+        for step in &enabled {
+            if let Some(field) = step.placeholder_command() {
+                let write = if field == "command" {
+                    "write the repository's own command".to_owned()
+                } else {
+                    format!("write the repository's own `{field}` command")
+                };
+                out.push(Diagnostic::error(
+                    "replace-placeholder",
+                    step.id.clone(),
+                    format!(
+                        "gate step `{}` still has an unfilled REPLACE: placeholder in `{field}`; \
+                         write the repository's own command before saving or adding the flow",
+                        step.id
+                    ),
+                    format!(
+                        "{write} (see docs/flow-example/GUIDE.md for recipes), or set \
+                         `enabled = false` to park the step"
+                    ),
+                ));
+            }
+            if step.kind == StepKind::Gate && step.timeout_secs == Some(0) {
+                out.push(Diagnostic::error(
+                    "gate-timeout-zero",
+                    step.id.clone(),
+                    format!(
+                        "gate step `{}` has `timeout_secs = 0`, so it is killed before it can pass",
+                        step.id
+                    ),
+                    "set `timeout_secs` to a positive number of seconds, or remove it to use the 900 s default",
+                ));
+            }
+            if step.id.contains('=') {
+                out.push(Diagnostic::warning(
+                    "step-id-equals",
+                    step.id.clone(),
+                    format!(
+                        "step id `{}` contains `=`; task-window labels in `run.md` split on `=` \
+                         and a restart window naming it may be lost on reload",
+                        step.id
+                    ),
+                    "rename the step id without `=`",
+                ));
+            }
+        }
+
+        // `produces` collisions and overwrites of engine-owned files.
+        let artifacts: Vec<(String, String, bool)> = enabled
+            .iter()
+            .filter_map(|step| {
+                let produces = match step.produces.as_deref() {
+                    Some(path) => path,
+                    None if step.kind == StepKind::Summary => "summary.md",
+                    None => return None,
+                };
+                Some((step.id.clone(), artifact_key(produces), step.per_task))
+            })
+            .collect();
+        let mut reported_collisions: BTreeSet<String> = BTreeSet::new();
+        for (step_id, key, _) in &artifacts {
+            if key == "run.md" || key == "workflow.toml" {
+                let what = if key == "run.md" {
+                    "the engine writes as the run record"
+                } else {
+                    "the engine writes as the pinned workflow"
+                };
+                out.push(Diagnostic::error(
+                    "produces-reserved",
+                    step_id.clone(),
+                    format!(
+                        "step `{step_id}` produces `{key}`, which {what}; a step artifact would \
+                         overwrite it"
+                    ),
+                    format!(
+                        "choose another artifact path (for example `step-{step_id}.md`); `run.md` \
+                         and `workflow.toml` belong to the engine"
+                    ),
+                ));
+            }
+        }
+        for (index, (left_id, left_key, left_per_task)) in artifacts.iter().enumerate() {
+            for (right_id, right_key, right_per_task) in artifacts.iter().skip(index + 1) {
+                let collision = if left_per_task == right_per_task {
+                    (left_key == right_key).then(|| left_key.clone())
+                } else {
+                    let (per_task_step, per_task_key, wide_key) = if *left_per_task {
+                        (left_id, left_key, right_key)
+                    } else {
+                        (right_id, right_key, left_key)
+                    };
+                    (0..=999).find_map(|number| {
+                        let expanded = artifact_key(&crate::run::steps::with_task_number(
+                            per_task_key,
+                            number,
+                        ));
+                        (expanded == *wide_key)
+                            .then(|| format!("{expanded} (task {number:02} of `{per_task_step}`)"))
+                    })
+                };
+                if let Some(path) = collision {
+                    let pair = format!("{left_id}|{right_id}");
+                    if reported_collisions.insert(pair) {
+                        out.push(Diagnostic::error(
+                            "produces-collision",
+                            path.clone(),
+                            format!(
+                                "steps `{left_id}` and `{right_id}` both write `{path}` in the \
+                                 issue folder; the later writer overwrites the other's artifact"
+                            ),
+                            format!(
+                                "give one of `{left_id}` and `{right_id}` a different `produces` \
+                                 path, or disable one of them"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Duplicate gate commands.
+        let mut commands: BTreeMap<String, String> = BTreeMap::new();
+        for step in &enabled {
+            if step.placeholder_command().is_some() {
+                continue;
+            }
+            let Some(command) = effective_command(step) else {
+                continue;
+            };
+            let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
+            if normalized.is_empty() {
+                continue;
+            }
+            if let Some(first) = commands.get(&normalized) {
+                out.push(Diagnostic::warning(
+                    "duplicate-gate-command",
+                    step.id.clone(),
+                    format!(
+                        "gate steps `{first}` and `{}` both run the same command: `{normalized}`",
+                        step.id
+                    ),
+                    format!(
+                        "remove one gate, or give `{}` and `{first}` distinct checks if they \
+                         measure different things",
+                        step.id
+                    ),
+                ));
+            } else {
+                commands.insert(normalized, step.id.clone());
+            }
+        }
+
+        // Edges to non-ancestors and to disabled steps.
+        for step in &self.steps {
+            if step.edges.is_empty() {
+                continue;
+            }
+            let ancestors = self.ancestors(step);
+            for edge in &step.edges {
+                let Some(target) = self.step(&edge.to) else {
+                    continue;
+                };
+                if !ancestors.contains(target.id.as_str()) {
+                    out.push(Diagnostic::warning(
+                        "edge-non-ancestor",
+                        step.id.clone(),
+                        format!(
+                            "step `{}` has an edge to `{}`, which is not an ancestor of `{}`; \
+                             taking it un-completes `{}` and everything that reads it, so it can \
+                             re-run unrelated steps",
+                            step.id, edge.to, step.id, edge.to
+                        ),
+                        format!(
+                            "point the edge at a step `{}` depends on, or confirm the wider span \
+                             is intended (ADR-0023)",
+                            step.id
+                        ),
+                    ));
+                }
+                if !target.enabled {
+                    out.push(Diagnostic::warning(
+                        "edge-target-disabled",
+                        step.id.clone(),
+                        format!(
+                            "step `{}` has an edge to `{}`, which is disabled and never runs",
+                            step.id, edge.to
+                        ),
+                        format!("enable `{}` or remove the edge from `{}`", edge.to, step.id),
+                    ));
+                }
+            }
+        }
+
+        // Steps that can never become ready because a dependency is missing or
+        // forms a cycle.
+        for step in &enabled {
+            let mut path = Vec::new();
+            if let Some(reason) = self.unreachable_reason(&step.id, &mut path) {
+                out.push(Diagnostic::warning(
+                    "step-unreachable",
+                    step.id.clone(),
+                    format!("step `{}` can never become ready: {reason}", step.id),
+                    format!(
+                        "fix the dependencies of `{}` (remove the cycle or name an existing step) \
+                         so the step can start",
+                        step.id
+                    ),
+                ));
+            }
+        }
+
+        // Per-task gates off the merge path are bypassed after a rebase.
+        let has_merge = self
+            .steps
+            .iter()
+            .any(|step| step.enabled && step.kind == StepKind::Merge);
+        if has_merge {
+            for step in &enabled {
+                if step.kind == StepKind::Gate && step.per_task && !self.precedes_merge(step) {
+                    out.push(Diagnostic::warning(
+                        "gate-off-merge-path",
+                        step.id.clone(),
+                        format!(
+                            "gate step `{}` is per-task but is not an ancestor of a merge step; \
+                             the merge queue only re-runs gates the merge depends on, so a merged \
+                             tree can bypass this check",
+                            step.id
+                        ),
+                        format!(
+                            "make the merge wait for `{}` (place it before the merge or list it \
+                             in the merge's `depends_on`), or accept that it only checks the task \
+                             branch before the rebase",
+                            step.id
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The reason an enabled step can never become ready, if any.
+    fn unreachable_reason(&self, id: &str, path: &mut Vec<String>) -> Option<String> {
+        if let Some(position) = path.iter().position(|entry| entry == id) {
+            let mut cycle = path[position..].to_vec();
+            cycle.push(id.to_owned());
+            return Some(format!(
+                "its dependencies form a cycle: {}",
+                cycle.join(" -> ")
+            ));
+        }
+        let step = self.step(id)?;
+        path.push(id.to_owned());
+        for dependency in self.dependencies(step) {
+            match self.step(&dependency) {
+                None => {
+                    path.pop();
+                    return Some(format!("its dependency `{dependency}` is not in the graph"));
+                }
+                Some(dependency_step) => {
+                    if let Some(reason) = self.unreachable_reason(&dependency_step.id, path) {
+                        path.pop();
+                        return Some(format!(
+                            "its dependency `{dependency}` cannot run: {reason}"
+                        ));
+                    }
+                }
+            }
+        }
+        path.pop();
+        None
+    }
+
+    /// Collected checks for one merge's named repair step (ADR-0020/ADR-0024).
+    fn collect_repair_diagnostics(
+        &self,
+        step: &Step,
+        target: &str,
+        role: &'static str,
+        named_by: &mut BTreeMap<String, (String, &'static str)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if step.kind != StepKind::Merge {
+            out.push(Diagnostic::error(
+                "repair-not-merge",
+                step.id.clone(),
+                format!(
+                    "step `{}` names a {role} step but is not a merge step; only a merge can \
+                     name one",
+                    step.id
+                ),
+                format!(
+                    "remove `{role}` step name from `{}` or make it a merge step",
+                    step.id
+                ),
+            ));
+            return;
+        }
+        let Some((target_index, target_step)) = self
+            .steps
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| candidate.id == target)
+        else {
+            out.push(Diagnostic::error(
+                "repair-step-missing",
+                step.id.clone(),
+                format!(
+                    "merge step `{}` names {role} step `{target}`, which is not in the graph",
+                    step.id
+                ),
+                format!(
+                    "add step `{target}` or remove the {role} name from `{}`",
+                    step.id
+                ),
+            ));
+            return;
+        };
+        if target_step.id == step.id {
+            out.push(Diagnostic::error(
+                "repair-step-self",
+                step.id.clone(),
+                format!("merge step `{}` names itself as its {role} step", step.id),
+                format!("name a harness step after the merge, not the merge itself"),
+            ));
+            return;
+        }
+        if !target_step.enabled {
+            out.push(Diagnostic::error(
+                "repair-step-disabled",
+                step.id.clone(),
+                format!(
+                    "merge step `{}` names {role} step `{target}`, which is disabled; the step \
+                     that handles a {role} must be enabled",
+                    step.id
+                ),
+                format!(
+                    "set `enabled = true` on step `{target}` or remove it from `{}`",
+                    step.id
+                ),
+            ));
+            return;
+        }
+        if !target_step.per_task {
+            out.push(Diagnostic::error(
+                "repair-step-not-per-task",
+                step.id.clone(),
+                format!("{role} step `{target}` must be per_task, because it runs for one task"),
+                format!("set `per_task = true` on step `{target}`"),
+            ));
+            return;
+        }
+        if target_step.kind != StepKind::Harness {
+            out.push(Diagnostic::error(
+                "repair-step-not-harness",
+                step.id.clone(),
+                format!(
+                    "{role} step `{target}` must be a harness step, because it runs in a session"
+                ),
+                format!("set `kind = \"harness\"` on step `{target}`"),
+            ));
+            return;
+        }
+        if !step.enabled {
+            out.push(Diagnostic::error(
+                "repair-step-merge-disabled",
+                step.id.clone(),
+                format!(
+                    "{role} step `{target}` is enabled but merge step `{}` is disabled; enabling \
+                     it alone would run it as an ordinary step",
+                    step.id
+                ),
+                format!("enable merge step `{}` or disable `{target}`", step.id),
+            ));
+            return;
+        }
+        let merge_index = self
+            .steps
+            .iter()
+            .position(|candidate| candidate.id == step.id)
+            .unwrap_or(self.steps.len());
+        if target_index <= merge_index {
+            out.push(Diagnostic::error(
+                "repair-step-order",
+                step.id.clone(),
+                format!(
+                    "{role} step `{target}` must be declared after merge step `{}`, so the \
+                     scheduler has no task to give it",
+                    step.id
+                ),
+                format!("move step `{target}` after merge step `{}`", step.id),
+            ));
+            return;
+        }
+        if !self
+            .dependencies(target_step)
+            .iter()
+            .any(|dependency| dependency == &step.id)
+        {
+            out.push(Diagnostic::error(
+                "repair-step-dependency",
+                step.id.clone(),
+                format!(
+                    "{role} step `{target}` must wait for merge step `{}`; otherwise the \
+                     scheduler would give it ordinary work",
+                    step.id
+                ),
+                format!("make step `{target}` depend on merge step `{}`", step.id),
+            ));
+            return;
+        }
+        let mut ancestors = BTreeSet::new();
+        self.ancestors_into(step, &mut ancestors);
+        if ancestors.contains(target) {
+            out.push(Diagnostic::error(
+                "repair-step-ancestor",
+                step.id.clone(),
+                format!(
+                    "merge step `{}` names {role} step `{target}`, which is a step it waits for; \
+                     the {role} step runs inside the merge's turn",
+                    step.id
+                ),
+                format!(
+                    "remove `{target}` from merge step `{}`'s transitive dependencies",
+                    step.id
+                ),
+            ));
+            return;
+        }
+        if let Some((first, first_role)) =
+            named_by.insert(target.to_owned(), (step.id.clone(), role))
+        {
+            if first_role == role {
+                out.push(Diagnostic::error(
+                    "repair-step-duplicate",
+                    step.id.clone(),
+                    format!(
+                        "{role} step `{target}` is named by merge steps `{first}` and `{}`; a \
+                         merge names one {role} step",
+                        step.id
+                    ),
+                    format!("keep one merge's {role} step and remove the other reference"),
+                ));
+            } else {
+                out.push(Diagnostic::error(
+                    "repair-step-duplicate",
+                    step.id.clone(),
+                    format!(
+                        "step `{target}` is named as the {first_role} step of merge `{first}` and \
+                         as the {role} step of merge `{}`; a repair step belongs to at most one \
+                         merge, in one role",
+                        step.id
+                    ),
+                    format!("give each merge its own repair step"),
+                ));
+            }
+        }
     }
 
     /// One merge's named repair step, checked against the shape that lets it
@@ -1635,6 +3101,45 @@ impl Workflow {
     }
 }
 
+/// The raw reason inside an engine error, without the enum's display prefix.
+fn workflow_error_reason(error: &Error) -> String {
+    match error {
+        Error::Workflow(reason) => reason.clone(),
+        Error::Unsupported(reason) => (*reason).to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// The command an enabled gate runs on this platform, trimmed.
+fn effective_command(step: &Step) -> Option<&str> {
+    if step.kind != StepKind::Gate {
+        return None;
+    }
+    let windows = step
+        .command_windows
+        .as_deref()
+        .filter(|command| !command.trim().is_empty());
+    let selected = if cfg!(windows) {
+        windows.or(step.command.as_deref())
+    } else {
+        step.command.as_deref()
+    };
+    selected
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+}
+
+/// A produces path normalized for comparison: `.` components dropped and
+/// separators shown as `/` so the same file has one key on every platform.
+fn artifact_key(path: &str) -> String {
+    Path::new(path)
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// The cycle as a readable path, for [`Error::Workflow`].
 fn cycle_error(stack: &[String], id: &str) -> Error {
     let start = stack.iter().position(|entry| entry == id).unwrap_or(0);
@@ -1658,6 +3163,218 @@ fn kind_word(kind: StepKind) -> &'static str {
         StepKind::Summary => "summary",
         StepKind::Cleanup => "cleanup",
     }
+}
+
+/// The question-shape findings for one step (ADR-0034).
+///
+/// [`Workflow::validate`] and [`Workflow::diagnostics`] share this one list so
+/// a graph is refused with exactly the words the editor and doctor show. The
+/// checks are structural: they apply whether or not the step is enabled.
+fn question_shape_findings(step: &Step) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let id = step.id.as_str();
+    if step.kind != StepKind::Question {
+        if step.ask.is_some() {
+            out.push(Diagnostic::error(
+                "non-question-field",
+                step.id.clone(),
+                format!("step `{id}` carries `ask` but is not a question step"),
+                format!("remove `ask` or set `kind = \"question\"` on step `{id}`"),
+            ));
+        }
+        if step.options.is_some() {
+            out.push(Diagnostic::error(
+                "non-question-field",
+                step.id.clone(),
+                format!("step `{id}` carries `options` but is not a question step"),
+                format!("remove `options` or set `kind = \"question\"` on step `{id}`"),
+            ));
+        }
+        return out;
+    }
+    let ask_word = step.ask.as_deref().unwrap_or(DEFAULT_QUESTION_ASK);
+    let Some(ask) = QuestionAsk::parse(ask_word) else {
+        out.push(Diagnostic::error(
+            "question-ask-unknown",
+            step.id.clone(),
+            format!(
+                "question step `{id}` asks `{ask_word}`, which is not a question shape; use \
+                 `approve`, `select`, `multi` or `text`"
+            ),
+            format!(
+                "set `ask` on question step `{id}` to `approve`, `select`, `multi` or `text`, \
+                 or remove it for `approve`"
+            ),
+        ));
+        return out;
+    };
+    match ask {
+        QuestionAsk::Approve | QuestionAsk::Text => {
+            if step.options.is_some() {
+                let why = if ask == QuestionAsk::Approve {
+                    "`approve` offers only `yes` and `no`"
+                } else {
+                    "a `text` question takes free text, not options"
+                };
+                out.push(Diagnostic::error(
+                    "question-options-not-allowed",
+                    step.id.clone(),
+                    format!(
+                        "question step `{id}` asks `{}` and carries `options`, but {why}",
+                        ask.as_str()
+                    ),
+                    format!("remove `options` from question step `{id}`"),
+                ));
+            }
+        }
+        QuestionAsk::Select | QuestionAsk::Multi => {
+            let kind = ask.as_str();
+            match step.options.as_deref() {
+                None => out.push(Diagnostic::error(
+                    "question-options-missing",
+                    step.id.clone(),
+                    format!("question step `{id}` asks `{kind}` but declares no `options`"),
+                    format!(
+                        "add `options = [\"A\", \"B\"]` to question step `{id}` (1 to \
+                         {MAX_QUESTION_OPTIONS} unique, trimmed choices)"
+                    ),
+                )),
+                Some([]) => out.push(Diagnostic::error(
+                    "question-options-empty",
+                    step.id.clone(),
+                    format!("question step `{id}` asks `{kind}` with an empty `options` list"),
+                    format!(
+                        "list 1 to {MAX_QUESTION_OPTIONS} unique, non-empty options on question \
+                         step `{id}`"
+                    ),
+                )),
+                Some(options) => {
+                    if options.len() > MAX_QUESTION_OPTIONS {
+                        out.push(Diagnostic::error(
+                            "question-options-count",
+                            step.id.clone(),
+                            format!(
+                                "question step `{id}` lists {} options; at most \
+                                 {MAX_QUESTION_OPTIONS} are allowed",
+                                options.len()
+                            ),
+                            format!(
+                                "keep the {MAX_QUESTION_OPTIONS} options the question most needs \
+                                 and remove the rest"
+                            ),
+                        ));
+                    }
+                    let mut seen: BTreeSet<&str> = BTreeSet::new();
+                    for (index, option) in options.iter().enumerate() {
+                        let trimmed = option.trim();
+                        if trimmed.is_empty() {
+                            out.push(Diagnostic::error(
+                                "question-options-empty-entry",
+                                step.id.clone(),
+                                format!(
+                                    "question step `{id}` has an empty option at index {index}"
+                                ),
+                                format!(
+                                    "remove the empty option or write a value on question step \
+                                     `{id}`"
+                                ),
+                            ));
+                            continue;
+                        }
+                        if option != trimmed {
+                            out.push(Diagnostic::error(
+                                "question-options-untrimmed",
+                                step.id.clone(),
+                                format!(
+                                    "question step `{id}` option `{option}` has leading or \
+                                     trailing whitespace; write options trimmed"
+                                ),
+                                format!("trim option `{option}` to `{trimmed}`"),
+                            ));
+                        }
+                        let length = option.chars().count();
+                        if length > MAX_QUESTION_OPTION_CHARS {
+                            out.push(Diagnostic::error(
+                                "question-options-too-long",
+                                step.id.clone(),
+                                format!(
+                                    "question step `{id}` option `{trimmed}` is {length} \
+                                     characters; the limit is {MAX_QUESTION_OPTION_CHARS}"
+                                ),
+                                format!(
+                                    "shorten the option to at most {MAX_QUESTION_OPTION_CHARS} \
+                                     characters"
+                                ),
+                            ));
+                        }
+                        if option.contains(',') {
+                            out.push(Diagnostic::error(
+                                "question-options-character",
+                                step.id.clone(),
+                                format!(
+                                    "question step `{id}` option `{option}` contains a comma; \
+                                     options are comma-separated in the question file and multi \
+                                     answers"
+                                ),
+                                format!("remove the comma from option `{option}`"),
+                            ));
+                        } else if option.chars().any(|character| {
+                            character == '\n' || character == '\r' || character.is_control()
+                        }) {
+                            out.push(Diagnostic::error(
+                                "question-options-character",
+                                step.id.clone(),
+                                format!(
+                                    "question step `{id}` option `{option:?}` contains a line \
+                                     break or control character"
+                                ),
+                                format!(
+                                    "remove the line break or control character from option \
+                                     `{option:?}`"
+                                ),
+                            ));
+                        }
+                        if !seen.insert(option.as_str()) {
+                            out.push(Diagnostic::error(
+                                "question-options-duplicate",
+                                step.id.clone(),
+                                format!(
+                                    "question step `{id}` lists the option `{option}` more than \
+                                     once"
+                                ),
+                                format!(
+                                    "keep one `{option}` on question step `{id}` and remove the \
+                                     duplicate"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ask.is_typed() {
+        for edge in &step.edges {
+            if matches!(edge.when, Trigger::AnswerYes | Trigger::AnswerNo) {
+                out.push(Diagnostic::error(
+                    "edge-typed-answer",
+                    step.id.clone(),
+                    format!(
+                        "question step `{id}` asks `{}`, which has no yes/no answer, so it \
+                         cannot raise `{}`",
+                        ask.as_str(),
+                        edge.when.as_str()
+                    ),
+                    format!(
+                        "remove the `{}` edge from question step `{id}`; a typed question \
+                         proceeds to its dependents once a valid answer is recorded",
+                        edge.when.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// The kind of step a trigger belongs to, for an error a person reads.
@@ -1707,6 +3424,8 @@ mod tests {
             produces: None,
             edges: Vec::new(),
             per_task: false,
+            ask: None,
+            options: None,
             mode: None,
             push: false,
             on_conflict: None,
@@ -2034,6 +3753,63 @@ depends_on = ["code"]
                 .contains("gate step `check` has no command"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_enabled_gate_cannot_keep_a_replace_placeholder() {
+        let mut gate = step("check", StepKind::Gate, &[]);
+        gate.command = Some("REPLACE: the repository's test command".to_owned());
+        let graph = workflow(vec![gate]);
+        // The generic graph validation accepts the example skeleton's shape.
+        graph
+            .validate()
+            .expect("generic validation accepts a placeholder");
+        let error = graph
+            .validate_no_placeholders()
+            .expect_err("the save/add check refuses a placeholder");
+        let message = error.to_string();
+        assert!(message.contains("gate step `check`"), "{message}");
+        assert!(message.contains("REPLACE:"), "{message}");
+        assert!(message.contains("command"), "{message}");
+    }
+
+    #[test]
+    fn a_disabled_gate_may_keep_its_placeholder_and_enabling_it_is_refused() {
+        // The shipped default menu is saved with every step off: a parked
+        // placeholder is the menu itself, not a gate that will run.
+        let mut parked = step("check", StepKind::Gate, &[]);
+        parked.command = Some("REPLACE: the repository's test command".to_owned());
+        parked.enabled = false;
+        let graph = workflow(vec![parked, step("code", StepKind::Harness, &[])]);
+        graph
+            .validate()
+            .expect("a disabled placeholder gate is parked, not run");
+        graph
+            .validate_no_placeholders()
+            .expect("a parked placeholder gate is allowed");
+
+        let mut on = graph.clone();
+        on.steps[0].enabled = true;
+        on.validate().expect("structural validation still passes");
+        let error = on
+            .validate_no_placeholders()
+            .expect_err("an enabled placeholder gate is refused");
+        assert!(error.to_string().contains("REPLACE:"), "{error}");
+    }
+
+    #[test]
+    fn a_windows_gate_command_cannot_keep_a_replace_placeholder() {
+        let mut gate = step("check", StepKind::Gate, &[]);
+        gate.command = Some("cargo test".to_owned());
+        gate.command_windows = Some("REPLACE: the repository's Windows test command".to_owned());
+        let graph = workflow(vec![gate]);
+        graph
+            .validate()
+            .expect("generic validation accepts a placeholder");
+        let error = graph.validate_no_placeholders().expect_err("placeholder");
+        let message = error.to_string();
+        assert!(message.contains("command_windows"), "{message}");
+        assert!(message.contains("REPLACE:"), "{message}");
     }
 
     #[test]
@@ -2370,12 +4146,23 @@ agent = "warp-flow-demo-7f3a"
     }
 
     #[test]
-    fn the_pr_merge_mode_is_refused() {
+    fn the_pr_merge_mode_is_opt_in_and_refuses_push() {
         let mut merge = step("merge", StepKind::Merge, &[]);
         merge.per_task = true;
         merge.mode = Some("pr".to_owned());
-        let error = workflow(vec![merge]).validate().expect_err("pr");
-        assert!(error.to_string().contains("not implemented"), "{error}");
+        workflow(vec![merge.clone()]).validate().expect("pr");
+        merge.push = true;
+        let error = workflow(vec![merge.clone()])
+            .validate()
+            .expect_err("pr + push");
+        assert!(
+            error.to_string().contains("mode") && error.to_string().contains("push"),
+            "{error}"
+        );
+        merge.push = false;
+        merge.mode = Some("bogus".to_owned());
+        let error = workflow(vec![merge]).validate().expect_err("unknown mode");
+        assert!(error.to_string().contains("unknown mode"), "{error}");
     }
 
     #[test]
@@ -3438,5 +5225,529 @@ reviewer_read_only = false
         assert!(text.contains("reviewer_read_only = false"), "{text}");
         let again = Workflow::parse(&text).expect("re-parses");
         assert!(!again.reviewer_read_only);
+    }
+
+    #[test]
+    fn saving_env_repo_map_and_reviewer_only_changes_appends_a_revision() {
+        // The editor owns `[env]`, `repo_map` and the retired
+        // `reviewer_read_only` switch too: a save that only changes one of
+        // them is a real revision, not a no-op the editor silently drops.
+        let dir = crate::test_support::TempDir::new();
+        let path = crate::layout::workflow_file(dir.path());
+        let graph = workflow(vec![step("analyze", StepKind::Harness, &[])]);
+        graph.write(&path).expect("write");
+
+        let mut env_changed = graph.clone();
+        env_changed
+            .env
+            .insert("PATH".to_owned(), "/opt/toolchain/bin".to_owned());
+        let saved = env_changed.save(&path).expect("env save");
+        assert_eq!(saved.revision, graph.revision + 1);
+        let on_disk = Workflow::read(&path).expect("read");
+        assert_eq!(
+            on_disk.env.get("PATH").map(String::as_str),
+            Some("/opt/toolchain/bin")
+        );
+
+        let mut cmd_changed = saved.clone();
+        cmd_changed.repo_map_cmd = Some("ctags -R".to_owned());
+        let saved = cmd_changed.save(&path).expect("repo_map_cmd save");
+        assert_eq!(saved.revision, graph.revision + 2);
+        assert_eq!(
+            Workflow::read(&path).expect("read").repo_map_cmd.as_deref(),
+            Some("ctags -R")
+        );
+
+        let mut map_changed = saved.clone();
+        map_changed.repo_map.enabled = Some(false);
+        let saved = map_changed.save(&path).expect("repo_map save");
+        assert_eq!(saved.revision, graph.revision + 3);
+        assert_eq!(
+            Workflow::read(&path).expect("read").repo_map.enabled,
+            Some(false)
+        );
+
+        let mut reviewer_changed = saved.clone();
+        reviewer_changed.reviewer_read_only = false;
+        let saved = reviewer_changed.save(&path).expect("reviewer save");
+        assert_eq!(saved.revision, graph.revision + 4);
+        assert!(!Workflow::read(&path).expect("read").reviewer_read_only);
+    }
+
+    #[test]
+    fn diagnostics_collect_every_validation_refusal_with_fixes() {
+        let workflow = parse(
+            r#"
+schema = 3
+name = "broken"
+revision = 1
+max_parallel = 0
+
+[[step]]
+id = "bad id"
+kind = "gate"
+command = ""
+depends_on = ["missing"]
+
+[[step]]
+id = "bad id"
+kind = "harness"
+skill = "code"
+"#,
+        );
+        // The engine's strict validation keeps stopping at the first refusal.
+        assert!(workflow.validate().is_err());
+        let findings = workflow.diagnostics();
+        assert!(
+            findings
+                .first()
+                .is_some_and(|finding| finding.severity == Severity::Error),
+            "blocking findings sort first: {findings:?}"
+        );
+        let codes: BTreeSet<&str> = findings.iter().map(|finding| finding.code).collect();
+        for expected in [
+            "max-parallel-zero",
+            "step-id-character",
+            "unknown-dependency",
+            "duplicate-step-id",
+            "gate-no-command",
+        ] {
+            assert!(
+                codes.contains(expected),
+                "missing `{expected}` in {codes:?}"
+            );
+        }
+        assert!(
+            !codes.contains("workflow-invalid"),
+            "the collected pass covers every validate refusal without the fallback: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .filter(|finding| finding.severity == Severity::Error)
+                .count()
+                >= 5,
+            "the collected pass reports several errors: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|finding| !finding.message.is_empty() && !finding.fix.is_empty()),
+            "every finding has a reason and a concrete fix: {findings:?}"
+        );
+        assert_eq!(workflow.lint(), findings, "lint is the diagnostics alias");
+    }
+
+    #[test]
+    fn lint_reports_placeholders_timeouts_collisions_and_non_ancestor_edges() {
+        let workflow = parse(
+            r#"
+schema = 3
+name = "linted"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+produces = "out.md"
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "REPLACE: the repository's test command"
+timeout_secs = 0
+depends_on = ["code"]
+produces = "out.md"
+
+[[step]]
+id = "lint"
+kind = "gate"
+command = "cargo test"
+depends_on = ["test"]
+produces = "run.md"
+
+[[step]]
+id = "other"
+kind = "gate"
+command = "cargo test"
+depends_on = ["code"]
+
+[[step.edges]]
+to = "test"
+when = "gate_failed"
+"#,
+        );
+        // None of these is a structural refusal; validate still accepts the
+        // flow so authoring saves keep working exactly as before.
+        workflow
+            .validate()
+            .expect("the structural contract still accepts the graph");
+        let findings = workflow.diagnostics();
+        let codes: BTreeSet<&str> = findings.iter().map(|finding| finding.code).collect();
+        for expected in [
+            "replace-placeholder",
+            "gate-timeout-zero",
+            "produces-collision",
+            "produces-reserved",
+            "duplicate-gate-command",
+            "edge-non-ancestor",
+        ] {
+            assert!(
+                codes.contains(expected),
+                "missing `{expected}` in {codes:?}"
+            );
+        }
+        let duplicate = findings
+            .iter()
+            .find(|finding| finding.code == "duplicate-gate-command")
+            .expect("duplicate command");
+        assert_eq!(duplicate.severity, Severity::Warning);
+        assert!(
+            duplicate.message.contains("lint") && duplicate.message.contains("other"),
+            "{}",
+            duplicate.message
+        );
+        let edge = findings
+            .iter()
+            .find(|finding| finding.code == "edge-non-ancestor")
+            .expect("non-ancestor edge");
+        assert_eq!(edge.severity, Severity::Warning);
+        assert!(
+            edge.message.contains("other") && edge.message.contains("test"),
+            "{}",
+            edge.message
+        );
+    }
+
+    #[test]
+    fn lint_marks_steps_with_broken_dependencies_unreachable() {
+        let workflow = parse(
+            r#"
+schema = 3
+name = "looping"
+revision = 1
+
+[[step]]
+id = "a"
+kind = "gate"
+command = "true"
+depends_on = ["b"]
+
+[[step]]
+id = "b"
+kind = "gate"
+command = "false"
+depends_on = ["a"]
+
+[[step]]
+id = "c"
+kind = "gate"
+command = "true"
+depends_on = ["missing"]
+"#,
+        );
+        assert!(workflow.validate().is_err());
+        let findings = workflow.diagnostics();
+        let unreachable: BTreeSet<&str> = findings
+            .iter()
+            .filter(|finding| finding.code == "step-unreachable")
+            .map(|finding| finding.subject.as_str())
+            .collect();
+        assert!(
+            unreachable.contains("a") && unreachable.contains("b") && unreachable.contains("c"),
+            "a, b and c can never become ready: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|finding| finding.code == "cycle"),
+            "the collected pass also reports the cycle error: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn lint_warns_about_a_per_task_gate_off_the_merge_path() {
+        let workflow = parse(
+            r#"
+schema = 3
+name = "off-path"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "true"
+per_task = true
+depends_on = ["code"]
+
+[[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+depends_on = ["code"]
+"#,
+        );
+        workflow
+            .validate()
+            .expect("the graph is structurally valid");
+        let findings = workflow.diagnostics();
+        let finding = findings
+            .iter()
+            .find(|finding| finding.code == "gate-off-merge-path")
+            .unwrap_or_else(|| panic!("expected a merge-path warning: {findings:?}"));
+        assert_eq!(finding.severity, Severity::Warning);
+        assert_eq!(finding.subject, "test");
+    }
+
+    #[test]
+    fn question_shapes_default_to_approve_and_accept_every_declared_shape() {
+        let workflow = parse(
+            r#"
+schema = 3
+name = "questions"
+revision = 1
+
+[[step]]
+id = "default-approve"
+kind = "question"
+
+[[step.edges]]
+to = "explicit-approve"
+when = "answer_no"
+max = 2
+
+[[step]]
+id = "explicit-approve"
+kind = "question"
+ask = "approve"
+
+[[step]]
+id = "pick-one"
+kind = "question"
+ask = "select"
+options = ["A", "B"]
+
+[[step]]
+id = "pick-many"
+kind = "question"
+ask = "multi"
+options = ["A", "B", "C"]
+
+[[step]]
+id = "describe"
+kind = "question"
+ask = "text"
+"#,
+        );
+        workflow
+            .validate()
+            .expect("the declared question shapes validate");
+        assert_eq!(
+            workflow.step("default-approve").unwrap().question_ask(),
+            Some(QuestionAsk::Approve)
+        );
+        assert_eq!(
+            workflow.step("pick-one").unwrap().question_ask(),
+            Some(QuestionAsk::Select)
+        );
+        assert_eq!(
+            workflow.step("pick-many").unwrap().question_ask(),
+            Some(QuestionAsk::Multi)
+        );
+        assert_eq!(
+            workflow.step("describe").unwrap().question_ask(),
+            Some(QuestionAsk::Text)
+        );
+        // Default approve and explicit approve are the same shape, and the
+        // answer_no edge is still legal on an approval question.
+        assert_eq!(
+            workflow.step("default-approve").unwrap().question_ask(),
+            workflow.step("explicit-approve").unwrap().question_ask()
+        );
+        assert!(
+            workflow
+                .diagnostics()
+                .iter()
+                .all(|finding| finding.severity != Severity::Error),
+            "a valid typed-question graph has no blocking finding"
+        );
+        // Serialization keeps the new fields only when declared.
+        let text = toml::to_string_pretty(&workflow).expect("serializes");
+        assert!(text.contains("ask = \"select\""), "{text}");
+        assert!(
+            text.contains("options = [\n    \"A\",\n    \"B\",\n]")
+                || text.contains("options = [\"A\", \"B\"]"),
+            "{text}"
+        );
+        let again = Workflow::parse(&text).expect("re-parses");
+        assert_eq!(again, workflow);
+    }
+
+    #[test]
+    fn question_shape_refusals_are_reported_with_fixes() {
+        let workflow = parse(
+            r#"
+schema = 3
+name = "bad-questions"
+revision = 1
+
+[[step]]
+id = "not-a-question"
+kind = "harness"
+skill = "code"
+ask = "approve"
+options = ["A"]
+
+[[step]]
+id = "unknown-ask"
+kind = "question"
+ask = "choose"
+
+[[step]]
+id = "missing-options"
+kind = "question"
+ask = "select"
+
+[[step]]
+id = "empty-options"
+kind = "question"
+ask = "multi"
+options = []
+
+[[step]]
+id = "approve-options"
+kind = "question"
+ask = "approve"
+options = ["A"]
+
+[[step]]
+id = "text-options"
+kind = "question"
+ask = "text"
+options = ["A"]
+
+[[step]]
+id = "too-many"
+kind = "question"
+ask = "select"
+options = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21"]
+
+[[step]]
+id = "bad-entries"
+kind = "question"
+ask = "multi"
+options = ["", " padded", "A, B", "dup", "dup"]
+
+[[step]]
+id = "too-long"
+kind = "question"
+ask = "select"
+options = ["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
+
+[[step]]
+id = "typed-edge"
+kind = "question"
+ask = "select"
+options = ["A", "B"]
+
+[[step.edges]]
+to = "not-a-question"
+when = "answer_no"
+"#,
+        );
+        assert!(workflow.validate().is_err());
+        let findings = workflow.diagnostics();
+        let codes: BTreeSet<&str> = findings.iter().map(|finding| finding.code).collect();
+        for expected in [
+            "non-question-field",
+            "question-ask-unknown",
+            "question-options-missing",
+            "question-options-empty",
+            "question-options-not-allowed",
+            "question-options-count",
+            "question-options-empty-entry",
+            "question-options-untrimmed",
+            "question-options-character",
+            "question-options-duplicate",
+            "question-options-too-long",
+            "edge-typed-answer",
+        ] {
+            assert!(
+                codes.contains(expected),
+                "missing `{expected}` in {} findings: {findings:?}",
+                findings.len()
+            );
+        }
+        assert!(
+            findings.iter().all(|finding| {
+                finding.severity == Severity::Error
+                    && !finding.fix.trim().is_empty()
+                    && !finding.message.trim().is_empty()
+            }),
+            "every question-shape finding is blocking with a reason and a fix: {findings:?}"
+        );
+        // Validation stops at the first finding and uses the same words the
+        // collected pass shows.
+        let refusal = workflow
+            .validate()
+            .expect_err("the invalid question shapes are refused");
+        let reason = workflow_error_reason(&refusal);
+        assert!(
+            findings.iter().any(|finding| finding.message == reason),
+            "validate's first refusal is one of the collected findings: {reason}"
+        );
+        // The edge typed as answer_no belongs to a typed question, not to the
+        // non-question target.
+        let typed_edge = findings
+            .iter()
+            .find(|finding| finding.code == "edge-typed-answer")
+            .expect("typed answer edge");
+        assert_eq!(typed_edge.subject, "typed-edge");
+        assert!(
+            typed_edge.message.contains("answer_no") && typed_edge.fix.contains("remove"),
+            "{typed_edge:?}"
+        );
+    }
+
+    #[test]
+    fn typed_question_edges_are_refused_for_both_answer_triggers() {
+        let workflow = parse(
+            r#"
+schema = 3
+name = "typed-edges"
+revision = 1
+
+[[step]]
+id = "pick"
+kind = "question"
+ask = "select"
+options = ["A", "B"]
+
+[[step.edges]]
+to = "later"
+when = "answer_yes"
+
+[[step.edges]]
+to = "later"
+when = "answer_no"
+
+[[step]]
+id = "later"
+kind = "question"
+"#,
+        );
+        let findings = workflow.diagnostics();
+        let edges: Vec<&Diagnostic> = findings
+            .iter()
+            .filter(|finding| finding.code == "edge-typed-answer")
+            .collect();
+        assert_eq!(edges.len(), 2, "{findings:?}");
+        assert!(edges.iter().all(|finding| finding.subject == "pick"));
+        assert!(workflow.validate().is_err());
     }
 }

@@ -290,6 +290,53 @@ impl RepoWorld {
         );
     }
 
+    /// Seed task `task` as genuinely landed on `main` (ADR-0031): a task
+    /// worktree with one commit, a squash commit carrying the engine's
+    /// `Flow-Branch`/`Flow-Tip` trailers, the task file resolved with its
+    /// `**Merged:**` commit, and a `run.md` whose log records the `merged` row.
+    ///
+    /// A bare `resolved` line no longer settles a task, so probes that need a
+    /// finished task lane must seed this state and resume the runner.
+    fn seed_verified_merge(&self, task: u32, run_status: &str) -> (String, TaskWorktree) {
+        let repo = self.repo();
+        let mut issue = Issue::open(&self.issue).expect("issue opens");
+        let named = issue.task(task).expect("the task exists").clone();
+        let worktree = TaskWorktree::create(&repo, &named).expect("task worktree");
+        let branch = worktree.branch.clone();
+        issue.set_branch(task, &branch).expect("branch recorded");
+        fs::write(
+            worktree.path.join(format!("feature-{task:02}.txt")),
+            "merged work\n",
+        )
+        .expect("feature file");
+        self.git(&worktree.path, &["add", "."]);
+        self.git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+        let tip = self
+            .git(&worktree.path, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        self.git(&self.root, &["merge", "--squash", "--quiet", &branch]);
+        let message = format!(
+            "flow: merge task {task:02} ({branch})\n\nSquashed task branch `{branch}` at \
+             {tip}.\n\nFlow-Branch: {branch}\nFlow-Tip: {tip}\n"
+        );
+        self.git(&self.root, &["commit", "--quiet", "-m", &message]);
+        let commit = self
+            .git(&self.root, &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        issue.set_merged(task, &commit).expect("merged recorded");
+        issue
+            .set_status(task, Status::Resolved)
+            .expect("task resolved");
+        self.write_run(
+            run_status,
+            &format!("| merge | {task:02} | 1 | merged | 2026-01-01T00:01:00Z |\n"),
+        );
+        self.commit_fixture();
+        (branch, worktree)
+    }
+
     fn runner(&self, harness: FakeHarness, max_attempts: u32) -> Runner<FakeHarness> {
         let workflow =
             Workflow::read(layout::pinned_workflow(&self.issue)).expect("workflow parses");
@@ -451,6 +498,13 @@ depends_on = ["review"]
 
 const HELD_TAIL: &str = r#"
 [[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+mode = "local"
+depends_on = ["review"]
+
+[[step]]
 id = "summary"
 kind = "harness"
 skill = "summary"
@@ -472,6 +526,13 @@ depends_on = ["approve-result"]
 /// question and followed by a cleanup that inherits its dependencies from the
 /// file order.
 const RESULT_GATE_TAIL: &str = r#"
+[[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+mode = "local"
+depends_on = ["review"]
+
 [[step]]
 id = "plan-gate"
 kind = "question"
@@ -1194,8 +1255,8 @@ fn restart_from_code_reopens_only_the_selected_task_lane_and_starts_a_fresh_wind
         after_resume.body
     );
     assert!(
-        after_resume.body.contains("| code | 01 | 1 | done |"),
-        "the fresh window records its own attempt 1: {}",
+        after_resume.body.contains("| code | 01 | 3 | done |"),
+        "the fresh window's row carries its durable round (3): {}",
         after_resume.body
     );
     assert_eq!(
@@ -1474,7 +1535,7 @@ fn restart_from_code_refuses_a_missing_code_step_without_mutation() {
     let world = World::new(NO_CODE_WORKFLOW);
     world.task(1, "Only task");
     world.write_run("blocked", "");
-    assert_restart_refused_without_mutation(&world.issue, 1, &["pinned workflow", "code step"]);
+    assert_restart_refused_without_mutation(&world.issue, 1, &["pinned flow", "code step"]);
 }
 
 #[test]
@@ -1871,13 +1932,18 @@ fn restore_last_good_resume_recreates_the_recorded_branch_at_base_and_runs_code_
     );
     assert_eq!(
         run.body.matches("| code | 01 | 1 | done |").count(),
-        2,
-        "the old attempt and the fresh attempt are both recorded: {}",
+        1,
+        "the old attempt stays in the journal: {}",
         run.body
     );
     assert!(
-        run.body.contains("| review | 01 | 1 | done |"),
-        "the fresh review row is recorded: {}",
+        run.body.contains("| code | 01 | 2 | done |"),
+        "the fresh code attempt carries its durable round: {}",
+        run.body
+    );
+    assert!(
+        run.body.contains("| review | 01 | 2 | done |"),
+        "the fresh review row carries its durable round: {}",
         run.body
     );
     assert_eq!(
@@ -1905,6 +1971,152 @@ fn restore_last_good_resume_recreates_the_recorded_branch_at_base_and_runs_code_
             );
         }
     }
+}
+
+/// The first executable `git` on the current `PATH`, for the wrapper script.
+#[cfg(unix)]
+fn real_git_path() -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join("git");
+        let executable = fs::metadata(&candidate)
+            .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if executable {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    panic!("git must be on PATH");
+}
+
+/// RSK-08: the paused record exists before the destructive branch reset.
+///
+/// The child probe runs with a `git` wrapper on `PATH` that refuses
+/// `git branch -f`. The wrapper first checks that `run.md` already carries the
+/// paused state and the `**Record:** restore of task 01 requested` note; only
+/// then does it inject the failure. So a successful child probe proves both
+/// that the record was written before the reset was attempted and that a
+/// failed reset leaves the Paused record and a naming repair behind.
+#[cfg(unix)]
+#[test]
+fn restore_last_good_records_before_it_destroys() {
+    if std::env::var_os("WARP_FLOW_TEST_RESTORE_CHILD").is_some() {
+        restore_records_before_destroy_child();
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = ScratchDir::new();
+    let wrapper_dir = scratch.path().join("git-wrapper");
+    fs::create_dir_all(&wrapper_dir).expect("wrapper folder");
+    let real_git = real_git_path();
+    let script = concat!(
+        "#!/bin/sh\n",
+        "branch=0\n",
+        "force=0\n",
+        "for arg in \"$@\"; do\n",
+        "    if [ \"$arg\" = \"branch\" ]; then branch=1; fi\n",
+        "    if [ \"$branch\" = \"1\" ] && [ \"$arg\" = \"-f\" ]; then force=1; fi\n",
+        "done\n",
+        "if [ \"$force\" = \"1\" ]; then\n",
+        "    repo=\"\"\n",
+        "    prev=\"\"\n",
+        "    for arg in \"$@\"; do\n",
+        "        if [ \"$prev\" = \"-C\" ]; then repo=\"$arg\"; fi\n",
+        "        prev=\"$arg\"\n",
+        "    done\n",
+        "    seen=0\n",
+        "    for file in \"$repo\"/.scratch/*/run.md; do\n",
+        "        if [ -f \"$file\" ] && grep -q '^status: paused$' \"$file\" && ",
+        "grep -q -F '**Record:** restore of task 01 requested' \"$file\"; then\n",
+        "            seen=1\n",
+        "        fi\n",
+        "    done\n",
+        "    if [ \"$seen\" != \"1\" ]; then\n",
+        "        echo \"injected failure: restore record missing before branch reset\" >&2\n",
+        "        exit 43\n",
+        "    fi\n",
+        "    echo \"injected failure: refusing the branch reset\" >&2\n",
+        "    exit 1\n",
+        "fi\n",
+        "exec \"REAL_GIT\" \"$@\"\n",
+    )
+    .replace("REAL_GIT", &real_git);
+    let wrapper = wrapper_dir.join("git");
+    fs::write(&wrapper, script).expect("wrapper git");
+    let mut permissions = fs::metadata(&wrapper)
+        .expect("wrapper metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&wrapper, permissions).expect("wrapper executable");
+
+    let path = format!(
+        "{}:{}",
+        wrapper_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let status = Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "restore_last_good_records_before_it_destroys",
+            "--nocapture",
+        ])
+        .env("PATH", path)
+        .env("WARP_FLOW_TEST_RESTORE_CHILD", "1")
+        .status()
+        .expect("the child probe runs");
+    assert!(status.success(), "the child probe failed: {status}");
+}
+
+#[cfg(unix)]
+fn restore_records_before_destroy_child() {
+    let world = restore_ready_world();
+    let setup = prepare_restore(&world);
+    let task_one_head = world.branch_head(&setup.branch_one);
+    let error = restore_last_good(&world.issue, 1)
+        .expect_err("the injected branch reset failure must surface");
+    let message = error.to_string();
+    assert!(
+        message.contains("injected failure: refusing the branch reset"),
+        "the reset failure is surfaced: {message}"
+    );
+    assert!(
+        !message.contains("restore record missing"),
+        "the wrapper saw no record before the reset: {message}"
+    );
+
+    let run = world.run_md();
+    assert_eq!(run.front.get("status"), Some("paused"));
+    assert_eq!(run.front.get("running"), Some("code@01"));
+    assert!(
+        run.body
+            .contains("**Record:** restore of task 01 requested: resetting the branch"),
+        "the paused record names the restore request: {}",
+        run.body
+    );
+    assert!(
+        run.body.contains("**Run stopped:**"),
+        "the paused record keeps its stop note: {}",
+        run.body
+    );
+    assert_eq!(
+        world.branch_head(&setup.branch_one),
+        task_one_head,
+        "the failed reset did not move the branch"
+    );
+    let repairs: Vec<String> = fs::read_dir(world.issue.join("repairs"))
+        .expect("repairs folder")
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .collect();
+    assert!(
+        repairs.iter().any(|repair| {
+            repair.contains("restore of task 01") && repair.contains("refusing the branch reset")
+        }),
+        "a repair names the restore failure: {repairs:?}"
+    );
 }
 
 #[test]
@@ -1950,7 +2162,7 @@ fn restore_last_good_refuses_a_missing_code_step_without_mutation() {
     assert_restore_refused_without_mutation(
         &world.issue,
         1,
-        &["pinned workflow", "code step", "restoring"],
+        &["pinned flow", "code step", "Restore last good"],
     );
 }
 
@@ -2377,8 +2589,8 @@ fn a_model_verdict_and_a_person_share_the_same_edge_budget() {
         run.body
     );
     assert!(
-        run.body.contains("| review | 01 | 1 | done |"),
-        "{}",
+        run.body.contains("| review | 01 | 2 | done |"),
+        "the second review round carries its durable round: {}",
         run.body
     );
     assert_eq!(
@@ -2387,8 +2599,8 @@ fn a_model_verdict_and_a_person_share_the_same_edge_budget() {
             .request_changes,
         RequestChangesEligibility::Refused {
             reason: "`review`'s `verdict_changes` edge to `code` has spent its budget of 1 for \
-                     task 01; raise the edge's budget in the pinned workflow before requesting \
-                     changes."
+                     task 01; the pinned flow is fixed for this run — start a new run with a \
+                     larger edge budget."
                 .to_owned(),
         },
         "the model's `changes` verdict already spent the only round"
@@ -2619,16 +2831,7 @@ fn an_approve_result_no_holds_the_result_until_a_later_approval_runs_cleanup() {
     let world = RepoWorld::new(&workflow(Some(2), HELD_TAIL));
     world.task(1, "First task");
     world.commit_fixture();
-    let repo = world.repo();
-    let mut issue = Issue::open(&world.issue).expect("issue opens");
-    let worktree =
-        TaskWorktree::create(&repo, issue.task(1).expect("task 01")).expect("task 01 worktree");
-    let branch = worktree.branch.clone();
-    issue.set_branch(1, &branch).expect("branch recorded");
-    issue
-        .set_status(1, Status::Resolved)
-        .expect("task resolved");
-    drop(issue);
+    let (branch, worktree) = world.seed_verified_merge(1, "blocked");
 
     let mut harness = FakeHarness::new();
     harness.script(
@@ -2641,7 +2844,7 @@ fn an_approve_result_no_holds_the_result_until_a_later_approval_runs_cleanup() {
             text: "summarized".to_owned(),
         },
     );
-    let mut runner = world.runner(harness, 1);
+    let mut runner = world.resumed_runner(harness, 1);
     assert_eq!(runner.run().expect("initial run"), RunStatus::Waiting);
     drop(runner);
 
@@ -2892,13 +3095,9 @@ fn a_no_on_an_unrelated_question_is_not_a_held_result() {
     let world = RepoWorld::new(&workflow(Some(2), RESULT_GATE_TAIL));
     world.task(1, "First task");
     world.commit_fixture();
-    let mut issue = Issue::open(&world.issue).expect("issue opens");
-    issue
-        .set_status(1, Status::Resolved)
-        .expect("task resolved");
-    drop(issue);
+    let (_branch, _worktree) = world.seed_verified_merge(1, "blocked");
 
-    let mut runner = world.runner(FakeHarness::new(), 1);
+    let mut runner = world.resumed_runner(FakeHarness::new(), 1);
     assert_eq!(runner.run().expect("initial run"), RunStatus::Waiting);
     drop(runner);
     let question = world.issue.join("questions/01.md");
@@ -2946,18 +3145,9 @@ fn the_cleanup_dependency_names_a_non_canonical_result_gate() {
     let world = RepoWorld::new(&workflow(Some(2), RESULT_GATE_TAIL));
     world.task(1, "First task");
     world.commit_fixture();
-    let repo = world.repo();
-    let mut issue = Issue::open(&world.issue).expect("issue opens");
-    let worktree =
-        TaskWorktree::create(&repo, issue.task(1).expect("task 01")).expect("task 01 worktree");
-    let branch = worktree.branch.clone();
-    issue.set_branch(1, &branch).expect("branch recorded");
-    issue
-        .set_status(1, Status::Resolved)
-        .expect("task resolved");
-    drop(issue);
+    let (branch, worktree) = world.seed_verified_merge(1, "blocked");
 
-    let mut runner = world.runner(FakeHarness::new(), 1);
+    let mut runner = world.resumed_runner(FakeHarness::new(), 1);
     assert_eq!(runner.run().expect("initial run"), RunStatus::Waiting);
     drop(runner);
     let plan_question = world.issue.join("questions/01.md");
@@ -3110,4 +3300,63 @@ fn an_unknown_answer_at_the_result_gate_never_holds_or_approves() {
     };
     assert!(reason.contains("held"), "{reason}");
     assert_eq!(snapshot(&world.issue), before, "the refusal wrote nothing");
+}
+
+/// RSK-06: a `running:` field left behind by a crashed engine (no live process
+/// holds the run lock) must not block a review action. Only a live holder —
+/// here the runner kept alive in the earlier tests — makes it trustworthy.
+#[test]
+fn a_stale_running_merge_marker_does_not_block_request_changes() {
+    let tail = format!("{STOP_TAIL}\n{MERGE_AFTER_STOP_TAIL}");
+    let world = RepoWorld::new(&workflow(Some(2), &tail));
+    world.task(1, "Merge in flight");
+    world.commit_fixture();
+
+    let harness = script_reviewed_harness(&world.issue, 1);
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    // The process from which the marker came is gone: the lock is released and
+    // `run.md` still says `running: merge@01`.
+    drop(runner);
+    let mut document = Document::read(world.issue.join("run.md")).expect("run.md parses");
+    document.front.set("running", "merge@01");
+    document
+        .write_atomic(world.issue.join("run.md"))
+        .expect("run.md written");
+
+    let query = eligibility(&world.issue, 1).expect("eligibility");
+    assert!(
+        matches!(
+            query.request_changes,
+            RequestChangesEligibility::Eligible { .. }
+        ),
+        "a stale merge marker must not block Request changes: {query:?}"
+    );
+    let applied =
+        applied(request_changes(&world.issue, 1, "Fix it.").expect("request changes applies"));
+    assert_eq!(applied.round, 1);
+    assert_eq!(applied.target, "code");
+}
+
+/// The opposite half of RSK-06: while a live runner holds the run lock, its
+/// `running:` merge turn is still refused.
+#[test]
+fn a_live_runner_holding_the_lock_makes_running_merge_refuse() {
+    let tail = format!("{STOP_TAIL}\n{MERGE_AFTER_STOP_TAIL}");
+    let world = RepoWorld::new(&workflow(Some(2), &tail));
+    world.task(1, "Merge in flight");
+    world.commit_fixture();
+
+    let harness = script_reviewed_harness(&world.issue, 1);
+    let mut runner = world.runner(harness, 1);
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let mut document = Document::read(world.issue.join("run.md")).expect("run.md parses");
+    document.front.set("running", "merge@01");
+    document
+        .write_atomic(world.issue.join("run.md"))
+        .expect("run.md written");
+
+    // `runner` is still alive and holds the run lock, so the marker is live.
+    assert_refused_without_mutation(&world.issue, 1, "Fix it.", &["merge", "in flight"]);
+    drop(runner);
 }

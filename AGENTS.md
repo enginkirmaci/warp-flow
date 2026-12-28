@@ -12,8 +12,8 @@ door. `src/` is the desktop app, `src/bin/warp-flow-cli.rs` the headless
 driver over the same `core::prepare`. Flow's own board door (`src/door.rs`) is
 a separate protocol-1 server and is unchanged. A repository's flows are the
 legacy `.flow/workflow.toml` plus named `.flow/<id>.toml` files; the engine's
-`flows` module owns identity, resolution and creation, and a run pins its
-chosen graph to `.scratch/<slug>/workflow.toml` (ADR-0028). `--version`/`-V` is
+`flows` module owns identity, resolution and creation (ADR-0028), and a run
+pins its chosen graph to `.scratch/<slug>/workflow.toml` (ADR-0010). `--version`/`-V` is
 answered before logging or a window, because the family's About list fills
 itself by spawning every installed member with `--version` at a two-second
 deadline.
@@ -122,6 +122,10 @@ deadline.
   the issue folder's own records — spec title and risk, tasks and merged
   commits, changed files, gate evidence, review verdicts, repairs, questions
   and attempt counts — and the same folder always yields the same bytes.
+  The shipped `summary` skill document and its `skill::NAMES` entry remain for
+  old flows whose summary step is still `kind = "harness"` with
+  `skill = "summary"`; validation accepts that legacy shape and runs it as a
+  harness session. Every new flow uses kind `summary`.
 - **The two human gates are `approve-plan` and `approve-result`.** Both are
   `question` steps with no skill. `approve-plan` carries an `answer_no` edge
   back to `analyze`, so a rejected plan is rewritten rather than parked.

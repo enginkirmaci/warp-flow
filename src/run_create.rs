@@ -392,13 +392,13 @@ pub fn ready(request: &str, sources: &[Source]) -> bool {
     !request.trim().is_empty() || !sources.is_empty()
 }
 
-/// The folder name a title becomes: lowercase ASCII words joined by `-`.
+/// The words a title contributes to a folder name, or `None` when it has no
+/// ASCII alphanumeric character left.
 ///
 /// The two dozen letters Turkish adds are folded first, so a title someone
 /// typed in their own language still produces a folder they recognize. Every
-/// other non-ASCII character is a word break; an all-punctuation title falls
-/// back to `run`.
-pub fn slugify(title: &str) -> String {
+/// other non-ASCII character is a word break.
+fn slug_words(title: &str) -> Option<String> {
     let mut slug = String::new();
     let mut gap = false;
     for character in title.trim().chars() {
@@ -426,11 +426,17 @@ pub fn slugify(title: &str) -> String {
     // A folder name is a handle people type in a terminal, not a title.
     let slug: String = slug.chars().take(48).collect();
     let slug = slug.trim_end_matches('-');
-    if slug.is_empty() {
-        "run".to_owned()
-    } else {
-        slug.to_owned()
-    }
+    (!slug.is_empty()).then(|| slug.to_owned())
+}
+
+/// The folder name a title becomes: lowercase ASCII words joined by `-`.
+///
+/// The two dozen letters Turkish adds are folded first, so a title someone
+/// typed in their own language still produces a folder they recognize. Every
+/// other non-ASCII character is a word break; an all-punctuation title falls
+/// back to `run`.
+pub fn slugify(title: &str) -> String {
+    slug_words(title).unwrap_or_else(|| "run".to_owned())
 }
 
 /// `base`, or the first free `base-2`, `base-3`, … in `scratch`.
@@ -522,6 +528,98 @@ pub fn folder_for_request_or_sources(scratch: &Path, request: &str, sources: &[S
     )
 }
 
+/// The optional title and folder name a person typed on the New run page.
+///
+/// A blank field is the same as leaving it alone: the derived title (the
+/// request's first line, else the first source's title) and a slug derived
+/// from that title are used instead. An invalid title or slug falls back the
+/// same way, so a blank, punctuation-only or path-like value can never become
+/// an empty heading or a folder outside `.scratch/`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunNaming<'a> {
+    /// The optional title typed on the form; `None` follows the derivation.
+    pub title: Option<&'a str>,
+    /// The optional slug typed on the form; `None` follows the title.
+    pub slug: Option<&'a str>,
+}
+
+/// The title and unique folder a run will use for its issue folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunIdentity {
+    /// The `title:` front-matter value and `#` heading written into `spec.md`.
+    pub title: String,
+    /// The unique folder name under `.scratch/`.
+    pub slug: String,
+}
+
+/// Clean a title a person typed into one safe Markdown heading and front-matter
+/// line, or `None` when nothing usable remains.
+///
+/// Several lines are joined with a space, leading `#` markers are stripped as
+/// they are for a derived title, and the result is cut to [`TITLE_LIMIT`], so
+/// the title can never add a second front-matter pair or heading of its own.
+pub fn sanitize_title(title: &str) -> Option<String> {
+    let joined = title
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let joined = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = cut_title(&heading(&joined));
+    cleaned
+        .chars()
+        .any(char::is_alphanumeric)
+        .then_some(cleaned)
+}
+
+/// Clean a folder name a person typed, or `None` when it is blank or unsafe.
+///
+/// Path separators, `.` and `..` are refused outright instead of being
+/// reinterpreted, and a value with no ASCII word left is refused rather than
+/// silently named `run`; both callers fall back to the derived slug. Valid
+/// words are folded and joined exactly as [`slugify`] does.
+pub fn sanitize_slug(slug: &str) -> Option<String> {
+    let trimmed = slug.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    slug_words(trimmed)
+}
+
+/// The title a run uses: a usable typed title, else the derived title.
+pub fn resolve_title(request: &str, sources: &[Source], title: Option<&str>) -> String {
+    title
+        .and_then(sanitize_title)
+        .unwrap_or_else(|| title_for_request_or_sources(request, sources))
+}
+
+/// The title and unique folder a run uses: a usable typed title/slug, else the
+/// derived request or first source. Uniqueness is resolved against `scratch`
+/// at the moment this runs, just as the write does.
+pub fn resolve_identity(
+    scratch: &Path,
+    request: &str,
+    sources: &[Source],
+    naming: RunNaming<'_>,
+) -> RunIdentity {
+    let title = resolve_title(request, sources, naming.title);
+    let slug_base = naming
+        .slug
+        .and_then(sanitize_slug)
+        .unwrap_or_else(|| slugify(&title));
+    RunIdentity {
+        title,
+        slug: unique_slug(scratch, &slug_base),
+    }
+}
+
 /// The `.scratch` folder a new run for `repo` writes.
 ///
 /// A repository configured by a subfolder still lives at its git root: the
@@ -598,8 +696,8 @@ impl FlowChoices {
     /// `explicit` is the flow id a person picked, when they picked one. A
     /// picked flow that is no longer offered is called out instead of being
     /// silently replaced by the default; broken flows beside a usable choice
-    /// are named; and a repository without a default says so, because a run
-    /// created without a choice stays unpinned.
+    /// are named; and a repository without a default says so, because the
+    /// New run page requires a resolved flow and never creates an unpinned run.
     pub fn note(&self, explicit: Option<&str>) -> Option<String> {
         if !self.has_flows || self.problem.is_some() || self.options.is_empty() {
             return None;
@@ -622,9 +720,7 @@ impl FlowChoices {
             parts.push(format!("Not offered: {}.", broken_details(&self.broken)));
         }
         if self.default.is_none() && explicit.is_none() {
-            parts.push(
-                "No default flow here; choose one to pin it, or leave the run unpinned.".to_owned(),
-            );
+            parts.push("No default flow here; choose one to pin it.".to_owned());
         }
         (!parts.is_empty()).then(|| parts.join(" "))
     }
@@ -893,6 +989,40 @@ pub fn create_issue_with_sources_and_flow_and_effort(
     flow: Option<&str>,
     effort: RunEffort<'_>,
 ) -> Result<RunKey, String> {
+    create_issue_with_naming(
+        repo,
+        request,
+        attachments,
+        sources,
+        flow,
+        effort,
+        RunNaming::default(),
+    )
+}
+
+/// Write a new issue folder pinned to `flow` with `effort` applied and the
+/// optional `naming` title/slug honoured.
+///
+/// This is [`create_issue_with_sources_and_flow_and_effort`] plus the optional
+/// fields from the New run form: a usable typed title becomes `spec.md`'s
+/// `title:` and `#` heading, and a usable typed slug becomes the folder under
+/// `.scratch/` (made unique when taken). A blank or unsafe title/slug falls
+/// back to the derived request/first-source value exactly as though the field
+/// had been left empty; a typed title with a blank slug seeds the slug from
+/// that title. Every safety rule of the atomic write is unchanged.
+///
+/// # Errors
+///
+/// The same as [`create_issue_with_sources_and_flow_and_effort`].
+pub fn create_issue_with_naming(
+    repo: &Path,
+    request: &str,
+    attachments: &[Attachment],
+    sources: &[Source],
+    flow: Option<&str>,
+    effort: RunEffort<'_>,
+    naming: RunNaming<'_>,
+) -> Result<RunKey, String> {
     let request = request.trim();
     if !ready(request, sources) {
         return Err("Describe what the run should do.".to_owned());
@@ -943,11 +1073,12 @@ pub fn create_issue_with_sources_and_flow_and_effort(
     let mut all_attachments = attachments.to_vec();
     all_attachments.extend(resolved);
 
-    let title = title_for_request_or_sources(request, sources);
     let scratch = root.join(".scratch");
     fs::create_dir_all(&scratch)
         .map_err(|error| format!("could not create {}: {error}", scratch.display()))?;
-    let slug = folder_for_request_or_sources(&scratch, request, sources);
+    let identity = resolve_identity(&scratch, request, sources, naming);
+    let title = identity.title;
+    let slug = identity.slug;
     let issue = scratch.join(&slug);
     fs::create_dir(&issue)
         .map_err(|error| format!("could not create {}: {error}", issue.display()))?;
@@ -2198,7 +2329,8 @@ mod tests {
         assert_eq!(choices.default, None);
         let note = choices.note(None).expect("no-default note");
         assert!(note.contains("No default flow"), "{note}");
-        assert!(note.contains("unpinned"), "{note}");
+        assert!(note.contains("choose one to pin it"), "{note}");
+        assert!(!note.contains("unpinned"), "{note}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2598,6 +2730,200 @@ mod tests {
                 .expect("the pin reads");
             assert_eq!(pinned, source, "{name}: falls back to the flow as declared");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_typed_title_and_slug_are_honoured_in_the_folder_and_spec() {
+        let dir = scratch("typed-naming");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        let key = create_issue_with_naming(
+            &repo,
+            "Ship the onboarding flow\nExplain the task first.\n",
+            &[],
+            &[],
+            None,
+            RunEffort::default(),
+            RunNaming {
+                title: Some("Custom onboarding title"),
+                slug: Some("Custom Slug"),
+            },
+        )
+        .expect("issue created");
+        assert_eq!(key.id, "custom-slug");
+        let spec = fs::read_to_string(repo.join(".scratch/custom-slug/spec.md")).expect("spec.md");
+        assert_eq!(
+            spec,
+            "---\ntitle: Custom onboarding title\n---\n# Custom onboarding title\n\n\
+             Ship the onboarding flow\nExplain the task first.\n"
+        );
+        assert!(
+            !repo
+                .join(".scratch")
+                .join("ship-the-onboarding-flow")
+                .exists(),
+            "the derived slug is not also written"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_title_is_made_safe_for_one_heading_and_front_matter_line() {
+        assert_eq!(
+            sanitize_title("## Two\nlines\twith   spaces").as_deref(),
+            Some("Two lines with spaces")
+        );
+        assert_eq!(sanitize_title("   \n\t "), None);
+        assert_eq!(sanitize_title("#   "), None);
+        let long = "word ".repeat(20);
+        let cut = sanitize_title(&long).expect("a long title is kept");
+        assert!(cut.chars().count() <= TITLE_LIMIT, "{cut}");
+        assert!(!cut.contains('\n'));
+    }
+
+    #[test]
+    fn a_typed_slug_rejects_paths_and_falls_back_for_invalid_values() {
+        assert_eq!(sanitize_slug("  My Run  ").as_deref(), Some("my-run"));
+        assert_eq!(
+            sanitize_slug("giriş ekranı").as_deref(),
+            Some("giris-ekrani")
+        );
+        assert_eq!(sanitize_slug(""), None);
+        assert_eq!(sanitize_slug("   "), None);
+        assert_eq!(sanitize_slug("!!!"), None);
+        assert_eq!(sanitize_slug("."), None);
+        assert_eq!(sanitize_slug(".."), None);
+        assert_eq!(sanitize_slug("../outside"), None);
+        assert_eq!(sanitize_slug("nested/folder"), None);
+        assert_eq!(sanitize_slug("nested\\folder"), None);
+    }
+
+    #[test]
+    fn a_typed_slug_is_made_unique_and_blank_naming_falls_back_to_the_request() {
+        let dir = scratch("typed-unique");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        let scratch = repo.join(".scratch");
+
+        // A typed title with no typed slug derives the slug from the title.
+        let identity = resolve_identity(
+            &scratch,
+            "Ship the onboarding flow",
+            &[],
+            RunNaming {
+                title: Some("Custom onboarding title"),
+                slug: None,
+            },
+        );
+        assert_eq!(identity.title, "Custom onboarding title");
+        assert_eq!(identity.slug, "custom-onboarding-title");
+
+        // Blank or unsafe fields fall back to the derived title/slug.
+        for naming in [
+            RunNaming {
+                title: Some("  "),
+                slug: Some("   "),
+            },
+            RunNaming {
+                title: None,
+                slug: Some("../outside"),
+            },
+            RunNaming {
+                title: Some("!!!"),
+                slug: Some("!!!"),
+            },
+        ] {
+            let identity = resolve_identity(&scratch, "Ship the onboarding flow", &[], naming);
+            assert_eq!(identity.title, "Ship the onboarding flow");
+            assert_eq!(identity.slug, "ship-the-onboarding-flow");
+        }
+
+        // The same typed slug twice lands beside itself, never over it.
+        let first = create_issue_with_naming(
+            &repo,
+            "First request",
+            &[],
+            &[],
+            None,
+            RunEffort::default(),
+            RunNaming {
+                title: Some("First title"),
+                slug: Some("shared-slug"),
+            },
+        )
+        .expect("first issue");
+        assert_eq!(first.id, "shared-slug");
+        let second = create_issue_with_naming(
+            &repo,
+            "Second request",
+            &[],
+            &[],
+            None,
+            RunEffort::default(),
+            RunNaming {
+                title: Some("Second title"),
+                slug: Some("shared-slug"),
+            },
+        )
+        .expect("second issue");
+        assert_eq!(second.id, "shared-slug-2");
+        assert!(
+            fs::read_to_string(scratch.join("shared-slug-2/spec.md"))
+                .expect("second spec")
+                .starts_with("---\ntitle: Second title\n---\n# Second title\n"),
+        );
+
+        // A path-like slug writes a derived folder inside `.scratch/` and
+        // nothing outside it.
+        let escaped = create_issue_with_naming(
+            &repo,
+            "Escape attempt",
+            &[],
+            &[],
+            None,
+            RunEffort::default(),
+            RunNaming {
+                title: None,
+                slug: Some("../../outside"),
+            },
+        )
+        .expect("fallback issue");
+        assert_eq!(escaped.id, "escape-attempt");
+        assert!(scratch.join("escape-attempt/spec.md").is_file());
+        assert!(!repo.join("outside").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn typed_naming_uses_the_first_source_when_the_request_is_empty() {
+        let (dir, repo) = docs_repo();
+        let documents = repository_documents(&repo);
+        let identity = resolve_identity(
+            &repo.join(".scratch"),
+            "",
+            &documents,
+            RunNaming {
+                title: Some("Named from a source"),
+                slug: Some("source-named"),
+            },
+        );
+        assert_eq!(identity.title, "Named from a source");
+        assert_eq!(identity.slug, "source-named");
+        let fallback = resolve_identity(
+            &repo.join(".scratch"),
+            "",
+            &documents,
+            RunNaming {
+                title: Some(""),
+                slug: Some("!!!"),
+            },
+        );
+        assert_eq!(fallback.title, "Warp Flow");
+        assert_eq!(fallback.slug, "warp-flow");
         let _ = fs::remove_dir_all(&dir);
     }
 }

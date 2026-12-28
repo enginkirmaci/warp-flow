@@ -114,9 +114,23 @@ fn plain_folder(scratch: &Scratch, name: &str) -> PathBuf {
 
 fn open_app(cx: &mut TestAppContext, repos: Vec<PathBuf>) -> WindowHandle<FlowApp> {
     let host = Arc::new(Host::new());
-    cx.open_window(size(px(1500.), px(960.)), move |window, cx| {
-        FlowApp::with_host(Launch { repos }, host, window, cx)
-    })
+    let page_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = std::rc::Rc::clone(&page_slot);
+    let handle = cx.open_window(size(px(1500.), px(960.)), move |window, cx| {
+        let app = FlowApp::with_host(Launch { repos }, host, window, cx);
+        *slot.borrow_mut() = Some(cx.entity());
+        app
+    });
+    let page = page_slot
+        .borrow_mut()
+        .take()
+        .expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 fn setup(cx: &mut TestAppContext, scratch: &Scratch) {

@@ -1,6 +1,6 @@
 # Spec: Run workspace — V1
 
-Status: proposed  
+Status: implemented  
 Depends on: `runs-foundation`, `review-actions` (held-result approval)  
 Umbrella: [`../SPEC.md`](../SPEC.md) · Map: [`capability-map.md`](capability-map.md)
 
@@ -26,11 +26,13 @@ presented as real.
 `src/ui/detail.rs` shows four tabs (Run, Task & diff, Artifacts, Workflow) and
 explicit header actions. The Run tab stacks state cards, a workflow matrix,
 tasks, attempts, live log and sessions; the workflow matrix shows steps × tasks.
-There is no selected-step record, Steps/Workflow rail, resizable split or
+There is no selected-step record, Steps/Flow rail, resizable split or
 waiting card separate from the selected step, and no way to open the run's
-pinned graph beside a step. Question kinds the engine produces are yes/no
-approvals (`kind: approve`) plus free-text harness asks; existing generic
-controls for other kinds may remain as fallback.
+pinned graph beside a step. At the time of this spec the question kinds the
+engine produced were yes/no approvals (`kind: approve`) plus free-text harness
+asks; structured `select`/`multi`/`text` question steps were added later
+(ADR-0034) and the UI renders their single-choice list, checkbox group and
+text area.
 
 ## New behavior
 
@@ -104,11 +106,19 @@ controls for other kinds may remain as fallback.
   approval. The button writes the literal leading word `yes` or `no` (case
   insensitive engine contract), with an optional note appended as `yes: <note>`
   or `no: <note>`; never write "hold"/"send back"/"skip" as the answer. The two
-  human gates' options remain the only choices; arbitrary options/intents from
-  the prototype are not added. On success, wait for the next scan/engine state;
-  show the host's error inline on failure. Answering is disabled for duplicate
-  submission. Existing generic controls for non-approve kinds may remain as a
-  fallback but are not extended.
+  human gates' options remain the only choices for those gates; arbitrary
+  options/intents from the prototype are not added. On success, wait for the
+  next scan/engine state; show the host's error inline on failure. Answering
+  is disabled for duplicate submission.
+- A question step may also declare `ask = "select"` (exactly one of its
+  `options`), `ask = "multi"` (one or more of its `options`) or
+  `ask = "text"` (non-empty free text, up to 4000 characters); the card draws
+  a single-choice list, a checkbox group or a text area for those, and
+  **Answer** arms only when the answer is valid. A typed question carries no
+  `answer_yes`/`answer_no` edge and advances to its dependents once a valid
+  answer is recorded; a missing, blank or out-of-option answer blocks the run
+  with a repair naming the shape and the allowed values, with no default,
+  timeout or auto-answer.
 - **Open brief** opens a read-only centred dialog for the real plan/result
   evidence with its provenance (real file names), not an answer form. ×, Esc,
   scrim, Close and Back close it through one history step. Its footer links
@@ -167,7 +177,7 @@ controls for other kinds may remain as fallback.
 
 ### Steps rail
 
-- Lists every step of the **run's pinned workflow** (never the latest template)
+- Lists every step of the **run's pinned flow** (never the latest template)
   with all step kinds. Progress summary shows `N / M done` where done counts
   real `done` steps (and the per-step segment strip), not a fabricated progress
   fill. Rows show the step id, a human outcome, attention state when
@@ -214,13 +224,15 @@ controls for other kinds may remain as fallback.
   opening is view state, never a history entry. The strip marks the task and
   the record shows it. A real move is one history entry; reselecting the same
   step and task is not navigation.
-- The rail header offers the chart/list toggle. **Workflow** shows the same
-  graph as the run's read-only workflow (real `ui::graph` layout/routing and
-  node states), with the selected step highlighted; selecting a node selects
-  that step in the middle. The chart header shows `Template`, which opens the
-  repository's workflow editor in Repos (existing screen; not redesigned).
-  In Step mode the selection is a row; in Workflow mode it is a node; switching
-  modes preserves the selected step. The mini rail shows the same Steps.
+- The rail header offers the chart/list toggle. **Flow** shows the same
+  graph as the run's read-only pinned flow (real `ui::graph` layout/routing
+  and node states), with the selected step highlighted; selecting a node
+  selects that step in the middle. The chart header shows `Open flow`, which
+  opens the repository's flow editor in Repos (existing screen; not
+  redesigned) on the flow matching the run's name when one exists, or the
+  repository default otherwise. In Step mode the selection is a row; in Flow
+  mode it is a node; switching modes preserves the selected step. The mini
+  rail shows the same Steps.
 
 ### Selected-step record
 
@@ -281,7 +293,7 @@ controls for other kinds may remain as fallback.
 
 GPUI/`gpui-kit`, `warpui-kit-core` controls/fields/icons/motion, the family
 markdown renderer and `warpui-kit-diff`; `src/ui/graph.rs` is reused for the
-workflow rail. `task_read`/`document` come from `runs-foundation`; held
+Flow rail. `task_read`/`document` come from `runs-foundation`; held
 approval comes from `review-actions` through `Host`.
 
 ## Commands
@@ -300,11 +312,11 @@ approval comes from `review-actions` through `Host`.
 src/ui/detail.rs          run head, three-tab strip and route integration
 src/ui/run.rs             Run tab orchestration, state focus, waiting card call
 src/ui/run_question.rs    new: waiting card/options/Answer + Open brief dialog
-src/ui/run_rail.rs        new: Steps rail and read-only Workflow rail
+src/ui/run_rail.rs        new: Steps rail and read-only Flow rail
 src/ui/run_record.rs      new: selected-step/task record and inline expansions
 src/ui/review_modal.rs    shared confirm content for held approval (if placed
                           here by the Plan; Changes uses the same behaviour)
-src/ui/graph.rs           reused workflow layout/routing
+src/ui/graph.rs           reused flow layout/routing
 src/ui/window.rs          RunTab/history/view-state integration
 tests/run_probe.rs,
 tests/screens_probe.rs,
@@ -354,8 +366,8 @@ fn record_for(run: &Run, step: &StepView, task: Option<u32>) -> StepRecord {
   step's separate record is omitted while another rail step still brings its
   record back; Ready and Needs info keep the old summary card.
 - Record probe: every section scoped to selected step/task; artifacts/diffs
-  expand inline; missing artifact shows a fallback; generic custom workflow
-  steps render without fixture names; Workflow rail selects a graph node.
+  expand inline; missing artifact shows a fallback; generic custom flow
+  steps render without fixture names; Flow rail selects a graph node.
 - Existing `run_probe`, `actions_probe`, `screens_probe` are rewritten for the
   new workspace/tabs; both suites, clippy and fmt pass.
 
@@ -377,10 +389,11 @@ fn record_for(run: &Run, step: &StepView, task: Option<u32>) -> StepRecord {
 1. Run page shows exactly Run/Changes/Documents; the run head backlink/menu work
    and never offer refused engine actions.
 2. The Run tab is a working 60/40 resizable/collapsible workspace with a
-   pinned-workflow Steps rail and Workflow rail; selecting a row/node selects
+   pinned-flow Steps rail and Flow rail; selecting a row/node selects
    the same step and pushes history.
 3. A waiting run's one card shows the real question, supports the approved
-   radio options and writes literal yes/no (+optional note); Open brief is
+   radio options and writes literal yes/no (+optional note), and supports the
+   declared select/multi/text shapes with their validation; Open brief is
    read-only and can open the document in Documents.
 4. Selected-step/task records show real documents, gates, changed files/diffs,
    artifacts, attempts and scoped logs; missing data is omitted/explained and
@@ -398,7 +411,7 @@ fn record_for(run: &Run, step: &StepView, task: Option<u32>) -> StepRecord {
 - The prototype's PR/merge-queue question, custom option intents, fixed
   fourteen-step prose, step-specific fixture docs and "Open commit".
 - Changes and Documents tab bodies (separate specs).
-- Repos workflow editor changes; editing the pinned graph from the Run rail.
+- Repos flow editor changes; editing the pinned graph from the Run rail.
 - Persisting rail ratio/collapse/selection across restart; global `?` shortcut.
 
 ## Open Questions

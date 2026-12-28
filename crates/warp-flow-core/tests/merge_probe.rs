@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use warp_flow_core::artifact::{Status, Task};
 use warp_flow_core::gate::Gate;
-use warp_flow_core::merge::{MergeOutcome, MergeRequest, merge};
+use warp_flow_core::merge::{
+    MergeOutcome, MergeRequest, fold_ledger_into, merge, merge_with_revision, write_gate_proof,
+};
 use warp_flow_core::worktree::{Repo, TaskWorktree};
 
 /// A temp directory that removes itself, worktrees included.
@@ -133,6 +135,8 @@ fn task(number: u32, title: &str) -> Task {
         branch: None,
         base: None,
         merged: None,
+        pr: None,
+        skipped: None,
         files: Vec::new(),
     }
 }
@@ -771,18 +775,21 @@ fn the_issue_folder_joins_the_squash_commit_when_a_ledger_is_named() {
     assert_eq!(fixture.git(&fixture.repo, &["status", "--porcelain"]), "");
 }
 
-/// Write the gate cache entry the engine records when task `task`'s own
-/// per-task gates pass (K14).
-fn cache_gate_tree(fixture: &Fixture, task: u32, tree: &str) {
-    let dir = fixture.repo.join(".git/warp-flow-cache/gate-tree");
-    fs::create_dir_all(&dir).expect("gate cache directory");
-    fs::write(dir.join(format!("task-{task:02}")), format!("{tree}\n")).expect("cached tree");
+/// Record the complete gate proof a set of gates passed on `tree`.
+fn cache_gate_proof(
+    fixture: &Fixture,
+    task: u32,
+    revision: Option<u32>,
+    tree: &str,
+    gates: &[Gate],
+) {
+    write_gate_proof(&fixture.repo(), task, revision, tree, gates).expect("write gate proof");
 }
 
 #[test]
 fn an_unchanged_rebased_tree_skips_the_per_task_gates_with_a_proof() {
-    // K14: the rebased tree is the tree the task's gates passed on, so the
-    // merge does not run them again and records the tree-hash proof.
+    // K14: the rebased tree is the tree the task's complete gate set passed on,
+    // so the merge does not run them again and records the tree-hash proof.
     let fixture = Fixture::new();
     let task = task(1, "Cached gates");
     let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create the worktree");
@@ -791,10 +798,11 @@ fn an_unchanged_rebased_tree_skips_the_per_task_gates_with_a_proof() {
         .git(&worktree.path, &["rev-parse", "HEAD^{tree}"])
         .trim()
         .to_owned();
-    cache_gate_tree(&fixture, 1, &tree);
-
     // This gate fails whenever it runs, so a merge proves it was skipped.
-    let outcome = fixture.run_merge(&worktree, vec![gate("check", "exit 1")], false);
+    let gate = gate("check", "exit 1");
+    cache_gate_proof(&fixture, 1, None, &tree, std::slice::from_ref(&gate));
+
+    let outcome = fixture.run_merge(&worktree, vec![gate], false);
     assert!(
         matches!(outcome, MergeOutcome::Merged { .. }),
         "the cached gates are skipped: {outcome:?}"
@@ -821,13 +829,14 @@ fn a_rebase_that_changes_the_tree_reruns_the_per_task_gates() {
         .git(&worktree.path, &["rev-parse", "HEAD^{tree}"])
         .trim()
         .to_owned();
-    cache_gate_tree(&fixture, 1, &tree);
+    let marker = fixture._scratch.path.join("gate-ran");
+    let command = format!("touch {}", marker.display());
+    let gate = gate("check", &command);
+    cache_gate_proof(&fixture, 1, None, &tree, std::slice::from_ref(&gate));
     fixture.commit_file(&fixture.repo, "other.txt", "main moved\n", "main moves");
     let before = fixture.head(&fixture.repo);
 
-    let marker = fixture._scratch.path.join("gate-ran");
-    let command = format!("touch {}", marker.display());
-    let outcome = fixture.run_merge(&worktree, vec![gate("check", &command)], false);
+    let outcome = fixture.run_merge(&worktree, vec![gate], false);
     assert!(
         matches!(outcome, MergeOutcome::Merged { .. }),
         "the rebased branch merges: {outcome:?}"
@@ -841,16 +850,224 @@ fn a_rebase_that_changes_the_tree_reruns_the_per_task_gates() {
             .exists(),
         "no cache hit is recorded when the tree changed"
     );
-    let cached = fs::read_to_string(fixture.repo.join(".git/warp-flow-cache/gate-tree/task-01"))
-        .expect("cached tree");
+    let cached_raw =
+        fs::read_to_string(fixture.repo.join(".git/warp-flow-cache/gate-tree/task-01"))
+            .expect("cached proof");
+    let cached: serde_json::Value =
+        serde_json::from_str(&cached_raw).expect("the gate proof is JSON");
     let rebased = fixture
         .git(&worktree.path, &["rev-parse", "HEAD^{tree}"])
         .trim()
         .to_owned();
     assert_eq!(
-        cached.trim(),
-        rebased,
+        cached["tree"].as_str(),
+        Some(rebased.as_str()),
         "the rerun records the tree it passed"
     );
-    assert_ne!(cached.trim(), tree);
+    assert_ne!(rebased, tree);
+}
+
+#[test]
+fn a_partial_gate_proof_does_not_skip_the_missing_merge_gates() {
+    // EN-04: a gate cached from the lint step on this tree must not let a
+    // merge with gates [lint, test] skip `test`, which never measured it.
+    let fixture = Fixture::new();
+    let task = task(1, "Partial proof");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create the worktree");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let tree = fixture
+        .git(&worktree.path, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_owned();
+    let lint = gate("lint", "true");
+    cache_gate_proof(&fixture, 1, None, &tree, std::slice::from_ref(&lint));
+
+    let marker = fixture._scratch.path.join("test-ran");
+    let test = gate("test", &format!("touch {}", marker.display()));
+    let outcome = fixture.run_merge(&worktree, vec![lint, test], false);
+
+    assert!(
+        matches!(outcome, MergeOutcome::Merged { .. }),
+        "the merge still lands after running the missing gate: {outcome:?}"
+    );
+    assert!(
+        marker.exists(),
+        "the missing `test` gate ran on the tree instead of being skipped"
+    );
+}
+
+#[test]
+fn a_gate_proof_from_another_flow_revision_or_command_is_not_used() {
+    // EN-04: the cache identity covers the flow revision and each gate's
+    // command, so neither can reuse an old proof to skip measurement.
+    let fixture = Fixture::new();
+    let task = task(1, "Stale proof");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create the worktree");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let tree = fixture
+        .git(&worktree.path, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_owned();
+    let failing = gate("check", "exit 1");
+    cache_gate_proof(&fixture, 1, Some(1), &tree, std::slice::from_ref(&failing));
+
+    let outcome = merge_with_revision(
+        MergeRequest {
+            repo: fixture.repo(),
+            worktree: worktree.clone(),
+            main: "main".to_owned(),
+            gates: vec![failing.clone()],
+            push: false,
+            ledger: None,
+        },
+        Some(2),
+    )
+    .expect("the queue runs");
+    assert!(
+        matches!(outcome, MergeOutcome::GateFailed { .. }),
+        "a proof from another flow revision does not skip the gate: {outcome:?}"
+    );
+
+    // Same revision and tree, but the gate's command changed: its identity
+    // changed, so the old proof (for `true`) cannot vouch for `false`.
+    cache_gate_proof(
+        &fixture,
+        1,
+        Some(2),
+        &tree,
+        std::slice::from_ref(&gate("check", "true")),
+    );
+    let outcome = merge_with_revision(
+        MergeRequest {
+            repo: fixture.repo(),
+            worktree,
+            main: "main".to_owned(),
+            gates: vec![failing],
+            push: false,
+            ledger: None,
+        },
+        Some(2),
+    )
+    .expect("the queue runs");
+    assert!(
+        matches!(outcome, MergeOutcome::GateFailed { .. }),
+        "a proof for another command does not skip the changed gate: {outcome:?}"
+    );
+}
+
+#[test]
+fn a_reused_branch_name_with_an_empty_branch_is_not_already_merged() {
+    // EN-02: cleanup deletes a merged task branch, and a later issue can
+    // recreate the same deterministic branch name at the new main tip with no
+    // commits. The old squash's Flow-Branch trailer matches, but its Flow-Tip
+    // does not name this empty branch's tip, so the task is NothingToDo rather
+    // than AlreadyMerged.
+    let fixture = Fixture::new();
+    let first = task(1, "Fix login");
+    let worktree = TaskWorktree::create(&fixture.repo(), &first).expect("create the worktree");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let first_outcome = fixture.run_merge(&worktree, Vec::new(), false);
+    assert!(
+        matches!(first_outcome, MergeOutcome::Merged { .. }),
+        "the first merge lands: {first_outcome:?}"
+    );
+    let branch = worktree.branch.clone();
+    worktree.remove(true).expect("remove the worktree");
+    fixture.git(&fixture.repo, &["branch", "-D", "--", &branch]);
+
+    // A new issue creates the same branch name at the current main tip, empty.
+    let reused = TaskWorktree::create(&fixture.repo(), &first).expect("recreate the branch");
+    assert_eq!(reused.branch, branch);
+    let before = fixture.head(&fixture.repo);
+    let second = fixture.run_merge(&reused, Vec::new(), false);
+
+    assert_eq!(
+        second,
+        MergeOutcome::NothingToDo,
+        "the recreated empty branch is not the old landed commit"
+    );
+    assert_eq!(fixture.head(&fixture.repo), before, "main did not move");
+}
+
+#[test]
+fn a_squash_commit_with_a_mismatched_flow_tip_is_not_reconciled() {
+    // EN-02: a squash commit whose Flow-Branch matches but whose Flow-Tip does
+    // not name the branch's tip must not be treated as the landed merge.
+    let fixture = Fixture::new();
+    let task = task(1, "Mismatched tip");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create the worktree");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let first = fixture.run_merge(&worktree, Vec::new(), false);
+    let commit = match first {
+        MergeOutcome::Merged { commit } => commit,
+        other => panic!("the first merge lands: {other:?}"),
+    };
+    // Tamper with the recorded tip on the landed squash commit.
+    fixture.git(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-verify",
+            "--quiet",
+            "-m",
+            &format!(
+                "flow: merge task 01 ({})\n\nFlow-Branch: {}\nFlow-Tip: 0000000000000000000000000000000000000000\n",
+                worktree.branch, worktree.branch
+            ),
+        ],
+    );
+    assert_ne!(fixture.head(&fixture.repo), commit);
+    let second = fixture.run_merge(&worktree, Vec::new(), false);
+    assert_eq!(
+        second,
+        MergeOutcome::NothingToDo,
+        "the mismatched Flow-Tip is not treated as this branch's landing"
+    );
+}
+
+#[test]
+fn folding_the_ledger_amends_only_the_ledger_path_and_checks_head() {
+    // RSK-09: the fold amends with a path-limited commit (an unrelated staged
+    // file stays out) and an external commit on main is never amended over.
+    let fixture = Fixture::new();
+    let task = task(17, "Fold ledger");
+    let worktree = TaskWorktree::create(&fixture.repo(), &task).expect("create the worktree");
+    fixture.commit_file(&worktree.path, "feature.txt", "done\n", "task work");
+    let outcome = fixture.run_merge(&worktree, Vec::new(), false);
+    let commit = match outcome {
+        MergeOutcome::Merged { commit } => commit,
+        other => panic!("the merge lands: {other:?}"),
+    };
+    let issue = fixture.repo.join(".scratch/demo");
+    fs::create_dir_all(&issue).expect("issue folder");
+    fs::write(issue.join("run.md"), "record\n").expect("run.md");
+    fs::write(fixture.repo.join("unrelated.txt"), "staged work\n").expect("unrelated file");
+    fixture.git(&fixture.repo, &["add", "unrelated.txt"]);
+
+    let folded =
+        fold_ledger_into(&fixture.repo(), &commit, 17, &issue).expect("the ledger folds in");
+    assert_ne!(folded, commit, "amending changes the commit id");
+    let in_commit = fixture.git(
+        &fixture.repo,
+        &["show", "--name-only", "--format=", &folded],
+    );
+    assert!(in_commit.contains(".scratch/demo/run.md"), "{in_commit}");
+    assert!(
+        !in_commit.contains("unrelated.txt"),
+        "the unrelated staged file did not join the amend: {in_commit}"
+    );
+    let status = fixture.git(&fixture.repo, &["status", "--porcelain"]);
+    assert!(
+        status.contains("unrelated.txt"),
+        "the unrelated staged file stays staged: {status}"
+    );
+
+    // An external commit after the merge makes the fold a no-op.
+    fixture.commit_file(&fixture.repo, "external.txt", "x\n", "external");
+    let head = fixture.head(&fixture.repo);
+    fs::write(issue.join("run.md"), "more record\n").expect("run.md");
+    let kept = fold_ledger_into(&fixture.repo(), &folded, 17, &issue).expect("no-op fold");
+    assert_eq!(kept, folded, "an old commit is returned unchanged");
+    assert_eq!(fixture.head(&fixture.repo), head, "HEAD was not amended");
 }

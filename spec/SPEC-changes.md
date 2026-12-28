@@ -1,6 +1,6 @@
 # Spec: Changes tab — V1
 
-Status: proposed  
+Status: implemented  
 Depends on: `runs-foundation`, `review-actions`  
 Umbrella: [`../SPEC.md`](../SPEC.md) · Map: [`capability-map.md`](capability-map.md)
 
@@ -146,7 +146,7 @@ The shared confirmation content and task rail are composites of kit primitives.
 
 - Build: `cargo build --locked`
 - App tests: `cargo test --locked -p warp-flow`
-- Diff/Changes probes: `cargo test --locked -p warp-flow --test diff_probe --test changes_probe`
+- Diff/Changes probes: `cargo test --locked -p warp-flow --test changes_probe`
 - Engine/host tests: `cargo test --locked -p warp-flow-core` and
   `cargo test --locked -p warp-flow`
 - Lint: `cargo clippy --locked --all-targets -- -D warnings`
@@ -155,15 +155,15 @@ The shared confirmation content and task rail are composites of kit primitives.
 ## Project Structure
 
 ```
-src/ui/screens/diff.rs        evolved into Changes (rename/internal move is a
-                              Plan decision; file list/diff kernel stays)
+src/ui/screens/changes.rs     the Changes desk (evolved from diff.rs; file
+                              list/diff kernel stays)
 src/ui/changes_model.rs       new pure task-rail/eligibility/confirmation model
 src/ui/review_modal.rs        shared review-confirmation content (single owner
                               assigned in the Plan; used by Changes and Run)
 src/ui/screens/mod.rs         screen route/show integration
 src/ui/window.rs              Run tab route/history wiring
-tests/diff_probe.rs           rewritten for the Changes desk
-tests/changes_probe.rs        new task rail, review bar, modal and action probes
+tests/changes_probe.rs        task rail, review bar, modal, action and
+                              diff-kernel probes (rewritten from diff_probe)
 ```
 
 No file/git operation is added to a view; all loading uses `task_read` and all
@@ -199,8 +199,9 @@ match outcome {
 - Modal: opening pushes history; close paths mutate nothing; request note
   required and passed through; attempt/budget real; restore destructive; error
   path shows host error; success waits for scan and closes.
-- Diff kernel tests from `diff_probe` remain equivalent (unified/split, wrap,
-  conflict, binary); no fixture data appears. Both suites, clippy and fmt pass.
+- Diff kernel tests (formerly in `diff_probe`, now in `changes_probe`) remain
+  equivalent (unified/split, wrap, conflict, binary); no fixture data appears.
+  Both suites, clippy and fmt pass.
 
 ## Boundaries
 
@@ -232,7 +233,7 @@ match outcome {
 
 ## Out of Scope (Deferred)
 
-- Run tab step record and Steps/Workflow rail (separate module).
+- Run tab step record and Steps/Flow rail (separate module).
 - PR/merge-queue decisions, Jira, external open links.
 - Editing task files/diffs from Changes; changing git model/merge mode.
 - Persisting selected task/file across restart; new diff renderers.

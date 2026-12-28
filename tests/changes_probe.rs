@@ -602,9 +602,19 @@ fn cards(
 
 fn open_app(cx: &mut TestAppContext, repos: Vec<PathBuf>) -> WindowHandle<FlowApp> {
     let host = Arc::new(Host::new());
-    cx.open_window(size(px(1500.), px(960.)), |window, cx| {
-        FlowApp::with_host(Launch { repos }, host, window, cx)
-    })
+    let mut page = None;
+    let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        let app = FlowApp::with_host(Launch { repos }, host, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(warp_flow::store::RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 /// A driver that stops immediately: a review action is applied by the engine
@@ -626,9 +636,19 @@ fn probe_host() -> Arc<Host> {
 
 fn open_probe_app(cx: &mut TestAppContext, repos: Vec<PathBuf>) -> WindowHandle<FlowApp> {
     let host = probe_host();
-    cx.open_window(size(px(1500.), px(960.)), |window, cx| {
-        FlowApp::with_host(Launch { repos }, host, window, cx)
-    })
+    let mut page = None;
+    let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        let app = FlowApp::with_host(Launch { repos }, host, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(warp_flow::store::RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 fn state<T>(
@@ -667,6 +687,72 @@ fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
 
 fn has_label_containing(cx: &mut VisualTestContext, needle: &str) -> bool {
     labels(cx).iter().any(|label| label.contains(needle))
+}
+
+/// A review-desk fixture on top of the review loop fixture: a review archive
+/// whose `HEAD:` is the branch before one further commit, a recorded finding
+/// naming a real changed file, and two archived `code` attempts.
+fn seed_review_desk_repo(home: &Path) -> (PathBuf, String) {
+    let repo = seed_review_repo(home);
+    let issue = repo.join(".scratch/demo");
+    let reviewed = git_stdout(&repo, &["rev-parse", "agent/01-first"])
+        .trim()
+        .to_owned();
+    fs::create_dir_all(issue.join("attempts")).expect("attempts folder");
+    fs::write(
+        issue.join("attempts/review-01-a1.md"),
+        format!(
+            "---\nverdict: ready\n---\n\n# Review\n\nBranch: agent/01-first\nHEAD: {reviewed}\n\n\
+             Archived review.\n"
+        ),
+    )
+    .expect("review archive");
+    fs::write(
+        issue.join("review-01.md"),
+        format!(
+            "---\nverdict: ready\n---\n\n# Review\n\nBranch: agent/01-first\nHEAD: {reviewed}\n\n\
+             - `src/lib.rs:2` tighten the check\n"
+        ),
+    )
+    .expect("review artifact");
+    fs::create_dir_all(issue.join("findings")).expect("findings folder");
+    fs::write(
+        issue.join("findings/01.md"),
+        "---\nkind: finding\nstep: review\ntask: 01\nround: 1\nbudget: 2\n\
+         edge: verdict_changes:code\nsource: request-changes\nat: 2026-12-20T10:00:00Z\n\
+         file: src/lib.rs\nline: 2\n---\n\n\
+         # Finding 01: review sent task 01 back to `code` (round 1 of 2)\n\n\
+         A person requested changes on task 01 `First task` and wrote:\n\n\
+         Return the spawn error.\n",
+    )
+    .expect("finding");
+    let evidence = |attempt: u32, output: &str| {
+        format!(
+            "---\nstep: code\ntask: 01\nkind: harness\nattempt: {attempt}\nround: {attempt}\n\
+             outcome: done\nstarted: 2026-12-19T10:0{attempt}:00Z\n\
+             finished: 2026-12-19T10:0{attempt}:01Z\nduration_ms: {}\n---\n\n\
+             # Step evidence: code · task 01\n\nAttempt {attempt} · round {attempt} · done\n\n\
+             ## Output (last 20 lines)\n\n{output}\n",
+            attempt * 100
+        )
+    };
+    fs::write(
+        issue.join("attempts/code-task-01-a1.md"),
+        evidence(1, "old code output"),
+    )
+    .expect("first code archive");
+    fs::write(
+        issue.join("attempts/code-task-01-a2.md"),
+        evidence(2, "new code output"),
+    )
+    .expect("second code archive");
+    // One commit after the archived review, changing a second file.
+    run_git(&repo, &["checkout", "agent/01-first"]);
+    fs::write(repo.join("src/extra.rs"), "one\ntwo\n").expect("second branch file");
+    run_git(&repo, &["add", "src/extra.rs"]);
+    run_git(&repo, &["commit", "--quiet", "-m", "after the review"]);
+    run_git(&repo, &["checkout", "main"]);
+    (repo, reviewed)
 }
 
 #[gpui_kit::gpui::test]
@@ -791,6 +877,240 @@ fn the_selected_task_shows_task_rail_branch_base_files_and_patch(cx: &mut TestAp
     assert!(
         cx.debug_bounds("flow-diff-picker").is_none(),
         "the old task chips are replaced by the task rail"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_changes_desk_shows_the_real_review_delta_findings_and_attempt_compare(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("review-desk");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, reviewed) = seed_review_desk_repo(&home);
+
+    let (screen, cx) = open_screen(cx, screen_run(&repo));
+    assert!(cx.debug_bounds("flow-review-delta").is_some());
+
+    let delta = screen
+        .read_with(cx, |screen, _| screen.review_delta_for_probe().cloned())
+        .expect("the delta reading landed");
+    match &delta {
+        warp_flow::ui::changes_model::ReviewDelta::CommitsSince {
+            round,
+            archive,
+            head,
+            branch,
+            commits,
+            ..
+        } => {
+            assert_eq!(head, &reviewed, "the archived HEAD is the reviewed commit");
+            assert_eq!(round, &1);
+            assert_eq!(archive, "attempts/review-01-a1.md");
+            assert_eq!(branch, "agent/01-first");
+            assert_eq!(commits, &1, "one commit landed after the archived review");
+        }
+        other => panic!("expected a real commit count, got {other:?}"),
+    }
+    assert!(
+        has_label_containing(cx, "Last reviewed"),
+        "the banner names the reviewed commit: {:?}",
+        labels(cx)
+    );
+    assert!(has_label_containing(cx, &reviewed));
+    assert!(has_label_containing(cx, "1 commit since"));
+
+    let findings = screen.read_with(cx, |screen, _| screen.findings_for_probe().to_vec());
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.id == "finding-01" && finding.round == Some(1)),
+        "the engine-recorded finding is in the rail: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|finding| matches!(
+            finding.origin,
+            warp_flow::ui::changes_model::FindingOrigin::ReviewArtifact { .. }
+        )),
+        "the review artifact's finding is in the rail"
+    );
+    assert!(cx.debug_bounds("flow-findings-rail").is_some());
+    assert!(cx.debug_bounds("flow-finding-finding-01").is_some());
+    assert!(has_label_containing(cx, "Recorded finding"));
+    assert!(has_label_containing(cx, "src/lib.rs:2"));
+    assert!(has_label_containing(cx, "Return the spawn error."));
+    assert!(has_label_containing(cx, "Review artifact"));
+    assert!(has_label_containing(cx, "tighten the check"));
+
+    let compare = screen
+        .read_with(cx, |screen, _| {
+            screen.attempt_compare_for_probe(Some("code")).cloned()
+        })
+        .expect("the code attempt comparison landed");
+    let previous = compare.previous.record().expect("previous code archive");
+    assert_eq!(previous.source, "attempts/code-task-01-a1.md");
+    assert_eq!(previous.output.as_deref(), Some("old code output"));
+    let current = compare.current.record().expect("current code archive");
+    assert_eq!(current.source, "attempts/code-task-01-a2.md");
+    assert_eq!(current.output.as_deref(), Some("new code output"));
+    assert_eq!(
+        screen.read_with(cx, |screen, _| screen
+            .selected_attempt_step_for_probe()
+            .map(str::to_owned)),
+        Some("code".to_owned())
+    );
+    assert!(cx.debug_bounds("flow-attempt-compare").is_some());
+    assert!(cx.debug_bounds("flow-attempt-previous").is_some());
+    assert!(cx.debug_bounds("flow-attempt-current").is_some());
+    assert!(has_label_containing(cx, "attempts/code-task-01-a1.md"));
+    assert!(has_label_containing(cx, "attempts/code-task-01-a2.md"));
+    assert!(has_label_containing(cx, "old code output"));
+    assert!(has_label_containing(cx, "new code output"));
+
+    // The step selector switches the comparison to another per-task step.
+    click(cx, "flow-attempt-step-review");
+    assert_eq!(
+        screen.read_with(cx, |screen, _| screen
+            .selected_attempt_step_for_probe()
+            .map(str::to_owned)),
+        Some("review".to_owned())
+    );
+    assert!(
+        has_label_containing(cx, "No attempt archive or step record"),
+        "the review step's missing evidence is a sentence, not an empty table: {:?}",
+        labels(cx)
+    );
+
+    // Clicking the finding opens its real file in the diff.
+    click(cx, "flow-finding-finding-01");
+    assert_eq!(
+        screen.read_with(cx, |screen, _| screen
+            .selected_file_for_probe()
+            .map(str::to_owned)),
+        Some("src/lib.rs".to_owned()),
+        "the finding's file is selected in the diff"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn the_changes_file_rail_and_review_overflow_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("review-keyboard");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let (repo, _reviewed) = seed_review_desk_repo(&home);
+
+    let (screen, cx) = open_screen(cx, screen_run(&repo));
+    let files_focus = screen.read_with(cx, |screen, _| screen.files_focus_for_probe());
+    cx.update(|window, cx| window.focus(&files_focus, cx));
+    settle(cx);
+
+    let paths: Vec<String> = screen
+        .read_with(cx, |screen, _| screen.file_rows_for_probe())
+        .into_iter()
+        .map(|(path, _, _, _)| path)
+        .collect();
+    assert!(paths.len() >= 2, "the fixture changes two files: {paths:?}");
+    let start = screen
+        .read_with(cx, |screen, _| {
+            screen.selected_file_for_probe().map(str::to_owned)
+        })
+        .expect("the default file is selected");
+    let start_index = paths
+        .iter()
+        .position(|path| path == &start)
+        .expect("the selected file is a rail row");
+    let (move_key, target, back_key) = if start_index + 1 < paths.len() {
+        ("down", paths[start_index + 1].clone(), "up")
+    } else {
+        ("up", paths[start_index - 1].clone(), "down")
+    };
+    cx.simulate_keystrokes(move_key);
+    settle(cx);
+    assert_eq!(
+        screen.read_with(cx, |screen, _| screen
+            .file_cursor_for_probe()
+            .map(str::to_owned)),
+        Some(target.clone()),
+        "the arrow moves the file cursor"
+    );
+    assert_eq!(
+        screen.read_with(cx, |screen, _| screen
+            .selected_file_for_probe()
+            .map(str::to_owned)),
+        Some(start.clone()),
+        "moving the cursor alone does not change the diff"
+    );
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(
+        screen.read_with(cx, |screen, _| screen
+            .selected_file_for_probe()
+            .map(str::to_owned)),
+        Some(target.clone()),
+        "Enter selects the cursor's file"
+    );
+    cx.simulate_keystrokes(back_key);
+    settle(cx);
+    cx.simulate_keystrokes("space");
+    settle(cx);
+    assert_eq!(
+        screen.read_with(cx, |screen, _| screen
+            .selected_file_for_probe()
+            .map(str::to_owned)),
+        Some(start.clone()),
+        "Space selects the cursor's file too"
+    );
+
+    // Esc on the file rail returns focus to the screen root, whose arrows
+    // move the task rail again.
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    cx.simulate_keystrokes("down");
+    settle(cx);
+    assert_eq!(
+        screen.read_with(cx, |screen, _| screen.cursor_for_probe()),
+        Some(2),
+        "after Esc the screen root owns the arrow keys"
+    );
+    cx.simulate_keystrokes("up");
+    settle(cx);
+
+    // The review overflow trigger is a real focus stop: Enter opens it, Esc
+    // closes it and returns focus to the trigger, Enter/Space activates.
+    let overflow_focus = screen.read_with(cx, |screen, _| screen.overflow_focus_for_probe());
+    cx.update(|window, cx| window.focus(&overflow_focus, cx));
+    settle(cx);
+    assert!(cx.debug_bounds("flow-review-overflow").is_some());
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-review-overflow-menu").is_some(),
+        "Enter opens the review overflow"
+    );
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-review-overflow-menu").is_none(),
+        "Esc closes the review overflow"
+    );
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-review-overflow-menu").is_some(),
+        "focus stayed on the trigger after Esc"
+    );
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let pending = screen.read_with(cx, |screen, _| screen.pending_modal_for_probe());
+    assert!(
+        pending,
+        "Enter activates the selected overflow action through the shared confirmation seam"
     );
 
     cleanup(home);
@@ -1458,7 +1778,7 @@ fn landed_review_bar_is_quiet_and_names_real_landing_facts(cx: &mut TestAppConte
         labels(cx)
     );
     assert!(
-        has_label_containing(cx, "Workflow: implement@1"),
+        has_label_containing(cx, "Flow: implement@1"),
         "the bar names the real workflow: {:?}",
         labels(cx)
     );
@@ -2059,6 +2379,17 @@ fn review_bar_actions_and_modal_rows_come_from_eligibility_and_the_pinned_graph(
         labels(cx)
     );
     assert!(
+        has_label_containing(cx, "Plan, other tasks, the pinned flow"),
+        "the confirmation names what is reused: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "After a merge")
+            && has_label_containing(cx, "refused for the rest of this run"),
+        "the confirmation explains the post-merge limit before the click: {:?}",
+        labels(cx)
+    );
+    assert!(
         cx.debug_bounds("flow-review-note").is_some(),
         "Request changes needs a note"
     );
@@ -2511,6 +2842,188 @@ fn a_deleted_branch_without_references_explains_the_missing_diff(cx: &mut TestAp
             .read_with(cx, |screen, _| screen.empty_state_for_probe())
             .is_none(),
         "the generic empty state is not drawn over the explanation"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn skip_task_requires_a_reason_confirms_consequences_and_records_the_disposition(
+    cx: &mut TestAppContext,
+) {
+    let _guard = hold_home();
+    let home = scratch_home("review-skip-task");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+    let repo = seed_review_repo(&home);
+    let issue = repo.join(".scratch/demo");
+    let task_path = issue.join("issues/01-first.md");
+    let task_before = fs::read_to_string(&task_path).expect("task file");
+
+    let handle = open_probe_app(cx, vec![repo]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    open_changes(handle, cx);
+    let base = history_len(handle, cx);
+
+    assert!(cx.debug_bounds("flow-review-overflow").is_some());
+    click(cx, "flow-review-overflow");
+    assert!(cx.debug_bounds("flow-review-overflow-menu").is_some());
+    assert!(
+        cx.debug_bounds("flow-review-skip").is_some(),
+        "the overflow offers Skip task"
+    );
+    assert!(
+        has_label_containing(cx, "Skip task…"),
+        "the overflow names Skip task: {:?}",
+        labels(cx)
+    );
+    click(cx, "flow-review-skip");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_some(),
+        "Skip task opens the shared confirmation"
+    );
+    assert_eq!(history_len(handle, cx), base + 1);
+    assert!(
+        has_label_containing(cx, "Task 01 is skipped as wontfix"),
+        "the confirmation says the task is skipped as wontfix: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Tasks blocked by task 01 stay blocked"),
+        "the confirmation names dependents staying blocked: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "never merged, resolved or counted as landed"),
+        "the confirmation says it never counts as landed: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "stay in place for Debris/gc"),
+        "the confirmation says the branch/worktree is left for gc: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "The run continues with the remaining tasks"),
+        "the confirmation says the run continues: {:?}",
+        labels(cx)
+    );
+    assert!(
+        has_label_containing(cx, "Why is this task being skipped?"),
+        "the reason field is labelled for Skip task: {:?}",
+        labels(cx)
+    );
+    assert!(cx.debug_bounds("flow-review-note").is_some());
+
+    // Esc closes without sending anything and returns the history step.
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(cx.debug_bounds("flow-review-modal").is_none());
+    assert_eq!(history_len(handle, cx), base);
+    assert_eq!(
+        fs::read_to_string(&task_path).expect("task file"),
+        task_before,
+        "closing the modal mutates nothing"
+    );
+
+    // Reopen: an empty reason is refused before any host call.
+    click(cx, "flow-review-overflow");
+    click(cx, "flow-review-skip");
+    assert!(cx.debug_bounds("flow-review-modal").is_some());
+    click(cx, "flow-review-confirm");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_some(),
+        "the modal stays open without a reason"
+    );
+    assert!(
+        has_label_containing(cx, "Skip task, unavailable"),
+        "the confirm is disabled without a reason: {:?}",
+        labels(cx)
+    );
+    assert_eq!(
+        fs::read_to_string(&task_path).expect("task file"),
+        task_before,
+        "an empty reason writes nothing"
+    );
+
+    // Type the reason and confirm: the task file and run.md carry the
+    // engine's disposition and record note.
+    click(cx, "flow-review-note");
+    cx.simulate_input("out of scope for this run");
+    settle(cx);
+    click(cx, "flow-review-confirm");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "confirm closes the modal: {:?}",
+        state(handle, cx, |app| app.review_modal_error_for_probe())
+    );
+    assert_eq!(
+        history_len(handle, cx),
+        base,
+        "confirm consumes its one history step"
+    );
+    let mut recorded = false;
+    for _ in 0..40 {
+        settle(cx);
+        let task = fs::read_to_string(&task_path).expect("task file");
+        if task.contains("**Skipped:** out of scope for this run · ") {
+            recorded = true;
+            break;
+        }
+        advance_scan(cx);
+    }
+    assert!(
+        recorded,
+        "the engine wrote the skip disposition on the task file"
+    );
+    let task = fs::read_to_string(&task_path).expect("task file");
+    assert!(task.contains("**Status:** wontfix"), "{task}");
+    let run = fs::read_to_string(issue.join("run.md")).expect("run.md");
+    assert!(
+        run.contains("**Record:** task 01 skipped: out of scope for this run"),
+        "{run}"
+    );
+    assert!(
+        !run.contains("**Status:** resolved") && !task.contains("**Status:** resolved"),
+        "a skipped task is never resolved"
+    );
+
+    // The next scan shows the task honestly as skipped (never landed) and
+    // disables Skip task again with the engine's reason.
+    let mut honest = false;
+    for _ in 0..40 {
+        advance_scan(cx);
+        if has_label_containing(cx, "out of scope for this run") {
+            honest = true;
+            break;
+        }
+    }
+    assert!(
+        honest,
+        "the task surface shows the skip reason: {:?}",
+        labels(cx)
+    );
+    assert!(
+        cx.debug_bounds("flow-changes-task-progress-01").is_some(),
+        "the task rail still lists task 01"
+    );
+    click(cx, "flow-review-overflow");
+    assert!(cx.debug_bounds("flow-review-overflow-menu").is_some());
+    assert!(
+        has_label_containing(cx, "already skipped"),
+        "Skip task is disabled with the already-skipped reason: {:?}",
+        labels(cx)
+    );
+    let before_click = fs::read_to_string(&task_path).expect("task file");
+    click(cx, "flow-review-skip");
+    assert!(
+        cx.debug_bounds("flow-review-modal").is_none(),
+        "a refused Skip task opens nothing"
+    );
+    assert_eq!(
+        fs::read_to_string(&task_path).expect("task file"),
+        before_click
     );
 
     cleanup(home);

@@ -24,9 +24,11 @@ backed by real engine and store data rather than prototype fixtures:
   composer; Warp Agent drafts a flow from a description, optionally using an
   already-existing workflow from any configured repository as the example, and
   the user adds or discards the validated draft.
-- Every flow opens a read-only **Flow detail** with the existing workflow
-  diagram, a loops legend and a complete step inspector; the existing workflow
-  editor remains the place to edit a flow and is opened for that flow.
+- A flow card opens the **flow-scoped flow editor** directly, with the
+  existing flow diagram, a loops legend and a complete step inspector (the
+  separate routed read-only Flow detail page was removed; its read-only body
+  remains as the example preview). The editor remains the place to edit a
+  flow and is opened for that flow.
 - A repository can hold **multiple named flows**; runs choose a flow before
   pinning, while existing single-flow repositories, pinned runs and the
   engine's durable markdown protocol keep working.
@@ -70,9 +72,9 @@ behave as before.
   repository and flow (`repo / flow`), with a diagram preview. The built-in
   `warp-flow-example-flow` example is never a selectable entry; it stays the
   Agent's fallback.
-- **Editing:** Flow detail is read-only. **Open in workflow editor** hands off
-  to the existing WorkflowScreen, now scoped to the selected flow, which keeps
-  its revision, dirty and broken-file rules.
+- **Editing:** A flow card opens the existing `WorkflowScreen` scoped to the
+  selected flow, which keeps its revision, dirty and broken-file rules. The
+  shared read-only body is used by the example preview, not a routed page.
 - **Spec placement:** root `SPEC.md` (Runs) and its map remain; this umbrella is
   `SPEC-repositories.md`; module specs are `spec/SPEC-<module>.md`.
 
@@ -90,8 +92,8 @@ behaviour, boundaries and success criteria):
 4. [`repos-add`](spec/SPEC-repos-add.md) — Add repository page and list entry.
 5. [`agent-author`](spec/SPEC-agent-author.md) — Warp Agent draft session,
    prompt, isolated checkout, artifact validation and worker lifecycle.
-6. [`flow-views`](spec/SPEC-flow-views.md) — read-only Flow detail and the
-   flow-scoped editor hand-off.
+6. [`flow-views`](spec/SPEC-flow-views.md) — shared read-only flow body
+   (example preview) and the flow-scoped editor.
 7. [`flow-compose`](spec/SPEC-flow-compose.md) — inline New flow, example
    picker/preview and draft card.
 8. [`repos-flows`](spec/SPEC-repos-flows.md) — Benim repository surface and
@@ -100,12 +102,13 @@ behaviour, boundaries and success criteria):
 ### In scope
 
 - Repositories list entry for adding a repository; Add repository page reachable
-  with zero or more repositories; repository facts strip and README on the repo
-  view; flow cards and inline New flow/draft; repository flow count in the list.
+  with zero or more repositories; repository facts strip on the repository
+  flow view (the README is read on the Add page, not painted on the flow
+  view); flow cards and inline New flow/draft; repository flow count in the list.
 - Multiple named flows per repository, their durable files, validation and flow
   choice for runs; legacy single-flow compatibility.
-- Flow detail (diagram, loops legend, read-only inspector, flow facts) and
-  flow-scoped editing through the existing editor.
+- Shared read-only flow body (diagram, loops legend, inspector, flow facts) as
+  the example preview, and flow-scoped editing through the existing editor.
 - Warp Agent flow drafting from a prompt with optional existing-workflow
   example, preview and Add/Discard, with no target-repository write before Add.
 - Existing workflows selectable as examples; no skill/template picker and no
@@ -116,9 +119,10 @@ behaviour, boundaries and success criteria):
 
 - A shared Warp Station repository-facts kit or Station IPC; GitHub-only fields
   (`gh` owner/topics/license/created) and any network call in V1.
-- Durable `based_on` metadata or a flow manifest; flow rename, delete, reorder
-  or import/export in V1.
-- In-place editing in Flow detail, a flow picker on the run page, or run
+- Durable `based_on` metadata or a flow manifest. Flow rename, delete,
+  duplicate, export and import were out of scope for V1 and were added later
+  in the flow lifecycle (Repos card menu and `warp-flow-cli flow`).
+- In-place editing in the read-only preview body, a flow picker on the run page, or run
   scheduling/board redesign beyond the New run flow choice.
 - Authoring that answers agent questions/permission asks interactively,
   persisted drafts across restart, or multi-draft concurrency in one repo.
@@ -171,7 +175,7 @@ src/bin/warp-flow-cli.rs                  run --flow
 src/ui/repos.rs                           repository list and add entry
 src/ui/repos_add.rs                       (new) Add repository page
 src/ui/repo_flows.rs                      (new) Benim repository/flow cards
-src/ui/flow_detail.rs                     (new) read-only Flow detail
+src/ui/flow_detail.rs                     (new) shared read-only flow body
 src/ui/flow_compose.rs                    (new) inline New flow/draft/example UI
 src/ui/screens/workflow.rs (+render/fields) flow-scoped editor
 src/ui/window.rs, detail.rs, screens/     routing, history, screen integration
@@ -220,7 +224,7 @@ pub fn accept_draft(toml: &str) -> Result<Workflow, DraftError> {
 - New source files carry the `//!` module comment explaining the contract;
   comments state invariants and reasons.
 - Every interactive element is keyboard reachable, has an accessible name and a
-  `flow-…` debug selector. Give Flow detail, compose, add and editor states
+  `flow-…` debug selector. Give the example preview, compose, add and editor states
   distinct selector prefixes so probes cannot confuse them.
 - Engine decisions are documented in ADRs when they change a durable contract
   (multi-flow layout, selection/pinning, authoring artifact).
@@ -240,8 +244,9 @@ pub fn accept_draft(toml: &str) -> Result<Workflow, DraftError> {
   stamps, create-time flow pin, and the example-picker data set.
 - **UI probes:** headless GPUI probes for Add repository (including zero
   repositories), repository facts strip, flow cards, inline New flow/draft,
-  example picker and preview, Add/Discard, Flow detail (diagram node selection,
-  loops legend, every inspector field, no editor controls), flow-scoped editor,
+  example picker and preview, Add/Discard, the shared read-only preview body
+  (diagram node selection, loops legend, every inspector field, no editor
+  controls), flow-scoped editor,
   New run flow choice and Back/history/search focus. Update probes whose
   assumptions change (`workflow_probe`, `screens_probe`, `repo_refresh_probe`,
   `new_run_probe`, `host_probe`, `board_probe`, `run_workspace_probe`) rather
@@ -251,7 +256,7 @@ pub fn accept_draft(toml: &str) -> Result<Workflow, DraftError> {
   before and after drafting and cancelling; Add is the only path that writes the
   selected flow. No live Warp Agent or real model is required.
 - **Manual check:** run the app at 1500×960 and below 1180 px; check the Add
-  page, facts strip, flow cards, inline draft, example preview, Flow detail and
+  page, facts strip, flow cards, inline draft, example preview and
   flow-scoped editor against the Benim screenshots.
 - **Verification gate:** both test suites, both clippy commands and both fmt
   checks pass before a module is marked done. A probe must assert real engine
@@ -271,7 +276,7 @@ pub fn accept_draft(toml: &str) -> Result<Workflow, DraftError> {
   modifying the `warp-flow-example-flow` skill contract or Warp Agent repo;
   persisting `based_on`, a manifest or a new issue-folder record; changing the
   default-flow or pinning policy beyond this spec; touching Runs/Settings/About
-  surfaces other than the New run flow choice and existing Template hand-off.
+  surfaces other than the New run flow choice and existing Open flow hand-off.
 - **Never:** let an Agent draft write the target working tree or `.flow/` before
   Add; let a model's prose decide flow validity (parse and validate a TOML
   artifact); start Warp Agent in a passive path, render path or GUI; use
@@ -298,12 +303,12 @@ pub fn accept_draft(toml: &str) -> Result<Workflow, DraftError> {
    `repo / flow`, with a diagram preview; selecting one is shown on the draft as
    "Based on repo / flow"; no skill/template picker, no built-in
    `warp-flow-example-flow` entry, and no `based_on` field is written to a flow.
-4. Flow detail opens from a flow card, draws the workflow diagram and matches
-   every declared edge in the Loops legend, shows the complete read-only step
+4. A flow card opens the existing editor on that flow and saves it to the
+   right file with existing revision/dirty/broken-file rules. The shared
+   read-only body (example preview) draws the flow diagram, matches every
+   declared edge in the Loops legend, shows the complete read-only step
    inspector and flow facts, has no edit/save controls, and handles
-   missing/broken flows with an honest error. `Open in workflow editor` opens the
-   existing editor on that flow and saves it to the right file with existing
-   revision/dirty/broken-file rules.
+   missing/broken flows with an honest error.
 5. New run offers only the selected repository's flows and preselects the
    default; the chosen flow is validated and pinned into the new issue folder
    during creation (before `spec.md` last), so the run cannot drift; a pinned

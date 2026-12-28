@@ -12,12 +12,14 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, Global, SharedString, Window,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, Global, SharedString, Window, div,
+    px,
 };
 use warpui_kit_core::about::{self, AppId, Member};
-use warpui_kit_core::shell;
+use warpui_kit_core::{A11y as _, icon, shell};
 
-use crate::ui::screens::settings::settings_empty_line;
+use crate::theme;
+use crate::ui::screens::settings::{SettingsGroup, settings_empty_line};
 
 use crate::ui::window::FlowApp;
 
@@ -156,18 +158,68 @@ impl FlowApp {
             cx.open_url(&link.url(about::app(selected)));
         };
 
-        shell::panes()
-            .min_w_0()
-            .debug_selector(|| "flow-about".into())
-            .child(list)
-            .child(about::detail(
-                selected,
-                current,
-                &filtered,
-                "Open Station",
-                on_action,
-                on_link,
+        let back = div()
+            .id("flow-about-back")
+            .debug_selector(|| "flow-about-back".into())
+            .a11y_button("Back to settings")
+            .tab_index(0)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .h(px(theme::scaled(24.)))
+            .px(px(theme::scaled(4.)))
+            .rounded(px(6.))
+            .text_size(px(theme::font_sub()))
+            .text_color(theme::text_muted())
+            .hover(|style| style.text_color(theme::text()))
+            .focus_visible(|style| style.bg(theme::raised()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings_group = SettingsGroup::default();
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.settings_group = SettingsGroup::default();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(icon(
+                "icons/icon-arrow-left.svg",
+                px(theme::icon_tiny()),
+                theme::text_muted(),
             ))
+            .child("Back to settings");
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(
+                div()
+                    .px(px(theme::scaled(shell::DETAIL_PADDING)))
+                    .pt(px(theme::scaled(12.)))
+                    .child(back),
+            )
+            .child(
+                shell::panes()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .debug_selector(|| "flow-about".into())
+                    .child(list)
+                    .child(about::detail(
+                        selected,
+                        current,
+                        &filtered,
+                        "Open Station",
+                        on_action,
+                        on_link,
+                    )),
+            )
             .into_any_element()
     }
 }

@@ -1507,6 +1507,8 @@ mod tests {
             branch: None,
             base: None,
             merged: None,
+            pr: None,
+            skipped: None,
             files: Vec::new(),
         }
     }

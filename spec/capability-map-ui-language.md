@@ -3,7 +3,8 @@
 Status: **implemented** (2026-12-24; altı açık soru önerildiği gibi yanıtlandı)
 Date: 2026-12-24
 Umbrella: [`SPEC-ui-language.md`](SPEC-ui-language.md) · Audit:
-[`../reports/ui-audit/00-synthesis.md`](../reports/ui-audit/00-synthesis.md)
+`reports/ui-audit/` (`00-synthesis.md` bu ağaçta yok; `findings/` ve
+`screens/` dizinleri boş)
 
 Bu harita, denetimin 17 P0 bulgusunu **tek bir sözlük ve tek bir sayı kaynağı** üzerinde
 toplayıp bağımsız test edilebilir modüllere böler. Onaylanmadan hiçbir modül spec'i yazılmaz.

@@ -40,8 +40,16 @@ pub struct StepEvidence {
     pub task: Option<u32>,
     /// The step's kind: `gate`, `harness`, `question`, `merge` or `cleanup`.
     pub kind: String,
-    /// Which attempt this is, from 1.
+    /// Which attempt this is inside the current attempt window, from 1.
+    ///
+    /// This is the budget attempt (`attempt` of `of`), not the durable round:
+    /// a rework edge leaves the attempt budget whole, so two edge rounds can
+    /// share one attempt number. The durable identity is [`StepEvidence::round`].
     pub attempt: u32,
+    /// The durable attempt/round number for this step and task, matching the
+    /// `-a<N>` suffix of the file under `attempts/`. It counts every attempt
+    /// over the whole run, including edge rounds, and never resets.
+    pub round: Option<u32>,
     /// The attempt's outcome word.
     pub outcome: String,
     /// When the attempt started, RFC 3339 UTC.
@@ -69,8 +77,27 @@ pub struct StepEvidence {
     pub agent_fallback: Option<String>,
     /// The commit a merge landed, when this was a merge attempt.
     pub commit: Option<String>,
-    /// The gate's last 20 output lines, kept verbatim.
+    /// The gate's last 20 output lines, after secret redaction.
     pub output: Option<String>,
+    /// The path of the full (bounded, redacted) gate log artifact under the
+    /// issue folder, relative to it, when one was stored for this attempt.
+    ///
+    /// `None` for a record written before full logs were kept, and for every
+    /// attempt that produced no output: the screen then falls back to the
+    /// twenty-line `output` tail above.
+    pub full_log: Option<String>,
+    /// Whether the stored gate log is the last [`crate::gate::FULL_LOG_BYTES`]
+    /// of a longer output, so the beginning was dropped.
+    pub output_truncated: bool,
+    /// The last observed state of an attempt that is still running, e.g.
+    /// `starting`, `busy`, `working`, `failed` or `timed-out`.
+    ///
+    /// Only an in-progress attempt (`outcome: running`) uses it; a finished
+    /// attempt has its own outcome.
+    pub progress_status: Option<String>,
+    /// When the running attempt's `progress_status` was last observed, RFC
+    /// 3339 UTC.
+    pub progress_at: Option<String>,
 }
 
 impl StepEvidence {
@@ -92,6 +119,53 @@ impl StepEvidence {
         issue
             .join(ATTEMPTS_DIR)
             .join(format!("{name}-a{attempt}.md"))
+    }
+
+    /// Where the full gate log for this attempt lives under `issue`.
+    pub fn gate_log_path(issue: &Path, step: &str, task: Option<u32>, attempt: u32) -> PathBuf {
+        issue.join(Self::gate_log_relative(step, task, attempt))
+    }
+
+    /// The full gate log's path relative to the issue folder, as stored in
+    /// `output_log:`.
+    pub fn gate_log_relative(step: &str, task: Option<u32>, attempt: u32) -> String {
+        let name = match task {
+            Some(task) => format!("{step}-task-{task:02}"),
+            None => step.to_owned(),
+        };
+        format!("{ATTEMPTS_DIR}/{name}-a{attempt}-gate.log")
+    }
+
+    /// Write the full (bounded, redacted) gate log for this attempt.
+    ///
+    /// The log is an attempt artifact under `attempts/`, not a second record:
+    /// it keeps the command's complete output after redaction up to the
+    /// caller's bound, and a truncated log opens with one marker line naming
+    /// the bound so a reader never mistakes the end for the whole output.
+    pub fn write_gate_log(
+        issue: &Path,
+        step: &str,
+        task: Option<u32>,
+        attempt: u32,
+        output: &str,
+        truncated: bool,
+    ) -> Result<PathBuf> {
+        let path = Self::gate_log_path(issue, step, task, attempt);
+        let redacted = crate::redact::redact(output);
+        let mut body = String::with_capacity(redacted.len() + 128);
+        if truncated {
+            body.push_str(&format!(
+                "# [warp-flow: gate output exceeded {} bytes; only the last {} bytes are kept]\n",
+                crate::gate::FULL_LOG_BYTES,
+                crate::gate::FULL_LOG_BYTES
+            ));
+        }
+        body.push_str(&redacted);
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        crate::artifact::write_atomic(&path, &body)?;
+        Ok(path)
     }
 
     /// Read one evidence file for the store's scan.
@@ -128,6 +202,13 @@ impl StepEvidence {
         let attempt = required("attempt")?
             .parse::<u32>()
             .map_err(|_| Error::malformed("step evidence", "`attempt` is not a number"))?;
+        let round = optional("round")
+            .map(|value| {
+                value
+                    .parse::<u32>()
+                    .map_err(|_| Error::malformed("step evidence", "`round` is not a number"))
+            })
+            .transpose()?;
         let outcome = required("outcome")?;
         let task = optional("task")
             .map(|value| {
@@ -158,11 +239,15 @@ impl StepEvidence {
                     .map_err(|_| Error::malformed("step evidence", "`exit_code` is not a number"))
             })
             .transpose()?;
+        let output_truncated = optional("output_truncated")
+            .map(|value| value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         Ok(Self {
             step,
             task,
             kind,
             attempt,
+            round,
             outcome,
             started: optional("started").unwrap_or_default(),
             finished: optional("finished").unwrap_or_default(),
@@ -176,6 +261,10 @@ impl StepEvidence {
             agent_fallback: optional("agent_fallback"),
             commit: optional("commit"),
             output: output_from_body(&document.body),
+            full_log: optional("output_log"),
+            output_truncated,
+            progress_status: optional("progress_status"),
+            progress_at: optional("progress_at"),
         })
     }
 
@@ -197,7 +286,32 @@ impl StepEvidence {
     /// carry the same suffix even when the engine's own attempt number resets
     /// after a send-back.
     pub fn write_attempt(&self, issue: &Path, history: u32) -> Result<PathBuf> {
-        let path = Self::path(issue, &self.step, self.task);
+        let (path, document) = self.render(issue, history);
+        document.write_atomic(&path)?;
+        document.write_atomic(&Self::attempt_path(issue, &self.step, self.task, history))?;
+        Ok(path)
+    }
+
+    /// Write only the canonical `steps/` evidence for an attempt that is still
+    /// running.
+    ///
+    /// An in-progress attempt is not archived under `attempts/`: it has not
+    /// finished, and the archive is the run's history of finished attempts.
+    /// The canonical file is replaced by the attempt's finished evidence when
+    /// the scheduler records it (or by the next attempt's evidence after a
+    /// crash), so a restarted run never keeps a stale "running" record as an
+    /// attempt copy.
+    pub fn write_running(&self, issue: &Path) -> Result<PathBuf> {
+        let history = self
+            .round
+            .unwrap_or_else(|| attempt_high_water(issue, &self.step, self.task) + 1);
+        let (path, document) = self.render(issue, history);
+        document.write_atomic(&path)?;
+        Ok(path)
+    }
+
+    /// The canonical path and rendered markdown for this evidence at `history`.
+    fn render(&self, _issue: &Path, history: u32) -> (PathBuf, Document) {
         let mut front = FrontMatter::new();
         front.set("step", self.step.clone());
         if let Some(task) = self.task {
@@ -205,6 +319,7 @@ impl StepEvidence {
         }
         front.set("kind", self.kind.clone());
         front.set("attempt", self.attempt.to_string());
+        front.set("round", history.to_string());
         front.set("outcome", self.outcome.clone());
         front.set("started", self.started.clone());
         front.set("finished", self.finished.clone());
@@ -212,12 +327,15 @@ impl StepEvidence {
         if let Some(waited) = self.waited_ms {
             front.set("waited_ms", waited.to_string());
         }
-        if let Some(command) = self
+        // Redact before storing: a command can carry a credential inline, and
+        // the issue folder is committed with the run's records.
+        let command = self
             .command
             .as_deref()
             .map(str::trim)
             .filter(|command| !command.is_empty())
-        {
+            .map(crate::redact::redact);
+        if let Some(command) = command.as_deref() {
             front.set("command", command);
         }
         if let Some(exit) = self.exit_code {
@@ -248,12 +366,34 @@ impl StepEvidence {
         {
             front.set("commit", commit);
         }
+        if let Some(log) = self
+            .full_log
+            .as_deref()
+            .map(str::trim)
+            .filter(|log| !log.is_empty())
+        {
+            front.set("output_log", log);
+        }
+        if self.output_truncated {
+            front.set("output_truncated", "true");
+        }
+        for (key, value) in [
+            ("progress_status", self.progress_status.as_deref()),
+            ("progress_at", self.progress_at.as_deref()),
+        ] {
+            if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                front.set(key, value);
+            }
+        }
 
         let mut body = format!("# Step evidence: {}", self.step);
         if let Some(task) = self.task {
             body.push_str(&format!(" · task {task:02}"));
         }
-        body.push_str(&format!("\n\nAttempt {} · {}", self.attempt, self.outcome));
+        body.push_str(&format!(
+            "\n\nAttempt {} · round {} · {}",
+            self.attempt, history, self.outcome
+        ));
         if self.duration_ms > 0 {
             body.push_str(&format!(" · {} ms", self.duration_ms));
         }
@@ -261,10 +401,8 @@ impl StepEvidence {
             body.push_str(&format!(" · waited {waited} ms"));
         }
         body.push('\n');
-        if let Some(command) = self.command.as_deref().map(str::trim) {
-            if !command.is_empty() {
-                body.push_str(&format!("\nCommand: {command}\n"));
-            }
+        if let Some(command) = command.as_deref() {
+            body.push_str(&format!("\nCommand: {command}\n"));
         }
         if let Some(exit) = self.exit_code {
             body.push_str(&format!("\nExit code: {exit}\n"));
@@ -303,7 +441,27 @@ impl StepEvidence {
                 body.push_str(&format!("\nCommit: {commit}\n"));
             }
         }
-        if let Some(output) = &self.output {
+        if let Some(status) = self
+            .progress_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|status| !status.is_empty())
+        {
+            body.push_str(&format!("\nProgress: {status}"));
+            if let Some(at) = self
+                .progress_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|at| !at.is_empty())
+            {
+                body.push_str(&format!(" at {at}"));
+            }
+            body.push('\n');
+        }
+        // Redact the tail before writing both the canonical file and the
+        // attempt copy; existing records on disk are never rewritten.
+        let output = self.output.as_deref().map(crate::redact::redact);
+        if let Some(output) = &output {
             body.push_str(&format!("\n{OUTPUT_HEADING}\n\n"));
             body.push_str(output);
             if !output.ends_with('\n') {
@@ -311,9 +469,7 @@ impl StepEvidence {
             }
         }
         let document = Document::new(front, body);
-        document.write_atomic(&path)?;
-        document.write_atomic(&Self::attempt_path(issue, &self.step, self.task, history))?;
-        Ok(path)
+        (Self::path(_issue, &self.step, self.task), document)
     }
 }
 
@@ -420,6 +576,7 @@ mod tests {
             task: Some(1),
             kind: "gate".to_owned(),
             attempt: 1,
+            round: Some(1),
             outcome: "passed".to_owned(),
             started: "2026-12-20T22:21:10Z".to_owned(),
             finished: "2026-12-20T22:23:10Z".to_owned(),
@@ -433,6 +590,10 @@ mod tests {
             agent_fallback: None,
             commit: None,
             output: Some("line 1\nline 2\n```\nline 4".to_owned()),
+            full_log: None,
+            output_truncated: false,
+            progress_status: None,
+            progress_at: None,
         }
     }
 
@@ -465,6 +626,84 @@ mod tests {
     }
 
     #[test]
+    fn a_running_attempt_writes_only_the_canonical_evidence_and_its_progress() {
+        let dir = TempDir::new();
+        let running = StepEvidence {
+            outcome: "running".to_owned(),
+            finished: String::new(),
+            duration_ms: 0,
+            output: None,
+            session: Some("ses_live".to_owned()),
+            progress_status: Some("busy".to_owned()),
+            progress_at: Some("2026-12-20T22:21:40Z".to_owned()),
+            ..gate()
+        };
+        let path = running.write_running(dir.path()).expect("writes");
+        assert_eq!(path, dir.path().join("steps/test-task-01.md"));
+        assert!(
+            !dir.path().join("attempts/test-task-01-a1.md").exists(),
+            "an in-progress attempt is not archived as a finished attempt"
+        );
+        let read = StepEvidence::read(&path).expect("reads");
+        assert_eq!(read.outcome, "running");
+        assert_eq!(read.round, Some(1));
+        assert_eq!(read.session.as_deref(), Some("ses_live"));
+        assert_eq!(read.progress_status.as_deref(), Some("busy"));
+        assert_eq!(read.progress_at.as_deref(), Some("2026-12-20T22:21:40Z"));
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("Progress: busy at")
+        );
+    }
+
+    #[test]
+    fn a_full_gate_log_is_an_attempt_artifact_and_old_records_keep_reading() {
+        let dir = TempDir::new();
+        let relative = StepEvidence::gate_log_relative("test", Some(1), 2);
+        assert_eq!(relative, "attempts/test-task-01-a2-gate.log");
+        let log = StepEvidence::write_gate_log(
+            dir.path(),
+            "test",
+            Some(1),
+            2,
+            "line 1\nline 2\ntoken=SENTINEL_FULL_LOG_TOKEN\n",
+            false,
+        )
+        .expect("the log writes");
+        assert_eq!(log, dir.path().join(&relative));
+        let written = fs::read_to_string(&log).expect("read log");
+        assert!(written.contains("line 1"), "{written}");
+        assert!(!written.contains("SENTINEL_FULL_LOG_TOKEN"), "{written}");
+        assert!(written.contains("<redacted>"), "{written}");
+
+        let with_log = StepEvidence {
+            round: Some(2),
+            full_log: Some(relative.clone()),
+            output_truncated: true,
+            ..gate()
+        };
+        let path = with_log.write_attempt(dir.path(), 2).expect("writes");
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(
+            raw.contains("output_log: attempts/test-task-01-a2-gate.log"),
+            "{raw}"
+        );
+        assert!(raw.contains("output_truncated: true"), "{raw}");
+        assert_eq!(StepEvidence::read(&path).expect("reads"), with_log);
+
+        // An old record without the new fields still reads, with no full log.
+        let old = StepEvidence::parse(
+            "---\nstep: test\nkind: gate\nattempt: 1\noutcome: passed\n---\n\n\
+             ## Output (last 20 lines)\n\nold tail\n",
+        )
+        .expect("old evidence reads");
+        assert_eq!(old.full_log, None);
+        assert!(!old.output_truncated);
+        assert_eq!(old.output.as_deref(), Some("old tail"));
+    }
+
+    #[test]
     fn a_newer_attempt_rewrites_the_step_file_and_keeps_both_attempts() {
         let dir = TempDir::new();
         let first = StepEvidence {
@@ -475,6 +714,7 @@ mod tests {
         };
         let second = StepEvidence {
             attempt: 2,
+            round: Some(2),
             outcome: "passed".to_owned(),
             exit_code: Some(0),
             output: Some("new success".to_owned()),
@@ -579,6 +819,7 @@ mod tests {
             task: None,
             kind: "question".to_owned(),
             attempt: 1,
+            round: Some(1),
             outcome: "done".to_owned(),
             started: "2026-12-20T15:41:54Z".to_owned(),
             finished: "2026-12-20T22:13:18Z".to_owned(),
@@ -592,6 +833,10 @@ mod tests {
             agent_fallback: None,
             commit: None,
             output: None,
+            full_log: None,
+            output_truncated: false,
+            progress_status: None,
+            progress_at: None,
         };
 
         let path = question.write(dir.path()).expect("the evidence writes");
@@ -647,5 +892,47 @@ mod tests {
                 .any(|line| line == "command: cargo fmt --all cargo clippy"),
             "{raw}"
         );
+    }
+
+    #[test]
+    fn evidence_keeps_its_round_and_redacts_output_and_command_before_storing() {
+        let dir = TempDir::new();
+        let evidence = StepEvidence {
+            command: Some("curl -H 'Authorization: Bearer SENTINEL_CMD_TOKEN' x".to_owned()),
+            output: Some(
+                "token=SENTINEL_OUTPUT_TOKEN\n-----BEGIN RSA PRIVATE KEY-----\n\
+                 SENTINEL_KEY_BODY\n-----END RSA PRIVATE KEY-----\n"
+                    .to_owned(),
+            ),
+            ..gate()
+        };
+        let path = evidence.write_attempt(dir.path(), 4).expect("writes");
+        for path in [path.clone(), dir.path().join("attempts/test-task-01-a4.md")] {
+            let raw = fs::read_to_string(&path).expect("read raw");
+            for secret in [
+                "SENTINEL_CMD_TOKEN",
+                "SENTINEL_OUTPUT_TOKEN",
+                "SENTINEL_KEY_BODY",
+            ] {
+                assert!(!raw.contains(secret), "{secret} leaked in {raw}");
+            }
+            assert!(raw.contains("<redacted>"), "{raw}");
+            let document = Document::read(&path).expect("parses");
+            assert_eq!(document.front.get("round"), Some("4"));
+            assert_eq!(document.front.get("attempt"), Some("1"));
+        }
+        let read = StepEvidence::read(&path).expect("reads");
+        assert_eq!(read.round, Some(4));
+        assert_eq!(read.attempt, 1);
+    }
+
+    #[test]
+    fn a_record_without_a_round_field_still_parses() {
+        let old = StepEvidence::parse(
+            "---\nstep: test\nkind: gate\nattempt: 1\noutcome: passed\n---\n# old\n",
+        )
+        .expect("old evidence parses");
+        assert_eq!(old.round, None);
+        assert_eq!(old.attempt, 1);
     }
 }

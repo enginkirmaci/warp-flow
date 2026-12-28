@@ -14,7 +14,7 @@ the design shows Approve result on the Run state card as well as in Changes.
 | `review-actions` | Engine/host capabilities: Request changes, Restart from code, Restore last good and later approval of a held result; durable records, budgets, worktree/branch safety and host API. | — |
 | `runs-shell` | Title-bar shell: lane-status group and detail, Ctrl-K search, Back/Alt← wiring, list width/auto-fold; Runs repository scope list; seven-column swimlane board, cards, filters and empty states. | `runs-foundation` |
 | `new-run` | New run as a page in the detail pane: local-file and repository-document pickers, Sources tabs and large previews, source-only creation, durable copies and creation flow. | `runs-foundation` |
-| `run-workspace` | Run head and three-tab strip; Run tab: state focus, persistent waiting question, selected step/task record, Steps rail, Workflow rail, resizable split and Open brief. | `runs-foundation`, `review-actions` |
+| `run-workspace` | Run head and three-tab strip; Run tab: state focus, persistent waiting question, selected step/task record, Steps rail, Flow rail, resizable split and Open brief. | `runs-foundation`, `review-actions` |
 | `changes` | Changes tab: task rail, review bar, file list/diff, confirmation modals and wiring to review actions. | `runs-foundation`, `review-actions` |
 | `documents` | Documents tab: issue-folder list/reader, task checkboxes, Open in Documents and guarded editing of owner files. | `runs-foundation` |
 

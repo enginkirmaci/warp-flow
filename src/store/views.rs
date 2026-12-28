@@ -255,6 +255,11 @@ pub(super) fn aggregate_state(lanes: &[LaneView]) -> StepState {
     if lanes.iter().any(|lane| lane.state == StepState::Running) {
         return StepState::Running;
     }
+    // A held result is a human stop of its own, never done and never an open
+    // question; it outranks an idle lane in the band's one state.
+    if lanes.iter().any(|lane| lane.state == StepState::Held) {
+        return StepState::Held;
+    }
     if lanes.iter().any(|lane| lane.state == StepState::Waiting) {
         return StepState::Waiting;
     }
@@ -317,6 +322,10 @@ pub fn outcome_state(outcome: &str) -> StepState {
         "done" | "merged" | "passed" | "approved" => StepState::Done,
         "running" => StepState::Running,
         "waiting" => StepState::Waiting,
+        // The engine's durable held result: the result gate answered `no`
+        // and awaits a fresh approval. Not `done`, so the rail and counts
+        // never report the gate as finished while the run is held.
+        "held" => StepState::Held,
         "failed" | "timed-out" | "blocked" | "conflicted" | "gate-failed" | "dirty"
         | "rejected" => StepState::Failed,
         // A rework edge (ADR-0016): the step did its work and sent it back, so
@@ -363,7 +372,16 @@ fn step_note(step: &Step, rows: &[RunRow], questions: &[Question]) -> Option<Str
             if question_open(step, None, questions) {
                 Some("open question".to_owned())
             } else {
-                latest_row(rows, &step.id, None).map(|row| format!("answered · {}", row.at))
+                latest_row(rows, &step.id, None).map(|row| {
+                    if row.outcome == "held" {
+                        // A held result is not an approval: the `no` was
+                        // consumed and the engine awaits a fresh Approve
+                        // result.
+                        "result held".to_owned()
+                    } else {
+                        format!("answered · {}", row.at)
+                    }
+                })
             }
         }
         _ => latest_row(rows, &step.id, None).map(|row| format!("last outcome: {}", row.outcome)),

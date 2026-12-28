@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::artifact;
 use crate::graph::Step;
@@ -36,6 +37,46 @@ pub struct StepRequest {
     /// slot is shared through the request's clones, and the engine empties it
     /// once it has written the file.
     pub session: Arc<Mutex<Option<SessionRecord>>>,
+    /// Where the harness leaves the live state of the session in flight, so
+    /// the scheduler can record it while the step is still running.
+    ///
+    /// The harness does not write the issue folder: it records the session id
+    /// and the last state it observed here, and the scheduler's own thread
+    /// turns that into the running attempt's evidence. A harness that never
+    /// opens a session (a gate, `FakeHarness`) leaves the slot untouched.
+    pub progress: Arc<Mutex<SessionProgress>>,
+}
+
+/// The live state of one harness session, as the harness last observed it.
+///
+/// Empty before a session exists. The scheduler records `session` and
+/// `status` in the running attempt's evidence; a missing worker leaves the
+/// last known state behind, which the screen shows as stale rather than live.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionProgress {
+    /// The harness's own session id, once the door named it.
+    pub session: String,
+    /// The harness backend the session runs in.
+    pub harness: String,
+    /// The last observed state: `starting`, `busy`, `working`, `idle`,
+    /// `error`, `failed` or `timed-out`.
+    pub status: String,
+    /// When the state was last observed, RFC 3339 UTC.
+    pub updated: String,
+}
+
+impl SessionProgress {
+    /// Record one observed state and its timestamp.
+    pub fn observe(&mut self, session: &str, harness: &str, status: &str) {
+        if !session.is_empty() {
+            self.session = session.to_owned();
+        }
+        if !harness.is_empty() {
+            self.harness = harness.to_owned();
+        }
+        self.status = status.to_owned();
+        self.updated = crate::run::timestamp(SystemTime::now());
+    }
 }
 
 /// What a harness session did, for the engine to write into `sessions/`.
@@ -258,6 +299,8 @@ mod tests {
                 produces: None,
                 edges: Vec::new(),
                 per_task: false,
+                ask: None,
+                options: None,
                 mode: None,
                 push: false,
                 on_conflict: None,
@@ -269,6 +312,7 @@ mod tests {
             task: None,
             attempt: 1,
             session: Arc::new(Mutex::new(None)),
+            progress: Arc::new(Mutex::new(SessionProgress::default())),
         }
     }
 

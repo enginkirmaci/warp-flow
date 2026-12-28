@@ -143,7 +143,13 @@ fn open_app(
         page = Some(cx.entity());
         app
     });
-    (handle, page.expect("the window entity exists"))
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    (handle, page)
 }
 
 /// Let the background scan land, then paint the frame it changed.
@@ -1036,6 +1042,12 @@ fn answering_a_select_question_writes_the_file_and_the_scan_moves_the_run(cx: &m
         .join("run-answer")
         .join("questions")
         .join("01.md");
+    let text = std::fs::read_to_string(&question_path).expect("the question file");
+    assert!(
+        text.contains("state: open") && !text.contains("answer:"),
+        "choosing an option waits for the Answer press:\n{text}"
+    );
+    click(cx, "flow-answer-submit");
     let text = std::fs::read_to_string(&question_path).expect("the question file");
     assert!(
         text.contains("answer: drop the rail"),

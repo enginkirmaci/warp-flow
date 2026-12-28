@@ -41,7 +41,7 @@ use serde_json::{Map, Value, json};
 use warpui_kit_platform::door as kit_door;
 
 use crate::graph::Step;
-use crate::harness::{Harness, SessionRecord, StepOutcome, StepRequest};
+use crate::harness::{Harness, SessionProgress, SessionRecord, StepOutcome, StepRequest};
 use crate::isolation::Policy;
 use crate::isolation::materialize::{self, MachineEnv, SystemRunner};
 use crate::{Error, Result};
@@ -1390,6 +1390,7 @@ impl DoorHarness {
                 return Err(session_error(error));
             }
         };
+        observe_progress(request, &session, harness, "starting");
 
         if let Err(error) = self.client.unsubscribe(&create_subscription) {
             return self.fail_session(request, harness, &session, &directory, None, error);
@@ -1433,7 +1434,8 @@ impl DoorHarness {
             );
         }
 
-        let status = match self.await_idle(harness, &session) {
+        observe_progress(request, &session, harness, "running");
+        let status = match self.await_idle(harness, &session, &request.progress) {
             Ok(status) => status,
             Err(error) => {
                 return self.fail_session(
@@ -1566,6 +1568,7 @@ impl DoorHarness {
         subscription: Option<&str>,
         error: Error,
     ) -> Result<T> {
+        observe_progress(request, session, harness, "failed");
         let error = session_error(error);
         let text = error.to_string();
         let interrupt = json!({
@@ -1594,6 +1597,7 @@ impl DoorHarness {
         status: &str,
         text: &str,
     ) {
+        observe_progress(request, session, harness, status);
         let agent = lock_chosen_agent(self).clone();
         let record = SessionRecord {
             harness: harness.to_owned(),
@@ -1719,7 +1723,12 @@ impl DoorHarness {
     /// some statuses twice, and a duplicate `busy` is not progress. Other
     /// frames are snapshots that change, so they are not collected — keeping
     /// every one would grow without bound over a long turn.
-    fn await_idle(&self, harness: &str, session: &str) -> Result<Status> {
+    fn await_idle(
+        &self,
+        harness: &str,
+        session: &str,
+        progress: &Arc<Mutex<SessionProgress>>,
+    ) -> Result<Status> {
         let started = Instant::now();
         let mut last_progress = started;
         let mut statuses: HashSet<String> = HashSet::new();
@@ -1762,26 +1771,45 @@ impl DoorHarness {
                     }
                     last_progress = Instant::now();
                     match event.state() {
-                        Some("idle") => return Ok(Status::Idle),
+                        Some("idle") => {
+                            observe(progress, Some(session), harness, "idle");
+                            return Ok(Status::Idle);
+                        }
                         Some("error") => {
+                            observe(progress, Some(session), harness, "error");
                             return Ok(Status::Failed(format!(
                                 "the harness reported session status `error`{}",
                                 message_suffix(&event)
                             )));
                         }
-                        _ => {}
+                        Some(state) => observe(progress, Some(session), harness, state),
+                        None => observe(progress, Some(session), harness, "busy"),
                     }
                 }
                 Some("error") => {
+                    observe(progress, Some(session), harness, "error");
                     return Ok(Status::Failed(format!(
                         "the harness reported an error{}",
                         message_suffix(&event)
                     )));
                 }
-                _ => {
+                kind => {
                     // A part snapshot, a message or a tool frame: the session
-                    // is alive, whatever the clock says.
+                    // is alive, whatever the clock says. The state word names
+                    // the frame kind so a stuck run's last known state is
+                    // concrete instead of a bare "running".
                     last_progress = Instant::now();
+                    observe(
+                        progress,
+                        Some(session),
+                        harness,
+                        &match kind {
+                            Some("tool") => "running a tool".to_owned(),
+                            Some("part") | Some("message") => "working".to_owned(),
+                            Some(other) => other.to_owned(),
+                            None => "working".to_owned(),
+                        },
+                    );
                 }
             }
         }
@@ -1887,6 +1915,28 @@ impl DoorHarness {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.client
             .request("harness", json!({"method": method, "params": params}))
+    }
+}
+
+/// Record the live session state on the request's progress slot.
+fn observe_progress(request: &StepRequest, session: &str, harness: &str, status: &str) {
+    observe(&request.progress, Some(session), harness, status);
+}
+
+/// Update one progress slot; a poisoned lock is ignored the way the session
+/// slot is: a failed diagnostic write never fails a step.
+fn observe(
+    progress: &Arc<Mutex<SessionProgress>>,
+    session: Option<&str>,
+    harness: &str,
+    status: &str,
+) {
+    if let Ok(mut progress) = progress.lock() {
+        let session = session
+            .filter(|session| !session.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| progress.session.clone());
+        progress.observe(&session, harness, status);
     }
 }
 
@@ -2548,6 +2598,8 @@ mod tests {
             produces: None,
             edges: Vec::new(),
             per_task: false,
+            ask: None,
+            options: None,
             mode: None,
             push: false,
             on_conflict: None,

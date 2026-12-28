@@ -818,6 +818,8 @@ fn step_request(prompt: &str) -> StepRequest {
             produces: None,
             edges: Vec::new(),
             per_task: false,
+            ask: None,
+            options: None,
             mode: None,
             push: false,
             on_conflict: None,
@@ -829,6 +831,9 @@ fn step_request(prompt: &str) -> StepRequest {
         task: None,
         attempt: 1,
         session: Arc::new(Mutex::new(None)),
+        progress: Arc::new(Mutex::new(
+            warp_flow_core::harness::SessionProgress::default(),
+        )),
     }
 }
 

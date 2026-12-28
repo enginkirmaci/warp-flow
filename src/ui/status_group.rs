@@ -1,10 +1,13 @@
 //! The title bar's global lane-status group and the `Run statuses` popover.
 //!
 //! One compact control after the search area carries exactly one word: the
-//! attention entry, `2 waiting on you`, in the attention hue, because "how
-//! many and which number is the one that needs me" is unanswerable from a
-//! column of icons. Every other non-empty lane keeps an icon and a count in
-//! workflow order, with no individual backgrounds. The icons take their lane
+//! attention entry, `2 needs you` (Waiting + Blocked as one count), in the
+//! attention hue, because "how many and which number is the one that needs
+//! me" is unanswerable from a column of icons. The board's lane words stay
+//! `Waiting on you` and `Blocked`; the entry replaces both lane icons so the
+//! same run is never counted twice. Every other non-empty lane keeps an icon
+//! and a count in workflow order, with no individual backgrounds, and each
+//! carries its own tooltip and accessible name. The icons take their lane
 //! hues and Running spins under the family's reduced-motion rule. The worded
 //! entry reads the window's one attention number, the rail pip's, and every
 //! count is of the active (non-archived) scanned runs: they are the same on
@@ -24,17 +27,18 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnyElement, Bounds, Context, FontWeight, MouseButton, Pixels, SharedString, anchored,
-    deferred, div, point, px,
+    Anchor, AnyElement, Bounds, Context, FontWeight, KeyDownEvent, MouseButton, Pixels,
+    SharedString, anchored, deferred, div, point, px,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::ElementExt as _;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, controls, icon, motion};
 
-use crate::store::{Column, Run};
+use crate::store::{Column, Run, RunKey, ScopeCounts};
 use crate::theme;
 use crate::ui::board_model::card_meta;
+use crate::ui::copy;
 use crate::ui::plural;
 use crate::ui::runs::{state_hue, state_icon};
 use crate::ui::window::{FlowApp, repo_label};
@@ -59,15 +63,26 @@ impl FlowApp {
     ///
     /// The caller places it after the search area; the group itself does not
     /// depend on the section, scope, filter or query.
-    pub(crate) fn render_status_group(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_status_group(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let scope = ScopeCounts::from_runs(self.active_runs(), 0);
         let counts: Vec<(Column, usize)> = Column::ALL
             .into_iter()
             .map(|column| {
                 (
                     column,
-                    self.active_runs()
-                        .filter(|run| run.column == column)
-                        .count(),
+                    match column {
+                        Column::Triage => scope.triage,
+                        Column::Ready => scope.ready,
+                        Column::Running => scope.running,
+                        Column::Waiting => scope.waiting,
+                        Column::Blocked => scope.blocked,
+                        Column::Paused => scope.paused,
+                        Column::Merged => scope.landed,
+                    },
                 )
             })
             .filter(|(_, count)| *count > 0)
@@ -77,10 +92,11 @@ impl FlowApp {
         }
         // One reading of attention: the worded entry, the rail pip and the OS
         // title all ask the window for the same number.
-        let attention = self.active_attention_count();
+        let attention = scope.attention;
 
         let open = self.status.open;
-        let label = status_group_label(&counts);
+        let label = status_group_label(&counts, &scope);
+        let tip = status_group_tooltip(&scope);
         let anchor = Rc::clone(&self.status.anchor);
         let mut group = div()
             .id("flow-status-group")
@@ -88,6 +104,8 @@ impl FlowApp {
             .a11y_button(label)
             .aria_expanded(open)
             .test_support()
+            .track_focus(&self.status_focus)
+            .tab_index(0)
             .occlude()
             .cursor_pointer()
             .flex_shrink_0()
@@ -107,7 +125,8 @@ impl FlowApp {
             .text_color(theme::text_muted())
             .whitespace_nowrap()
             .hover(|style| style.bg(theme::raised()))
-            .tooltip(tooltip_text("Run statuses — open the list"))
+            .focus_visible(|style| style.bg(theme::raised()))
+            .tooltip(tooltip_text(tip))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_prepaint(move |bounds, _, _| {
                 *anchor.borrow_mut() = Some(bounds);
@@ -116,19 +135,36 @@ impl FlowApp {
                 // The popover's own mouse-down-out has already closed it when
                 // the second press lands, so use the state this frame drew.
                 this.set_status_open(!open, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    let open = this.status.open;
+                    this.set_status_open(!open, cx);
+                    cx.stop_propagation();
+                }
             }));
         // One label, on the attention entry: it leads the group, and every
         // other non-empty lane stays an icon and a count in workflow order.
-        // The entry replaces the Waiting on you icon rather than sitting
-        // beside it, so that lane is never said twice.
+        // The entry replaces both attention lane icons (Waiting on you and
+        // Blocked) rather than sitting beside them, so those runs are never
+        // counted or shown twice.
         if attention > 0 {
-            group = group.child(attention_entry(attention));
+            group = group.child(attention_entry(attention, &scope));
         }
-        for (column, count) in &counts {
-            if *column == Column::Waiting && attention > 0 {
-                continue;
+        if compact {
+            // Narrow title bar: the aggregate is the whole control when there
+            // is attention; otherwise a quiet run total stands in for the
+            // lane icons. The popover still lists every lane and run.
+            if attention == 0 {
+                group = group.child(compact_total(scope.total));
             }
-            group = group.child(lane_count_item(*column, *count));
+        } else {
+            for (column, count) in &counts {
+                if column.is_attention() && attention > 0 {
+                    continue;
+                }
+                group = group.child(lane_count_item(*column, *count));
+            }
         }
 
         let mut slot = div()
@@ -165,8 +201,26 @@ impl FlowApp {
         if self.status.open == open {
             return;
         }
+        if open {
+            *self.status_cursor.borrow_mut() = 0;
+        }
         self.status.open = open;
         cx.notify();
+    }
+
+    /// Every run the popover lists, in draw order: lane sections in workflow
+    /// order and each lane's runs in scan order. The roving cursor walks this
+    /// list, so the drawn rows and the keys cannot disagree.
+    fn status_row_keys(&self) -> Vec<RunKey> {
+        let mut keys = Vec::new();
+        for column in Column::ALL {
+            keys.extend(
+                self.active_runs()
+                    .filter(|run| run.column == column)
+                    .map(|run| run.key.clone()),
+            );
+        }
+        keys
     }
 
     /// The annotated popover under the group: header, sections and rows.
@@ -205,10 +259,44 @@ impl FlowApp {
         let mut list = div()
             .id("flow-status-list")
             .debug_selector(|| "flow-status-list".into())
+            .role(gpui::Role::Group)
+            .aria_label("Runs by status")
+            .track_focus(&self.status_list_focus)
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::raised()))
             .flex()
             .flex_col()
             .max_h(px(theme::scaled(POPOVER_MAX_HEIGHT)))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let keys = this.status_row_keys();
+                if keys.is_empty() {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let cursor = (*this.status_cursor.borrow()).min(keys.len() - 1);
+                let next = match key {
+                    "down" | "right" => Some((cursor + 1).min(keys.len() - 1)),
+                    "up" | "left" => Some(cursor.saturating_sub(1)),
+                    "home" => Some(0),
+                    "end" => Some(keys.len() - 1),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    if next != cursor {
+                        *this.status_cursor.borrow_mut() = next;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if matches!(key, "enter" | "space" | " ") {
+                    let run = keys[cursor].clone();
+                    this.set_status_open(false, cx);
+                    this.open_run(run, window, cx);
+                    cx.stop_propagation();
+                }
+            }));
         let mut first = true;
         for column in Column::ALL {
             let runs: Vec<&Run> = self
@@ -339,7 +427,12 @@ impl FlowApp {
             age
         );
         let selector = format!("flow-status-run-{repo}-{}", run.key.id);
-        let key = run.key.clone();
+        let click_key = run.key.clone();
+        let is_cursor = {
+            let keys = self.status_row_keys();
+            let cursor = (*self.status_cursor.borrow()).min(keys.len().saturating_sub(1));
+            keys.get(cursor).is_some_and(|key| key == &run.key)
+        };
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -354,11 +447,12 @@ impl FlowApp {
             .pl(px(32.))
             .pr(px(14.))
             .py(px(5.))
+            .when(is_cursor, |row| row.bg(theme::accent_soft()))
             .hover(|style| style.bg(theme::raised()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.set_status_open(false, cx);
-                this.open_run(key.clone(), window, cx);
+                this.open_run(click_key.clone(), window, cx);
             }))
             .child(
                 div()
@@ -404,33 +498,38 @@ pub(crate) const ATTENTION_HUE: gpui::Rgba = theme::CHANGES;
 /// the icon entries, so the one word on the bar reads as a word.
 pub(crate) const ATTENTION_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
 
-/// The attention number said in the lane's words: `2 waiting on you` — the
-/// same phrase the OS title and the lane's stat lines use. The title bar's
-/// worded entry and the OS title both draw it.
+/// The attention number in the one approved concept: `2 needs you`, the same
+/// phrase the board's filter and the Runs list sentence use. Waiting and
+/// Blocked are one population here; the board's own lane words stay.
 pub fn attention_phrase(attention: usize) -> String {
-    format!("{attention} {}", Column::Waiting.state_word())
+    copy::needs_you(attention)
 }
 
 /// The hue one of the group's entries is drawn in: the lane hue for an icon
 /// entry, and the attention hue for the worded one. One table, so a probe (and
 /// the person) can read which entry is the alarm without trusting a literal.
 pub fn group_entry_hue(column: Column) -> gpui::Rgba {
-    if column == Column::Waiting {
+    if column.is_attention() {
         ATTENTION_HUE
     } else {
         state_hue(column)
     }
 }
 
-/// The group's one worded entry: `2 waiting on you` in the attention hue, at
-/// semibold, in the same row height as the icon entries after it. The words
-/// are the lane's own running-text word (`Column::state_word`), so the bar,
-/// the popover and the stat lines cannot drift, and the colour is the hue the
-/// rail pip shows the same number in.
-fn attention_entry(attention: usize) -> AnyElement {
+/// The group's one worded entry: `2 needs you` in the attention hue, at
+/// semibold, in the same row height as the icon entries after it. The colour
+/// is the hue the rail pip shows the same number in; the breakdown into the
+/// two lane words lives in the tooltip and the accessible name instead of a
+/// second count on the bar.
+fn attention_entry(attention: usize, scope: &ScopeCounts) -> AnyElement {
     let text = attention_phrase(attention);
+    let breakdown = format!("{attention} needs you: {}", attention_breakdown(scope));
     div()
+        .id(SharedString::from("flow-status-attention"))
         .debug_selector(|| "flow-status-attention".into())
+        .role(gpui::Role::Status)
+        .aria_label(breakdown)
+        .test_support()
         .flex()
         .items_center()
         .flex_shrink_0()
@@ -440,11 +539,39 @@ fn attention_entry(attention: usize) -> AnyElement {
         .into_any_element()
 }
 
+/// The compact title bar's quiet stand-in when no run needs a person: the
+/// active run total, so the statuses popover still has a visible trigger.
+fn compact_total(total: usize) -> AnyElement {
+    div()
+        .id(SharedString::from("flow-status-total"))
+        .debug_selector(|| "flow-status-total".into())
+        .test_support()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .flex_shrink_0()
+        .child(icon(
+            "icons/icon-list.svg",
+            px(theme::icon_tiny()),
+            theme::text_muted(),
+        ))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child(plural(total, "run")),
+        )
+        .into_any_element()
+}
+
 /// One lane's compact group item: the lane icon in its hue and the count. No
-/// label and no individual background; the icon carries the hue.
+/// visible label and no individual background; the icon carries the hue and
+/// the lane's word lives in its tooltip and accessible name.
 fn lane_count_item(column: Column, count: usize) -> AnyElement {
     let hue = state_hue(column);
     let selector = format!("flow-status-item-{}", column.key());
+    let id = format!("flow-status-item-{}", column.key());
+    let label = format!("{}: {}", column.label(), plural(count, "run"));
     let glyph = if column == Column::Running {
         motion::spinner(
             "flow-status-group-spinner",
@@ -456,7 +583,12 @@ fn lane_count_item(column: Column, count: usize) -> AnyElement {
         icon(state_icon(column), px(theme::icon_tiny()), hue).into_any_element()
     };
     div()
+        .id(SharedString::from(id))
         .debug_selector(move || selector.clone())
+        .role(gpui::Role::Status)
+        .aria_label(label.clone())
+        .tooltip(tooltip_text(label))
+        .test_support()
         .flex()
         .items_center()
         .gap(px(4.))
@@ -488,6 +620,7 @@ fn status_close_button(cx: &mut Context<FlowApp>) -> AnyElement {
         .debug_selector(|| "flow-status-close".into())
         .a11y_button("Close the run statuses list")
         .test_support()
+        .tab_index(0)
         .occlude()
         .cursor_pointer()
         .flex_shrink_0()
@@ -498,8 +631,19 @@ fn status_close_button(cx: &mut Context<FlowApp>) -> AnyElement {
         .justify_center()
         .rounded(px(6.))
         .hover(|style| style.bg(theme::raised()))
+        .focus_visible(|style| style.bg(theme::raised()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _, _, cx| this.set_status_open(false, cx)))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.set_status_open(false, cx);
+            window.focus(&this.status_focus, cx);
+        }))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                this.set_status_open(false, cx);
+                window.focus(&this.status_focus, cx);
+                cx.stop_propagation();
+            }
+        }))
         .child(icon(
             "icons/icon-close.svg",
             px(theme::icon_small()),
@@ -534,13 +678,49 @@ fn status_footer() -> AnyElement {
         .into_any_element()
 }
 
-/// The accessible name of the group: the counts, in workflow order.
-fn status_group_label(counts: &[(Column, usize)]) -> String {
-    let parts: Vec<String> = counts
-        .iter()
-        .map(|(column, count)| format!("{count} {}", column.state_word()))
-        .collect();
+/// The accessible name of the group: the one attention total (with its
+/// Waiting/Blocked breakdown) and the remaining lanes, in workflow order.
+fn status_group_label(counts: &[(Column, usize)], scope: &ScopeCounts) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if scope.attention > 0 {
+        parts.push(format!(
+            "{} ({})",
+            copy::needs_you(scope.attention),
+            attention_breakdown(scope)
+        ));
+    }
+    parts.extend(
+        counts
+            .iter()
+            .filter(|(column, _)| !(column.is_attention() && scope.attention > 0))
+            .map(|(column, count)| format!("{count} {}", column.state_word())),
+    );
     format!("Run statuses: {}. Open the list.", parts.join(", "))
+}
+
+/// The title bar tooltip: the one attention total broken into its two lane
+/// words, or the lane counts when nobody needs a person.
+fn status_group_tooltip(scope: &ScopeCounts) -> String {
+    if scope.attention > 0 {
+        format!(
+            "Run statuses — {} ({}); open the list",
+            copy::needs_you(scope.attention),
+            attention_breakdown(scope)
+        )
+    } else {
+        "Run statuses — open the list".to_owned()
+    }
+}
+
+/// The Waiting/Blocked split of the attention total, with only the non-zero
+/// lanes named: `1 blocked`, `2 waiting on you`, or `1 waiting on you,
+/// 1 blocked` when both are present.
+fn attention_breakdown(scope: &ScopeCounts) -> String {
+    match (scope.waiting, scope.blocked) {
+        (waiting, 0) => format!("{waiting} waiting on you"),
+        (0, blocked) => format!("{blocked} blocked"),
+        (waiting, blocked) => format!("{waiting} waiting on you, {blocked} blocked"),
+    }
 }
 
 /// The header count: `N runs · M repositories`.

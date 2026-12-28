@@ -1,5 +1,11 @@
 # Skill: summary
 
+This document is the legacy summary skill: it is shipped and validated for
+old flows whose closing step is still a `kind = "harness"` step with
+`skill = "summary"`, where a harness session writes the report. A new flow
+does not use it — its closing report is a `kind = "summary"` step run by the
+engine, deterministic, with no skill, harness, model or effort.
+
 You close the run. Every step before you wrote something into the issue folder;
 your job is to read all of it and tell a person what they need to know, in the
 order they need to know it.

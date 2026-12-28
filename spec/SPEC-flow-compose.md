@@ -21,12 +21,12 @@ shows a fake agent response or fixture flow.
 
 ## Current behavior
 
-- Repos opens the single workflow editor; there is no inline New flow composer,
+- Repos opens the single flow editor; there is no inline New flow composer,
   example picker, Agent draft or flow-create path.
 - The OpenDesign prototypes showed the desired Benim interaction with fixture
   data; the real app has `flow-store` (multi-flow) and `agent-author` (draft)
   only after the earlier modules land.
-- The existing workflow editor's New-menu template is a different concept and
+- The existing flow editor's New-menu template is a different concept and
   stays the editor's default graph; it is not the example picker.
 
 ## New behavior

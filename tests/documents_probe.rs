@@ -896,15 +896,24 @@ fn selecting_and_revealing_documents_follow_history_and_restore_scroll(cx: &mut 
     cx.update(theme::apply_kit_theme);
     let (repo, _issue) = seed_repo(&home);
     let host = Arc::new(Host::new());
+    let mut page = None;
     let handle = cx.open_window(size(px(1500.), px(1600.)), |window, cx| {
-        FlowApp::with_host(
+        let app = FlowApp::with_host(
             Launch {
                 repos: vec![repo.clone()],
             },
             Arc::clone(&host),
             window,
             cx,
-        )
+        );
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
     });
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);

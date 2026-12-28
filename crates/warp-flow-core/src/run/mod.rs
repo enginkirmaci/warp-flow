@@ -41,6 +41,7 @@
 
 pub(crate) mod graph;
 pub(crate) mod merge;
+pub(crate) mod pr;
 pub(crate) mod session;
 pub(crate) mod state;
 pub(crate) mod steps;

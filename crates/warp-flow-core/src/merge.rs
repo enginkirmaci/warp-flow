@@ -15,11 +15,13 @@
 //! duplicate patches) is never reported as landed.
 
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
+use crate::artifact::{Task, TaskPr};
 use crate::gate::{Gate, GateOutcome};
 use crate::worktree::{Repo, TaskWorktree};
 use crate::{Error, Result};
@@ -30,6 +32,13 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How often a running git process is checked for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The most git output the engine retains for one invocation.
+///
+/// The merge queue reads status, refs and conflict lists, never a large blob;
+/// this bound is far above any of those. A command that prints more is an
+/// error instead of silently parsing a truncated answer.
+const GIT_CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 
 /// One task's merge, as the queue hands it over.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +151,18 @@ pub enum MergeOutcome {
 /// when a requested push fails. A failed push happens after the local commit, so
 /// the squash commit exists even though the outcome is an error.
 pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
+    let revision = revision_for(&request);
+    merge_with_revision(request, revision)
+}
+
+/// Land one task branch on `main` as one commit, judging the gate proof cache
+/// against `revision` (the flow revision the run was started on).
+///
+/// [`merge`] reads the revision from the issue folder's pinned flow (or the
+/// repository's legacy flow when no ledger is named); the runner passes its
+/// in-memory workflow revision here so a proof from another revision can never
+/// skip the gates.
+pub fn merge_with_revision(request: MergeRequest, revision: Option<u32>) -> Result<MergeOutcome> {
     let MergeRequest {
         repo,
         worktree,
@@ -171,14 +192,18 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
         return Ok(MergeOutcome::NotOnMain { branch: checkout });
     }
 
+    // The branch tip before any rebase is what landed squash commits name in
+    // their `Flow-Tip` trailer; capture it before the rebase moves the branch.
+    let pre_rebase_tip = rev_parse(&repo.root, &worktree.branch, "the task branch tip")?;
+
     // There is nothing to rebase or merge when main already contains every
     // commit on the branch.
     if ahead_count(&repo.root, &main, &worktree.branch)? == 0 {
-        if let Some(commit) = landed_merge(&repo.root, &worktree.branch, &main)? {
+        if let Some(commit) = landed_merge(&repo.root, &worktree.branch, &main, &pre_rebase_tip)? {
             // The merge landed before the run recorded it. A requested push is
-            // still owed: the fresh path would push after the merge commit, so
-            // reconciliation attempts it too and reports a failure the same way.
-            if push {
+            // still owed: with a ledger the caller folds its record into the
+            // commit before pushing, so the push stays with the caller.
+            if push && ledger.is_none() {
                 push_main(
                     &repo.root,
                     &format!(
@@ -231,7 +256,7 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
         // The rebase dropped every commit because its patch is already on
         // `main`. When this branch's squash commit is the one that put it
         // there, an earlier attempt landed it before the run recorded it.
-        if let Some(commit) = landed_merge(&repo.root, &worktree.branch, &main)? {
+        if let Some(commit) = landed_merge(&repo.root, &worktree.branch, &main, &pre_rebase_tip)? {
             if push && ledger.is_none() {
                 push_main(
                     &repo.root,
@@ -252,12 +277,18 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
     //    is compared, not the commit: a rebase that changed nothing about the
     //    content keeps the tree, and any content change gives a new one.
     let rebased_tree = tree_of(&worktree.path)?;
-    let cached = read_gate_tree(&repo, worktree.task).filter(|tree| *tree == rebased_tree);
-    if let Some(tree) = cached.as_deref() {
+    let requested_gates = gates;
+    let cached = read_gate_proof(&repo, worktree.task)
+        .filter(|proof| proof_matches(proof, revision, &rebased_tree, &requested_gates));
+    if let Some(proof) = cached.as_ref() {
         // The cache hit is recorded with its tree-hash proof (K14).
-        record_gate_cache_hit(&repo, worktree.task, tree);
+        record_gate_cache_hit(&repo, worktree.task, &proof.tree);
     }
-    let gates = if cached.is_some() { Vec::new() } else { gates };
+    let gates = if cached.is_some() {
+        Vec::new()
+    } else {
+        requested_gates.clone()
+    };
     let ran_gates = cached.is_none();
     for gate in &gates {
         let gate = in_worktree(gate.clone(), &worktree.path);
@@ -278,11 +309,18 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
         }
     }
 
-    if ran_gates && !gates.is_empty() {
-        // Remember the tree these gates passed, so the next merge attempt of
-        // this task can skip them when the rebase leaves that tree unchanged.
+    if ran_gates && !requested_gates.is_empty() {
+        // Remember the tree and the exact gate set that passed on it, so a
+        // later merge attempt can skip them only when the same complete set
+        // (same commands, same flow revision) measures that same tree.
         let passed_tree = tree_of(&worktree.path)?;
-        write_gate_tree(&repo, worktree.task, &passed_tree)?;
+        write_gate_proof(
+            &repo,
+            worktree.task,
+            revision,
+            &passed_tree,
+            &requested_gates,
+        )?;
     }
 
     // A gate may act, and the checkout it ran in is what will be merged. Check
@@ -371,7 +409,7 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
         // Nothing to land. When this branch's squash commit is already on
         // `main`, an earlier attempt landed it before the run recorded it, and
         // the record is reconciled instead of calling the branch empty.
-        if let Some(commit) = landed_merge(&repo.root, &worktree.branch, &main)? {
+        if let Some(commit) = landed_merge(&repo.root, &worktree.branch, &main, &pre_rebase_tip)? {
             if push && ledger.is_none() {
                 push_main(
                     &repo.root,
@@ -462,7 +500,7 @@ pub fn merge(request: MergeRequest) -> Result<MergeOutcome> {
 }
 
 /// The branch checked out in `dir`, or `None` for a detached `HEAD`.
-fn checked_out_branch(dir: &Path) -> Result<Option<String>> {
+pub(crate) fn checked_out_branch(dir: &Path) -> Result<Option<String>> {
     let run = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])?;
     let branch = run.stdout.trim();
     if run.ok && !branch.is_empty() {
@@ -492,7 +530,7 @@ fn ahead_count(dir: &Path, main: &str, branch: &str) -> Result<u64> {
 }
 
 /// The commit id `rev` resolves to.
-fn rev_parse(dir: &Path, rev: &str, what: &str) -> Result<String> {
+pub(crate) fn rev_parse(dir: &Path, rev: &str, what: &str) -> Result<String> {
     let run = git(
         dir,
         &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
@@ -582,32 +620,25 @@ fn dirty_outside_engine(status: &str) -> Vec<String> {
         .collect()
 }
 
-/// The merge commit on `main` whose second parent is `branch`'s tip, if one
+/// The merge commit on `main` that landed exactly the branch tip `tip`, if one
 /// exists.
 ///
-/// This is what tells a branch that already landed from one that never carried
-/// a commit: both are ancestors of `main`, but only a landed task has a merge
-/// commit naming its tip. The check makes the window between `git merge` and
-/// the `merged` row idempotent.
-fn landed_merge(dir: &Path, branch: &str, main: &str) -> Result<Option<String>> {
-    let tip = git(dir, &["rev-parse", "--verify", branch])?;
-    if !tip.ok {
-        return Err(git_failure(
-            format!("read the tip of `{branch}`"),
-            dir,
-            &tip,
-        ));
-    }
-    let tip = tip.stdout.trim();
+/// A squash commit is matched by both trailers: `Flow-Branch` names the branch
+/// and `Flow-Tip` names the branch tip that was squashed. Branch names are
+/// reusable (cleanup deletes the branch; a later issue can recreate the same
+/// name at a new tip), so a matching branch name alone would call an empty
+/// recreated branch already merged. Legacy `--no-ff` merge commits are matched
+/// by their second parent being the tip.
+fn landed_merge(dir: &Path, branch: &str, main: &str, tip: &str) -> Result<Option<String>> {
     if tip.is_empty() {
         return Ok(None);
     }
-    // Squash commits (K01) name the branch they landed in a trailer.
+    // Squash commits (K01) name the branch and the tip they landed in trailers.
     let squashed = git(
         dir,
         &[
             "log",
-            "--format=%H%x09%(trailers:key=Flow-Branch,valueonly,separator=%x2C)",
+            "--format=%H%x09%(trailers:key=Flow-Branch,valueonly,separator=%x2C)%x09%(trailers:key=Flow-Tip,valueonly,separator=%x2C)",
             main,
         ],
     )?;
@@ -619,9 +650,15 @@ fn landed_merge(dir: &Path, branch: &str, main: &str) -> Result<Option<String>> 
         ));
     }
     for line in squashed.stdout.lines() {
-        if let Some((commit, branches)) = line.split_once('\t')
-            && branches.split(',').any(|name| name.trim() == branch)
-        {
+        let mut fields = line.split('\t');
+        let (Some(commit), Some(branches), Some(tips)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let branch_matches = branches.split(',').any(|name| name.trim() == branch);
+        let tip_matches = tips.split(',').any(|candidate| candidate.trim() == tip);
+        if branch_matches && tip_matches {
             return Ok(Some(commit.to_owned()));
         }
     }
@@ -647,6 +684,329 @@ fn landed_merge(dir: &Path, branch: &str, main: &str) -> Result<Option<String>> 
         }
     }
     Ok(None)
+}
+
+/// The verdict of checking a task's recorded merge against the repository and
+/// the run record (ADR-0031).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeVerification {
+    /// The task is resolved, the run record has its merge row, and the recorded
+    /// merge commit exists on the base with the matching branch trailer.
+    Verified {
+        /// The verified merge commit's full id.
+        commit: String,
+    },
+    /// The task does not count as settled; the reason names what failed.
+    Unverified {
+        /// Why the merge does not verify, for a repair naming the task.
+        reason: String,
+    },
+}
+
+impl MergeVerification {
+    /// Whether the recorded merge verified.
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified { .. })
+    }
+
+    /// The reason a merge is unverified, if it is.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Verified { .. } => None,
+            Self::Unverified { reason } => Some(reason),
+        }
+    }
+}
+
+/// Verify one task's recorded merge against the repository and the record.
+///
+/// Local mode is the only merge mode this build implements. A task counts as
+/// settled only when:
+///
+/// - its `**Status:**` is `resolved`;
+/// - `run.md`'s replay records a successful merge row for it
+///   (`merge_row_recorded`), so a forged row alone or a bare `resolved` line
+///   never completes a step;
+/// - its `**Merged:**` names a commit that exists in `repo` and is an ancestor
+///   of `base` (normally `main`);
+/// - that commit's message carries `Flow-Branch: <recorded **Branch:**>`, as
+///   the engine's own squash commit writes it.
+///
+/// `repo = None` is the conservative no-repository mode used by pure graph
+/// unit tests: nothing in git can be checked, so no task is settled. A task
+/// marked resolved without a verified merge therefore leaves its lane
+/// outstanding instead of silently completing it.
+///
+/// This is the single extension point for PR merge mode (ADR-0035): a PR mode
+/// accepts the recorded PR merge commit when it is an ancestor of `base` and
+/// is backed by the task's recorded PR number and head, instead of requiring
+/// the local `Flow-Branch` trailer.
+pub fn verify_task_merge(
+    repo: Option<&Repo>,
+    base: &str,
+    task: &Task,
+    merge_row_recorded: bool,
+) -> MergeVerification {
+    let unverified = |reason: String| MergeVerification::Unverified { reason };
+    if !task.status.is_resolved() {
+        return unverified(format!(
+            "task {:02} is not resolved (`{}`)",
+            task.number, task.status
+        ));
+    }
+    if !merge_row_recorded {
+        return unverified(format!(
+            "run.md records no successful merge row for task {:02}",
+            task.number
+        ));
+    }
+    let Some(merged) = task
+        .merged
+        .as_deref()
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty())
+    else {
+        return unverified(format!(
+            "task {:02} records no `**Merged:**` commit",
+            task.number
+        ));
+    };
+    // A PR-mode merge (ADR-0035) verifies through the task's recorded PR
+    // number, URL and head and its merge commit on the base, instead of the
+    // local squash commit's `Flow-Branch` trailer. The local path below is
+    // unchanged.
+    if let Some(pr) = &task.pr {
+        let Some(repo) = repo else {
+            return unverified(format!(
+                "no repository is available to verify task {:02}'s PR #{} merge commit {merged}",
+                task.number, pr.number
+            ));
+        };
+        return match check_pr_merge(&repo.root, base, pr, merged, None) {
+            Ok(commit) => MergeVerification::Verified { commit },
+            Err(reason) => unverified(format!("task {:02}: {reason}", task.number)),
+        };
+    }
+    let Some(branch) = task
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    else {
+        return unverified(format!(
+            "task {:02} records no `**Branch:**` for its merged commit",
+            task.number
+        ));
+    };
+    let Some(repo) = repo else {
+        return unverified(format!(
+            "no repository is available to verify task {:02}'s merge commit {merged}",
+            task.number
+        ));
+    };
+
+    let resolved = match git(
+        &repo.root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{merged}^{{commit}}"),
+        ],
+    ) {
+        Ok(run) if run.ok && !run.stdout.trim().is_empty() => run.stdout.trim().to_owned(),
+        Ok(run) => {
+            return unverified(format!(
+                "task {:02}'s `**Merged:**` commit {merged} does not exist in {}: {}",
+                task.number,
+                repo.root.display(),
+                run.message()
+            ));
+        }
+        Err(error) => {
+            return unverified(format!(
+                "git could not check task {:02}'s `**Merged:**` commit {merged}: {error}",
+                task.number
+            ));
+        }
+    };
+
+    match git(
+        &repo.root,
+        &["merge-base", "--is-ancestor", &resolved, base],
+    ) {
+        Ok(run) if run.ok => {}
+        Ok(run) => {
+            return unverified(format!(
+                "task {:02}'s merge commit {resolved} is not an ancestor of `{base}`: {}",
+                task.number,
+                run.message()
+            ));
+        }
+        Err(error) => {
+            return unverified(format!(
+                "git could not check whether task {:02}'s merge commit {resolved} is on \
+                 `{base}`: {error}",
+                task.number
+            ));
+        }
+    }
+
+    let trailers = match git(
+        &repo.root,
+        &[
+            "log",
+            "-1",
+            "--format=%(trailers:key=Flow-Branch,valueonly,separator=%x2C)",
+            &resolved,
+        ],
+    ) {
+        Ok(run) if run.ok => run.stdout,
+        Ok(run) => {
+            return unverified(format!(
+                "git could not read the `Flow-Branch` trailer of task {:02}'s merge commit \
+                 {resolved}: {}",
+                task.number,
+                run.message()
+            ));
+        }
+        Err(error) => {
+            return unverified(format!(
+                "git could not read the `Flow-Branch` trailer of task {:02}'s merge commit \
+                 {resolved}: {error}",
+                task.number
+            ));
+        }
+    };
+    let branch_matches = trailers
+        .split(',')
+        .map(str::trim)
+        .any(|name| name == branch);
+    if !branch_matches {
+        return unverified(format!(
+            "task {:02}'s merge commit {resolved} does not carry `Flow-Branch: {branch}`",
+            task.number
+        ));
+    }
+
+    MergeVerification::Verified { commit: resolved }
+}
+
+/// Verify a recorded PR-mode merge against the repository (ADR-0035).
+///
+/// A PR merge is accepted when (ADR-0031, ADR-0035):
+///
+/// - the task records a PR number, a URL naming that number, and a head commit
+///   that exists in the repository;
+/// - the merge commit exists in `root` and is an ancestor of `base` (`main`);
+/// - with a reported head (`gh pr view`'s `headRefOid` at an explicit resume),
+///   it matches the recorded head.
+///
+/// `reported_head` is `None` for the passive record verification, which has no
+/// network: it checks the recorded PR facts and the commit ancestry in git and
+/// leaves the live head match to the merge dispatch's `gh pr view`.
+pub(crate) fn check_pr_merge(
+    root: &Path,
+    base: &str,
+    pr: &TaskPr,
+    merge_commit: &str,
+    reported_head: Option<&str>,
+) -> std::result::Result<String, String> {
+    if pr.number == 0 {
+        return Err("records PR number 0".to_owned());
+    }
+    if !pr.url_matches_number() {
+        return Err(format!(
+            "PR #{}'s URL `{}` does not name pull/{}",
+            pr.number, pr.url, pr.number
+        ));
+    }
+    let Some(head) = pr
+        .head
+        .as_deref()
+        .map(str::trim)
+        .filter(|head| !head.is_empty())
+    else {
+        return Err(format!("PR #{} records no head commit", pr.number));
+    };
+    if let Some(reported) = reported_head
+        .map(str::trim)
+        .filter(|reported| !reported.is_empty())
+        && !reported.eq_ignore_ascii_case(head)
+    {
+        return Err(format!(
+            "PR #{} reports head {reported}, but the task recorded head {head}",
+            pr.number
+        ));
+    }
+    let merged = match git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^{{commit}}", merge_commit.trim()),
+        ],
+    ) {
+        Ok(run) if run.ok && !run.stdout.trim().is_empty() => run.stdout.trim().to_owned(),
+        Ok(run) => {
+            return Err(format!(
+                "PR #{}'s merge commit {merge_commit} does not exist in {}: {}",
+                pr.number,
+                root.display(),
+                run.message()
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "git could not check PR #{}'s merge commit {merge_commit}: {error}",
+                pr.number
+            ));
+        }
+    };
+    match git(root, &["merge-base", "--is-ancestor", &merged, base]) {
+        Ok(run) if run.ok => {}
+        Ok(run) => {
+            return Err(format!(
+                "PR #{}'s merge commit {merged} is not an ancestor of `{base}`: {}",
+                pr.number,
+                run.message()
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "git could not check whether PR #{}'s merge commit {merged} is on `{base}`: \
+                 {error}",
+                pr.number
+            ));
+        }
+    }
+    match git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{head}^{{commit}}"),
+        ],
+    ) {
+        Ok(run) if run.ok && !run.stdout.trim().is_empty() => {}
+        Ok(run) => {
+            return Err(format!(
+                "PR #{}'s recorded head {head} does not exist in {}: {}",
+                pr.number,
+                root.display(),
+                run.message()
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "git could not check PR #{}'s recorded head {head}: {error}",
+                pr.number
+            ));
+        }
+    }
+    Ok(merged)
 }
 
 /// Whether the checkout has a rebase in progress under its git directory.
@@ -702,21 +1062,21 @@ fn conflicted_files(dir: &Path) -> Result<Vec<String>> {
 }
 
 /// One finished `git -C <dir> …` invocation.
-struct GitRun {
+pub(crate) struct GitRun {
     /// Whether git exited zero.
-    ok: bool,
+    pub(crate) ok: bool,
     /// git's standard output.
-    stdout: String,
+    pub(crate) stdout: String,
     /// git's standard error.
-    stderr: String,
+    pub(crate) stderr: String,
     /// Whether the timeout killed it.
-    timed_out: bool,
+    pub(crate) timed_out: bool,
 }
 
 impl GitRun {
     /// The line worth showing a user: git's own actionable stderr line, or the
     /// last thing it said when none of them looks like an error.
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         if self.timed_out {
             return "git timed out".to_owned();
         }
@@ -740,78 +1100,40 @@ impl GitRun {
 }
 
 /// Run `git -C <dir> <args>` without a terminal prompt, with a timeout.
-fn git(dir: &Path, args: &[&str]) -> Result<GitRun> {
+///
+/// The command runs in its own process group through [`crate::process::run`],
+/// so a hook, credential helper, ssh or fsmonitor child that would otherwise
+/// hold stdout/stderr open past the timeout is terminated with the group and
+/// cannot keep the wait open.
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<GitRun> {
     let mut command = Command::new("git");
     command
         .arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| Error::Run(format!("could not run git in {}: {error}", dir.display())))?;
-    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut options = crate::process::Options::new(
+        GIT_TIMEOUT,
+        crate::process::Capture::Separate {
+            limit: GIT_CAPTURE_LIMIT,
+        },
+    );
+    options.poll_interval = POLL_INTERVAL;
+    let captured = crate::process::run(command, options).map_err(|failure| {
+        Error::Run(format!("could not run git in {}: {failure}", dir.display()))
+    })?;
+    if captured.truncated {
         return Err(Error::Run(format!(
-            "git produced no output pipes in {}",
+            "git output in {} exceeded the {GIT_CAPTURE_LIMIT}-byte capture bound",
             dir.display()
         )));
-    };
-    // Drain both pipes on their own threads: a child that fills one while the
-    // parent waits for it to exit would otherwise deadlock.
-    let stdout = std::thread::spawn(move || read_all(stdout));
-    let stderr = std::thread::spawn(move || read_all(stderr));
-
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    let mut ok = false;
-    let mut timed_out = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                ok = status.success();
-                break;
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(POLL_INTERVAL);
-            }
-            Ok(None) => {
-                timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
     }
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
     Ok(GitRun {
-        ok,
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        timed_out,
+        ok: captured.status.is_some_and(|status| status.success()),
+        stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+        timed_out: captured.timed_out,
     })
-}
-
-/// Read a child's pipe to the end, for a reader thread.
-fn read_all(mut pipe: impl Read + Send + 'static) -> Vec<u8> {
-    let mut buffer = Vec::new();
-    let _ = pipe.read_to_end(&mut buffer);
-    buffer
 }
 
 /// A failed git invocation as the engine's own error.
@@ -844,7 +1166,7 @@ pub(crate) fn tree_of(dir: &Path) -> Result<String> {
     Ok(run.stdout.trim().to_owned())
 }
 
-/// Where the gate cache keeps the tree task `task`'s own gates passed on.
+/// Where the gate cache keeps task `task`'s gate proof (K14).
 fn gate_tree_path(repo: &Repo, task: u32) -> Option<PathBuf> {
     let run = git(&repo.root, &["rev-parse", "--git-common-dir"]).ok()?;
     if !run.ok {
@@ -863,8 +1185,126 @@ fn gate_tree_path(repo: &Repo, task: u32) -> Option<PathBuf> {
     )
 }
 
-/// Record that task `task`'s per-task gates passed on `tree` (K14).
-pub(crate) fn write_gate_tree(repo: &Repo, task: u32, tree: &str) -> Result<()> {
+/// One gate's identity in a proof: its step id and a digest of the command,
+/// working directory, timeout and environment that actually measured the tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedGate {
+    step: String,
+    digest: String,
+}
+
+/// The proof a per-task gate set passed on one tree, for one flow revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct GateProof {
+    revision: Option<u32>,
+    tree: String,
+    gates: Vec<CachedGate>,
+}
+
+/// The stable identity digest of one gate. Every field that changes what the
+/// gate measures belongs in it: a changed command or environment is a changed
+/// gate, so an old proof must not vouch for it.
+fn gate_digest(gate: &Gate) -> String {
+    let mut hash = FNV_OFFSET;
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    mix(gate.command.as_bytes());
+    mix(&[0]);
+    mix(gate.cwd.to_string_lossy().as_bytes());
+    mix(&[0]);
+    mix(gate.timeout.as_secs().to_string().as_bytes());
+    mix(b".");
+    mix(gate.timeout.subsec_nanos().to_string().as_bytes());
+    for (key, value) in &gate.env {
+        mix(&[0]);
+        mix(key.as_bytes());
+        mix(b"=");
+        mix(value.as_bytes());
+    }
+    format!("{hash:016x}")
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// The gate set's identity, sorted by step id so declaration order does not
+/// change what "the same gate set" means.
+fn gate_identities(gates: &[Gate]) -> Vec<CachedGate> {
+    let mut identities: Vec<CachedGate> = gates
+        .iter()
+        .map(|gate| CachedGate {
+            step: gate.name.clone(),
+            digest: gate_digest(gate),
+        })
+        .collect();
+    identities.sort_by(|left, right| {
+        left.step
+            .cmp(&right.step)
+            .then_with(|| left.digest.cmp(&right.digest))
+    });
+    identities
+}
+
+/// Whether `proof` vouches for exactly these gates on this tree and revision.
+fn proof_matches(proof: &GateProof, revision: Option<u32>, tree: &str, gates: &[Gate]) -> bool {
+    proof.revision == revision && proof.tree == tree && proof.gates == gate_identities(gates)
+}
+
+/// Remember that `gate` passed on `tree` for task `task`, keyed by the flow
+/// `revision`. A proof for another revision or tree is replaced rather than
+/// extended, because its old gate set did not measure this one.
+pub(crate) fn record_gate_passed(
+    repo: &Repo,
+    task: u32,
+    tree: &str,
+    revision: u32,
+    gate: &Gate,
+) -> Result<()> {
+    let mut proof = read_gate_proof(repo, task)
+        .filter(|proof| proof.revision == Some(revision) && proof.tree == tree)
+        .unwrap_or(GateProof {
+            revision: Some(revision),
+            tree: tree.to_owned(),
+            gates: Vec::new(),
+        });
+    let identity = CachedGate {
+        step: gate.name.clone(),
+        digest: gate_digest(gate),
+    };
+    proof
+        .gates
+        .retain(|existing| existing.step != identity.step);
+    proof.gates.push(identity);
+    proof.gates.sort_by(|left, right| {
+        left.step
+            .cmp(&right.step)
+            .then_with(|| left.digest.cmp(&right.digest))
+    });
+    write_proof(repo, task, &proof)
+}
+
+/// Record a complete gate-set proof for task `task` on `tree`, publicly so
+/// probes can seed the cache the queue reads.
+pub fn write_gate_proof(
+    repo: &Repo,
+    task: u32,
+    revision: Option<u32>,
+    tree: &str,
+    gates: &[Gate],
+) -> Result<()> {
+    let proof = GateProof {
+        revision,
+        tree: tree.to_owned(),
+        gates: gate_identities(gates),
+    };
+    write_proof(repo, task, &proof)
+}
+
+fn write_proof(repo: &Repo, task: u32, proof: &GateProof) -> Result<()> {
     let Some(path) = gate_tree_path(repo, task) else {
         return Ok(());
     };
@@ -873,7 +1313,9 @@ pub(crate) fn write_gate_tree(repo: &Repo, task: u32, tree: &str) -> Result<()> 
             Error::Run(format!("could not create {}: {error}", parent.display()))
         })?;
     }
-    std::fs::write(&path, format!("{}\n", tree.trim()))
+    let text = serde_json::to_string_pretty(proof)
+        .map_err(|error| Error::Run(format!("could not encode the gate proof: {error}")))?;
+    std::fs::write(&path, format!("{text}\n"))
         .map_err(|error| Error::Run(format!("could not write {}: {error}", path.display())))
 }
 
@@ -886,24 +1328,88 @@ fn record_gate_cache_hit(repo: &Repo, task: u32, tree: &str) {
     let _ = std::fs::write(
         proof,
         format!(
-            "gate cache hit: rebased tree {tree} equals the tree task {task:02}'s gates passed on; per-task gates skipped\n"
+            "gate cache hit: rebased tree {tree} equals the tree task {task:02}'s complete gate set passed on; per-task gates skipped\n"
         ),
     );
 }
 
-/// Forget task `task`'s cached gate tree, after one of its gates failed.
+/// Forget task `task`'s cached gate proof, after one of its gates failed.
 pub(crate) fn clear_gate_tree(repo: &Repo, task: u32) {
     if let Some(path) = gate_tree_path(repo, task) {
         let _ = std::fs::remove_file(path);
     }
 }
 
-/// The tree task `task`'s per-task gates last passed on, if recorded.
-fn read_gate_tree(repo: &Repo, task: u32) -> Option<String> {
+/// Forget every task's gate proof, at the run's cleanup.
+pub(crate) fn clear_gate_cache(repo: &Repo) {
+    let Ok(run) = git(&repo.root, &["rev-parse", "--git-common-dir"]) else {
+        return;
+    };
+    if !run.ok {
+        return;
+    }
+    let dir = PathBuf::from(run.stdout.trim());
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        repo.root.join(dir)
+    };
+    let _ = std::fs::remove_dir_all(dir.join("warp-flow-cache").join("gate-tree"));
+}
+
+/// The gate proof recorded for task `task`, if it parses. A record written by
+/// an older engine (a bare tree hash) has no gate identity and is ignored.
+fn read_gate_proof(repo: &Repo, task: u32) -> Option<GateProof> {
     let path = gate_tree_path(repo, task)?;
     let text = std::fs::read_to_string(path).ok()?;
-    let tree = text.trim();
-    (!tree.is_empty()).then(|| tree.to_owned())
+    serde_json::from_str::<GateProof>(&text).ok()
+}
+
+/// The flow revision a merge request's ledger names, if it can be read.
+fn revision_for(request: &MergeRequest) -> Option<u32> {
+    let path = match &request.ledger {
+        Some(issue) => crate::layout::pinned_workflow(issue),
+        None => crate::layout::workflow_file(&request.repo.root),
+    };
+    crate::graph::Workflow::read(&path)
+        .ok()
+        .map(|workflow| workflow.revision)
+}
+
+/// The commit `HEAD` names in `dir`.
+pub(crate) fn head_commit(dir: &Path) -> Result<String> {
+    rev_parse(dir, "HEAD", "the main tip")
+}
+
+/// Whether `commit`'s tree already carries task `task`'s file marked resolved.
+/// Used by the pending-push recovery to tell a folded squash from one that
+/// still needs the record folded in.
+pub(crate) fn commit_has_resolved_task(
+    root: &Path,
+    commit: &str,
+    task: &crate::Task,
+    issue: &Path,
+) -> bool {
+    let Some(relative) = ledger_pathspec(root, issue) else {
+        return false;
+    };
+    let Some(relative_task) = task
+        .path
+        .strip_prefix(issue)
+        .ok()
+        .and_then(|path| path.to_str())
+        .map(|path| format!("{relative}/{}", path.replace('\\', "/")))
+    else {
+        return false;
+    };
+    let Ok(run) = git(root, &["show", &format!("{commit}:{relative_task}")]) else {
+        return false;
+    };
+    run.ok
+        && run
+            .stdout
+            .lines()
+            .any(|line| line.trim() == "**Status:** resolved")
 }
 
 /// Fold the run's record written after the squash (the resolved task, the
@@ -940,6 +1446,14 @@ pub fn fold_ledger_into(repo: &Repo, commit: &str, task: u32, issue: &Path) -> R
     if !added.ok {
         return Err(git_failure("stage the issue folder", &repo.root, &added));
     }
+    // Re-verify the tip after staging: an external commit that landed between
+    // the first check and the amend must not be amended over.
+    if rev_parse(&repo.root, "HEAD", "the main tip")? != commit {
+        let _ = git(&repo.root, &["reset", "--quiet", "--", &ledger]);
+        return Ok(commit.to_owned());
+    }
+    // Path-limited amend: only the issue folder's staged record joins the
+    // squash commit, never some other index change staged beside it.
     let amended = git(
         &repo.root,
         &[
@@ -950,6 +1464,9 @@ pub fn fold_ledger_into(repo: &Repo, commit: &str, task: u32, issue: &Path) -> R
             "--no-edit",
             "--no-verify",
             "--quiet",
+            "--only",
+            "--",
+            &ledger,
         ],
     )?;
     if !amended.ok {

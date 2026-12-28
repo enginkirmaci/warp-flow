@@ -11,8 +11,13 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, px};
 use gpui_kit::component::input::InputState;
-use warp_flow_core::graph::{Edge, OnExhausted, Step, StepKind, Trigger};
-use warp_flow_core::isolation::propose_policy;
+use warp_flow_core::graph::{
+    DEFAULT_QUESTION_ASK, Edge, MAX_QUESTION_OPTIONS, OnExhausted, QUESTION_ASKS, QuestionAsk,
+    Step, StepKind, Trigger,
+};
+use warp_flow_core::isolation::{OutsideReason, propose_policy, sync_policy_to_flow};
+use warp_flow_core::repo_map::RepoMapMode;
+use warpui_kit_core::A11y as _;
 use warpui_kit_core::field;
 use warpui_kit_core::settings as kit;
 
@@ -71,6 +76,199 @@ impl WorkflowScreen {
                 },
             ));
         kit::stack_row("flow-step-kind-row", "Kind", segmented, true)
+    }
+
+    /// The Ask row: which shape of question a question step asks (ADR-0034).
+    pub(super) fn ask_row(
+        &self,
+        step: &Step,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current = step.ask.as_deref().unwrap_or(DEFAULT_QUESTION_ASK);
+        let choices: Vec<kit::Choice> = QUESTION_ASKS
+            .iter()
+            .map(|word| kit::Choice::new(*word, *word, current == *word))
+            .collect();
+        let segmented = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .child(kit::segmented_sized(
+                "flow-step-ask",
+                choices,
+                theme::font_micro(),
+                {
+                    let sheet = cx.entity();
+                    move |key: SharedString, window, cx| {
+                        let key = key.to_string();
+                        sheet.update(cx, |this, cx| {
+                            this.set_ask(&key, cx);
+                            this.refill_fields(window, cx);
+                            cx.notify();
+                        });
+                    }
+                },
+            ));
+        kit::stack_row("flow-step-ask-row", "Ask", segmented, true)
+    }
+
+    /// The option rows of a `select`/`multi` question, with add and remove
+    /// controls. An `approve`/`text` question that still carries options shows
+    /// them too, so the invalid file can be fixed by removing them.
+    pub(super) fn options_section(
+        &self,
+        step: &Step,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(fields) = self.fields.as_ref() else {
+            return div().into_any_element();
+        };
+        let typed_choice = step.question_ask().is_some_and(QuestionAsk::takes_options);
+        if !typed_choice && step.options.is_none() {
+            return div().into_any_element();
+        }
+        let mut body = div()
+            .debug_selector(|| "flow-step-options-body".into())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .flex_1()
+            .min_w_0();
+        let hint = match step.question_ask() {
+            Some(QuestionAsk::Select) => {
+                "The person picks exactly one option. Options are trimmed, unique and may not contain commas."
+            }
+            Some(QuestionAsk::Multi) => {
+                "The person picks one or more options; the answer is comma-separated in option order. Options are trimmed, unique and may not contain commas."
+            }
+            _ => "Options are only offered by a select or multi question.",
+        };
+        body = body.child(
+            div()
+                .text_size(px(theme::font_micro()))
+                .text_color(theme::text_muted())
+                .whitespace_normal()
+                .child(hint),
+        );
+        if fields.options.is_empty() {
+            body = body.child(quiet_word("No options yet. Add at least one."));
+        }
+        for (index, input) in fields.options.iter().enumerate() {
+            body = body.child(
+                div()
+                    .id(SharedString::from(format!("flow-step-option-row-{index}")))
+                    .debug_selector({
+                        let selector = format!("flow-step-option-row-{index}");
+                        move || selector.clone()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_h(px(theme::scaled(38.)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(theme::scaled(22.)))
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::text_muted())
+                            .child(format!("{}", index + 1)),
+                    )
+                    .child(div().flex_1().min_w_0().child(field::mono(
+                        format!("flow-field-option-{index}"),
+                        input,
+                        window,
+                        cx,
+                    )))
+                    .child(step_chip(
+                        format!("flow-step-option-remove-{index}"),
+                        "\u{00d7}".to_owned(),
+                        format!("Remove option {}", index + 1),
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.remove_option(index, cx);
+                        }),
+                    )),
+            );
+        }
+        let at_limit = fields.options.len() >= MAX_QUESTION_OPTIONS;
+        if typed_choice {
+            if at_limit {
+                body = body.child(
+                    div()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(format!("At the limit of {MAX_QUESTION_OPTIONS} options.")),
+                );
+            } else {
+                body = body.child(action_link(
+                    "flow-step-option-add",
+                    "Add option",
+                    Some("Add an answer option to this question."),
+                    cx.listener(|this, _, _, cx| this.add_option(cx)),
+                ));
+            }
+        }
+        label_row("flow-step-options", "Options", true)
+            .debug_selector(|| "flow-step-options".into())
+            .child(body)
+            .into_any_element()
+    }
+
+    /// Set the selected question step's shape, clearing options the new shape
+    /// does not accept.
+    fn set_ask(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(ask) = QuestionAsk::parse(key) else {
+            return;
+        };
+        self.edit_step(cx, |step| {
+            step.ask = (ask != QuestionAsk::Approve).then(|| ask.as_str().to_owned());
+            if !ask.takes_options() {
+                step.options = None;
+            }
+        });
+        self.fields = None;
+        self.graph_fields = None;
+        cx.notify();
+    }
+
+    /// Add one empty option row to the selected question step.
+    fn add_option(&mut self, cx: &mut Context<Self>) {
+        let count = self
+            .step()
+            .and_then(|step| step.options.as_ref())
+            .map_or(0, Vec::len);
+        if count >= MAX_QUESTION_OPTIONS {
+            self.error = Some(format!(
+                "A question may offer at most {MAX_QUESTION_OPTIONS} options."
+            ));
+            cx.notify();
+            return;
+        }
+        self.edit_step(cx, |step| {
+            step.options
+                .get_or_insert_with(Vec::new)
+                .push(String::new());
+        });
+        self.fields = None;
+        cx.notify();
+    }
+
+    /// Remove option `index` from the selected question step.
+    fn remove_option(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.edit_step(cx, |step| {
+            if let Some(options) = step.options.as_mut()
+                && index < options.len()
+            {
+                options.remove(index);
+                if options.is_empty() {
+                    step.options = None;
+                }
+            }
+        });
+        self.fields = None;
+        cx.notify();
     }
 
     /// One editable row: the label at 112, the 36-high mono field beside it.
@@ -140,6 +338,61 @@ impl WorkflowScreen {
             ));
         }
         row.child(chips).into_any_element()
+    }
+
+    /// A merge step's mode: `local` lands the branch itself, `pr` opens a pull
+    /// request and waits for a person to merge it (ADR-0035).
+    pub(super) fn merge_mode_row(&self, step: &Step, cx: &mut Context<Self>) -> AnyElement {
+        let current = step.merge_mode();
+        let row =
+            label_row("flow-step-mode", "Mode", true).debug_selector(|| "flow-step-mode".into());
+        let mut chips = div().flex().items_center().gap(px(6.));
+        for (value, label, hint) in [
+            ("local", "Local", "Merge the task branch into main locally"),
+            (
+                "pr",
+                "Pull request",
+                "Push the branch, open a PR and wait for a person to merge it",
+            ),
+        ] {
+            let selected = current == value;
+            chips = chips.child(mode_chip(
+                format!("flow-step-mode-{value}"),
+                label.to_owned(),
+                hint.to_owned(),
+                selected,
+                cx.listener(move |this, _, _, cx| {
+                    let value = value.to_owned();
+                    this.edit_step(cx, |step| step.mode = Some(value));
+                    cx.notify();
+                }),
+            ));
+        }
+        row.child(chips).into_any_element()
+    }
+
+    /// Whether a merge step pushes its own landing (local mode). PR mode
+    /// pushes the task branch itself, so validation refuses `push = true`
+    /// beside `mode = "pr"` (ADR-0035).
+    pub(super) fn merge_push_row(&self, step: &Step, cx: &mut Context<Self>) -> AnyElement {
+        kit::switch_row(
+            "flow-step-push",
+            "Push",
+            "flow-step-push",
+            step.push,
+            false,
+            {
+                let sheet = cx.entity();
+                move |checked: &bool, _window, cx| {
+                    let checked = *checked;
+                    sheet.update(cx, |this, cx| {
+                        this.edit_step(cx, |step| step.push = checked);
+                        cx.notify();
+                    });
+                }
+            },
+        )
+        .into_any_element()
     }
 
     /// Set the graph's `max_parallel` and mark it dirty.
@@ -479,11 +732,19 @@ impl WorkflowScreen {
                     )),
             );
             let skills = if info.policy.skills.len() == 1 && info.policy.skills[0] == "*" {
-                "all installed".to_owned()
+                "[\"*\"] (all installed on this machine at install time)".to_owned()
             } else if info.policy.skills.is_empty() {
-                "none".to_owned()
+                "[] (none)".to_owned()
             } else {
-                info.policy.skills.join(", ")
+                format!(
+                    "[{}]",
+                    info.policy
+                        .skills
+                        .iter()
+                        .map(|skill| format!("\"{skill}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             };
             section = section.child(
                 div()
@@ -492,6 +753,26 @@ impl WorkflowScreen {
                     .text_color(theme::text_dim())
                     .whitespace_normal()
                     .child(format!("Skills: {skills}")),
+            );
+            let capability = |name: &str, enabled: bool| {
+                format!("{name} {}", if enabled { "on" } else { "off" })
+            };
+            let capabilities = [
+                capability("web", info.policy.capabilities.web),
+                capability("subagents", info.policy.capabilities.subagents),
+                capability("workflow", info.policy.capabilities.workflow),
+                capability("plan_mode", info.policy.capabilities.plan_mode),
+                capability("plugins", info.policy.capabilities.plugins),
+                capability("present", info.policy.capabilities.present),
+            ]
+            .join(" · ");
+            section = section.child(
+                div()
+                    .debug_selector(|| "flow-isolation-capabilities".into())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_dim())
+                    .whitespace_normal()
+                    .child(format!("Capabilities: {capabilities}")),
             );
             let status = if let Some(error) = &info.last_error {
                 format!("Install failed on this machine: {error}")
@@ -527,6 +808,125 @@ impl WorkflowScreen {
                         .whitespace_normal()
                         .child(format!("Not fully enforced: {}", info.caveats.join("; "))),
                 );
+            }
+            if let Some(delta) = self.isolation_delta()
+                && !delta.is_empty()
+            {
+                let sync_active = self.isolation_sync_active();
+                let mut block = div()
+                    .id("flow-isolation-delta")
+                    .debug_selector(|| "flow-isolation-delta".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::scaled(3.)))
+                    .p(px(theme::scaled(8.)))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme::WARN)
+                    .bg(theme::well())
+                    .child(
+                        div()
+                            .text_size(px(theme::font_micro()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::WARN)
+                            .child("Policy update needed"),
+                    );
+                let manual = |id: &str| {
+                    delta.outside.iter().find_map(|entry| {
+                        (entry.step == id).then_some(&entry.reason).and_then(
+                            |reason| match reason {
+                                OutsideReason::ManualAgent(other) => Some(other.as_str()),
+                                OutsideReason::Unassigned => None,
+                            },
+                        )
+                    })
+                };
+                for id in &delta.add {
+                    block = block.child(delta_line(format!(
+                        "`{id}` joins the flow agent `{}`.",
+                        delta.agent
+                    )));
+                }
+                for entry in &delta.outside {
+                    match &entry.reason {
+                        OutsideReason::ManualAgent(other) => {
+                            let leaves = delta.remove.iter().any(|id| id == &entry.step);
+                            block = block.child(delta_line(if leaves {
+                                format!(
+                                    "`{}` leaves the flow agent `{}` and stays on manual agent \
+                                     `{other}`.",
+                                    entry.step, delta.agent
+                                )
+                            } else {
+                                format!(
+                                    "`{}` stays outside the flow agent `{}` on manual agent \
+                                     `{other}`.",
+                                    entry.step, delta.agent
+                                )
+                            }));
+                        }
+                        OutsideReason::Unassigned => {
+                            if !delta.add.iter().any(|id| id == &entry.step) {
+                                block = block.child(delta_line(format!(
+                                    "`{}` joins the flow agent `{}` (its agent field is empty).",
+                                    entry.step, delta.agent
+                                )));
+                            }
+                        }
+                    }
+                }
+                for id in &delta.remove {
+                    if manual(id).is_none() {
+                        block = block.child(delta_line(format!(
+                            "`{id}` leaves the flow agent `{}`.",
+                            delta.agent
+                        )));
+                    }
+                }
+                if sync_active {
+                    block = block.child(
+                        div()
+                            .debug_selector(|| "flow-isolation-sync-confirmed".into())
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::ADD)
+                            .whitespace_normal()
+                            .child(
+                                "Update policy chosen: Save writes the flow and the policy \
+                                 together at the next revision. Editing the graph again \
+                                 clears this choice.",
+                            ),
+                    );
+                } else {
+                    let sync_possible = self
+                        .graph
+                        .as_ref()
+                        .is_some_and(|graph| sync_policy_to_flow(&info.policy, graph).is_ok());
+                    if sync_possible {
+                        block = block.child(div().flex().items_center().gap_x(px(6.)).child(
+                            action_link(
+                                "flow-isolation-sync",
+                                "Update policy to match flow",
+                                Some(
+                                    "Extend or shrink the policy to match the edited graph; \
+                                     Save then writes the flow and policy together.",
+                                ),
+                                cx.listener(|this, _, _, cx| this.sync_isolation_policy(cx)),
+                            ),
+                        ));
+                    } else {
+                        block = block.child(
+                            div()
+                                .text_size(px(theme::font_sub()))
+                                .text_color(theme::text_dim())
+                                .whitespace_normal()
+                                .child(
+                                    "Updating the policy would leave no harness step assigned: \
+                                     add a harness step, or use Remove isolation.",
+                                ),
+                        );
+                    }
+                }
+                section = section.child(block);
             }
             let install_label = if info.current { "Reinstall" } else { "Install" };
             let mut actions =
@@ -918,6 +1318,16 @@ impl WorkflowScreen {
                 ))
                 .into_any_element();
         }
+        let typed_question = step.kind == StepKind::Question
+            && step.question_ask().is_some_and(QuestionAsk::is_typed);
+        if typed_question && step.edges.is_empty() {
+            return label_row("flow-step-edges", "Loops back", true)
+                .debug_selector(|| "flow-step-edges".into())
+                .child(quiet_word(
+                    "A typed question proceeds to its dependents once answered; it has no answer edge.",
+                ))
+                .into_any_element();
+        }
         let mut body = div()
             .debug_selector(|| "flow-step-edges".into())
             .flex()
@@ -928,7 +1338,11 @@ impl WorkflowScreen {
         for (index, edge) in step.edges.iter().enumerate() {
             body = body.child(self.one_edge_row(step, index, edge, cx));
         }
-        body = body.child(self.add_edge_row(step, cx));
+        // A typed question has no yes/no answer, so it offers no new answer
+        // edge; existing invalid edges stay visible so they can be removed.
+        if !typed_question {
+            body = body.child(self.add_edge_row(step, cx));
+        }
         label_row("flow-step-edges-label", "Loops back", true)
             .child(body)
             .into_any_element()
@@ -953,12 +1367,26 @@ impl WorkflowScreen {
             .w_full()
             .child(
                 div()
+                    .id(SharedString::from(format!("flow-step-edge-select-{index}")))
+                    .debug_selector({
+                        let selector = format!("flow-step-edge-select-{index}");
+                        move || selector.clone()
+                    })
+                    .a11y_button(format!("Focus the loop back to {} in the diagram", edge.to))
+                    .cursor_pointer()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .font_family(theme::code_font())
                     .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_dim())
+                    .text_color(if self.focused_edge == Some(index) {
+                        theme::accent_ink()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_edge_focus(index, cx);
+                    }))
                     .child(format!("\u{2192} {}", edge.to)),
             )
             .child(step_chip(
@@ -1183,4 +1611,268 @@ impl WorkflowScreen {
         self.refill_fields(window, cx);
         cx.notify();
     }
+
+    /// The graph-level structured settings: `[env]` rows and the `[repo_map]`
+    /// fields, edited with the schema's own names and types only.
+    pub(super) fn graph_settings_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (Some(fields), Some(graph)) = (self.graph_fields.as_ref(), self.graph.as_ref()) else {
+            return div().into_any_element();
+        };
+        let mut section = div()
+            .id("flow-workflow-graph-settings")
+            .debug_selector(|| "flow-workflow-graph-settings".into())
+            .flex()
+            .flex_col()
+            .gap(px(theme::scaled(6.)))
+            .pt(px(theme::scaled(10.)))
+            .border_t_1()
+            .border_color(theme::hairline());
+
+        // ---- [env] rows ----
+        let mut env = div()
+            .id("flow-workflow-env")
+            .debug_selector(|| "flow-workflow-env".into())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(theme::font_micro()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_muted())
+                            .child("Environment ([env])"),
+                    )
+                    .child(action_link(
+                        "flow-workflow-env-add",
+                        "Add variable",
+                        Some(
+                            "Add an environment variable every gate command runs with; PATH is \
+                             prepended to the inherited PATH.",
+                        ),
+                        cx.listener(|this, _, _, cx| this.add_env_row(cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_dim())
+                    .whitespace_normal()
+                    .child(
+                        "Every gate command inherits these values; PATH is prepended. A name \
+                         cannot be empty or contain `=`.",
+                    ),
+            );
+        if fields.env_rows.is_empty() {
+            env = env.child(
+                div()
+                    .debug_selector(|| "flow-workflow-env-empty".into())
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child("No environment variables in this flow."),
+            );
+        }
+        for (index, row) in fields.env_rows.iter().enumerate() {
+            let key_value = row.key.read(cx).value().to_string();
+            env = env.child(
+                div()
+                    .id(SharedString::from(format!("flow-env-row-{index}")))
+                    .debug_selector({
+                        let selector = format!("flow-env-row-{index}");
+                        move || selector.clone()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_h(px(theme::scaled(38.)))
+                    .child(div().flex_1().min_w_0().child(field::mono(
+                        format!("flow-env-key-{index}"),
+                        &row.key,
+                        window,
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_mono_meta()))
+                            .text_color(theme::text_muted())
+                            .child("="),
+                    )
+                    .child(div().flex_1().min_w_0().child(field::mono(
+                        format!("flow-env-value-{index}"),
+                        &row.value,
+                        window,
+                        cx,
+                    )))
+                    .child(step_chip(
+                        format!("flow-env-remove-{index}"),
+                        "\u{00d7}".to_owned(),
+                        format!("Remove the environment variable `{key_value}`"),
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.remove_env_row(key_value.clone(), cx);
+                        }),
+                    )),
+            );
+        }
+        section = section.child(env);
+
+        // ---- [repo_map] fields ----
+        let enabled_values: [(&'static str, Option<bool>); 3] =
+            [("default", None), ("on", Some(true)), ("off", Some(false))];
+        let mut enabled_chips = div().flex().flex_wrap().items_center().gap(px(6.));
+        for (label, value) in enabled_values {
+            enabled_chips = enabled_chips.child(mode_chip(
+                format!("flow-repo-map-enabled-{label}"),
+                label.to_owned(),
+                format!(
+                    "Repository map {}; press to {}",
+                    if value.is_none() {
+                        "uses the schema default (on)"
+                    } else if value == Some(true) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if graph.repo_map.enabled == value {
+                        "keep this choice"
+                    } else {
+                        "use it"
+                    }
+                ),
+                graph.repo_map.enabled == value,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_repo_map_enabled(value, cx);
+                }),
+            ));
+        }
+        let mode_values: [(&'static str, Option<RepoMapMode>); 6] = [
+            ("default", None),
+            ("auto", Some(RepoMapMode::Auto)),
+            ("command", Some(RepoMapMode::Command)),
+            ("ctags", Some(RepoMapMode::Ctags)),
+            ("manifest", Some(RepoMapMode::Manifest)),
+            ("off", Some(RepoMapMode::Off)),
+        ];
+        let mut mode_chips = div().flex().flex_wrap().items_center().gap(px(6.));
+        for (label, value) in mode_values {
+            mode_chips = mode_chips.child(mode_chip(
+                format!("flow-repo-map-mode-{label}"),
+                label.to_owned(),
+                format!(
+                    "Repository map strategy {label}; press to {}",
+                    if graph.repo_map.mode == value {
+                        "keep this choice"
+                    } else {
+                        "use it"
+                    }
+                ),
+                graph.repo_map.mode == value,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_repo_map_mode(value, cx);
+                }),
+            ));
+        }
+
+        let mut repo_map = div()
+            .id("flow-workflow-repo-map")
+            .debug_selector(|| "flow-workflow-repo-map".into())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_muted())
+                    .child("Repository map ([repo_map])"),
+            )
+            .child(
+                label_row("flow-repo-map-enabled-row", "Enabled", true)
+                    .debug_selector(|| "flow-workflow-repo-map-enabled".into())
+                    .child(enabled_chips),
+            )
+            .child(
+                label_row("flow-repo-map-mode-row", "Mode", true)
+                    .debug_selector(|| "flow-workflow-repo-map-mode".into())
+                    .child(mode_chips),
+            )
+            .child(
+                label_row("flow-repo-map-cmd-row", "Map command", false).child(
+                    div().flex_1().min_w_0().child(field::mono(
+                        "flow-field-repo-map-cmd",
+                        &fields.repo_map_cmd,
+                        window,
+                        cx,
+                    )),
+                ),
+            )
+            .child(
+                label_row("flow-repo-map-command-row", "Table command", false).child(
+                    div().flex_1().min_w_0().child(field::mono(
+                        "flow-field-repo-map-command",
+                        &fields.repo_map_command,
+                        window,
+                        cx,
+                    )),
+                ),
+            )
+            .child(
+                label_row("flow-repo-map-max-bytes-row", "Max bytes", false).child(
+                    div().flex_1().min_w_0().child(field::mono(
+                        "flow-field-repo-map-max-bytes",
+                        &fields.repo_map_max_bytes,
+                        window,
+                        cx,
+                    )),
+                ),
+            )
+            .child(
+                label_row("flow-repo-map-timeout-row", "Timeout, seconds", false).child(
+                    div().flex_1().min_w_0().child(field::mono(
+                        "flow-field-repo-map-timeout",
+                        &fields.repo_map_timeout,
+                        window,
+                        cx,
+                    )),
+                ),
+            );
+        if let Some(short) = graph.repo_map_cmd.as_deref()
+            && let Some(long) = graph.repo_map.command.as_deref()
+            && short.trim() != long.trim()
+        {
+            repo_map = repo_map.child(
+                div()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::WARN)
+                    .whitespace_normal()
+                    .child(
+                        "repo_map_cmd and [repo_map] command name different commands; keep one.",
+                    ),
+            );
+        }
+        section = section.child(repo_map);
+        section.into_any_element()
+    }
+}
+
+/// One line of the policy delta: which step joins or leaves the flow agent.
+fn delta_line(text: String) -> AnyElement {
+    div()
+        .font_family(theme::code_font())
+        .text_size(px(theme::font_micro()))
+        .text_color(theme::text())
+        .whitespace_normal()
+        .child(text)
+        .into_any_element()
 }

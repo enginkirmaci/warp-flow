@@ -6,11 +6,82 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::Component;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
 use crate::evidence::StepEvidence;
+use crate::graph::{MAX_TEXT_ANSWER_CHARS, QuestionAsk};
+
+/// A fresh, random-looking hex nonce for one waiting question (ADR-0031).
+///
+/// The core has no RNG dependency; the nonce only has to be unpredictable and
+/// unique per wait, which a timestamp, pid and counter hashed together give.
+pub(crate) fn fresh_nonce() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seed = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        nanos,
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    crate::hash::sha256_hex(seed.as_bytes())[..32].to_owned()
+}
+
+/// Resolve a recorded path relative to the issue folder, refusing absolute and
+/// parent-traversing paths and anything that resolves outside the folder.
+pub(crate) fn resolve_inside_issue(issue: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = relative.trim();
+    if relative.is_empty() {
+        return None;
+    }
+    let path = Path::new(relative);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return None;
+    }
+    let candidate = issue.join(&clean);
+    let issue_canon = issue.canonicalize().ok()?;
+    let candidate_canon = candidate.canonicalize().ok()?;
+    if !candidate_canon.starts_with(&issue_canon) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// `path` as a `/`-joined path relative to `issue`, when it is inside it.
+pub(crate) fn relative_inside_issue(issue: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(issue).ok()?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
 
 /// What a person's answer to an approval question means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +91,153 @@ pub(crate) enum AnswerWord {
     /// A word outside the approval vocabulary; the run stops rather than
     /// guessing which way it points.
     Other,
+}
+
+/// The shape a question step asks and the options an answer must come from
+/// (ADR-0034).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QuestionShape {
+    /// The declared shape: approve, select, multi or text.
+    pub ask: QuestionAsk,
+    /// The accepted choices: `yes, no` for approve, the declared options for
+    /// select and multi, and nothing for text.
+    pub options: Vec<String>,
+}
+
+impl QuestionShape {
+    /// Read the shape a question step declares.
+    ///
+    /// An `ask` word the engine does not know is an error rather than an
+    /// approval, so a malformed graph cannot silently ask the wrong question.
+    pub(crate) fn of(step: &Step) -> Result<Self> {
+        let ask = step.question_ask().ok_or_else(|| {
+            Error::Workflow(format!(
+                "question step `{}` asks `{}`, which is not a question shape",
+                step.id,
+                step.ask
+                    .as_deref()
+                    .unwrap_or(crate::graph::DEFAULT_QUESTION_ASK)
+            ))
+        })?;
+        let options = match ask {
+            QuestionAsk::Approve => vec!["yes".to_owned(), "no".to_owned()],
+            QuestionAsk::Select | QuestionAsk::Multi => step.options.clone().unwrap_or_default(),
+            QuestionAsk::Text => Vec::new(),
+        };
+        Ok(Self { ask, options })
+    }
+
+    /// The `options:` front-matter value, or `None` when the shape carries
+    /// none (`text`).
+    pub(crate) fn options_line(&self) -> Option<String> {
+        match self.ask {
+            QuestionAsk::Approve | QuestionAsk::Select | QuestionAsk::Multi => {
+                Some(self.options.join(", "))
+            }
+            QuestionAsk::Text => None,
+        }
+    }
+
+    /// The options as one human list, for the question body and repairs.
+    pub(crate) fn options_list(&self) -> String {
+        if self.options.is_empty() {
+            return "none declared".to_owned();
+        }
+        self.options
+            .iter()
+            .map(|option| format!("`{option}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// What a valid answer looks like, for the question file and a repair.
+    pub(crate) fn answer_help(&self) -> String {
+        match self.ask {
+            QuestionAsk::Approve => "answer `yes` or `no`".to_owned(),
+            QuestionAsk::Select => format!("answer exactly one of: {}", self.options_list()),
+            QuestionAsk::Multi => format!(
+                "answer one or more of: {} (comma-separated, each at most once)",
+                self.options_list()
+            ),
+            QuestionAsk::Text => {
+                format!("answer non-empty text (at most {MAX_TEXT_ANSWER_CHARS} characters)")
+            }
+        }
+    }
+}
+
+/// Check a typed question's `answer:` value against the declared shape.
+///
+/// Returns the accepted answer (canonical: the option for `select`, the chosen
+/// options in option order for `multi`, the trimmed text for `text`) or a
+/// reason naming the shape and the allowed options. `approve` keeps its own
+/// [`Runner::answer_word`] vocabulary and is not judged here.
+pub(crate) fn validate_typed_answer(
+    shape: &QuestionShape,
+    answer: Option<&str>,
+) -> std::result::Result<String, String> {
+    let Some(answer) = answer.map(str::trim).filter(|answer| !answer.is_empty()) else {
+        return Err(format!(
+            "the question has no `answer:` value; {}",
+            shape.answer_help()
+        ));
+    };
+    match shape.ask {
+        QuestionAsk::Approve => Ok(answer.to_owned()),
+        QuestionAsk::Select => {
+            if shape.options.iter().any(|option| option == answer) {
+                Ok(answer.to_owned())
+            } else {
+                Err(format!(
+                    "`{answer}` is not one of the options; {}",
+                    shape.answer_help()
+                ))
+            }
+        }
+        QuestionAsk::Multi => {
+            let mut chosen: Vec<&str> = Vec::new();
+            for part in answer.split(',') {
+                let option = part.trim();
+                if option.is_empty() {
+                    return Err(format!(
+                        "the answer has an empty option between commas; {}",
+                        shape.answer_help()
+                    ));
+                }
+                if !shape.options.iter().any(|allowed| allowed == option) {
+                    return Err(format!(
+                        "`{option}` is not one of the options; {}",
+                        shape.answer_help()
+                    ));
+                }
+                if chosen.contains(&option) {
+                    return Err(format!(
+                        "`{option}` is listed more than once; {}",
+                        shape.answer_help()
+                    ));
+                }
+                chosen.push(option);
+            }
+            // Canonical answer: the chosen options in option order.
+            let ordered: Vec<&str> = shape
+                .options
+                .iter()
+                .filter(|option| chosen.contains(&option.as_str()))
+                .map(String::as_str)
+                .collect();
+            Ok(ordered.join(", "))
+        }
+        QuestionAsk::Text => {
+            let count = answer.chars().count();
+            if count > MAX_TEXT_ANSWER_CHARS {
+                return Err(format!(
+                    "the answer is {count} characters; {}",
+                    shape.answer_help()
+                ));
+            }
+            Ok(answer.to_owned())
+        }
+    }
 }
 
 /// The next free `NN.md` number in a questions or repairs directory.
@@ -206,17 +424,125 @@ impl<H: Harness + Send + 'static> Runner<H> {
         Ok(Some(path))
     }
 
+    /// Whether the file name belongs to `step`'s harness ask protocol.
+    fn harness_ask_name_matches(step: &Step, task: Option<&Task>, path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let generic = question_file_name(step, None);
+        if name == generic {
+            return true;
+        }
+        match task {
+            Some(task) => name == question_file_name(step, Some(task)),
+            None => {
+                let prefix = format!("ask-{}-task-", step.id);
+                name.strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".md"))
+                    .is_some_and(|number| number.parse::<u32>().is_ok())
+            }
+        }
+    }
+
+    /// Whether the run's recorded `waiting_question` binding governs this
+    /// step and task.
+    ///
+    /// The record has one run-level binding. A file whose `asked_by` names
+    /// another step belongs to that wait, so this step keeps the legacy
+    /// newest-file rule; a binding whose file is gone, malformed or names this
+    /// step is authoritative and never falls back to a newest file.
+    fn binding_applies_to(&self, step: &Step, task: Option<&Task>) -> bool {
+        let Some(relative) = self.waiting_question.as_deref() else {
+            return false;
+        };
+        let Some(path) = resolve_inside_issue(&self.issue, relative) else {
+            // An unreadable or traversing recorded path is a broken binding:
+            // read nothing from the folder rather than falling back to a file
+            // a session could have planted.
+            return true;
+        };
+        match Document::read(&path) {
+            Ok(document) => self.binding_document_matches(step, task, &document),
+            Err(_) => match step.kind {
+                StepKind::Question => true,
+                StepKind::Harness => Self::harness_ask_name_matches(step, task, &path),
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether a question document belongs to this step and task.
+    fn binding_document_matches(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+        document: &Document,
+    ) -> bool {
+        if document.front.get("asked_by").map(str::trim) != Some(step.id.as_str()) {
+            return false;
+        }
+        if let Some(task) = task {
+            let number = format!("{:02}", task.number);
+            match document.front.get("task").map(str::trim) {
+                Some(value) if value == number => {}
+                Some(_) => return false,
+                None if step.kind == StepKind::Harness => {}
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether the bound file carries the nonce the record requires.
+    ///
+    /// A legacy binding without a recorded nonce only binds the path.
+    fn question_nonce_matches(&self, document: &Document) -> bool {
+        match self
+            .waiting_nonce
+            .as_deref()
+            .map(str::trim)
+            .filter(|nonce| !nonce.is_empty())
+        {
+            Some(expected) => document.front.get("nonce").map(str::trim) == Some(expected),
+            None => true,
+        }
+    }
+
+    /// The question file this step should read while a binding governs it.
+    fn bound_question_path(&self) -> Option<PathBuf> {
+        let relative = self.waiting_question.as_deref()?;
+        resolve_inside_issue(&self.issue, relative)
+    }
+
     /// The newest question for this step and task, if that newest file is
     /// `state: answered`.
     ///
-    /// Looking only at the newest file is deliberate: a pre-planted answered
-    /// file with an older number must not stand in for the question this run
-    /// wrote, and a newer open question must not be bypassed by an older answer.
+    /// When the record binds a waiting question (ADR-0031), only that path is
+    /// read, and it must carry the recorded nonce: another, newer or copied
+    /// answered file is ignored. A legacy record without the binding keeps the
+    /// newest-file rule.
     pub(crate) fn answered_question(
         &self,
         step: &Step,
         task: Option<&Task>,
     ) -> Result<Option<PathBuf>> {
+        if self.binding_applies_to(step, task) {
+            let Some(path) = self.bound_question_path() else {
+                return Ok(None);
+            };
+            let Ok(document) = Document::read(&path) else {
+                return Ok(None);
+            };
+            if document.front.get("state").map(str::trim) != Some("answered") {
+                return Ok(None);
+            }
+            if !self.binding_document_matches(step, task, &document)
+                || !self.question_nonce_matches(&document)
+            {
+                return Ok(None);
+            }
+            return Ok(Some(path));
+        }
         let Some(path) = self.question_paths(step, task)?.into_iter().next() else {
             return Ok(None);
         };
@@ -265,10 +591,20 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// Mark one question file consumed, once the engine has acted on its
     /// answer. The `consumed` word is what makes a later round ask again
     /// instead of reusing the same approval.
-    pub(crate) fn mark_question_consumed(&self, path: &Path) -> Result<()> {
+    pub(crate) fn mark_question_consumed(&mut self, path: &Path) -> Result<()> {
         let mut document = Document::read(path)?;
         document.front.set("state", "consumed");
-        document.write_atomic(path)
+        document.write_atomic(path)?;
+        // The binding was for this answer; once the engine has acted on it,
+        // the next wait binds a fresh question and nonce.
+        let bound = self
+            .bound_question_path()
+            .is_some_and(|recorded| recorded == path);
+        if bound {
+            self.waiting_question = None;
+            self.waiting_nonce = None;
+        }
+        Ok(())
     }
 
     /// The newest question for this step and task that is still open.
@@ -572,6 +908,20 @@ impl<H: Harness + Send + 'static> Runner<H> {
         task: Option<&Task>,
         state: &str,
     ) -> Result<Option<PathBuf>> {
+        if self.binding_applies_to(step, task) {
+            let Some(path) = self.bound_question_path() else {
+                return Ok(None);
+            };
+            let Ok(document) = Document::read(&path) else {
+                return Ok(None);
+            };
+            if !self.binding_document_matches(step, task, &document)
+                || !self.question_nonce_matches(&document)
+            {
+                return Ok(None);
+            }
+            return Ok((document.front.get("state").map(str::trim) == Some(state)).then_some(path));
+        }
         for path in self.question_paths(step, task)? {
             let document = Document::read(&path)?;
             if document.front.get("state") != Some(state) {
@@ -633,19 +983,74 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
     }
 
+    /// Record the question a harness session just asked as the run's bound
+    /// wait, stamping the file with a fresh engine nonce (ADR-0031).
+    pub(crate) fn adopt_question(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        path: &Path,
+    ) -> Result<()> {
+        let relative = relative_inside_issue(&self.issue, path).ok_or_else(|| {
+            Error::Run(format!(
+                "the question file `{}` is outside the issue folder `{}`",
+                path.display(),
+                self.issue.display()
+            ))
+        })?;
+        let mut document = Document::read(path)?;
+        // The nonce is the engine's fresh value, never one the session chose:
+        // overwrite whatever an ask file carried so the recorded binding is
+        // the engine's own (ADR-0031).
+        let nonce = fresh_nonce();
+        document.front.set("nonce", nonce.clone());
+        document.write_atomic(path)?;
+        // The adopted file must name the step and task it is waiting for; the
+        // binding is what later answers are checked against.
+        if document.front.get("asked_by").map(str::trim) != Some(step.id.as_str()) {
+            return Err(Error::malformed_file(
+                "question",
+                path,
+                format!("`asked_by` does not name step `{}`", step.id),
+            ));
+        }
+        if let Some(task) = task
+            && let Some(value) = document.front.get("task").map(str::trim)
+            && value != format!("{:02}", task.number)
+        {
+            return Err(Error::malformed_file(
+                "question",
+                path,
+                format!("`task` is `{value}`, not task {:02}", task.number),
+            ));
+        }
+        self.waiting_question = Some(relative);
+        self.waiting_nonce = Some(nonce);
+        Ok(())
+    }
+
     /// Write an open question and return its path.
-    pub(crate) fn write_question(&self, step: &Step, task: Option<&Task>) -> Result<PathBuf> {
+    ///
+    /// The engine-authored file carries a fresh `nonce:`, and the run's
+    /// `waiting_question`/`waiting_nonce` binding is set before the caller
+    /// writes its `waiting` row (ADR-0031).
+    pub(crate) fn write_question(&mut self, step: &Step, task: Option<&Task>) -> Result<PathBuf> {
         let dir = self.issue.join("questions");
         let number = next_number(&dir)?;
         let path = dir.join(format!("{number:02}.md"));
+        let nonce = fresh_nonce();
 
+        let shape = QuestionShape::of(step)?;
         let mut front = FrontMatter::new();
-        front.set("kind", QUESTION_KIND);
-        front.set("options", "yes, no");
+        front.set("kind", shape.ask.as_str());
+        if let Some(options) = shape.options_line() {
+            front.set("options", options);
+        }
         front.set("asked_by", step.id.clone());
         if let Some(task) = task {
             front.set("task", format!("{:02}", task.number));
         }
+        front.set("nonce", nonce.clone());
         front.set("state", "open");
         front.set("asked_at", timestamp(SystemTime::now()));
 
@@ -660,12 +1065,40 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 task.number, task.title
             ));
         }
-        body.push_str(
-            "\nAn answer is written back into this file by warp-flow. Answer `yes` or `no`; \
-             any other word stops the run for a person to look at.\n",
-        );
+        let guidance = match shape.ask {
+            QuestionAsk::Approve => {
+                "Answer `yes` or `no`; any other word stops the run for a person to look at."
+                    .to_owned()
+            }
+            QuestionAsk::Select => format!(
+                "Answer with exactly one of: {}. Write the option itself in `answer:`; any \
+                 other answer stops the run for a person to look at.",
+                shape.options_list()
+            ),
+            QuestionAsk::Multi => format!(
+                "Answer with one or more of: {}, separated by commas in `answer:`; an empty, \
+                 repeated or unknown option stops the run for a person to look at.",
+                shape.options_list()
+            ),
+            QuestionAsk::Text => format!(
+                "Answer with non-empty text in `answer:` (at most {MAX_TEXT_ANSWER_CHARS} \
+                 characters); an empty answer stops the run for a person to look at."
+            ),
+        };
+        body.push_str(&format!(
+            "\nAn answer is written back into this file by warp-flow. {guidance}\n"
+        ));
 
         Document::new(front, body).write_atomic(&path)?;
+        let relative = relative_inside_issue(&self.issue, &path).ok_or_else(|| {
+            Error::Run(format!(
+                "the question file `{}` is outside the issue folder `{}`",
+                path.display(),
+                self.issue.display()
+            ))
+        })?;
+        self.waiting_question = Some(relative);
+        self.waiting_nonce = Some(nonce);
         Ok(path)
     }
 
@@ -713,11 +1146,44 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 self.agent_fallback.push(entry);
             }
         }
+        // A gate's full output is stored beside the attempt records as its own
+        // artifact. It is written before the evidence so the evidence never
+        // names a log file that was not created; a failed log write is logged
+        // and the twenty-line tail stays the fallback.
+        let mut full_log = None;
+        let mut output_truncated = false;
+        if let Some(output) = evidence
+            .output_log
+            .as_deref()
+            .filter(|output| !output.trim().is_empty())
+        {
+            match StepEvidence::write_gate_log(
+                &self.issue,
+                &step.id,
+                task,
+                history,
+                output,
+                evidence.output_truncated,
+            ) {
+                Ok(_) => {
+                    full_log = Some(StepEvidence::gate_log_relative(&step.id, task, history));
+                    output_truncated = evidence.output_truncated;
+                }
+                Err(error) => {
+                    let line = format!(
+                        "full gate log for `{}` could not be written: {error}",
+                        step.id
+                    );
+                    self.log_line(&line);
+                }
+            }
+        }
         let record = StepEvidence {
             step: step.id.clone(),
             task,
             kind: step_kind_word(step.kind).to_owned(),
             attempt,
+            round: Some(history),
             outcome: outcome.to_owned(),
             started: evidence.started.clone(),
             finished: evidence.finished.clone(),
@@ -731,6 +1197,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
             agent_fallback: evidence.agent_fallback.clone(),
             commit: evidence.commit.clone(),
             output: evidence.output.clone(),
+            full_log,
+            output_truncated,
+            progress_status: None,
+            progress_at: None,
         };
         if let Err(error) = record.write_attempt(&self.issue, history) {
             let line = format!(
@@ -770,19 +1240,49 @@ impl<H: Harness + Send + 'static> Runner<H> {
         crate::evidence::attempt_high_water(&self.issue, step, task) + 1
     }
 
+    /// The durable round identity for an attempt of `step`/`task`.
+    ///
+    /// The round is the number under `attempts/` (`<name>-a<N>.md`) and counts
+    /// every attempt of that step and task over the whole run, including edge
+    /// rounds that leave the window attempt whole. When the attempt's evidence
+    /// has not been archived yet, `attempt` is the best available identity, so
+    /// the higher of the two is used and a record never shows round 0.
+    pub(crate) fn durable_round(&self, step: &str, task: Option<u32>, attempt: u32) -> u32 {
+        crate::evidence::attempt_high_water(&self.issue, step, task)
+            .max(attempt)
+            .max(1)
+    }
+
     /// Write one repair record and return its path.
     ///
     /// A repair is the bounded reaction to a failed attempt: the step, the
-    /// task, the attempt number and the word for how it failed, with the
-    /// failure's summary in the body and its detail in a fenced block. Its
-    /// number is the folder's next free one, so repairs read in the order a
-    /// person would want them.
+    /// task, the durable round, the window attempt and the word for how it
+    /// failed, with the failure's summary in the body and its detail in a
+    /// fenced block. Its number is the folder's next free one, so repairs read
+    /// in the order a person would want them. The failure text is redacted
+    /// before it is stored: a gate's tail or a session's error can carry a
+    /// secret that must not be committed with the issue folder.
     pub(crate) fn write_repair(
         &self,
         step: &Step,
         task: Option<&Task>,
         attempt: u32,
         failure: &Failure,
+    ) -> Result<PathBuf> {
+        let round = self.durable_round(&step.id, task.map(|task| task.number), attempt);
+        self.write_repair_round(step, task, attempt, round, failure, None)
+    }
+
+    /// Write one repair record under an explicit durable round and, when the
+    /// repair records a rework edge's trigger, the edge's round budget.
+    pub(crate) fn write_repair_round(
+        &self,
+        step: &Step,
+        task: Option<&Task>,
+        attempt: u32,
+        round: u32,
+        failure: &Failure,
+        edge_budget: Option<u32>,
     ) -> Result<PathBuf> {
         let dir = self.issue.join("repairs");
         let number = next_number(&dir)?;
@@ -793,16 +1293,30 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if let Some(task) = task {
             front.set("task", format!("{:02}", task.number));
         }
+        front.set("round", round.to_string());
+        if let Some(budget) = edge_budget {
+            front.set("round_of", budget.to_string());
+        }
         front.set("attempt", attempt.to_string());
         front.set("of", self.max_attempts.to_string());
         front.set("outcome", failure.outcome.as_str());
         front.set("at", timestamp(SystemTime::now()));
 
+        let summary = crate::redact::redact(failure.summary.trim());
+        let detail = failure
+            .detail
+            .as_deref()
+            .filter(|line| !line.is_empty())
+            .map(crate::redact::redact);
+        let round_label = match edge_budget {
+            Some(budget) => format!("round {round} of {budget}"),
+            None => format!("round {round}"),
+        };
         let mut body = format!(
-            "# Repair {number:02}: {} (attempt {attempt} of {})\n\n{}\n",
-            step.id, self.max_attempts, failure.summary
+            "# Repair {number:02}: {} ({round_label}, attempt {attempt} of {})\n\n{summary}\n",
+            step.id, self.max_attempts
         );
-        if let Some(detail) = failure.detail.as_deref().filter(|line| !line.is_empty()) {
+        if let Some(detail) = detail.as_deref() {
             body.push_str("\n~~~\n");
             body.push_str(detail);
             body.push_str("\n~~~\n");
@@ -813,6 +1327,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
     }
 
     /// Append one attempt to the log table and write `run.md`.
+    ///
+    /// The row's third column is the durable identity of the attempt: for
+    /// every step except a question it is the round number under `attempts/`
+    /// (counting edge rounds over the whole run, never reset by a send-back),
+    /// so a row joins the evidence, session and repair records it belongs to.
+    /// A question step's rows keep the answer-window number its protocol has
+    /// always written; its evidence still carries the durable round.
     pub(crate) fn record_row(
         &mut self,
         step: &Step,
@@ -820,11 +1341,31 @@ impl<H: Harness + Send + 'static> Runner<H> {
         attempt: u32,
         outcome: &str,
     ) -> Result<()> {
+        let identity = if step.kind == StepKind::Question {
+            attempt
+        } else {
+            self.durable_round(&step.id, task.map(|task| task.number), attempt)
+        };
+        self.record_row_round(step, task, identity, outcome)
+    }
+
+    /// Append one row whose identity is an explicit durable round (or window
+    /// attempt), and write `run.md`.
+    ///
+    /// The log's third column is the row's durable identity: a step's attempt
+    /// or the round an edge took, never a number that resets on a send-back.
+    pub(crate) fn record_row_round(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        round: u32,
+        outcome: &str,
+    ) -> Result<()> {
         let at = timestamp(SystemTime::now());
         self.rows.push(row_line(
             &step.id,
             task.map(|task| task.number),
-            attempt,
+            round,
             outcome,
             &at,
         ));
@@ -864,13 +1405,40 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if let Some(policy) = &self.policy {
             front.set("policy", format!("{}@{}", policy.agent, policy.revision));
         }
+        // The pin's integrity digests (ADR-0031): the pinned graph's bytes and
+        // the pinned policy's content hash. A legacy record without them gains
+        // them at its next engine write.
+        if let Some(hash) = &self.pin_hash {
+            front.set(crate::prepare::PIN_HASH_KEY, hash.clone());
+        }
+        if let Some(hash) = &self.policy_hash {
+            front.set(crate::prepare::POLICY_HASH_KEY, hash.clone());
+        }
         if !self.agent_fallback.is_empty() {
             front.set(AGENT_FALLBACK_KEY, self.agent_fallback.join(", "));
         }
         // The run's effective attempt budget is part of the record (D5): every
         // write preserves it, and a repair's `of:` is this same number.
         front.set("max_attempts", self.max_attempts.to_string());
-        front.set("status", self.status.as_str());
+        // While the closing commit is owed, the record is not closed: the
+        // status word says it is still closing, so the CLI and app never
+        // present it as finished (ADR-0032). A record whose closing commit
+        // succeeded clears the marker and writes `done` on the second pass.
+        let status_word = if self.pending_commit == Some(PendingCommit::Done) {
+            PENDING_CLOSE_STATUS
+        } else {
+            self.status.as_str()
+        };
+        front.set("status", status_word);
+        if let Some(pending) = self.pending_commit {
+            front.set(PENDING_COMMIT_KEY, pending.as_str());
+        }
+        if let Some(question) = &self.waiting_question {
+            front.set(WAITING_QUESTION_KEY, question.clone());
+        }
+        if let Some(nonce) = &self.waiting_nonce {
+            front.set(WAITING_NONCE_KEY, nonce.clone());
+        }
         if self.held_result {
             front.set(HELD_RESULT_KEY, "true");
         }
@@ -899,6 +1467,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         if !self.task_windows.is_empty() {
             front.set(TASK_WINDOWS_KEY, format_task_windows(&self.task_windows));
         }
+        if !self.step_windows.is_empty() {
+            front.set(STEP_WINDOWS_KEY, format_step_windows(&self.step_windows));
+        }
         if self.edge_floor > 0 {
             front.set("attempt_window", self.edge_floor.to_string());
         }
@@ -915,7 +1486,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // about this run's record itself (the issue folder is outside the
         // repository, so `main` never receives it), not about the step's work.
         for note in &self.record {
-            body.push_str(&format!("**Record:** {note}\n"));
+            body.push_str(&format!("**Record:** {}\n", crate::redact::redact(note)));
         }
         body.push('\n');
         body.push_str("## Log\n\n| Step | Task | Attempt | Outcome | At |\n");
@@ -924,7 +1495,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
             body.push_str(row);
         }
         if let Some(note) = &self.note {
-            body.push_str(&format!("\n**Run stopped:** {note}\n"));
+            body.push_str(&format!(
+                "\n**Run stopped:** {}\n",
+                crate::redact::redact(note)
+            ));
         }
 
         Document::new(front, body).write_atomic(self.issue.join("run.md"))

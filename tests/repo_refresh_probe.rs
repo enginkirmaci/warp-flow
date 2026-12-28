@@ -80,9 +80,19 @@ fn seed_repo(home: &Path, name: &str, run: &str) -> PathBuf {
 
 fn open_app(cx: &mut TestAppContext, repos: Vec<PathBuf>) -> WindowHandle<FlowApp> {
     let host = Arc::new(Host::new());
-    cx.open_window(size(px(1500.), px(960.)), |window, cx| {
-        FlowApp::with_host(Launch { repos }, host, window, cx)
-    })
+    let mut page = None;
+    let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
+        let app = FlowApp::with_host(Launch { repos }, host, window, cx);
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 fn settle(cx: &mut VisualTestContext) {
@@ -464,10 +474,10 @@ fn the_repository_list_filters_by_attention_favorites_and_archive(cx: &mut TestA
     open_repos(cx);
 
     assert!(
-        !has_label(cx, "2 of 3 need attention · 1 dirty · 0 flows"),
+        !has_label(cx, "2 of 3 needs you · 1 dirty · 0 flows"),
         "the Repos list no longer repeats aggregates in a summary line"
     );
-    for label in ["All, 3", "Needs attention, 2", "Favorites, 1", "Archive, 1"] {
+    for label in ["All, 3", "Repos with work, 2", "Favorites, 1", "Archive, 1"] {
         assert!(has_label(cx, label), "the chip {label:?} is on screen");
     }
     assert!(has_label(cx, "Sort repositories: Attention first"));
@@ -846,20 +856,20 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
     settle(cx);
 
     assert!(
-        has_label(cx, "1 of 3 need attention · 3 runs · 1 dirty"),
+        has_label(cx, "1 of 3 needs you · 3 runs · 1 dirty"),
         "the Runs summary counts active repos, attention, runs and dirty"
     );
-    // The Runs scope row is Warp Station's: All, Needs attention, Favorites,
+    // The Runs scope row is Warp Station's: All, Repos with work, Favorites,
     // Archive in one row, no caption, each count as its own badge. The chips
     // still scope the repository list and never narrow the board's cards.
-    for label in ["All, 3", "Needs attention, 2", "Favorites, 1", "Archive, 1"] {
+    for label in ["All, 3", "Repos with work, 2", "Favorites, 1", "Archive, 1"] {
         assert!(has_label(cx, label), "the Runs chip {label:?} is on screen");
     }
     for absent in [
         "Repositories:",
         "All repositories, 3",
-        "Needs attention 2",
-        "Needs attention repositories",
+        "Repos with work 2",
+        "Repos with work repositories",
     ] {
         assert!(
             !has_label(cx, absent),
@@ -868,7 +878,7 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
     }
     assert!(
         cx.debug_bounds("flow-runs-filter-attention").is_some(),
-        "the Runs list carries Warp Station's Needs attention chip"
+        "the Runs list carries the Repos with work chip"
     );
     assert!(
         has_label(cx, "All Repos, 3 runs, 1 waiting on you, 2 ready"),
@@ -877,7 +887,7 @@ fn the_runs_sidebar_shows_active_summary_filters_and_shared_state(cx: &mut TestA
     assert!(
         has_label(
             cx,
-            "Run statuses: 2 ready, 1 waiting on you. Open the list."
+            "Run statuses: 1 needs you (1 waiting on you), 2 ready. Open the list."
         ),
         "the titlebar status excludes the archived repository"
     );
@@ -1002,7 +1012,7 @@ fn a_runs_row_menu_archives_globally_and_opens_flows(cx: &mut TestAppContext) {
 
     assert!(has_label(
         cx,
-        "Run statuses: 1 ready, 1 waiting on you. Open the list."
+        "Run statuses: 1 needs you (1 waiting on you), 1 ready. Open the list."
     ));
     assert!(cx.debug_bounds("flow-card-repo-a-waiting-run").is_some());
     assert!(cx.debug_bounds("flow-card-repo-b-beta-run").is_some());
@@ -1065,7 +1075,7 @@ fn a_runs_row_menu_archives_globally_and_opens_flows(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("flow-card-repo-a-waiting-run").is_some());
     assert!(has_label(
         cx,
-        "Run statuses: 1 ready, 1 waiting on you. Open the list."
+        "Run statuses: 1 needs you (1 waiting on you), 1 ready. Open the list."
     ));
 
     right_click(cx, "flow-runs-repo-repo-a");

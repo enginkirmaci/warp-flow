@@ -1,6 +1,6 @@
 # Spec: New run page — V1
 
-Status: proposed  
+Status: implemented  
 Depends on: `runs-foundation`  
 Umbrella: [`../SPEC.md`](../SPEC.md) · Map: [`capability-map.md`](capability-map.md)
 
@@ -125,9 +125,13 @@ preview, repository-document source or source-only creation. The existing
 
 ### Create
 
-- **Create is enabled when the request is non-empty OR at least one source is
-  selected**, and disabled/annotated when neither is true or no repository is
-  chosen.
+- **Create is enabled when (the request is non-empty OR at least one source is
+  selected) AND a resolved flow can be pinned**: the selected flow is usable,
+  enabled gates carry no `REPLACE:` placeholder, and with multiple named flows
+  a flow is picked. It is disabled/annotated when the request/source condition
+  is false, no repository is chosen, or no flow resolves — no flows, an
+  unreadable or broken flow set, or multiple named flows with no picked flow
+  all keep Create off.
 - With a request, the existing rules stay: first non-empty line (after heading
   normalization) is the title, cut at 72 characters; slug from that title,
   unique with `-2`, `-3`, … in the checkout. With no request, the title comes

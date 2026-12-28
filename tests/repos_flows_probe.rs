@@ -642,6 +642,18 @@ fn view_read<R>(
         .expect("the host window is open")
 }
 
+fn view_update<R>(
+    handle: WindowHandle<ViewHost>,
+    cx: &mut VisualTestContext,
+    update: impl FnOnce(&mut RepoFlowsView, &mut Window, &mut Context<RepoFlowsView>) -> R,
+) -> R {
+    handle
+        .update(cx, |host, window, cx| {
+            host.view.update(cx, |view, cx| update(view, window, cx))
+        })
+        .expect("the host window is open")
+}
+
 fn events(handle: WindowHandle<ViewHost>, cx: &mut VisualTestContext) -> Vec<RepoFlowsEvent> {
     handle
         .read_with(cx, |host, _| host.events.borrow().clone())
@@ -901,8 +913,8 @@ fn repository_view_renders_real_cards_facts_and_the_design_header(cx: &mut TestA
         labels(&mut cx)
     );
     assert!(
-        has_label(&mut cx, "Back to repositories"),
-        "the header carries the Back to repositories link"
+        has_label(&mut cx, "Back to runs"),
+        "the header carries the Back to runs link"
     );
     assert_no_selector(&mut cx, "flow-repo-flows-head");
     assert_selector(&mut cx, "flow-repo-flows-facts-loading");
@@ -1213,7 +1225,11 @@ fn empty_repository_auto_opens_the_composer_without_a_readme_section(cx: &mut Te
     assert_selector(&mut cx, "flow-compose");
     assert_selector(&mut cx, "flow-repo-flows-compose");
     assert_selector(&mut cx, "flow-repo-flows-empty");
-    assert!(has_label(&mut cx, "No flows yet."));
+    assert!(has_label(
+        &mut cx,
+        "No flows yet. Create one from the default menu without an Agent."
+    ));
+    assert_selector(&mut cx, "flow-repo-create-default");
     assert_no_selector(&mut cx, "flow-repo-flows-cards");
     assert_no_selector(&mut cx, "flow-repo-flows-new");
     assert_no_selector(&mut cx, "flow-repo-card-delivery");
@@ -1781,15 +1797,24 @@ fn repos_list_summary_and_rows_count_flows_not_the_legacy_gate_count(cx: &mut Te
     cx.update(gpui_kit::init);
     cx.update(theme::apply_kit_theme);
     let host = Arc::new(AppHost::new());
+    let mut page = None;
     let handle = cx.open_window(size(px(1500.), px(960.)), |window, cx| {
-        FlowApp::with_host(
+        let app = FlowApp::with_host(
             Launch {
                 repos: vec![repo_a.clone(), repo_b.clone(), repo_c.clone()],
             },
             host,
             window,
             cx,
-        )
+        );
+        page = Some(cx.entity());
+        app
+    });
+    let page = page.expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
     });
     let mut cx = VisualTestContext::from_window(handle.into(), cx);
     cx.update(|window, _| window.activate_window());
@@ -1843,7 +1868,7 @@ fn repos_list_summary_and_rows_count_flows_not_the_legacy_gate_count(cx: &mut Te
         "All keeps the active repository count as a separate badge: {:?}",
         labels(&mut cx)
     );
-    for present in ["Needs attention, 0", "Favorites, 0", "Archive, 0"] {
+    for present in ["Repos with work, 0", "Favorites, 0", "Archive, 0"] {
         assert!(
             has_label(&mut cx, present),
             "the zero-count segment {present:?} stays drawn like Warp Station's"
@@ -1923,9 +1948,23 @@ fn open_flow_app(
     authoring: Arc<dyn Authoring>,
 ) -> WindowHandle<FlowApp> {
     let host = Arc::new(AppHost::new());
-    cx.open_window(size(px(1500.), px(960.)), move |window, cx| {
-        FlowApp::with_author(Launch { repos }, host, authoring, window, cx)
-    })
+    let page_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = std::rc::Rc::clone(&page_slot);
+    let handle = cx.open_window(size(px(1500.), px(960.)), move |window, cx| {
+        let app = FlowApp::with_author(Launch { repos }, host, authoring, window, cx);
+        *slot.borrow_mut() = Some(cx.entity());
+        app
+    });
+    let page = page_slot
+        .borrow_mut()
+        .take()
+        .expect("the window entity exists");
+    cx.update(|app| {
+        page.update(app, |page, cx| {
+            page.set_filter_for_probe(store::RunFilter::All, cx);
+        });
+    });
+    handle
 }
 
 fn wait_for_repo_count(handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext, count: usize) {
@@ -3275,4 +3314,789 @@ fn a_zero_flow_repository_keeps_the_composer_and_the_empty_sentence_under_needs_
     assert_selector(&mut cx, "flow-repo-flows-empty");
     assert_selector(&mut cx, "flow-repo-needs-you");
     assert!(fake.attempts().is_empty());
+}
+
+#[gpui_kit::gpui::test]
+fn a_flowless_repository_creates_its_first_flow_without_warp_agent(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("flowless-default");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario;
+    // the first save may materialize an agent, so the explicit config roots
+    // point into the scratch home too.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        std::env::set_var("DSH_HOME", home.join(".dsh"));
+    }
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(&scratch, "repo-empty", &[], LONG_README, None);
+    let fake = Arc::new(FakeAuthor::new());
+    let handle = open_flow_app(cx, vec![repo.clone()], fake.clone());
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-repo-empty");
+    assert_selector(&mut cx, "flow-repo-flows-empty");
+    assert_selector(&mut cx, "flow-repo-create-default");
+    assert!(
+        fake.attempts().is_empty(),
+        "the flowless view starts no Agent draft"
+    );
+
+    click(&mut cx, "flow-repo-create-default");
+    wait_for_selector(&mut cx, "flow-workflow", "the manual default-menu editor");
+    assert_selector(&mut cx, "flow-workflow-page-bar");
+    assert_selector(&mut cx, "flow-workflow-page-save");
+    assert!(
+        fake.attempts().is_empty(),
+        "opening the editor starts no Agent session"
+    );
+    let graph = handle
+        .read_with(&cx, |app, cx| {
+            app.screens_for_probe()
+                .workflow_for_probe()
+                .read(cx)
+                .graph_for_probe()
+                .cloned()
+        })
+        .expect("the window is open")
+        .expect("the default menu is loaded");
+    assert_eq!(graph.steps.len(), 15);
+    assert!(
+        graph.steps.iter().all(|step| !step.enabled),
+        "the default menu opens with every step off"
+    );
+
+    click(&mut cx, "flow-workflow-page-save");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        settle(&mut cx);
+        if Workflow::read(warp_flow_core::layout::workflow_file(&repo)).is_ok_and(|flow| {
+            flow.revision == 2 && flow.steps.len() == 15 && flow.steps.iter().all(|s| !s.enabled)
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the first flow is saved without an Agent"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn a_flowless_repository_offers_the_example_flow_in_one_click(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("flowless-example");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        std::env::set_var("DSH_HOME", home.join(".dsh"));
+    }
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(&scratch, "repo-example", &[], LONG_README, None);
+    let fake = Arc::new(FakeAuthor::new());
+    let handle = open_flow_app(cx, vec![repo.clone()], fake.clone());
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-repo-example");
+    assert_selector(&mut cx, "flow-repo-flows-empty");
+    assert_selector(&mut cx, "flow-repo-empty-example");
+    assert_selector(&mut cx, "flow-repo-create-default");
+    assert!(
+        fake.attempts().is_empty(),
+        "the flowless view starts no Agent draft"
+    );
+
+    // The one-click example route lands on the same manual first-flow editor
+    // on the legacy slot with the shipped default menu; the existing
+    // Create from default menu and Agent composer both stay untouched.
+    click(&mut cx, "flow-repo-empty-example");
+    wait_for_selector(&mut cx, "flow-workflow", "the manual default-menu editor");
+    assert_selector(&mut cx, "flow-workflow-page-bar");
+    assert_selector(&mut cx, "flow-workflow-page-save");
+    assert!(
+        fake.attempts().is_empty(),
+        "opening the example flow starts no Agent session"
+    );
+    let graph = handle
+        .read_with(&cx, |app, cx| {
+            app.screens_for_probe()
+                .workflow_for_probe()
+                .read(cx)
+                .graph_for_probe()
+                .cloned()
+        })
+        .expect("the window is open")
+        .expect("the default menu is loaded");
+    assert_eq!(graph.steps.len(), 15);
+    assert!(
+        graph.steps.iter().all(|step| !step.enabled),
+        "the shipped example menu opens with every step off"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn a_dirty_flow_editor_guards_navigation_save_discard_and_close(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let scratch = Scratch::new("flow-guard");
+    let home = scratch.root.join("home");
+    fs::create_dir_all(&home).expect("scratch home");
+    // SAFETY: this probe binary's HOME tests hold HOME_LOCK for their scenario.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        std::env::set_var("DSH_HOME", home.join(".dsh"));
+    }
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo = git_repo(
+        &scratch,
+        "repo-guard",
+        &[(FlowRef::Named("delivery".to_owned()), DELIVERY)],
+        LONG_README,
+        None,
+    );
+    let delivery_path = flow_path(&repo, &FlowRef::Named("delivery".to_owned()));
+    let fake = Arc::new(FakeAuthor::new());
+    let handle = open_flow_app(cx, vec![repo.clone()], fake.clone());
+    let mut cx = VisualTestContext::from_window(handle.into(), cx);
+    cx.update(|window, _| window.activate_window());
+    wait_for_repo_count(handle, &mut cx, 1);
+
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-repo-guard");
+    click(&mut cx, "flow-repo-card-delivery");
+    wait_for_selector(&mut cx, "flow-workflow", "the flow-scoped editor");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
+    let history_before = handle
+        .read_with(&cx, |app, _| app.history_len_for_probe())
+        .expect("the window is open");
+
+    let dirty = |handle: WindowHandle<FlowApp>, cx: &mut VisualTestContext, produces: &str| {
+        let produces = produces.to_owned();
+        handle
+            .update(cx, |app, _, cx| {
+                let workflow = app.screens_for_probe().workflow_for_probe();
+                workflow.update(cx, |screen, cx| {
+                    let mut graph = screen.graph_for_probe().cloned().expect("the graph");
+                    graph.steps[0].produces = Some(produces);
+                    screen.set_graph_for_probe(graph, cx);
+                });
+            })
+            .expect("the window is open");
+        settle(cx);
+    };
+
+    // Back / Back to <repo> asks first: Cancel keeps the editor and its edits.
+    dirty(handle, &mut cx, "plan.md");
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_some());
+    click(&mut cx, "flow-repo-back");
+    assert_selector(&mut cx, "flow-flow-guard");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
+    assert_eq!(
+        handle
+            .read_with(&cx, |app, _| app.history_len_for_probe())
+            .expect("the window is open"),
+        history_before,
+        "the guard intercepts navigation before it pushes history"
+    );
+    assert!(cx.debug_bounds("flow-flow-guard-save").is_some());
+    assert!(cx.debug_bounds("flow-flow-guard-discard").is_some());
+    assert!(cx.debug_bounds("flow-flow-guard-cancel").is_some());
+    click(&mut cx, "flow-flow-guard-cancel");
+    assert_no_selector(&mut cx, "flow-flow-guard");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
+    assert!(cx.debug_bounds("flow-workflow-dirty").is_some());
+
+    // A dirty editor refuses the window close and asks the same question.
+    assert!(
+        !cx.simulate_close(),
+        "the window close is refused while the editor is dirty"
+    );
+    settle(&mut cx);
+    assert_selector(&mut cx, "flow-flow-guard");
+    click(&mut cx, "flow-flow-guard-cancel");
+    assert_no_selector(&mut cx, "flow-flow-guard");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
+
+    // Save on the guard writes the edits and then completes the navigation.
+    click(&mut cx, "flow-repo-back");
+    assert_selector(&mut cx, "flow-flow-guard");
+    click(&mut cx, "flow-flow-guard-save");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        settle(&mut cx);
+        if app_screen(handle, &mut cx) == Some(Screen::RepoFlows) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the guard save finishes and then leaves the editor"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let saved = Workflow::read(&delivery_path).expect("the saved named flow");
+    assert_eq!(saved.steps[0].produces.as_deref(), Some("plan.md"));
+
+    // Discard drops the edits and then completes a rail section switch.
+    click(&mut cx, "flow-repo-card-delivery");
+    wait_for_selector(&mut cx, "flow-workflow", "the editor again");
+    dirty(handle, &mut cx, "discarded.md");
+    click(&mut cx, "flow-rail-runs");
+    assert_selector(&mut cx, "flow-flow-guard");
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
+    click(&mut cx, "flow-flow-guard-discard");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        settle(&mut cx);
+        if app_screen(handle, &mut cx).is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the guard discard lands on the Runs board"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        app_screen(handle, &mut cx),
+        None,
+        "the rail switch completes after Discard"
+    );
+    let after = Workflow::read(&delivery_path).expect("the flow file is untouched");
+    assert_eq!(
+        after.steps[0].produces.as_deref(),
+        Some("plan.md"),
+        "discard never writes the workspace edit"
+    );
+
+    // Ctrl+S saves the visible dirty editor without navigating.
+    click(&mut cx, "flow-rail-repos");
+    click(&mut cx, "flow-repo-card-delivery");
+    wait_for_selector(&mut cx, "flow-workflow", "the editor for Ctrl+S");
+    dirty(handle, &mut cx, "ctrl-s.md");
+    cx.simulate_keystrokes("ctrl-s");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        settle(&mut cx);
+        if Workflow::read(&delivery_path)
+            .is_ok_and(|flow| flow.steps[0].produces.as_deref() == Some("ctrl-s.md"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Ctrl+S saves the flow");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app_screen(handle, &mut cx), Some(Screen::Workflow));
+    assert!(fake.attempts().is_empty());
+}
+
+// ---- flow lifecycle and debris probes ---------------------------------------
+
+const LIFECYCLE_FLOW: &str = r#"schema = 3
+name = "{name}"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "{agent}"
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+depends_on = ["code"]
+"#;
+
+const GATE_FLOW: &str = r#"schema = 3
+name = "{name}"
+revision = 1
+
+[[step]]
+id = "check"
+kind = "gate"
+command = "true"
+"#;
+
+fn seed_lifecycle_policy(repo: &Path, flow: &str, agent: &str, steps: &[&str]) {
+    use warp_flow_core::isolation::Policy;
+    let policy = Policy::base(flow, agent, steps.iter().map(|s| (*s).to_owned()).collect());
+    let path = warp_flow_core::isolation::policy_path(repo, agent);
+    fs::create_dir_all(path.parent().expect("agents folder")).expect("agents folder");
+    fs::write(&path, policy.to_toml().expect("policy toml")).expect("policy");
+}
+
+fn seed_lifecycle_issue(repo: &Path, issue: &str, tasks: &[(u32, &str, &str)]) {
+    let dir = repo.join(".scratch").join(issue).join("issues");
+    fs::create_dir_all(&dir).expect("issues folder");
+    for (number, status, branch) in tasks {
+        fs::write(
+            dir.join(format!("{number:02}-task.md")),
+            format!(
+                "# {number:02}: Task {number}\n\n**Status:** {status}\n**Category:** \
+                 enhancement\n**Blocked by:** None\n**Branch:** {branch}\n\n## What to build\n\nDo \
+                 it.\n"
+            ),
+        )
+        .expect("task file");
+    }
+}
+
+fn worktree_for(repo: &Path, slug: &str, branch: &str) -> PathBuf {
+    let path = repo.join(".worktrees").join(slug);
+    let path_text = path.to_string_lossy().into_owned();
+    git(repo, &["worktree", "add", "-q", "-b", branch, &path_text]);
+    path
+}
+
+fn branch_exists(repo: &Path, branch: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .status()
+        .expect("git runs")
+        .success()
+}
+
+fn labels_contain(cx: &mut VisualTestContext, needle: &str) -> bool {
+    labels(cx).iter().any(|label| label.contains(needle))
+}
+
+fn wait_for_debris(cx: &mut VisualTestContext, selector: &str) {
+    wait_for(cx, "the debris scan", |cx| {
+        bounds(cx, selector).is_some()
+            || bounds(cx, "flow-repo-debris-empty").is_some()
+            || bounds(cx, "flow-repo-debris-error").is_some()
+    });
+}
+
+#[gpui_kit::gpui::test]
+fn flow_card_overflow_menu_is_keyboard_operable_and_returns_focus(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("lifecycle-menu");
+    let legacy = GATE_FLOW.replace("{name}", "implement");
+    let build = LIFECYCLE_FLOW
+        .replace("{name}", "build")
+        .replace("{agent}", "warp-flow-probe-build-7f3a01");
+    let repo = git_repo(
+        &scratch,
+        "repo",
+        &[
+            (FlowRef::Legacy, legacy.as_str()),
+            (FlowRef::Named("build".into()), build.as_str()),
+        ],
+        "# Probe\n",
+        None,
+    );
+    seed_lifecycle_policy(&repo, "build", "warp-flow-probe-build-7f3a01", &["code"]);
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+
+    assert_selector(&mut cx, "flow-repo-card-build-actions");
+    let events_before = events(handle, &mut cx).len();
+
+    // A click on the trigger opens the menu and does not open the flow editor.
+    click(&mut cx, "flow-repo-card-build-actions");
+    assert_selector(&mut cx, "flow-repo-card-menu");
+    for row in [
+        "flow-repo-card-menu-rename",
+        "flow-repo-card-menu-duplicate",
+        "flow-repo-card-menu-export",
+        "flow-repo-card-menu-import",
+        "flow-repo-card-menu-delete",
+    ] {
+        assert_selector(&mut cx, row);
+    }
+    assert_eq!(
+        selected_flow(handle, &mut cx),
+        None,
+        "the trigger is not the card"
+    );
+    assert!(
+        !events(handle, &mut cx)
+            .iter()
+            .any(|event| matches!(event, RepoFlowsEvent::OpenFlow { .. })),
+        "opening the menu emits no OpenFlow"
+    );
+
+    // Esc closes the menu and returns focus to the trigger: Enter on that
+    // focus opens the menu again.
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx);
+    assert_no_selector(&mut cx, "flow-repo-card-menu");
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx);
+    assert_selector(&mut cx, "flow-repo-card-menu");
+
+    // Row navigation: down goes Rename → Duplicate, up goes back, Enter
+    // activates the focused row (Rename).
+    cx.simulate_keystrokes("down");
+    settle(&mut cx);
+    cx.simulate_keystrokes("up");
+    settle(&mut cx);
+    cx.simulate_keystrokes("enter");
+    settle(&mut cx);
+    assert_selector(&mut cx, "flow-repo-lifecycle-modal");
+    assert_selector(&mut cx, "flow-repo-rename-input");
+    assert_selector(&mut cx, "flow-repo-rename-submit");
+    view_read(handle, &mut cx, |view, _| {
+        assert!(view.dialog_open_for_probe(), "Rename opened");
+    });
+
+    // Esc closes the dialog and the root keeps the page usable.
+    cx.simulate_keystrokes("escape");
+    settle(&mut cx);
+    assert_no_selector(&mut cx, "flow-repo-lifecycle-modal");
+    assert!(events(handle, &mut cx).len() >= events_before);
+}
+
+#[gpui_kit::gpui::test]
+fn flow_lifecycle_actions_rename_duplicate_export_import_and_delete_through_the_engine(
+    cx: &mut TestAppContext,
+) {
+    let scratch = Scratch::new("lifecycle-actions");
+    let agent = "warp-flow-probe-build-7f3a01";
+    let legacy = GATE_FLOW.replace("{name}", "implement");
+    let build = LIFECYCLE_FLOW
+        .replace("{name}", "build")
+        .replace("{agent}", agent);
+    let repo = git_repo(
+        &scratch,
+        "repo",
+        &[
+            (FlowRef::Legacy, legacy.as_str()),
+            (FlowRef::Named("build".into()), build.as_str()),
+        ],
+        "# Probe\n",
+        None,
+    );
+    let policy_file = warp_flow_core::isolation::policy_path(&repo, agent);
+    seed_lifecycle_policy(&repo, "build", agent, &["code"]);
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+    wait_for_debris(&mut cx, "flow-repo-debris-empty");
+
+    // ---- Rename -----------------------------------------------------------
+    click(&mut cx, "flow-repo-card-build-actions");
+    click(&mut cx, "flow-repo-card-menu-rename");
+    assert_selector(&mut cx, "flow-repo-rename-input");
+    // The input is focused and prefilled with the old id, so ctrl-a + typing
+    // replaces it entirely.
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("ship");
+    settle(&mut cx);
+    click(&mut cx, "flow-repo-rename-submit");
+    settle(&mut cx);
+    assert_no_selector(&mut cx, "flow-repo-lifecycle-modal");
+    assert!(
+        !repo.join(".flow/build.toml").exists(),
+        "the old flow file moved"
+    );
+    assert!(
+        repo.join(".flow/ship.toml").exists(),
+        "the new flow file exists"
+    );
+    let renamed_policy = warp_flow_core::isolation::Policy::read(&policy_file).expect("policy");
+    assert_eq!(renamed_policy.flow, "ship");
+    assert_eq!(renamed_policy.agent, agent, "the stored agent id is kept");
+    assert_eq!(renamed_policy.revision, 2);
+    assert!(labels_contain(&mut cx, "Renamed flow `build` to `ship`"));
+    let renamed_events = events(handle, &mut cx);
+    assert!(renamed_events.iter().any(|event| matches!(
+        event,
+        RepoFlowsEvent::FlowAdded { id, flow, .. }
+            if id == "ship" && *flow == FlowRef::Named("ship".into())
+    )));
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    refresh(handle, &mut cx, &snapshot);
+    assert_selector(&mut cx, "flow-repo-card-ship-actions");
+    assert_no_selector(&mut cx, "flow-repo-card-build-actions");
+
+    // ---- Duplicate (derived id `ship-copy`, fresh policy) -----------------
+    click(&mut cx, "flow-repo-card-ship-actions");
+    click(&mut cx, "flow-repo-card-menu-duplicate");
+    assert_selector(&mut cx, "flow-repo-duplicate-input");
+    click(&mut cx, "flow-repo-duplicate-submit");
+    settle(&mut cx);
+    assert!(repo.join(".flow/ship-copy.toml").exists());
+    let copied = Workflow::read(repo.join(".flow/ship-copy.toml")).expect("copied flow");
+    assert_eq!(copied.name, "ship-copy");
+    let fresh_agent = warp_flow_core::isolation::new_agent_id(&repo, "ship-copy");
+    assert!(
+        warp_flow_core::isolation::policy_path(&repo, &fresh_agent).exists(),
+        "a fresh policy names the new flow's own agent"
+    );
+    assert!(
+        labels_contain(&mut cx, "not copied"),
+        "the duplicate notice says the old policy was not copied: {:?}",
+        labels(&mut cx)
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    refresh(handle, &mut cx, &snapshot);
+    assert_selector(&mut cx, "flow-repo-card-ship-copy-actions");
+
+    // ---- Export shows and copies the raw bytes ----------------------------
+    let raw = fs::read_to_string(repo.join(".flow/ship.toml")).expect("raw flow");
+    click(&mut cx, "flow-repo-card-ship-actions");
+    click(&mut cx, "flow-repo-card-menu-export");
+    assert_selector(&mut cx, "flow-repo-export-text");
+    assert!(
+        labels(&mut cx).iter().any(|label| label == &raw),
+        "the export view carries the raw TOML as its accessible text"
+    );
+    click(&mut cx, "flow-repo-export-copy");
+    settle(&mut cx);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(raw),
+        "Copy TOML copies the raw bytes"
+    );
+    click(&mut cx, "flow-repo-export-close");
+    settle(&mut cx);
+    assert_no_selector(&mut cx, "flow-repo-lifecycle-modal");
+
+    // ---- Import: validation error, then replace ---------------------------
+    let imported_toml = GATE_FLOW.replace("{name}", "imported");
+    click(&mut cx, "flow-repo-import-flow");
+    assert_selector(&mut cx, "flow-repo-import-toml");
+    view_update(handle, &mut cx, |view, window, cx| {
+        view.set_import_toml_for_probe(&imported_toml, window, cx);
+    });
+    settle(&mut cx);
+    click(&mut cx, "flow-repo-import-submit");
+    settle(&mut cx);
+    assert!(repo.join(".flow/imported.toml").exists());
+    assert_eq!(
+        Workflow::read(repo.join(".flow/imported.toml"))
+            .expect("imported")
+            .revision,
+        1
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    refresh(handle, &mut cx, &snapshot);
+    assert_selector(&mut cx, "flow-repo-card-imported-actions");
+
+    // Importing again without Replace is refused in-page and the dialog stays.
+    click(&mut cx, "flow-repo-import-flow");
+    view_update(handle, &mut cx, |view, window, cx| {
+        view.set_import_toml_for_probe(&imported_toml, window, cx);
+    });
+    settle(&mut cx);
+    click(&mut cx, "flow-repo-import-submit");
+    settle(&mut cx);
+    assert_selector(&mut cx, "flow-repo-lifecycle-error");
+    assert_selector(&mut cx, "flow-repo-import-submit");
+    assert_eq!(
+        Workflow::read(repo.join(".flow/imported.toml"))
+            .expect("unchanged")
+            .revision,
+        1
+    );
+    click(&mut cx, "flow-repo-import-replace");
+    click(&mut cx, "flow-repo-import-submit");
+    settle(&mut cx);
+    assert_no_selector(&mut cx, "flow-repo-lifecycle-modal");
+    assert_eq!(
+        Workflow::read(repo.join(".flow/imported.toml"))
+            .expect("replaced")
+            .revision,
+        2
+    );
+
+    // ---- Delete: a pinned flow refuses; an unpinned flow confirms ---------
+    let pin_dir = repo.join(".scratch/pinned");
+    fs::create_dir_all(&pin_dir).expect("pin folder");
+    fs::write(
+        warp_flow_core::layout::pinned_workflow(&pin_dir),
+        GATE_FLOW.replace("{name}", "imported"),
+    )
+    .expect("pin");
+    click(&mut cx, "flow-repo-card-imported-actions");
+    click(&mut cx, "flow-repo-card-menu-delete");
+    assert_selector(&mut cx, "flow-repo-lifecycle-modal");
+    assert_selector(&mut cx, "flow-repo-delete-pins");
+    assert!(labels_contain(&mut cx, "pinned"));
+    let before = repo.join(".flow/imported.toml").exists();
+    click(&mut cx, "flow-repo-delete-confirm");
+    settle(&mut cx);
+    assert!(
+        before && repo.join(".flow/imported.toml").exists(),
+        "a pinned flow is not deleted"
+    );
+    assert_selector(&mut cx, "flow-repo-lifecycle-modal");
+    click(&mut cx, "flow-repo-delete-cancel");
+    settle(&mut cx);
+    assert_no_selector(&mut cx, "flow-repo-lifecycle-modal");
+
+    // Deleting a flow with an agent policy leaves the policy as a reported
+    // orphan unless the explicit toggle is checked.
+    click(&mut cx, "flow-repo-card-ship-actions");
+    click(&mut cx, "flow-repo-card-menu-delete");
+    assert_selector(&mut cx, "flow-repo-delete-remove-policy");
+    assert_selector(&mut cx, "flow-repo-delete-remove-machine");
+    click(&mut cx, "flow-repo-delete-confirm");
+    settle(&mut cx);
+    assert!(
+        !repo.join(".flow/ship.toml").exists(),
+        "the flow is deleted"
+    );
+    assert!(
+        policy_file.exists(),
+        "the agent policy is left as an orphan when not explicitly removed"
+    );
+    assert!(labels_contain(&mut cx, "orphan") || labels_contain(&mut cx, "left in place"));
+}
+
+#[gpui_kit::gpui::test]
+fn debris_card_lists_selected_items_confirms_exact_removal_and_shows_empty_state(
+    cx: &mut TestAppContext,
+) {
+    let scratch = Scratch::new("debris-ui");
+    let flow = GATE_FLOW.replace("{name}", "implement");
+    let repo = git_repo(
+        &scratch,
+        "repo",
+        &[(FlowRef::Legacy, flow.as_str())],
+        "# Probe\n",
+        None,
+    );
+    let merged_tree = worktree_for(&repo, "alpha-01", "agent/01-first");
+    let unmerged_tree = worktree_for(&repo, "alpha-02", "agent/02-second");
+    fs::write(unmerged_tree.join("work.txt"), "unmerged\n").expect("work");
+    git(&unmerged_tree, &["add", "-A"]);
+    git(
+        &unmerged_tree,
+        &["commit", "--quiet", "-m", "unmerged work"],
+    );
+    seed_lifecycle_issue(
+        &repo,
+        "alpha",
+        &[
+            (1, "resolved", "agent/01-first"),
+            (2, "ready-for-agent", "agent/02-second"),
+        ],
+    );
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+    wait_for_debris(&mut cx, "flow-repo-debris-summary");
+
+    assert_selector(&mut cx, "flow-repo-debris-item-worktree-alpha-01");
+    assert_selector(&mut cx, "flow-repo-debris-item-branch-alpha-01");
+    assert_selector(&mut cx, "flow-repo-debris-item-worktree-alpha-02");
+    assert!(labels_contain(&mut cx, "unmerged"));
+    let selected =
+        view_read(handle, &mut cx, |view, _| view.debris_selected_for_probe()).unwrap_or_default();
+    assert!(
+        selected.contains(&"worktree:alpha:01".to_owned()),
+        "{selected:?}"
+    );
+    assert!(
+        selected.contains(&"branch:alpha:01".to_owned()),
+        "{selected:?}"
+    );
+    assert!(
+        !selected.contains(&"worktree:alpha:02".to_owned()),
+        "unmerged work is not selected by default: {selected:?}"
+    );
+
+    // The confirmation names the exact items before anything is removed, and
+    // nothing is removed until the confirmation is confirmed.
+    click(&mut cx, "flow-repo-debris-clean");
+    assert_selector(&mut cx, "flow-repo-debris-confirm-list");
+    assert!(labels_contain(&mut cx, "agent/01-first"));
+    assert!(merged_tree.exists());
+    assert!(branch_exists(&repo, "agent/01-first"));
+    click(&mut cx, "flow-repo-debris-confirm-clean");
+    wait_for(&mut cx, "the debris clean notice", |cx| {
+        bounds(cx, "flow-repo-debris-notice").is_some()
+    });
+    assert!(!merged_tree.exists(), "the merged worktree was removed");
+    assert!(!branch_exists(&repo, "agent/01-first"));
+    assert!(unmerged_tree.exists(), "unmerged work stays untouched");
+    assert!(branch_exists(&repo, "agent/02-second"));
+    let log = fs::read_to_string(warp_flow_core::gc::log_path(&repo)).expect("gc log");
+    assert!(log.contains("agent/01-first"), "{log}");
+    assert!(labels_contain(&mut cx, "Removed 2 item(s)"));
+
+    // An unmerged item can be selected explicitly and cancelling the
+    // confirmation leaves it in place.
+    click(&mut cx, "flow-repo-debris-item-worktree-alpha-02");
+    click(&mut cx, "flow-repo-debris-item-branch-alpha-02");
+    settle(&mut cx);
+    click(&mut cx, "flow-repo-debris-clean");
+    assert_selector(&mut cx, "flow-repo-debris-confirm-list");
+    assert!(labels_contain(&mut cx, "agent/02-second"));
+    click(&mut cx, "flow-repo-debris-confirm-cancel");
+    settle(&mut cx);
+    assert_no_selector(&mut cx, "flow-repo-lifecycle-modal");
+    assert!(unmerged_tree.exists(), "cancelling removes nothing");
+    assert!(branch_exists(&repo, "agent/02-second"));
+}
+
+#[gpui_kit::gpui::test]
+fn debris_card_shows_an_honest_empty_state_for_a_clean_repository(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("debris-empty");
+    let repo = git_repo(&scratch, "clean", &[], "# Clean\n", None);
+    worktree_for(&repo, "unused", "agent/01-unused");
+    // A clean repository with an unrecorded task worktree is not empty: give
+    // it no tasks and remove the worktree so the scan really finds nothing.
+    git(
+        &repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            repo.join(".worktrees/unused").to_string_lossy().as_ref(),
+        ],
+    );
+    git(&repo, &["branch", "-D", "agent/01-unused"]);
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (_handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+    wait_for_debris(&mut cx, "flow-repo-debris-empty");
+    assert_selector(&mut cx, "flow-repo-debris-empty");
+    assert!(
+        !bounds(&mut cx, "flow-repo-debris-clean").is_some(),
+        "the empty state offers no clean action"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn debris_card_reports_a_non_git_repository_honestly(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("debris-nongit");
+    let repo = plain_repo(&scratch, "plain", &[], "# Plain\n");
+    let snapshot = store::scan(std::slice::from_ref(&repo));
+    let fake = Arc::new(FakeAuthor::new());
+    let (_handle, mut cx) = open_view_host(cx, &snapshot, &repo, fake);
+    wait_for(&mut cx, "the debris error", |cx| {
+        bounds(cx, "flow-repo-debris-error").is_some()
+    });
+    assert!(labels_contain(&mut cx, "Debris could not be read"));
 }

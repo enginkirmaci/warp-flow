@@ -47,10 +47,10 @@ use crate::host::{ApproveHeldResultEligibility, Host, ReviewEligibility};
 use crate::store::{TaskProgress, TaskRow};
 use crate::theme;
 use crate::ui::changes_model::{
-    self, BarAction, EmptyState, ReviewAction, ReviewBar, ReviewBarState, TaskBranch, TaskCard,
-    TaskStats,
+    self, AttemptCompare, AttemptSide, AttemptStep, BarAction, EmptyState, Finding, ReviewAction,
+    ReviewBar, ReviewBarState, ReviewDelta, TaskBranch, TaskCard, TaskStats,
 };
-use crate::ui::review_modal::{ReviewModalRequest, review_button};
+use crate::ui::review_modal::{ReviewModalRequest, review_button_action};
 use crate::ui::task_read::{
     self, PatchKind, PatchLine, ReadGeneration, ReadToken, parse_patch_section, patch_section,
 };
@@ -72,6 +72,9 @@ const TOGGLE_HEIGHT: f32 = 26.;
 /// One task-rail card and the rail's own padding.
 const TASK_CARD_WIDTH: f32 = 272.;
 const TASK_CARD_HEIGHT: f32 = 112.;
+
+/// One findings-rail row: a metadata line and up to two lines of note.
+const FINDING_ROW_HEIGHT: f32 = 58.;
 
 /// The conflict block's own cap: a long file still scrolls inside its frame.
 const CONFLICT_BLOCK_MAX_HEIGHT: f32 = 420.;
@@ -164,6 +167,26 @@ pub struct ChangesScreen {
     conflicts: Vec<String>,
     /// Why a conflict record names no file.
     conflict_note: Option<String>,
+    /// The review delta read from the newest archive under `attempts/`.
+    delta: Option<ReviewDelta>,
+    /// The findings rail, from `findings/NN.md` and review artifacts.
+    findings: Vec<Finding>,
+    /// Each per-task step's previous/current attempt evidence.
+    attempts: BTreeMap<String, AttemptCompare>,
+    /// The per-task step selector's options, in the pinned flow's order.
+    attempt_steps: Vec<AttemptStep>,
+    /// The selected step for attempt comparison.
+    attempt_step: Option<String>,
+    /// The file the keyboard cursor is on in the changes rail.
+    file_cursor: Option<String>,
+    /// A file selected by a finding or click, applied once the diff lands.
+    pending_file: Option<String>,
+    /// The changes rail's own focus stop for keyboard file selection.
+    files_focus: FocusHandle,
+    /// The review overflow trigger's focus handle.
+    overflow_focus: FocusHandle,
+    /// The keyboard cursor inside the review overflow menu.
+    overflow_cursor: usize,
 }
 
 impl ChangesScreen {
@@ -205,6 +228,16 @@ impl ChangesScreen {
             wrap: true,
             conflicts: Vec::new(),
             conflict_note: None,
+            delta: None,
+            findings: Vec::new(),
+            attempts: BTreeMap::new(),
+            attempt_steps: Vec::new(),
+            attempt_step: None,
+            file_cursor: None,
+            pending_file: None,
+            files_focus: cx.focus_handle(),
+            overflow_focus: cx.focus_handle(),
+            overflow_cursor: 0,
         }
     }
 
@@ -251,6 +284,8 @@ impl ChangesScreen {
             self.summary_requested.clear();
             self.summary_token = Some(self.summary_generation.begin());
             self.task_rail_scroll = ScrollHandle::new();
+            self.overflow_cursor = 0;
+            self.pending_file = None;
         }
         if let Some(path) = &self.answered_gate
             && !open_question_paths.iter().any(|open| open == path)
@@ -264,6 +299,7 @@ impl ChangesScreen {
         let resolved = changes_model::resolve_task_selection(&numbers, stored_task, current);
         if resolved != self.cursor {
             self.cursor = resolved;
+            self.pending_file = None;
             self.clear_panel();
         }
 
@@ -326,6 +362,32 @@ impl ChangesScreen {
         self.review_bar()
     }
 
+    /// The review delta banner's real reading, for probes.
+    pub fn review_delta_for_probe(&self) -> Option<&ReviewDelta> {
+        self.delta.as_ref()
+    }
+
+    /// The findings rail's rows, for probes.
+    pub fn findings_for_probe(&self) -> &[Finding] {
+        &self.findings
+    }
+
+    /// The selected step's previous/current attempt comparison, for probes.
+    pub fn attempt_compare_for_probe(&self, step: Option<&str>) -> Option<&AttemptCompare> {
+        let step = step.or(self.attempt_step.as_deref())?;
+        self.attempts.get(step)
+    }
+
+    /// The attempt-comparison step selector's options, for probes.
+    pub fn attempt_steps_for_probe(&self) -> &[AttemptStep] {
+        &self.attempt_steps
+    }
+
+    /// The step attempt comparison is currently showing, for probes.
+    pub fn selected_attempt_step_for_probe(&self) -> Option<&str> {
+        self.attempt_step.as_deref()
+    }
+
     /// The result gate this screen just answered, until the scan closes it.
     pub(crate) fn note_gate_answered(&mut self, question: PathBuf, cx: &mut Context<Self>) {
         self.answered_gate = Some(question);
@@ -357,6 +419,27 @@ impl ChangesScreen {
     /// The screen's own focus handle, for probes and for a host that opens it.
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    /// The changes rail's focus handle, for keyboard probes.
+    pub fn files_focus_for_probe(&self) -> FocusHandle {
+        self.files_focus.clone()
+    }
+
+    /// The review overflow trigger's focus handle, for keyboard probes.
+    pub fn overflow_focus_for_probe(&self) -> FocusHandle {
+        self.overflow_focus.clone()
+    }
+
+    /// The file the keyboard cursor is on, for probes.
+    pub fn file_cursor_for_probe(&self) -> Option<&str> {
+        self.file_cursor.as_deref()
+    }
+
+    /// Whether a review action is waiting for the window's confirmation seam,
+    /// for probes.
+    pub fn pending_modal_for_probe(&self) -> bool {
+        self.pending_modal.is_some()
     }
 
     /// The task numbers the scan reported, in task order.
@@ -448,9 +531,16 @@ impl ChangesScreen {
         self.eligibility = None;
         self.eligibility_task = None;
         self.overflow_open = false;
+        self.overflow_cursor = 0;
         self.conflicts.clear();
         self.conflict_note = None;
         self.selected_file = None;
+        self.delta = None;
+        self.findings.clear();
+        self.attempts.clear();
+        self.attempt_steps.clear();
+        self.attempt_step = None;
+        self.file_cursor = None;
         self.diff_scroll = DiffScrollHandles::default();
         self.files_scroll = ScrollHandle::new();
     }
@@ -462,6 +552,7 @@ impl ChangesScreen {
             return;
         }
         self.cursor = Some(number);
+        self.pending_file = None;
         self.clear_panel();
         self.load(cx);
         if let Some(app) = self.app.clone() {
@@ -473,9 +564,11 @@ impl ChangesScreen {
     /// let the path bar and diff follow it.
     fn select_file(&mut self, path: String, cx: &mut Context<Self>) {
         if self.selected_file.as_deref() == Some(path.as_str()) {
+            self.file_cursor = Some(path);
             return;
         }
         self.selected_file = Some(path.clone());
+        self.file_cursor = Some(path.clone());
         self.diff_scroll = DiffScrollHandles::default();
         if let Some(app) = self.app.clone() {
             let _ = app.update(cx, |app, cx| app.select_changes_file(path, cx));
@@ -514,13 +607,14 @@ impl ChangesScreen {
                 .background_executor()
                 .spawn(async move {
                     let read = task_read::read_task(&repo, &issue, number, &store_run);
+                    let desk = task_read::read_review_desk(&repo, &issue, number, &store_run);
                     let eligibility = host
                         .review_eligibility(&issue, number)
                         .map_err(|error| error.to_string());
                     let held = host
                         .held_result_eligibility(&issue)
                         .map_err(|error| error.to_string());
-                    (read, eligibility, held)
+                    (read, desk, eligibility, held)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -528,7 +622,18 @@ impl ChangesScreen {
                     return;
                 }
                 this.loading = false;
-                let (read, eligibility, held) = loaded;
+                let (read, desk, eligibility, held) = loaded;
+                let keep_step = this
+                    .attempt_step
+                    .as_ref()
+                    .is_some_and(|step| desk.attempt_steps.iter().any(|option| &option.id == step));
+                if !keep_step {
+                    this.attempt_step = changes_model::default_attempt_step(&desk.attempt_steps);
+                }
+                this.delta = Some(desk.delta);
+                this.findings = desk.findings;
+                this.attempts = desk.attempts;
+                this.attempt_steps = desk.attempt_steps;
                 this.eligibility_task = Some(number);
                 this.eligibility = Some(eligibility);
                 this.held_eligibility = Some(held);
@@ -552,6 +657,7 @@ impl ChangesScreen {
                         this.conflict_note = loaded.conflicts.note;
                         this.diff = Some(loaded.diff);
                         this.select_default_file();
+                        this.file_cursor = this.selected_file.clone();
                         this.note_selected_file(cx);
                     }
                     Err(error) => {
@@ -669,6 +775,16 @@ impl ChangesScreen {
             return;
         };
         let paths: Vec<&String> = diff.files.iter().map(|file| &file.path).collect();
+        if let Some(pending) = self.pending_file.take()
+            && (paths.contains(&&pending)
+                || self.conflicts.iter().any(|conflict| conflict == &pending))
+        {
+            self.selected_file = Some(pending);
+            if self.selected_file != previous {
+                self.diff_scroll = DiffScrollHandles::default();
+            }
+            return;
+        }
         let keep = self.selected_file.as_ref().is_some_and(|path| {
             paths.contains(&path) || self.conflicts.iter().any(|conflict| conflict == path)
         });
@@ -685,11 +801,199 @@ impl ChangesScreen {
         }
     }
 
+    /// Open one findings-rail row: select its task and file when they are in
+    /// this run's diff, or its task when the finding names no diffable file.
+    fn select_finding(&mut self, finding: Finding, cx: &mut Context<Self>) {
+        let task = finding
+            .task
+            .filter(|number| self.task_numbers().contains(number));
+        if let Some(task) = task
+            && self.cursor != Some(task)
+        {
+            self.select_task(task, cx);
+            self.pending_file = finding.file.clone();
+            return;
+        }
+        if let Some(file) = finding.file.clone() {
+            let available = self
+                .diff
+                .as_ref()
+                .is_some_and(|diff| diff.files.iter().any(|changed| changed.path == file))
+                || self.conflicts.iter().any(|conflict| conflict == &file);
+            if available {
+                self.select_file(file, cx);
+                return;
+            }
+            if self.diff.is_none() {
+                self.pending_file = Some(file);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The paths the changes rail currently draws, in rail order.
+    fn file_paths(&self) -> Vec<String> {
+        let (conflicts, changed) = self.rail_rows();
+        conflicts
+            .into_iter()
+            .chain(changed)
+            .map(|row| row.path)
+            .collect()
+    }
+
+    /// The changes rail's keys: arrows move the file cursor, Enter/Space
+    /// selects the file, Esc returns focus to the screen. A file is only
+    /// selected on activation; moving the cursor does not change the diff.
+    fn handle_files_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" {
+            window.focus(&self.focus, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let paths = self.file_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if event.keystroke.key == "space"
+            && let Some(path) = self
+                .file_cursor
+                .clone()
+                .or_else(|| self.selected_file.clone())
+        {
+            self.select_file(path, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let Some(key) = list_nav::list_key(event) else {
+            return;
+        };
+        if key == ListKey::Enter {
+            if let Some(path) = self
+                .file_cursor
+                .clone()
+                .or_else(|| self.selected_file.clone())
+            {
+                self.select_file(path, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if !key.moves() {
+            return;
+        }
+        let current = self
+            .file_cursor
+            .as_ref()
+            .or(self.selected_file.as_ref())
+            .and_then(|path| paths.iter().position(|candidate| candidate == path));
+        let Some(next) = list_nav::step(current, paths.len(), key, list_nav::DEFAULT_PAGE) else {
+            return;
+        };
+        self.file_cursor = Some(paths[next].clone());
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// The overflow menu's actions as the current reading builds them.
+    fn overflow_actions(&self) -> Vec<BarAction> {
+        self.review_bar().overflow
+    }
+
+    fn open_overflow(&mut self, cx: &mut Context<Self>) {
+        self.overflow_open = true;
+        let actions = self.overflow_actions();
+        self.overflow_cursor = actions
+            .iter()
+            .position(|action| action.enabled)
+            .unwrap_or(0);
+        cx.notify();
+    }
+
+    fn close_overflow(&mut self, cx: &mut Context<Self>) {
+        self.overflow_open = false;
+        cx.notify();
+    }
+
+    /// The review overflow trigger's keys: Enter/Space opens and activates,
+    /// Up/Down walk the menu, Esc closes and returns focus to the trigger.
+    fn handle_overflow_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            if self.overflow_open {
+                self.overflow_open = false;
+                window.focus(&self.overflow_focus, cx);
+            } else {
+                window.focus(&self.focus, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key == "tab" {
+            if self.overflow_open {
+                self.overflow_open = false;
+                cx.notify();
+            }
+            return;
+        }
+        match key {
+            "enter" | "space" => {
+                if !self.overflow_open {
+                    self.open_overflow(cx);
+                } else {
+                    let actions = self.overflow_actions();
+                    if let Some(action) = actions
+                        .get(self.overflow_cursor)
+                        .filter(|action| action.enabled)
+                    {
+                        self.open_review_action(action.action.clone(), cx);
+                    } else if self.overflow_cursor >= actions.len() {
+                        self.overflow_cursor = 0;
+                    }
+                }
+                cx.stop_propagation();
+            }
+            "down" | "right" | "up" | "left" | "home" | "end" => {
+                if !self.overflow_open {
+                    self.open_overflow(cx);
+                } else {
+                    let actions = self.overflow_actions();
+                    if actions.is_empty() {
+                        return;
+                    }
+                    self.overflow_cursor = match key {
+                        "down" | "right" => (self.overflow_cursor + 1).min(actions.len() - 1),
+                        "up" | "left" => self.overflow_cursor.saturating_sub(1),
+                        "home" => 0,
+                        "end" => actions.len() - 1,
+                        _ => self.overflow_cursor,
+                    };
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
     /// The task rail's keys: arrows step, Home/End jump. The screen owns them
-    /// because it owns the rail's focus.
-    fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    /// because it owns the rail's focus. The file rail and the review overflow
+    /// trigger own their keys on their own focus handles and stop propagation.
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" && self.overflow_open {
             self.overflow_open = false;
+            window.focus(&self.overflow_focus, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -804,11 +1108,14 @@ impl ChangesScreen {
         let cards = self.cards();
         let task_rail = self.render_task_rail(&cards, cx);
         let review_bar = self.render_review_bar(cx);
+        let review_delta = self.render_review_delta();
+        let attempt_compare = self.render_attempt_compare(cx);
         let head = self.render_head(&run, cx);
         let (conflicts, changed) = self.rail_rows();
         // A rail with nothing in it is a 320-px column saying what the path bar
         // already says; the diff takes the whole width until a file arrives.
-        let rail_empty = conflicts.is_empty() && changed.is_empty() && !self.loading;
+        let rail_empty =
+            conflicts.is_empty() && changed.is_empty() && self.findings.is_empty() && !self.loading;
         let rail = (!rail_empty).then(|| self.render_rail(narrow, cx));
         let bar = self.render_conflict_bar();
         let path_bar = self.render_path_bar(cx);
@@ -844,9 +1151,193 @@ impl ChangesScreen {
             .w_full()
             .child(task_rail)
             .child(review_bar)
+            .child(review_delta)
+            .child(attempt_compare)
             .child(head)
             .children(bar)
             .child(row)
+            .into_any_element()
+    }
+
+    /// The honest review-delta banner: the newest archived review round, the
+    /// `HEAD:` it recorded and how many commits the recorded branch has since
+    /// it, or the truthful reason the count cannot be shown.
+    fn render_review_delta(&self) -> AnyElement {
+        let (message, reading) = match &self.delta {
+            Some(delta) => (delta.banner(), false),
+            None => ("Reading the review record…".to_owned(), true),
+        };
+        div()
+            .id("flow-review-delta")
+            .debug_selector(|| "flow-review-delta".into())
+            .role(Role::Status)
+            .aria_label(message.clone())
+            .test_support()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(7.))
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_label()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if reading {
+                        theme::text_muted()
+                    } else {
+                        theme::accent_ink()
+                    })
+                    .child("Review delta"),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.4))
+                    .text_color(if reading {
+                        theme::text_muted()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .child(message),
+            )
+            .into_any_element()
+    }
+
+    /// Previous versus current attempt evidence for the selected step/task,
+    /// with a step selector built from the pinned flow. Missing archive copies
+    /// are a sentence, never an empty table.
+    fn render_attempt_compare(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.attempt_step.clone();
+        let compare = selected.as_deref().and_then(|step| self.attempts.get(step));
+        let mut chips = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_w(px(0.))
+            .overflow_hidden();
+        for step in &self.attempt_steps {
+            let id = step.id.clone();
+            let selector = format!("flow-attempt-step-{}", sanitize(&id));
+            let selected = selected.as_deref() == Some(id.as_str());
+            let label = format!("Compare attempts for step {id}");
+            let click_label = id.clone();
+            let key_label = id.clone();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .a11y_button(label)
+                    .aria_selected(selected)
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme::raised()))
+                    .test_support()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if selected {
+                        theme::accent()
+                    } else {
+                        theme::hairline()
+                    })
+                    .when(selected, |chip| chip.bg(theme::raised()))
+                    .when(!selected, |chip| {
+                        chip.hover(|style| style.bg(theme::raised()))
+                    })
+                    .text_size(px(theme::font_row_meta()))
+                    .text_color(if selected {
+                        theme::text()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.attempt_step = Some(click_label.clone());
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.attempt_step = Some(key_label.clone());
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(id),
+            );
+        }
+        let body: AnyElement = match compare {
+            Some(compare) => div()
+                .flex()
+                .flex_row()
+                .gap(px(12.))
+                .min_w(px(0.))
+                .child(attempt_column(
+                    "Previous",
+                    "flow-attempt-previous",
+                    &compare.previous,
+                ))
+                .child(attempt_column(
+                    "Current",
+                    "flow-attempt-current",
+                    &compare.current,
+                ))
+                .into_any_element(),
+            None if self.attempt_steps.is_empty() => {
+                quiet_line("No per-task step in the pinned flow to compare attempts for.")
+            }
+            None => quiet_line("No attempt record for the selected step."),
+        };
+        div()
+            .id("flow-attempt-compare")
+            .debug_selector(|| "flow-attempt-compare".into())
+            .flex_shrink_0()
+            .w_full()
+            .min_w(px(0.))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(8.))
+            .bg(theme::surface())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_label()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_dim())
+                            .child("Attempts"),
+                    )
+                    .child(chips),
+            )
+            .child(
+                div()
+                    .id("flow-attempt-compare-body")
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .max_h(px(theme::scaled(120.)))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -885,8 +1376,19 @@ impl ChangesScreen {
         let selected = card.selected;
         let progress = card.progress_label();
         let stats = card.stats_label();
-        let intent = card.intent.clone().unwrap_or_else(|| "—".to_owned());
-        let label = format!("task {number:02} {} ({progress}, {stats})", card.title);
+        let skipped = card.skipped.clone();
+        let intent = skipped
+            .clone()
+            .map(|reason| format!("skipped: {reason}"))
+            .or_else(|| card.intent.clone())
+            .unwrap_or_else(|| "—".to_owned());
+        let label = match &skipped {
+            Some(reason) => format!(
+                "task {number:02} {} ({progress}, {stats}, skipped: {reason})",
+                card.title
+            ),
+            None => format!("task {number:02} {} ({progress}, {stats})", card.title),
+        };
         let title = card.title.clone();
         div()
             .id(SharedString::from(selector.clone()))
@@ -1040,7 +1542,11 @@ impl ChangesScreen {
                 .role(Role::Button)
                 .aria_label("More review actions")
                 .aria_expanded(was_open)
+                .aria_keyshortcuts("Enter Space")
                 .test_support()
+                .track_focus(&self.overflow_focus)
+                .tab_stop(true)
+                .focus_visible(|style| style.bg(theme::raised()))
                 .flex_shrink_0()
                 .cursor_pointer()
                 .flex()
@@ -1060,9 +1566,17 @@ impl ChangesScreen {
                 .on_prepaint(move |bounds, _, _| {
                     *recorded.borrow_mut() = Some(bounds);
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.overflow_open = !was_open;
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.overflow_open {
+                        this.close_overflow(cx);
+                    } else {
+                        this.open_overflow(cx);
+                    }
+                    window.focus(&this.overflow_focus, cx);
                     cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.handle_overflow_key(event, window, cx);
                 }))
                 .child("⋯");
             let mut slot = div()
@@ -1160,10 +1674,12 @@ impl ChangesScreen {
             ReviewAction::RequestChanges { .. } => "flow-review-request",
             ReviewAction::RestartFromCode { .. } => "flow-review-restart",
             ReviewAction::RestoreLastGood { .. } => "flow-review-restore",
+            ReviewAction::SkipTask { .. } => "flow-review-skip",
+            ReviewAction::RerunFromStep { .. } => "flow-review-rerun",
         };
         let enabled = action.enabled;
         let action_for_click = action.action.clone();
-        let click = cx.listener(move |this, _, _window, cx| {
+        let activate = cx.listener(move |this, _: &(), _window, cx| {
             if !enabled {
                 return;
             }
@@ -1173,12 +1689,14 @@ impl ChangesScreen {
             .id(selector)
             .debug_selector(move || selector.into())
             .flex_shrink_0()
-            .child(review_button(
+            .child(review_button_action(
                 format!("{selector}-button"),
                 action.action.label(),
                 action.action.is_approve().then(theme::accent),
                 enabled,
-                click,
+                move |window, cx| {
+                    activate(&(), window, cx);
+                },
             ));
         if let Some(reason) = &action.reason {
             wrapper = wrapper.tooltip(tooltip_text(reason.clone()));
@@ -1193,6 +1711,7 @@ impl ChangesScreen {
         actions: &[BarAction],
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let cursor = self.overflow_cursor;
         let mut menu = controls::popover_card()
             .id("flow-review-overflow-menu")
             .debug_selector(|| "flow-review-overflow-menu".into())
@@ -1205,14 +1724,17 @@ impl ChangesScreen {
                 this.overflow_open = false;
                 cx.notify();
             }));
-        for action in actions {
+        for (index, action) in actions.iter().enumerate() {
             let selector = match &action.action {
                 ReviewAction::RestoreLastGood { .. } => "flow-review-restore",
+                ReviewAction::SkipTask { .. } => "flow-review-skip",
+                ReviewAction::RerunFromStep { .. } => "flow-review-rerun",
                 _ => "flow-review-more-action",
             };
             let enabled = action.enabled;
             let action_for_click = action.action.clone();
             let click = cx.listener(move |this, _, _window, cx| {
+                this.overflow_cursor = index;
                 if !enabled {
                     return;
                 }
@@ -1227,16 +1749,30 @@ impl ChangesScreen {
                 theme::font_control(),
                 click,
             );
+            let selected = cursor == index;
+            let accessible = match &action.reason {
+                Some(reason) if !enabled => {
+                    format!("{}, unavailable: {reason}", action.action.label())
+                }
+                _ => action.action.label().to_owned(),
+            };
             let mut item = div()
                 .id(selector)
                 .debug_selector(move || selector.into())
                 .w_full()
                 .role(Role::MenuItem)
-                .aria_label(action.action.label())
+                .aria_label(accessible)
+                .aria_selected(selected)
                 .test_support()
+                .when(selected, |item| item.bg(theme::raised()))
                 .child(row);
             if !enabled {
                 item = item.opacity(0.55);
+            }
+            if let Some(reason) = &action.reason
+                && !enabled
+            {
+                item = item.aria_description(reason.clone());
             }
             if let Some(reason) = &action.reason {
                 let reason_text = reason.clone();
@@ -1275,6 +1811,7 @@ impl ChangesScreen {
                 .held_eligibility
                 .as_ref()
                 .and_then(|result| result.as_ref().ok().cloned()),
+            rerun_eligibility: None,
             stats: self.stats.clone(),
             branches: self.branches.clone(),
         })
@@ -1297,6 +1834,38 @@ impl ChangesScreen {
     fn render_rail(&self, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let (conflicts, changed) = self.rail_rows();
         let mut list = div().flex().flex_col().w_full().py(px(4.));
+        let mut findings_section = div()
+            .id("flow-findings-rail")
+            .debug_selector(|| "flow-findings-rail".into())
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(group_head(
+                "Findings",
+                self.findings.len(),
+                theme::accent_ink(),
+                theme::text_muted(),
+                "flow-diff-group-findings",
+            ));
+        if self.findings.is_empty() {
+            findings_section = findings_section.child(
+                div()
+                    .px(px(theme::scaled(shell::DETAIL_PADDING)))
+                    .py(px(8.))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(if self.delta.is_none() {
+                        "Reading the review record…"
+                    } else {
+                        "No findings recorded in `findings/` or the review artifacts."
+                    }),
+            );
+        } else {
+            for finding in &self.findings {
+                findings_section = findings_section.child(self.render_finding_row(finding, cx));
+            }
+        }
+        list = list.child(findings_section);
         if !conflicts.is_empty() {
             list = list.child(group_head(
                 "Conflicts",
@@ -1351,6 +1920,12 @@ impl ChangesScreen {
             .bg(theme::surface())
             .border_r_1()
             .border_color(theme::hairline())
+            .track_focus(&self.files_focus)
+            .tab_stop(true)
+            .focus_visible(|style| style.border_color(theme::accent()))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_files_key(event, window, cx);
+            }))
             .child(
                 div()
                     .id("flow-diff-files")
@@ -1366,6 +1941,111 @@ impl ChangesScreen {
             .into_any_element()
     }
 
+    /// One findings-rail row: source metadata, file/line/round when the record
+    /// has them, and the note text. Clicking opens its task and file/diff.
+    fn render_finding_row(&self, finding: &Finding, cx: &mut Context<Self>) -> AnyElement {
+        let selector = format!("flow-finding-{}", finding.id);
+        let label = finding.label();
+        let meta = finding.meta();
+        let task = finding.task;
+        let note = finding
+            .note
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut meta_parts = Vec::new();
+        meta_parts.push(finding.origin.word().to_owned());
+        if let Some(round) = finding.round_label() {
+            meta_parts.push(round);
+        }
+        if let Some(task) = task {
+            meta_parts.push(format!("task {task:02}"));
+        }
+        if let Some(location) = finding.location() {
+            meta_parts.push(location);
+        }
+        if let Some(disposition) = &finding.disposition {
+            meta_parts.push(format!("recorded disposition: {disposition}"));
+        }
+        if !meta.is_empty() {
+            meta_parts.push(meta);
+        }
+        let meta = meta_parts.join(" · ");
+        let row_selector = selector.clone();
+        let accessible = label.clone();
+        let finding_for_click = finding.clone();
+        let finding_for_key = finding.clone();
+        let selected = finding
+            .task
+            .is_some_and(|number| self.cursor == Some(number))
+            && finding
+                .file
+                .as_deref()
+                .is_some_and(|path| self.selected_file.as_deref() == Some(path));
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || row_selector.clone())
+            .a11y_button(accessible)
+            .aria_selected(selected)
+            .test_support()
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::raised()))
+            .cursor_pointer()
+            .w_full()
+            .min_h(px(theme::scaled(FINDING_ROW_HEIGHT)))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(6.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.))
+            .border_l_3()
+            .border_color(if selected {
+                theme::accent()
+            } else {
+                theme::surface()
+            })
+            .when(selected, |row| row.bg(theme::raised()))
+            .when(!selected, |row| row.hover(|style| style.bg(theme::panel())))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.files_focus, cx);
+                this.select_finding(finding_for_click.clone(), cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.select_finding(finding_for_key.clone(), cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(theme::font_row_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if selected {
+                        theme::text()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .child(meta),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .line_clamp(2)
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.35))
+                    .text_color(theme::text_muted())
+                    .child(if note.is_empty() {
+                        format!("{} (no note text)", finding.origin.file())
+                    } else {
+                        note
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// One 34-high changes row: status letter, name, folder, `+/−`.
     fn render_rail_row(
         &self,
@@ -1375,6 +2055,7 @@ impl ChangesScreen {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.selected_file.as_deref() == Some(row.path.as_str());
+        let cursor = self.file_cursor.as_deref() == Some(row.path.as_str());
         let selector = match (row.file_index, conflict) {
             (Some(index), _) => format!("flow-diff-file-{index}"),
             (None, true) => format!("flow-diff-conflict-{}", sanitize(&row.path)),
@@ -1409,13 +2090,17 @@ impl ChangesScreen {
             .border_l_3()
             .border_color(if selected {
                 theme::accent()
+            } else if cursor {
+                theme::line_strong()
             } else {
                 theme::surface()
             })
-            .when(selected, |row| row.bg(theme::raised()))
-            .when(!selected, |row| row.hover(|style| style.bg(theme::panel())))
+            .when(selected || cursor, |row| row.bg(theme::raised()))
+            .when(!selected && !cursor, |row| {
+                row.hover(|style| style.bg(theme::panel()))
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.focus, cx);
+                window.focus(&this.files_focus, cx);
                 this.select_file(path.clone(), cx);
             }))
             .child(
@@ -2235,6 +2920,7 @@ fn progress_color(progress: Option<TaskProgress>) -> gpui::Rgba {
         Some(TaskProgress::Waiting) | Some(TaskProgress::Paused) => theme::CHANGES,
         Some(TaskProgress::Failed) => theme::DANGER,
         Some(TaskProgress::Planned) => theme::accent_ink(),
+        Some(TaskProgress::Skipped) => theme::text_muted(),
         Some(TaskProgress::NotStarted) | None => theme::text_muted(),
     }
 }
@@ -2456,6 +3142,87 @@ fn sanitize(path: &str) -> String {
     path.chars()
         .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
         .collect()
+}
+
+/// One side of the attempt comparison: the archive's real fields and output,
+/// or the honest reason that side has no archive copy.
+fn attempt_column(title: &'static str, selector: &'static str, side: &AttemptSide) -> AnyElement {
+    let (lines, accessible) = match side {
+        AttemptSide::Record(record) => {
+            let mut lines = vec![
+                record.source_label(),
+                format!("{} · {}", record.identity(), record.outcome),
+            ];
+            if record.duration_ms > 0 {
+                lines.push(format!("{} ms", record.duration_ms));
+            }
+            if !record.started.is_empty() || !record.finished.is_empty() {
+                lines.push(format!(
+                    "started {} · finished {}",
+                    if record.started.is_empty() {
+                        "—"
+                    } else {
+                        record.started.as_str()
+                    },
+                    if record.finished.is_empty() {
+                        "—"
+                    } else {
+                        record.finished.as_str()
+                    }
+                ));
+            }
+            if let Some(command) = &record.command {
+                lines.push(format!("Command: {command}"));
+            }
+            if let Some(exit_code) = record.exit_code {
+                lines.push(format!("Exit code: {exit_code}"));
+            }
+            if let Some(output) = &record.output {
+                lines.push("Output:".to_owned());
+                lines.extend(output.lines().map(str::to_owned));
+            }
+            let text = format!("{title}\n{}", lines.join("\n"));
+            (lines, text)
+        }
+        AttemptSide::Missing { reason } => {
+            let lines = vec![reason.clone()];
+            let text = format!("{title}\n{reason}");
+            (lines, text)
+        }
+    };
+    let mut column = div()
+        .id(selector)
+        .debug_selector(move || selector.to_owned())
+        .role(Role::Status)
+        .aria_label(accessible)
+        .test_support()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(px(theme::font_row_meta()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child(title),
+        );
+    for line in lines {
+        column = column.child(
+            div()
+                .min_w(px(0.))
+                .text_size(px(theme::font_mono_meta()))
+                .line_height(relative(1.35))
+                .text_color(if side.record().is_some() {
+                    theme::text_dim()
+                } else {
+                    theme::text_muted()
+                })
+                .child(line),
+        );
+    }
+    column.into_any_element()
 }
 
 /// The one quiet line a state shows, with its own debug selector.
