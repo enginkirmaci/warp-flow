@@ -89,19 +89,20 @@ impl Repo {
 /// branch is gone before anything writes the run record; it lists git's refs
 /// and creates no worktree or branch.
 pub fn branch_exists(repo: &Repo, branch: &str) -> Result<bool> {
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    command
         .arg("-C")
         .arg(&repo.root)
         .args(["branch", "--list", "--", branch])
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| {
-            Error::Run(format!(
-                "could not run git in {}: {error}",
-                repo.root.display()
-            ))
-        })?;
+        .stdin(std::process::Stdio::null());
+    crate::process::hide_console(&mut command);
+    let output = command.output().map_err(|error| {
+        Error::Run(format!(
+            "could not run git in {}: {error}",
+            repo.root.display()
+        ))
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let reason = stderr
@@ -553,12 +554,15 @@ fn worktree_has_changes(path: &Path) -> Result<bool> {
 
 /// Run one git command in `dir` with no terminal prompt.
 fn git(dir: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    crate::process::hide_console(&mut command);
+    command
         .output()
         .map_err(|error| Error::Run(format!("could not run git in {}: {error}", dir.display())))
 }

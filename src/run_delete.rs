@@ -212,6 +212,7 @@ impl RunDelete {
 fn git(repo: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(repo).env("GIT_TERMINAL_PROMPT", "0");
+    warpui_kit_platform::process::hide_console(&mut command);
     command
 }
 

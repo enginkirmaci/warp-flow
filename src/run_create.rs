@@ -276,15 +276,16 @@ fn git_ignored_paths(root: &Path, candidates: &[PathBuf]) -> HashSet<String> {
     if candidates.is_empty() {
         return HashSet::new();
     }
-    let Ok(mut child) = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args(["check-ignore", "--no-index", "--stdin", "-z"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    warpui_kit_platform::process::hide_console(&mut command);
+    let Ok(mut child) = command.spawn() else {
         return HashSet::new();
     };
     if let Some(mut stdin) = child.stdin.take() {

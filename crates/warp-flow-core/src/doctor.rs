@@ -1552,14 +1552,17 @@ fn workflow_error_reason(error: &crate::Error) -> String {
 /// Run one read-only git command without refreshing the index or taking
 /// optional locks.
 fn git_output(dir: &Path, args: &[&str]) -> Result<Output, String> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    crate::process::hide_console(&mut command);
+    command
         .output()
         .map_err(|error| format!("could not run git in {}: {error}", dir.display()))
 }

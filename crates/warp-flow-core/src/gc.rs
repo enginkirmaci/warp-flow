@@ -263,12 +263,15 @@ fn git_failure_reason(output: &std::process::Output) -> String {
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null());
+    crate::process::hide_console(&mut command);
+    command
         .output()
         .map_err(|error| Error::Run(format!("could not run git in {}: {error}", root.display())))
 }

@@ -298,6 +298,7 @@ fn gate_environment(env: &[(String, String)]) -> Vec<(String, String)> {
 fn shell(line: &str) -> std::process::Command {
     let mut command = std::process::Command::new("sh");
     command.arg("-c").arg(line);
+    crate::process::hide_console(&mut command);
     command
 }
 
@@ -306,6 +307,7 @@ fn shell(line: &str) -> std::process::Command {
 fn shell(line: &str) -> std::process::Command {
     let mut command = std::process::Command::new("cmd");
     command.arg("/C").arg(line);
+    crate::process::hide_console(&mut command);
     command
 }
 

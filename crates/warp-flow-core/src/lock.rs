@@ -36,16 +36,17 @@ const LOCK_FILE: &str = ".warp-flow.lock";
 /// common directory is `.`), both answer `None` so the caller keeps its old
 /// fallback.
 fn common_git_dir(root: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args(["rev-parse", "--git-common-dir"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
+        .stderr(Stdio::piped());
+    crate::process::hide_console(&mut command);
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }

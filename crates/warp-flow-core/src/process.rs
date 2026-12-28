@@ -456,6 +456,12 @@ fn configure_group(command: &mut Command) {
 #[cfg(not(any(unix, windows)))]
 fn configure_group(_command: &mut Command) {}
 
+/// Suppress the console window a GUI parent would otherwise open on Windows.
+///
+/// The one definition lives in `warpui-kit-platform::process`, shared by the
+/// suite apps; the engine and the app both call that helper.
+pub(crate) use warpui_kit_platform::process::hide_console;
+
 /// Send TERM to the group, give it `grace`, then KILL the group and reap the
 /// direct child with a bound.
 #[cfg(unix)]
@@ -531,16 +537,13 @@ fn terminate_group(child: &mut Child, grace: Duration, poll: Duration) {
 /// `taskkill /T` on the child's tree, with `/F` for the forced pass.
 #[cfg(windows)]
 fn taskkill_tree(pid: u32, force: bool) {
-    use std::os::windows::process::CommandExt as _;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = Command::new("taskkill");
     command.arg("/T").arg("/PID").arg(pid.to_string());
     if force {
         command.arg("/F");
     }
+    hide_console(&mut command);
     command
-        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

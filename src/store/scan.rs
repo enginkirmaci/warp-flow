@@ -724,13 +724,7 @@ fn git_dirty(root: &Path) -> bool {
         .arg("--no-optional-locks")
         .args(["status", "--porcelain"])
         .env("GIT_OPTIONAL_LOCKS", "0");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // A GUI that spawns a console binary flashes a console per scan.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    warpui_kit_platform::process::hide_console(&mut command);
     command.output().is_ok_and(|output| {
         output.status.success() && !output.stdout.iter().all(|byte| byte.is_ascii_whitespace())
     })

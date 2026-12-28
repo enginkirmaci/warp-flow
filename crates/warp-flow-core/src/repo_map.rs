@@ -458,15 +458,16 @@ fn fnv64(bytes: &[u8], mut hash: u64) -> u64 {
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::process::hide_console(&mut command);
+    let output = command.output().ok()?;
     output.status.success().then_some(output.stdout)
 }
 
@@ -733,6 +734,7 @@ fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> std::result::Resul
         process.args(["-c", command]);
         process
     };
+    crate::process::hide_console(&mut process);
     process.env("GIT_TERMINAL_PROMPT", "0");
     run_capture(process, cwd, timeout)
         .map(|capture| capture.stdout)
@@ -747,6 +749,7 @@ fn run_program(
 ) -> std::result::Result<String, String> {
     let mut process = Command::new(program);
     process.args(args);
+    crate::process::hide_console(&mut process);
     run_capture(process, cwd, timeout).map(|capture| capture.stdout)
 }
 
@@ -1307,6 +1310,7 @@ fn run_ctags(ctags: &Path, root: &Path, timeout: Duration) -> std::result::Resul
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::process::hide_console(&mut process);
     let mut child = process
         .spawn()
         .map_err(|error| format!("ctags could not start: {error}"))?;

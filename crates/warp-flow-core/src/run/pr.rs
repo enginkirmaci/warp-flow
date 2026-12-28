@@ -96,6 +96,7 @@ fn gh(dir: &Path, args: &[&str]) -> std::result::Result<GhRun, PrFailure> {
         .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
+    crate::process::hide_console(&mut process);
     let mut options = crate::process::Options::new(
         PR_TIMEOUT,
         crate::process::Capture::Separate {

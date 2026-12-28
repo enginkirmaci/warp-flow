@@ -600,10 +600,13 @@ fn relative_path(issue: &Path, path: &Path) -> String {
 }
 
 fn git_output(repo: &Path, args: &[&str]) -> std::result::Result<std::process::Output, String> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    command
         .args(args)
         .current_dir(repo)
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    warpui_kit_platform::process::hide_console(&mut command);
+    command
         .output()
         .map_err(|error| format!("git could not start: {error}"))
 }

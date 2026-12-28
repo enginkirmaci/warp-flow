@@ -1112,6 +1112,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<GitRun> {
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    crate::process::hide_console(&mut command);
     let mut options = crate::process::Options::new(
         GIT_TIMEOUT,
         crate::process::Capture::Separate {

@@ -290,6 +290,16 @@ the real OpenCode agents and DSH web profile.
 a path dependency, not a workspace member, so **always run both**: a green
 `cargo test --locked` alone says nothing about the engine.
 
+No child spawn may open a console window on Windows: the release exe is
+GUI-subsystem, so any console child spawned without `CREATE_NO_WINDOW` puts a
+command window on screen (the scan loop's `lock::run_driver` git call used to
+do that on every poll). Every direct spawn uses
+`warpui_kit_platform::process::hide_console` (the shared suite helper, re-exported
+in `crates/warp-flow-core/src/process.rs`) or the engine's `process::run`, which
+sets the flag; `tests/spawn_guard_probe.rs` in both crates fails on an unguarded
+shipped `Command::new`, with only user-asked file-manager launches and
+Unix-only helpers allowed by name.
+
 A flow `code` session (and a `fix-gates` session) is narrower than a developer
 at the terminal: it runs only the narrow test target that proves its task's
 `Done when` and the repository's format and lint/build checks for the project

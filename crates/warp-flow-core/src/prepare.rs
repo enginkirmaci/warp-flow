@@ -820,12 +820,15 @@ pub(crate) fn dirty_entries(status: &str) -> Vec<PathBuf> {
 
 /// Run one git command in `dir`, returning its output whatever the exit code.
 fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null());
+    crate::process::hide_console(&mut command);
+    command
         .output()
         .map_err(|error| Error::Run(format!("could not run git in {}: {error}", dir.display())))
 }

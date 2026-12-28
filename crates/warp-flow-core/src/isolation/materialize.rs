@@ -430,6 +430,7 @@ impl CommandRunner for SystemRunner {
         for (key, value) in &command.env {
             child.env(key, value);
         }
+        crate::process::hide_console(&mut child);
         let output = child.output().map_err(|error| {
             Error::Flow(format!(
                 "could not run `{} {}`: {error}",
@@ -519,7 +520,10 @@ pub fn dsh_base_outdated(env: &MachineEnv, agent: &str) -> bool {
 
 /// The installed DSH's version, when a `dsh` binary answers on `PATH`.
 pub fn installed_dsh_version() -> Option<String> {
-    let output = Command::new("dsh").arg("--version").output().ok()?;
+    let mut command = Command::new("dsh");
+    command.arg("--version");
+    crate::process::hide_console(&mut command);
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }

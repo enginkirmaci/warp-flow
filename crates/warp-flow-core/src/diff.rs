@@ -895,12 +895,7 @@ fn git_in(dir: &Path, args: &[&str], cap: Option<usize>) -> Result<GitRun> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::process::hide_console(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| Error::Run(format!("could not run git in {}: {error}", dir.display())))?;
