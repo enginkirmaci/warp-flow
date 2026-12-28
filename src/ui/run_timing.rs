@@ -274,15 +274,20 @@ pub(crate) fn local_clock(at: SystemTime) -> String {
         .map(|elapsed| elapsed.as_secs() as libc::time_t)
         .unwrap_or(0);
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: `localtime_r` writes into the caller's `tm` and only reads
-    // `seconds`; the pointer stays valid for the call.
-    let filled = unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()) };
-    if filled.is_null() {
+    // SAFETY: `localtime_r` on Unix and `localtime_s` on Windows write into the
+    // caller's `tm` and only read `seconds`; the pointers stay valid for the
+    // call. The two spellings report failure differently (`localtime_r` returns
+    // null, `localtime_s` an errno), so the check is per platform too.
+    #[cfg(windows)]
+    let filled = unsafe { libc::localtime_s(local.as_mut_ptr(), &seconds) == 0 };
+    #[cfg(not(windows))]
+    let filled = unsafe { !libc::localtime_r(&seconds, local.as_mut_ptr()).is_null() };
+    if !filled {
         let utc = utc_clock(seconds);
         let (_, rest) = utc.split_once('T').unwrap_or(("", ""));
         return rest.trim_end_matches('Z').to_owned();
     }
-    // SAFETY: a non-null return means `localtime_r` filled the struct.
+    // SAFETY: a successful call filled the struct.
     let local = unsafe { local.assume_init() };
     format!(
         "{:02}:{:02}:{:02}",

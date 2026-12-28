@@ -1144,18 +1144,18 @@ fn check_gate_tools(
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| found.clone());
-                let mut fix = format!(
+                let path_hint = format!(
                     "add `PATH = \"{}\"` to the flow's top-level `[env]` table (it is prepended to \
                      the inherited PATH)",
                     folder.display()
                 );
                 #[cfg(unix)]
-                {
-                    fix.push_str(&format!(
-                        ", or prefix the command with `export PATH=\"{0}:$PATH\";`",
-                        folder.display()
-                    ));
-                }
+                let fix = format!(
+                    "{path_hint}, or prefix the command with `export PATH=\"{0}:$PATH\";`",
+                    folder.display()
+                );
+                #[cfg(not(unix))]
+                let fix = path_hint;
                 findings.push(Diagnostic::error(
                     "gate-path-missing",
                     step.id.clone(),
