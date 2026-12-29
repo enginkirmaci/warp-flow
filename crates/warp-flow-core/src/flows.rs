@@ -1234,7 +1234,7 @@ pub fn import_flow(
     let repo_root = repo_root.as_ref();
     let parsed = Workflow::parse(toml_text)?;
     parsed.validate()?;
-    crate::prepare::validate_runtime_readiness(&parsed)?;
+    crate::prepare::validate_runtime_readiness(&parsed, false)?;
     let id = parsed.name.clone();
     validate_id(&id)?;
     let set = FlowSet::discover(repo_root)?;

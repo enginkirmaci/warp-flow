@@ -169,6 +169,10 @@ pub(crate) enum Attempt {
     /// file could not be read or bound: retried while the budget lasts, and
     /// never fires a `blocked` edge.
     Failed(Failure),
+    /// A deterministic pre-session refusal (`disable_mcp` door refusal):
+    /// record one failed attempt and repair and block immediately, never
+    /// spending the retry budget on an identical refusal.
+    Refused(Failure),
     /// The warp-agent door was unavailable before a session was created: the
     /// step waits for the door instead of spending an attempt (ADR-0011).
     Unavailable(Error),
@@ -180,6 +184,12 @@ pub(crate) fn door_unavailable_reason(error: &Error) -> Option<&str> {
         Error::DoorUnavailable(reason) => Some(reason),
         _ => None,
     }
+}
+
+/// Whether the error is a clean `disable_mcp` door refusal that cannot be
+/// repaired by spending more attempts on the same pinned flow.
+pub(crate) fn mcp_disable_refusal(error: &Error) -> bool {
+    matches!(error, Error::McpDisableRefused { .. })
 }
 
 /// A step and task as a short log label: `code/01`, or `analyze`.
@@ -1328,6 +1338,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // not a report the step made. It becomes a failed attempt with its
         // repair, and it fires no edge — a `blocked` edge is for a session
         // that completed and said so, and `gate_failed` is for an exit code.
+        let mcp_refusal = matches!(&report.result, Err(error) if mcp_disable_refusal(error));
         let raised = match &report.result {
             Ok(StepOutcome::Done { .. }) => {
                 if step.kind == StepKind::Gate {
@@ -1465,7 +1476,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     task.as_ref(),
                     report.attempt,
                     &failure,
-                    Retry::WhileBudget,
+                    if mcp_refusal {
+                        Retry::Never
+                    } else {
+                        Retry::WhileBudget
+                    },
                 )? {
                     self.status = RunStatus::Blocked;
                     self.write_run()?;
@@ -2036,6 +2051,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     self.log_line(&line);
                     return Ok(StepRun::Waiting(path));
                 }
+                Attempt::Refused(failure) => {
+                    self.attempts.insert(key.clone(), attempt);
+                    self.register_failure(step, task, attempt, &failure, Retry::Never)?;
+                    self.status = RunStatus::Blocked;
+                    return Ok(StepRun::Blocked);
+                }
                 Attempt::Failed(failure) => {
                     self.attempts.insert(key.clone(), attempt);
                     if self.register_failure(step, task, attempt, &failure, Retry::WhileBudget)? {
@@ -2427,6 +2448,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 return Ok(Attempt::Unavailable(error));
             }
             Err(error) => {
+                let refusal = mcp_disable_refusal(&error);
                 self.archive_artifact(step, task_number, history, artifact_before.as_deref());
                 let failure = Failure {
                     outcome: FailureOutcome::Blocked,
@@ -2450,7 +2472,11 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     &mut evidence,
                     record.as_ref(),
                 );
-                return Ok(Attempt::Failed(failure));
+                return Ok(if refusal {
+                    Attempt::Refused(failure)
+                } else {
+                    Attempt::Failed(failure)
+                });
             }
         };
         self.archive_artifact(step, task_number, history, artifact_before.as_deref());

@@ -72,6 +72,7 @@ pub(crate) const NEW_RUN_CREATE_BLOCKING_CODES: &[&str] = &[
     "produces-collision",  // prepare: validate_runtime_readiness
     "produces-reserved",   // prepare: validate_runtime_readiness
     "gate-timeout-zero",   // prepare: validate_runtime_readiness
+    "disable-mcp-unsupported-harness", // prepare: validate_runtime_readiness (DSH cannot switch MCP off)
 ];
 
 /// A coarse clock so an open surface notices a checkout that changed under it

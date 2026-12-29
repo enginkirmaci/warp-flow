@@ -1881,6 +1881,23 @@ impl Workflow {
                     ),
                 ));
             }
+            if step.kind == StepKind::Harness
+                && step.disable_mcp
+                && step.harness.as_deref() == Some("dsh")
+            {
+                out.push(Diagnostic::error(
+                    "disable-mcp-unsupported-harness",
+                    step.id.clone(),
+                    format!(
+                        "step `{}` sets `disable_mcp` on the `dsh` harness, which cannot switch runtime MCP servers off",
+                        step.id
+                    ),
+                    format!(
+                        "turn `disable_mcp` off on step `{}` (or switch its harness to one with runtime MCP management, such as `opencode-v2`); DSH steps with `disable_mcp` fail closed before a session starts",
+                        step.id
+                    ),
+                ));
+            }
             out.extend(question_shape_findings(step));
             for dependency in step.named_dependencies() {
                 if !by_id.contains_key(dependency.as_str()) {
@@ -5916,6 +5933,33 @@ command = "true"
                 .iter()
                 .any(|d| d.code == "non-harness-disable-mcp")
         );
+
+        let mut dsh_off = workflow.clone();
+        dsh_off.steps[0].harness = Some("dsh".to_owned());
+        let dsh_findings = dsh_off.diagnostics();
+        assert!(
+            dsh_findings.iter().any(|d| {
+                d.code == "disable-mcp-unsupported-harness" && d.severity == Severity::Error
+            }),
+            "dsh cannot switch MCP off at runtime: {dsh_findings:?}"
+        );
+        assert!(
+            crate::prepare::validate_runtime_readiness(&dsh_off, false).is_err(),
+            "prepare readiness refuses dsh + disable_mcp before pinning"
+        );
+        assert!(
+            crate::prepare::validate_runtime_readiness(&dsh_off, true).is_ok(),
+            "an already pinned dsh + disable_mcp run stays buildable for abandon"
+        );
+        dsh_off.steps[0].harness = Some("opencode-v2".to_owned());
+        assert!(
+            !dsh_off
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == "disable-mcp-unsupported-harness"),
+            "a harness with runtime MCP management is allowed"
+        );
+        assert!(crate::prepare::validate_runtime_readiness(&dsh_off, false).is_ok());
         let text = workflow.to_toml().expect("serializes");
         assert!(text.contains("disable_mcp = true"), "{text}");
         let round = Workflow::parse(&text).expect("re-parses");

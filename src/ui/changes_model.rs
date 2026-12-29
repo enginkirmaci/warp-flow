@@ -209,6 +209,29 @@ impl ReviewDelta {
         }
     }
 
+    /// A short, human-readable review note for the review bar: present only
+    /// when an archived review round actually exists, with no `attempts/`
+    /// file path or markdown backtick clutter. No archive -> no banner noise.
+    pub fn review_bar_note(&self) -> Option<String> {
+        match self {
+            Self::CommitsSince {
+                round,
+                head,
+                commits,
+                branch,
+                ..
+            } => {
+                let short: String = head.chars().take(8).collect();
+                Some(format!(
+                    "Last reviewed {short} (round {round}) · {} since on {branch}",
+                    crate::ui::plural(*commits, "commit")
+                ))
+            }
+            _ if self.archived_round().is_some() => Some(self.banner()),
+            _ => None,
+        }
+    }
+
     /// The archived review round this reading came from, when it has one.
     pub fn archived_round(&self) -> Option<u32> {
         match self {
@@ -446,6 +469,70 @@ pub struct AttemptStep {
     pub archives: usize,
     /// Whether any archive or canonical step record exists to compare.
     pub has_record: bool,
+}
+
+/// Format an attempt duration for a person: milliseconds under a second,
+/// seconds rounded to a tenth above (`26.1 s`), dropping a trailing `.0`.
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        return format!("{ms} ms");
+    }
+    let formatted = format!("{:.1}", ms as f64 / 1000.0);
+    let trimmed = formatted.strip_suffix(".0").unwrap_or(&formatted);
+    format!("{trimmed} s")
+}
+
+/// Read an ISO timestamp's clock part (`19:31:56` out of `2026-12-23T19:31:56Z`).
+fn clock_part(iso: &str) -> String {
+    match iso.split_once('T') {
+        Some((_, time)) if time.len() >= 8 => time[..8].to_owned(),
+        _ => iso.to_owned(),
+    }
+}
+
+/// The compact, readable fact lines for one attempt record: outcome, attempt
+/// number, duration, clock range, command and exit code. File paths and raw
+/// archive folder names stay out; raw output is shown behind its own toggle.
+pub fn attempt_detail_lines(record: &AttemptRecord) -> Vec<String> {
+    let mut lines = vec![
+        format!("Attempt {} · {}", record.attempt, record.outcome),
+        format!("Duration: {}", format_duration_ms(record.duration_ms)),
+    ];
+    if !record.started.is_empty() && !record.finished.is_empty() {
+        lines.push(format!(
+            "{} – {}",
+            clock_part(&record.started),
+            clock_part(&record.finished)
+        ));
+    } else if !record.started.is_empty() {
+        lines.push(format!("Started {}", clock_part(&record.started)));
+    }
+    if let Some(command) = &record.command {
+        lines.push(format!("Command: {command}"));
+    }
+    if let Some(exit_code) = record.exit_code {
+        lines.push(format!("Exit code: {exit_code}"));
+    }
+    lines
+}
+
+/// The one-line summary for the collapsed attempt-history row, naming the
+/// selected step and its latest recorded attempt.
+pub fn attempt_summary_line(compare: &AttemptCompare) -> String {
+    let record = compare
+        .current
+        .record()
+        .or_else(|| compare.previous.record());
+    match record {
+        Some(record) => format!(
+            "{} · attempt {} · {} · {}",
+            compare.step,
+            record.attempt,
+            record.outcome,
+            format_duration_ms(record.duration_ms)
+        ),
+        None => format!("{} · no attempt record", compare.step),
+    }
 }
 
 /// Pick the step the attempt comparison opens on: the first step with a real
@@ -3069,6 +3156,83 @@ depends_on = ["approve-result"]
             ..finding
         };
         assert!(recorded.label().contains("recorded disposition invalid"));
+    }
+
+    #[test]
+    fn review_bar_note_appears_only_for_a_real_review_archive() {
+        assert_eq!(
+            ReviewDelta::NoArchive {
+                step: "review".to_owned()
+            }
+            .review_bar_note(),
+            None
+        );
+        assert_eq!(ReviewDelta::NoReviewStep.review_bar_note(), None);
+        let counted = ReviewDelta::CommitsSince {
+            step: "review".to_owned(),
+            round: 2,
+            archive: "attempts/review-01-a1.md".to_owned(),
+            head: "abcdef1234567890".to_owned(),
+            branch: "agent/01-first".to_owned(),
+            commits: 1,
+        };
+        let note = counted.review_bar_note().expect("a review note");
+        assert!(note.contains("abcdef12"), "{note}");
+        assert!(note.contains("1 commit since"), "{note}");
+        assert!(!note.contains("attempts/") && !note.contains('`'), "{note}");
+    }
+
+    #[test]
+    fn attempt_lines_read_cleanly_without_archive_paths_or_iso_clutter() {
+        let record = AttemptRecord {
+            step: "test".to_owned(),
+            task: 1,
+            source: "steps/test-task-01.md".to_owned(),
+            canonical: true,
+            round: None,
+            attempt: 1,
+            outcome: "passed".to_owned(),
+            started: "2026-12-23T19:31:56Z".to_owned(),
+            finished: "2026-12-23T19:32:22Z".to_owned(),
+            duration_ms: 26084,
+            command: Some("cargo test --locked".to_owned()),
+            exit_code: Some(0),
+            output: Some("ok".to_owned()),
+        };
+        assert_eq!(format_duration_ms(250), "250 ms");
+        assert_eq!(format_duration_ms(4000), "4 s");
+        assert_eq!(format_duration_ms(26084), "26.1 s");
+        let lines = attempt_detail_lines(&record).join("\n");
+        assert!(lines.contains("Attempt 1 · passed"), "{lines}");
+        assert!(lines.contains("26.1 s"), "{lines}");
+        assert!(
+            lines.contains("19:31:56") && lines.contains("19:32:22"),
+            "{lines}"
+        );
+        assert!(lines.contains("cargo test --locked"), "{lines}");
+        assert!(lines.contains("Exit code: 0"), "{lines}");
+        assert!(
+            !lines.contains("steps/") && !lines.contains("Output"),
+            "{lines}"
+        );
+
+        let compare = AttemptCompare {
+            step: "test".to_owned(),
+            task: 1,
+            previous: AttemptSide::Missing {
+                reason: "missing".to_owned(),
+            },
+            current: AttemptSide::Record(record),
+        };
+        let summary = attempt_summary_line(&compare);
+        assert!(
+            summary.contains("test") && summary.contains("attempt 1"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("passed") && summary.contains("26.1 s"),
+            "{summary}"
+        );
     }
 
     #[test]

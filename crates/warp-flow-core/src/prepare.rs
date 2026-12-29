@@ -153,6 +153,7 @@ pub fn prepare_with_flow(issue: &Path, flow: Option<&str>) -> Result<Prepared> {
     // A tampered pin is refused before its bytes are read as a graph: the
     // record and the pin stay untouched for a person (ADR-0031).
     verify_recorded_pin(issue)?;
+    let had_pin = issue.join("workflow.toml").is_file();
     let ResolvedSource {
         workflow,
         flow_id,
@@ -161,7 +162,7 @@ pub fn prepare_with_flow(issue: &Path, flow: Option<&str>) -> Result<Prepared> {
         workflow_path,
     } = resolve_source(issue, &repo.root, flow)?;
     workflow.validate()?;
-    validate_runtime_readiness(&workflow)?;
+    validate_runtime_readiness(&workflow, had_pin)?;
     // A workflow with nothing switched on would start and immediately succeed
     // without doing anything, which is the worst way to learn every step is off.
     if !workflow.has_enabled_step() {
@@ -786,20 +787,29 @@ fn check_skills(workflow: &Workflow) -> Result<()> {
 /// `docs/flow-example/workflow.toml` still passes `validate()`. Both
 /// [`prepare_with_flow`] and `flows::import_flow` call this so `run` and
 /// `import` refuse the same runtime-breaking graphs.
-pub(crate) fn validate_runtime_readiness(workflow: &Workflow) -> Result<()> {
+pub(crate) fn validate_runtime_readiness(workflow: &Workflow, existing_pin: bool) -> Result<()> {
     workflow.validate_no_placeholders()?;
     let blocking: Vec<String> = workflow
         .diagnostics()
         .into_iter()
         .filter(|finding| {
-            finding.severity.is_blocking()
-                && matches!(
-                    finding.code,
-                    "produces-collision"
-                        | "gate-timeout-zero"
-                        | "produces-reserved"
-                        | "replace-placeholder"
-                )
+            if !finding.severity.is_blocking() {
+                return false;
+            }
+            // `disable-mcp-unsupported-harness` refuses a fresh pin and import,
+            // never an already pinned run's build/resume: an existing pinned run
+            // must always stay abandonable through the engine.
+            if existing_pin && finding.code == "disable-mcp-unsupported-harness" {
+                return false;
+            }
+            matches!(
+                finding.code,
+                "produces-collision"
+                    | "gate-timeout-zero"
+                    | "produces-reserved"
+                    | "replace-placeholder"
+                    | "disable-mcp-unsupported-harness"
+            )
         })
         .map(|finding| finding.message)
         .collect();

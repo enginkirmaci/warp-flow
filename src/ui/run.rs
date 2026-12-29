@@ -1708,6 +1708,25 @@ impl FlowApp {
         } else {
             host_failure_line(host).or_else(|| failure_line(run, failed))
         };
+        if let Some(hint) = mcp_disable_blocked_hint(line.as_deref(), run.stop_reason.as_deref()) {
+            card = card.child(
+                div()
+                    .id("flow-run-mcp-disable-hint")
+                    .debug_selector(|| "flow-run-mcp-disable-hint".into())
+                    .role(gpui::Role::Status)
+                    .aria_label(hint)
+                    .test_support()
+                    .mt(px(8.))
+                    .rounded(px(6.))
+                    .bg(theme::tint(theme::WARN))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.45))
+                    .text_color(theme::text())
+                    .child(hint),
+            );
+        }
         if let Some(line) = line {
             let label = line.clone();
             card = card.child(
@@ -3087,6 +3106,21 @@ fn is_paused(run: &Run, phase: Option<Phase>) -> bool {
 /// The repair is first because it is the engine's own sentence about why the
 /// step stopped, and the only one that survives the app restarting — the card
 /// promises the repair file has the detail, so it must read it.
+/// When a blocked attempt failed because `disable_mcp` could not be enforced
+/// (including runs recorded before the typed refusal error existed), the
+/// plain-words explanation and the only way forward, for the blocked card.
+fn mcp_disable_blocked_hint(line: Option<&str>, stop_reason: Option<&str>) -> Option<&'static str> {
+    let haystack = format!("{} {}", line.unwrap_or(""), stop_reason.unwrap_or(""));
+    let refused = haystack.contains("Disable MCP is enabled for this step")
+        || haystack.contains("unsupported: harness operation mcp_servers")
+        || haystack.contains("unsupported mcp_set");
+    refused.then_some(
+        "Disable MCP is on for this step, but its harness cannot turn runtime MCP servers off. \
+         No session ever started. Retry step repeats the same refusal because a started run keeps \
+         its pinned flow: turn Disable MCP off in the flow and start a new run (Abandon closes this one).",
+    )
+}
+
 fn failure_line(run: &Run, failed: Option<&StepView>) -> Option<String> {
     let repair = failure_repair(run, failed).and_then(|repair| {
         repair
@@ -3373,6 +3407,25 @@ fn workflow_note_row(note: &str) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disable_mcp_refusal_hint_covers_new_and_legacy_refusal_text() {
+        assert!(mcp_disable_blocked_hint(None, Some("a step timed out")).is_none());
+        assert!(
+            mcp_disable_blocked_hint(
+                Some("analyze attempt 1: harness: the door refused {\"error\":\"unsupported: harness operation mcp_servers\"}"),
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            mcp_disable_blocked_hint(
+                None,
+                Some("Disable MCP is enabled for this step, but the harness could not turn runtime MCP servers off")
+            )
+            .is_some()
+        );
+    }
+
     use crate::store::{Column, Repair, Run, RunKey, Session};
 
     /// Every state the run screen can draw has a glyph that ships: a renamed

@@ -2,11 +2,14 @@
 //!
 //! The layout is the Changes desk of the design: a horizontal task rail of real
 //! cards at the top (number, title, intent, foundation progress and per-task
-//! file count/diffstat), the selected task's head with its branch facts, the
-//! conflict bar when the run recorded a conflict, and a two-column body — a
-//! 320 changes rail (220 under a 1500-wide window) whose groups are **Conflicts
-//! first, then Changed**, each a 34-high row with its status letter, name,
-//! folder and `+/−`, beside the path bar and the `warpui-kit-diff` renderer.
+//! file count/diffstat), the selected task's review bar (carrying a quiet
+//! last-review note only when an archived review exists), the selected task's
+//! head with its branch facts, and the two-column body — a 320 changes rail
+//! (220 under a 1500-wide window) whose groups are **Conflicts first, then
+//! Changed**, each a 34-high row with its status letter, name, folder and
+//! `+/−`, beside the path bar and the `warpui-kit-diff` renderer. Attempt
+//! history sits as one collapsed summary row above that body, expanding only
+//! on request so the code diff leads the screen.
 //!
 //! The screen is read-only. The selected task's branch diff and conflict record
 //! are read through the shared [`task_read`] loader on the background executor
@@ -49,7 +52,7 @@ use crate::host::{ApproveHeldResultEligibility, Host, ReviewEligibility};
 use crate::store::{RunState, TaskProgress, TaskRow};
 use crate::theme;
 use crate::ui::changes_model::{
-    self, AttemptCompare, AttemptSide, AttemptStep, BarAction, EmptyState, Finding, ReviewAction,
+    self, AttemptCompare, AttemptRecord, AttemptStep, BarAction, EmptyState, Finding, ReviewAction,
     ReviewBar, ReviewBarState, ReviewDelta, TaskBranch, TaskCard, TaskStats,
 };
 use crate::ui::review_modal::{ReviewModalRequest, review_button_action};
@@ -224,6 +227,10 @@ pub struct ChangesScreen {
     attempt_steps: Vec<AttemptStep>,
     /// The selected step for attempt comparison.
     attempt_step: Option<String>,
+    /// Whether the compact Attempt history row is expanded to show details.
+    attempts_expanded: bool,
+    /// Whether raw attempt output is revealed under the expanded records.
+    attempt_output_open: bool,
     /// The file the keyboard cursor is on in the changes rail.
     file_cursor: Option<String>,
     /// A file selected by a finding or click, applied once the diff lands.
@@ -281,6 +288,8 @@ impl ChangesScreen {
             attempts: BTreeMap::new(),
             attempt_steps: Vec::new(),
             attempt_step: None,
+            attempts_expanded: false,
+            attempt_output_open: false,
             file_cursor: None,
             pending_file: None,
             files_focus: cx.focus_handle(),
@@ -1160,7 +1169,6 @@ impl ChangesScreen {
         let cards = self.cards();
         let task_rail = self.render_task_rail(&cards, cx);
         let review_bar = self.render_review_bar(cx);
-        let review_delta = self.render_review_delta();
         let attempt_compare = self.render_attempt_compare(cx);
         let head = self.render_head(&run, cx);
         let (conflicts, changed) = self.rail_rows();
@@ -1203,83 +1211,132 @@ impl ChangesScreen {
             .w_full()
             .child(task_rail)
             .child(review_bar)
-            .child(review_delta)
-            .child(attempt_compare)
             .child(head)
             .children(bar)
+            .children(attempt_compare)
             .child(row)
             .into_any_element()
     }
 
-    /// The honest review-delta banner: the newest archived review round, the
-    /// `HEAD:` it recorded and how many commits the recorded branch has since
-    /// it, or the truthful reason the count cannot be shown.
-    fn render_review_delta(&self) -> AnyElement {
-        let (message, reading) = match &self.delta {
-            Some(delta) => (delta.banner(), false),
-            None => ("Reading the review record…".to_owned(), true),
+    /// The compact Attempt history strip: one quiet summary line by default
+    /// so the diff leads the screen. Expanding reveals step chips (only for
+    /// steps that have a record) and either a single latest-attempt summary
+    /// or a previous/latest comparison, with raw output behind a toggle.
+    fn render_attempt_compare(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let step_ids: Vec<String> = self
+            .attempt_steps
+            .iter()
+            .filter(|step| step.has_record)
+            .map(|step| step.id.clone())
+            .collect();
+        if step_ids.is_empty() {
+            return None;
+        }
+        let selected = self
+            .attempt_step
+            .as_deref()
+            .filter(|id| step_ids.iter().any(|candidate| candidate == id))
+            .map(str::to_owned)
+            .unwrap_or_else(|| step_ids[0].clone());
+        let compare = self.attempts.get(&selected);
+        let summary = compare
+            .map(changes_model::attempt_summary_line)
+            .unwrap_or_else(|| format!("{selected} · no attempt record"));
+        let expanded = self.attempts_expanded;
+
+        let toggle_label = if expanded {
+            "Hide attempt history"
+        } else {
+            "Show attempt history"
         };
-        div()
-            .id("flow-review-delta")
-            .debug_selector(|| "flow-review-delta".into())
-            .role(Role::Status)
-            .aria_label(message.clone())
-            .test_support()
+        let toggle_a11y = format!("{toggle_label}: {summary}");
+        let header = div()
+            .flex()
+            .items_center()
+            .min_w(px(0.))
+            .px(px(theme::scaled(shell::DETAIL_PADDING)))
+            .py(px(5.))
+            .child(
+                div()
+                    .id("flow-attempt-toggle")
+                    .debug_selector(|| "flow-attempt-toggle".into())
+                    .a11y_button(toggle_a11y)
+                    .aria_expanded(expanded)
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme::raised()))
+                    .test_support()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .hover(|style| style.bg(theme::raised()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.attempts_expanded = !this.attempts_expanded;
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.attempts_expanded = !this.attempts_expanded;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(10.))
+                            .text_size(px(theme::font_row_meta()))
+                            .text_color(theme::text_muted())
+                            .child(if expanded { "▾" } else { "▸" }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_label()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_dim())
+                            .child("Attempt history"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme::font_row_meta()))
+                            .text_color(theme::text_muted())
+                            .child(summary),
+                    ),
+            );
+
+        let mut root = div()
+            .id("flow-attempt-compare")
+            .debug_selector(|| "flow-attempt-compare".into())
             .flex_shrink_0()
             .w_full()
-            .min_w_0()
-            .px(px(theme::scaled(shell::DETAIL_PADDING)))
-            .py(px(7.))
-            .bg(theme::panel())
+            .min_w(px(0.))
+            .bg(theme::surface())
             .border_b_1()
             .border_color(theme::hairline())
             .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(theme::font_label()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if reading {
-                        theme::text_muted()
-                    } else {
-                        theme::accent_ink()
-                    })
-                    .child("Review delta"),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.45))
-                    .text_color(if reading {
-                        theme::text_muted()
-                    } else {
-                        theme::text_dim()
-                    })
-                    .child(message),
-            )
-            .into_any_element()
-    }
+            .flex_col()
+            .child(header);
 
-    /// Previous versus current attempt evidence for the selected step/task,
-    /// with a step selector built from the pinned flow. Missing archive copies
-    /// are a sentence, never an empty table.
-    fn render_attempt_compare(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.attempt_step.clone();
-        let compare = selected.as_deref().and_then(|step| self.attempts.get(step));
+        if !expanded {
+            return Some(root.into_any_element());
+        }
+
         let mut chips = div()
             .flex()
             .items_center()
             .gap(px(6.))
             .min_w(px(0.))
-            .overflow_hidden();
-        for step in &self.attempt_steps {
-            let id = step.id.clone();
-            let selector = format!("flow-attempt-step-{}", sanitize(&id));
-            let selected = selected.as_deref() == Some(id.as_str());
-            let label = format!("Compare attempts for step {id}");
+            .flex_wrap();
+        for id in &step_ids {
+            let selector = format!("flow-attempt-step-{}", sanitize(id));
+            let is_selected = selected == *id;
+            let label = format!("Show attempt record for step {id}");
             let click_label = id.clone();
             let key_label = id.clone();
             chips = chips.child(
@@ -1287,7 +1344,7 @@ impl ChangesScreen {
                     .id(SharedString::from(selector.clone()))
                     .debug_selector(move || selector.clone())
                     .a11y_button(label)
-                    .aria_selected(selected)
+                    .aria_selected(is_selected)
                     .tab_index(0)
                     .focus_visible(|style| style.bg(theme::raised()))
                     .test_support()
@@ -1299,17 +1356,17 @@ impl ChangesScreen {
                     .items_center()
                     .rounded(px(5.))
                     .border_1()
-                    .border_color(if selected {
+                    .border_color(if is_selected {
                         theme::accent()
                     } else {
                         theme::hairline()
                     })
-                    .when(selected, |chip| chip.bg(theme::raised()))
-                    .when(!selected, |chip| {
+                    .when(is_selected, |chip| chip.bg(theme::raised()))
+                    .when(!is_selected, |chip| {
                         chip.hover(|style| style.bg(theme::raised()))
                     })
                     .text_size(px(theme::font_row_meta()))
-                    .text_color(if selected {
+                    .text_color(if is_selected {
                         theme::text()
                     } else {
                         theme::text_muted()
@@ -1325,72 +1382,121 @@ impl ChangesScreen {
                             cx.notify();
                         }
                     }))
-                    .child(id),
+                    .child(id.clone()),
             );
         }
+
+        let has_output = compare
+            .and_then(|compare| {
+                compare
+                    .previous
+                    .record()
+                    .into_iter()
+                    .chain(compare.current.record())
+                    .find(|record| {
+                        record
+                            .output
+                            .as_deref()
+                            .is_some_and(|out| !out.trim().is_empty())
+                    })
+                    .cloned()
+            })
+            .is_some();
+
         let body: AnyElement = match compare {
-            Some(compare) => div()
-                .flex()
-                .flex_row()
-                .gap(px(12.))
-                .min_w(px(0.))
-                .child(attempt_column(
-                    "Previous",
-                    "flow-attempt-previous",
-                    &compare.previous,
-                ))
-                .child(attempt_column(
-                    "Current",
+            Some(compare) => match (compare.previous.record(), compare.current.record()) {
+                (Some(previous), Some(current)) => div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(12.))
+                    .min_w(px(0.))
+                    .child(attempt_record_card(
+                        "Previous attempt",
+                        "flow-attempt-previous",
+                        previous,
+                        self.attempt_output_open,
+                    ))
+                    .child(attempt_record_card(
+                        "Latest attempt",
+                        "flow-attempt-current",
+                        current,
+                        self.attempt_output_open,
+                    ))
+                    .into_any_element(),
+                (None, Some(current)) => attempt_record_card(
+                    "Latest attempt",
                     "flow-attempt-current",
-                    &compare.current,
-                ))
-                .into_any_element(),
-            None if self.attempt_steps.is_empty() => {
-                quiet_line("No per-task step in the pinned flow to compare attempts for.")
-            }
-            None => quiet_line("No attempt record for the selected step."),
+                    current,
+                    self.attempt_output_open,
+                ),
+                (Some(previous), None) => attempt_record_card(
+                    "Latest attempt",
+                    "flow-attempt-current",
+                    previous,
+                    self.attempt_output_open,
+                ),
+                (None, None) => quiet_line("No attempt record for this step yet."),
+            },
+            None => quiet_line("No attempt record for this step yet."),
         };
-        div()
-            .id("flow-attempt-compare")
-            .debug_selector(|| "flow-attempt-compare".into())
-            .flex_shrink_0()
-            .w_full()
-            .min_w(px(0.))
+
+        let mut details = div()
             .px(px(theme::scaled(shell::DETAIL_PADDING)))
-            .py(px(8.))
-            .bg(theme::surface())
-            .border_b_1()
-            .border_color(theme::hairline())
+            .pb(px(8.))
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(
+            .child(chips);
+        if has_output {
+            details = details.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(theme::font_label()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_dim())
-                            .child("Attempts"),
-                    )
-                    .child(chips),
-            )
-            .child(
-                div()
-                    .id("flow-attempt-compare-body")
-                    .flex()
-                    .flex_col()
-                    .min_w(px(0.))
-                    .max_h(px(theme::scaled(120.)))
-                    .overflow_y_scroll()
-                    .child(body),
-            )
-            .into_any_element()
+                    .id("flow-attempt-output-toggle")
+                    .debug_selector(|| "flow-attempt-output-toggle".into())
+                    .a11y_button(if self.attempt_output_open {
+                        "Hide output"
+                    } else {
+                        "Show output"
+                    })
+                    .aria_expanded(self.attempt_output_open)
+                    .tab_index(0)
+                    .test_support()
+                    .flex_shrink_0()
+                    .self_start()
+                    .cursor_pointer()
+                    .text_size(px(theme::font_row_meta()))
+                    .text_color(theme::accent_ink())
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.attempt_output_open = !this.attempt_output_open;
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.attempt_output_open = !this.attempt_output_open;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(if self.attempt_output_open {
+                        "Hide output"
+                    } else {
+                        "Show output"
+                    }),
+            );
+        }
+        details = details.child(
+            div()
+                .id("flow-attempt-compare-body")
+                .flex()
+                .flex_col()
+                .min_w(px(0.))
+                .max_h(px(theme::scaled(240.)))
+                .overflow_y_scroll()
+                .child(body),
+        );
+
+        root = root.child(details);
+        Some(root.into_any_element())
     }
 
     /// The horizontal task rail: one real card per task, above the selected
@@ -1685,6 +1791,20 @@ impl ChangesScreen {
                     .text_color(theme::text_muted())
                     .child(bar.helper.clone()),
             );
+        if let Some(note) = self.delta.as_ref().and_then(ReviewDelta::review_bar_note) {
+            bar_div = bar_div.child(
+                div()
+                    .id("flow-review-delta-note")
+                    .debug_selector(|| "flow-review-delta-note".into())
+                    .role(Role::Status)
+                    .aria_label(note.clone())
+                    .test_support()
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.4))
+                    .text_color(theme::text_dim())
+                    .child(note),
+            );
+        }
         let reasons: Vec<String> = bar
             .actions
             .iter()
@@ -3251,53 +3371,23 @@ fn sanitize(path: &str) -> String {
         .collect()
 }
 
-/// One side of the attempt comparison: the archive's real fields and output,
-/// or the honest reason that side has no archive copy.
-fn attempt_column(title: &'static str, selector: &'static str, side: &AttemptSide) -> AnyElement {
-    let (lines, accessible) = match side {
-        AttemptSide::Record(record) => {
-            let mut lines = vec![
-                record.source_label(),
-                format!("{} · {}", record.identity(), record.outcome),
-            ];
-            if record.duration_ms > 0 {
-                lines.push(format!("{} ms", record.duration_ms));
-            }
-            if !record.started.is_empty() || !record.finished.is_empty() {
-                lines.push(format!(
-                    "started {} · finished {}",
-                    if record.started.is_empty() {
-                        "—"
-                    } else {
-                        record.started.as_str()
-                    },
-                    if record.finished.is_empty() {
-                        "—"
-                    } else {
-                        record.finished.as_str()
-                    }
-                ));
-            }
-            if let Some(command) = &record.command {
-                lines.push(format!("Command: {command}"));
-            }
-            if let Some(exit_code) = record.exit_code {
-                lines.push(format!("Exit code: {exit_code}"));
-            }
-            if let Some(output) = &record.output {
-                lines.push("Output:".to_owned());
-                lines.extend(output.lines().map(str::to_owned));
-            }
-            let text = format!("{title}\n{}", lines.join("\n"));
-            (lines, text)
-        }
-        AttemptSide::Missing { reason } => {
-            let lines = vec![reason.clone()];
-            let text = format!("{title}\n{reason}");
-            (lines, text)
-        }
-    };
-    let mut column = div()
+fn attempt_record_card(
+    title: &'static str,
+    selector: &'static str,
+    record: &AttemptRecord,
+    show_output: bool,
+) -> AnyElement {
+    let lines = changes_model::attempt_detail_lines(record);
+    let mut accessible = format!("{title}: {}", lines.join(". "));
+    let show_body_output = show_output
+        && record
+            .output
+            .as_deref()
+            .is_some_and(|out| !out.trim().is_empty());
+    if show_body_output && let Some(output) = &record.output {
+        accessible.push_str(&format!(". Output: {output}"));
+    }
+    let mut card = div()
         .id(selector)
         .debug_selector(move || selector.to_owned())
         .role(Role::Status)
@@ -3307,7 +3397,7 @@ fn attempt_column(title: &'static str, selector: &'static str, side: &AttemptSid
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(px(3.))
         .child(
             div()
                 .text_size(px(theme::font_row_meta()))
@@ -3316,20 +3406,31 @@ fn attempt_column(title: &'static str, selector: &'static str, side: &AttemptSid
                 .child(title),
         );
     for line in lines {
-        column = column.child(
+        card = card.child(
             div()
                 .min_w(px(0.))
-                .text_size(px(theme::font_mono_meta()))
-                .line_height(relative(1.45))
-                .text_color(if side.record().is_some() {
-                    theme::text_dim()
-                } else {
-                    theme::text_muted()
-                })
+                .text_size(px(theme::font_row_meta()))
+                .line_height(relative(1.4))
+                .text_color(theme::text_dim())
                 .child(line),
         );
     }
-    column.into_any_element()
+    if show_body_output && let Some(output) = &record.output {
+        card = card.child(
+            div()
+                .mt(px(3.))
+                .rounded(px(5.))
+                .bg(theme::well())
+                .px(px(8.))
+                .py(px(6.))
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_mono_meta()))
+                .line_height(relative(1.45))
+                .text_color(theme::text_dim())
+                .child(output.clone()),
+        );
+    }
+    card.into_any_element()
 }
 
 /// The one quiet line a state shows, with its own debug selector.

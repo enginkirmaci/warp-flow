@@ -726,26 +726,31 @@ fn seed_review_desk_repo(home: &Path) -> (PathBuf, String) {
          Return the spawn error.\n",
     )
     .expect("finding");
-    let evidence = |attempt: u32, output: &str| {
+    let evidence = |step: &str, attempt: u32, output: &str| {
         format!(
-            "---\nstep: code\ntask: 01\nkind: harness\nattempt: {attempt}\nround: {attempt}\n\
+            "---\nstep: {step}\ntask: 01\nkind: harness\nattempt: {attempt}\nround: {attempt}\n\
              outcome: done\nstarted: 2026-12-19T10:0{attempt}:00Z\n\
              finished: 2026-12-19T10:0{attempt}:01Z\nduration_ms: {}\n---\n\n\
-             # Step evidence: code · task 01\n\nAttempt {attempt} · round {attempt} · done\n\n\
+             # Step evidence: {step} · task 01\n\nAttempt {attempt} · round {attempt} · done\n\n\
              ## Output (last 20 lines)\n\n{output}\n",
             attempt * 100
         )
     };
     fs::write(
         issue.join("attempts/code-task-01-a1.md"),
-        evidence(1, "old code output"),
+        evidence("code", 1, "old code output"),
     )
     .expect("first code archive");
     fs::write(
         issue.join("attempts/code-task-01-a2.md"),
-        evidence(2, "new code output"),
+        evidence("code", 2, "new code output"),
     )
     .expect("second code archive");
+    fs::write(
+        issue.join("attempts/lint-task-01-a1.md"),
+        evidence("lint", 1, "lint clean"),
+    )
+    .expect("single lint archive");
     // One commit after the archived review, changing a second file.
     run_git(&repo, &["checkout", "agent/01-first"]);
     fs::write(repo.join("src/extra.rs"), "one\ntwo\n").expect("second branch file");
@@ -911,7 +916,14 @@ fn the_changes_desk_shows_the_real_review_delta_findings_and_attempt_compare(
     let (repo, reviewed) = seed_review_desk_repo(&home);
 
     let (screen, cx) = open_screen(cx, screen_run(&repo));
-    assert!(cx.debug_bounds("flow-review-delta").is_some());
+    assert!(
+        cx.debug_bounds("flow-review-delta").is_none(),
+        "the standalone Review delta band no longer sits above the diff"
+    );
+    assert!(
+        cx.debug_bounds("flow-review-delta-note").is_some(),
+        "an archived review shows a quiet note inside the review bar"
+    );
 
     let delta = screen
         .read_with(cx, |screen, _| screen.review_delta_for_probe().cloned())
@@ -935,10 +947,10 @@ fn the_changes_desk_shows_the_real_review_delta_findings_and_attempt_compare(
     }
     assert!(
         has_label_containing(cx, "Last reviewed"),
-        "the banner names the reviewed commit: {:?}",
+        "the review note names the reviewed commit: {:?}",
         labels(cx)
     );
-    assert!(has_label_containing(cx, &reviewed));
+    assert!(has_label_containing(cx, &reviewed[..8]));
     assert!(has_label_containing(cx, "1 commit since"));
 
     let findings = screen.read_with(cx, |screen, _| screen.findings_for_probe().to_vec());
@@ -980,26 +992,53 @@ fn the_changes_desk_shows_the_real_review_delta_findings_and_attempt_compare(
             .map(str::to_owned)),
         Some("code".to_owned())
     );
+
     assert!(cx.debug_bounds("flow-attempt-compare").is_some());
+    assert!(cx.debug_bounds("flow-attempt-toggle").is_some());
+    assert!(
+        cx.debug_bounds("flow-attempt-previous").is_none()
+            && cx.debug_bounds("flow-attempt-current").is_none(),
+        "attempt details start collapsed so the diff leads"
+    );
+    let collapsed = cx
+        .debug_bounds("flow-attempt-compare")
+        .expect("compare strip");
+    assert!(
+        collapsed.size.height < px(48.),
+        "the collapsed strip is one compact line: {collapsed:?}"
+    );
+    assert!(has_label_containing(cx, "attempt 2"));
+
+    click(cx, "flow-attempt-toggle");
     assert!(cx.debug_bounds("flow-attempt-previous").is_some());
     assert!(cx.debug_bounds("flow-attempt-current").is_some());
-    assert!(has_label_containing(cx, "attempts/code-task-01-a1.md"));
-    assert!(has_label_containing(cx, "attempts/code-task-01-a2.md"));
+    assert!(has_label_containing(cx, "Attempt 1 · done"));
+    assert!(has_label_containing(cx, "Attempt 2 · done"));
+    assert!(
+        !has_label_containing(cx, "attempts/code-task-01")
+            && !has_label_containing(cx, "old code output"),
+        "expanded summary drops file paths and keeps raw output behind its toggle"
+    );
+
+    click(cx, "flow-attempt-output-toggle");
     assert!(has_label_containing(cx, "old code output"));
     assert!(has_label_containing(cx, "new code output"));
 
-    // The step selector switches the comparison to another per-task step.
-    click(cx, "flow-attempt-step-review");
+    assert!(
+        cx.debug_bounds("flow-attempt-step-review").is_none(),
+        "a step with no attempt record is not offered as a dead chip"
+    );
+    click(cx, "flow-attempt-step-lint");
     assert_eq!(
         screen.read_with(cx, |screen, _| screen
             .selected_attempt_step_for_probe()
             .map(str::to_owned)),
-        Some("review".to_owned())
+        Some("lint".to_owned())
     );
     assert!(
-        has_label_containing(cx, "No attempt archive or step record"),
-        "the review step's missing evidence is a sentence, not an empty table: {:?}",
-        labels(cx)
+        cx.debug_bounds("flow-attempt-current").is_some()
+            && cx.debug_bounds("flow-attempt-previous").is_none(),
+        "a single attempt renders one clean summary without an empty Previous column"
     );
 
     // Clicking the finding opens its real file in the diff.

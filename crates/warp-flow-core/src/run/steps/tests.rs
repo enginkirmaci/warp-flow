@@ -121,6 +121,19 @@ impl Harness for MixedHarness {
     }
 }
 
+/// A harness whose `disable_mcp` switch is cleanly refused by the door before
+/// any session is created — retrying it cannot change the outcome.
+#[derive(Clone)]
+struct McpRefusedHarness;
+
+impl Harness for McpRefusedHarness {
+    fn run(&mut self, _request: &StepRequest) -> Result<StepOutcome> {
+        Err(Error::McpDisableRefused {
+            reason: "harness `dsh` refused `mcp_set`: unsupported mcp_servers".to_owned(),
+        })
+    }
+}
+
 /// A harness that reports the door unavailable when its session is asked to
 /// start — the same typed outcome a factory that cannot connect returns.
 #[derive(Clone)]
@@ -1508,6 +1521,70 @@ skill = "code"
     assert!(
         repair.contains("the door connection closed"),
         "the failed attempt's repair names the transport loss: {repair}"
+    );
+}
+
+#[test]
+fn an_mcp_disable_refusal_blocks_after_one_attempt_without_spending_the_budget() {
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+harness = "dsh"
+disable_mcp = true
+"#,
+    );
+    let run_dir = TempDir::new();
+    let issue_path = issue(&run_dir);
+    let mut config = RunnerConfig::new(&issue_path, workflow.clone(), McpRefusedHarness);
+    config.max_attempts = 3;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    let record = run_md(&issue_path);
+    let blocked_rows = record
+        .body
+        .lines()
+        .filter(|line| line.starts_with("| code | - |") && line.contains("| blocked |"))
+        .count();
+    assert_eq!(
+        blocked_rows, 1,
+        "a deterministic mcp_set refusal never burns three attempts: {record}"
+    );
+    assert!(issue_path.join("repairs/01.md").is_file());
+    assert!(
+        !issue_path.join("repairs/02.md").exists(),
+        "only one repair is written for the deterministic refusal"
+    );
+    let repair = fs::read_to_string(issue_path.join("repairs/01.md")).expect("repair");
+    assert!(repair.contains("Disable MCP"), "{repair}");
+
+    let inline_dir = TempDir::new();
+    let inline_issue = issue(&inline_dir);
+    let mut inline_config = RunnerConfig::new(&inline_issue, workflow, McpRefusedHarness);
+    inline_config.max_attempts = 3;
+    inline_config.log = Box::new(MemoryLog::new());
+    let mut inline_runner = Runner::new(inline_config).expect("inline runner");
+    let step = inline_runner.workflow.step("code").cloned().expect("step");
+    let outcome = inline_runner
+        .run_step(&step, None)
+        .expect("inline refusal blocks cleanly");
+    assert!(matches!(outcome, StepRun::Blocked));
+    let inline_record = run_md(&inline_issue);
+    assert_eq!(
+        inline_record
+            .body
+            .lines()
+            .filter(|line| line.starts_with("| code | - |") && line.contains("| blocked |"))
+            .count(),
+        1,
+        "inline refusal also records one attempt only: {inline_record}"
     );
 }
 

@@ -813,6 +813,20 @@ impl WorkflowScreen {
                 )
                 .into_any_element(),
             );
+            if step.harness.as_deref() == Some("dsh") {
+                body = body.child(
+                    div()
+                        .debug_selector(|| "flow-step-disable-mcp-dsh-note".into())
+                        .text_size(px(theme::font_row_meta()))
+                        .line_height(relative(1.4))
+                        .text_color(if step.disable_mcp {
+                            theme::DANGER
+                        } else {
+                            theme::text_muted()
+                        })
+                        .child("DSH cannot switch MCP servers off at runtime; Disable MCP on a DSH step fails closed before any session starts."),
+                );
+            }
         }
         let mut rows: Vec<(&'static str, &'static str, Option<Entity<InputState>>)> = Vec::new();
         if step.kind == StepKind::Gate {

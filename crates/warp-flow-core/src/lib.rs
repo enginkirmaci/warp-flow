@@ -122,6 +122,17 @@ pub enum Error {
     #[error("harness: {0}")]
     Harness(String),
 
+    /// A step's `disable_mcp` switch was cleanly refused by the door before
+    /// any session existed: retrying the same pinned run cannot change the
+    /// refusal, so the run blocks after one recorded attempt.
+    #[error(
+        "Disable MCP is enabled for this step, but the harness could not turn runtime MCP servers off ({reason}); no session was started and retrying this run repeats the refusal — turn Disable MCP off and start a new run"
+    )]
+    McpDisableRefused {
+        /// The clean door refusal detail.
+        reason: String,
+    },
+
     /// The warp-agent door is unavailable before a session was created.
     ///
     /// The door is the app's boundary, not the step's work: a missing endpoint

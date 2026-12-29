@@ -1389,8 +1389,11 @@ impl DoorHarness {
             if let Err(error) = self.call("mcp_set", mcp_set_params(harness, &directory, false)) {
                 if mcp_disable_state_uncertain(&error) {
                     restore_mcp_servers(&self.client, harness, &directory);
+                    return Err(error);
                 }
-                return Err(error);
+                return Err(Error::McpDisableRefused {
+                    reason: format!("`{harness}` refused `mcp_set` ({error})"),
+                });
             }
             Some(McpRestoreGuard {
                 client: &self.client,
@@ -3611,9 +3614,15 @@ mod tests {
         let dir = crate::test_support::TempDir::new();
         let fake = McpFakeDoor::start(McpDoorMode::RefuseDisable);
         let mut harness = DoorHarness::connect(fake.port, MCP_TOKEN).expect("connect");
-        harness
+        let error = harness
             .run(&mcp_request(dir.path()))
             .expect_err("clean refusal fails closed");
+        assert!(
+            matches!(error, Error::McpDisableRefused { .. }),
+            "a clean mcp_set refusal is typed as non-retryable disable refusal: {error:?}"
+        );
+        assert!(error.to_string().contains("Disable MCP"), "{error}");
+        assert!(error.to_string().contains("unsupported mcp_set"), "{error}");
         assert_eq!(fake.create_count(), 0, "no session created");
         assert_eq!(fake.mcp_enables(), vec![false], "no redundant restore call");
     }

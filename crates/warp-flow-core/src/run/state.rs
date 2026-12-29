@@ -670,7 +670,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
             return Err(Error::Run("max_attempts must be at least 1".to_owned()));
         }
         workflow.validate()?;
-        crate::prepare::validate_runtime_readiness(&workflow)?;
+        // Runner builds on a pinned graph; never block an existing pin on the
+        // fresh-pin-only disable-mcp harness rule (abandon resumes here too).
+        crate::prepare::validate_runtime_readiness(&workflow, true)?;
         if let Some(policy) = &policy {
             policy.validate(&workflow, &workflow.name)?;
         }

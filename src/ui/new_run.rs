@@ -339,7 +339,10 @@ fn flow_pin_problem(graph: &Workflow) -> Option<String> {
             finding.severity.is_blocking()
                 && matches!(
                     finding.code,
-                    "produces-collision" | "produces-reserved" | "gate-timeout-zero"
+                    "produces-collision"
+                        | "produces-reserved"
+                        | "gate-timeout-zero"
+                        | "disable-mcp-unsupported-harness"
                 )
         })
         .map(|finding| finding.message)
