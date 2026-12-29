@@ -434,11 +434,17 @@ impl FlowApp {
             }
         }
         if let Some(question) = &prep.question {
-            // Only the body is the editor's source; the path is not content.
+            // The editor slot holds the single brief (or question body) the
+            // question card renders inline; its path is not content.
+            let source = self
+                .snapshot
+                .find(&prep.key)
+                .map(|run| run_question::question_doc_source(run, question))
+                .unwrap_or_else(|| run_question::question_markdown(&question.body));
             ensure_document(
                 &mut self.run_ui.question,
                 &prep.key,
-                run_question::question_markdown(&question.body),
+                source,
                 self.run_ui.issue.clone(),
                 window,
                 cx,
@@ -547,21 +553,12 @@ impl FlowApp {
         let host = self.host_snapshot.run(&run.dir).cloned();
         let phase = host.as_ref().map(|host_run| host_run.phase);
         let question = run.question.as_ref();
-        let question_doc = self
-            .run_ui
-            .question
-            .as_ref()
-            .map(crate::ui::window::DocSlot::editor);
         let current = run.current_step_and_task().0;
         let selected = self.view_state.resolve_step(
             &run.key,
             run.steps.iter().map(|step| step.id.clone()),
             Some(current.as_str()),
         );
-        // The Run tab is a stack of edge-to-edge bands. Each band owns its
-        // inner padding; the page itself has no gutter, so the question band,
-        // step banner and record groups reach both edges as in the OpenDesign
-        // E2 workspace.
         let mut column = div().flex().flex_col().w_full();
 
         for error in run_error_lines(self.run_ui.action_error.as_deref(), host.as_ref()) {
@@ -586,69 +583,110 @@ impl FlowApp {
             );
         }
         let paused = is_paused(run, phase);
-        if question.is_some() && !run.status.is_terminal() {
-            // The waiting question is the focus; a pause asked while the run
-            // waited stays visible above it.
-            if paused {
-                column = column.child(self.render_paused_focus(run, host.as_ref(), cx));
-            }
-            if let Some(question) = question {
-                column = column.child(self.render_waiting_card(
-                    run,
-                    question,
-                    question_doc,
-                    phase,
-                    window,
-                    cx,
-                ));
-            }
-        } else if let Some(focus) = self.render_state_focus(run, host.as_ref(), cx) {
-            column = column.child(focus);
-        }
-        if let Some(band) = self.render_run_preflight(run, phase, cx) {
-            column = column.child(band);
-        }
-        if let Some(budget) = run.attempt_budget {
-            let label = format!(
-                "Attempt budget: {budget} · {}",
-                count_word(run.attempts, "recorded attempt")
-            );
-            column = column.child(
-                div()
-                    .id("flow-run-budget")
-                    .debug_selector(|| "flow-run-budget".into())
-                    .role(gpui::Role::Status)
-                    .aria_label(label.clone())
-                    .test_support()
-                    .w_full()
-                    .px(px(theme::scaled(20.)))
-                    .pb(px(theme::scaled(8.)))
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child(label),
-            );
-        }
-        if let Some(band) = agent_fallback_band(run) {
-            column = column.child(band);
-        }
-
-        // A Needs triage band already carries the entry step and its brief;
-        // the separate record only returns when another step is selected.
-        let triage_owns_entry = run.status == RunState::NeedsTriage
-            && question.is_none()
-            && run_triage::entry_step(run)
-                .is_some_and(|step| selected.as_deref() == Some(step.id.as_str()));
-        if !triage_owns_entry && let Some(record) = self.render_selected_step_record(run, cx) {
-            column = column.child(record);
-        }
-        if let Some(note) = &run.workflow_note {
-            column = column.child(
+        let workflow_band = || {
+            run.workflow_note.as_ref().map(|note| {
                 div()
                     .w_full()
                     .px(px(theme::scaled(20.)))
                     .py(px(theme::scaled(12.)))
-                    .child(workflow_note_row(note)),
+                    .child(workflow_note_row(note))
+                    .into_any_element()
+            })
+        };
+
+        // Concept A center: an open question on its own step renders the full
+        // brief once above a pinned answer bar (no second copy of the spec
+        // below). Inspecting another step shows that record with a quiet way
+        // back to the question.
+        let question_on_step = question.filter(|q| {
+            !run.status.is_terminal() && selected.as_deref() == Some(q.asked_by.as_str())
+        });
+        let mut pinned_answer: Option<AnyElement> = None;
+        if let Some(q) = question_on_step {
+            if paused {
+                column = column.child(self.render_paused_focus(run, host.as_ref(), cx));
+            }
+            if let Some(band) = agent_fallback_band(run) {
+                column = column.child(band);
+            }
+            column = column.child(self.render_question_context(run, q, cx));
+            column = column.children(workflow_band());
+            pinned_answer = Some(self.render_question_answer_bar(run, q, phase, window, cx));
+        } else if let Some(q) = question.filter(|_| !run.status.is_terminal()) {
+            let q_step = q.asked_by.clone();
+            let q_task = q
+                .task
+                .as_deref()
+                .and_then(|task| task.trim().parse::<u32>().ok());
+            column = column.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::scaled(10.)))
+                    .px(px(theme::scaled(20.)))
+                    .py(px(theme::scaled(8.)))
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .child(
+                        div()
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_muted())
+                            .child(format!("Decision waiting on you: {}", q.asked_by)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("flow-return-to-question")
+                            .debug_selector(|| "flow-return-to-question".into())
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Return to {q_step} question"))
+                            .test_support()
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|style| style.bg(theme::raised()))
+                            .rounded(px(5.))
+                            .px(px(theme::scaled(8.)))
+                            .py(px(theme::scaled(3.)))
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::accent_ink())
+                            .hover(|style| style.bg(theme::raised()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.select_rail_step(q_step.clone(), q_task, window, cx);
+                            }))
+                            .child("Return to answer"),
+                    ),
             );
+            if let Some(band) = agent_fallback_band(run) {
+                column = column.child(band);
+            }
+            if let Some(record) = self.render_selected_step_record(run, window, cx) {
+                column = column.child(record);
+            }
+            column = column.children(workflow_band());
+        } else {
+            if let Some(focus) = self.render_state_focus(run, host.as_ref(), cx) {
+                column = column.child(focus);
+            }
+            if let Some(band) = self.render_run_preflight(run, phase, cx) {
+                column = column.child(band);
+            }
+            if let Some(band) = agent_fallback_band(run) {
+                column = column.child(band);
+            }
+            // A Needs triage band already carries the entry step and its brief;
+            // the separate record only returns when another step is selected.
+            let triage_owns_entry = run.status == RunState::NeedsTriage
+                && question.is_none()
+                && run_triage::entry_step(run)
+                    .is_some_and(|step| selected.as_deref() == Some(step.id.as_str()));
+            if !triage_owns_entry
+                && let Some(record) = self.render_selected_step_record(run, window, cx)
+            {
+                column = column.child(record);
+            }
+            column = column.children(workflow_band());
         }
 
         let scroll = div()
@@ -659,23 +697,32 @@ impl FlowApp {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.run_scroll)
             .track_focus(&self.run_focus)
             .bg(theme::well())
+            .child(column);
+
+        let mut center = div()
+            .id("flow-run-center")
+            .debug_selector(|| "flow-run-center".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .bg(theme::well())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_run_key(event, window, cx);
             }))
-            .child(column);
+            .child(scroll);
+        if let Some(bar) = pinned_answer {
+            center = center.child(div().flex_shrink_0().w_full().child(bar));
+        }
 
         let detail_width = self.detail_width(window);
-        let collapsed = self.view_state.rail_collapsed();
-        let rail_width = if collapsed {
-            theme::scaled(run_rail::MINI_RAIL_WIDTH)
-        } else {
-            detail_width * self.view_state.rail_ratio()
-        };
+        let rail_width = detail_width * self.view_state.rail_ratio();
 
         let mut body = div()
             .id("flow-run")
@@ -715,54 +762,52 @@ impl FlowApp {
                     }
                 }),
             )
-            .child(scroll);
+            .child(center);
 
-        if !collapsed {
-            let ratio = self.view_state.rail_ratio();
-            let separator = div()
-                .id("flow-rail-separator")
-                .debug_selector(|| "flow-rail-separator".into())
-                .role(gpui::Role::Splitter)
-                .aria_label("Resize the Steps rail")
-                .aria_orientation(gpui::Orientation::Vertical)
-                .aria_numeric_value(f64::from(ratio * 100.0))
-                .aria_min_numeric_value(f64::from(RAIL_RATIO_MIN * 100.0))
-                .aria_max_numeric_value(f64::from(RAIL_RATIO_MAX * 100.0))
-                .aria_value(format!("{}%", (ratio * 100.0).round() as i32))
-                .test_support()
-                .track_focus(&self.rail_focus)
-                .cursor_col_resize()
-                .flex()
-                .flex_row()
-                .justify_center()
-                .flex_shrink_0()
-                .w(px(theme::scaled(6.)))
-                .h_full()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.rail_resizing = true;
-                        window.focus(&this.rail_focus, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    let mut ratio = this.view_state.rail_ratio();
-                    match event.keystroke.key.as_str() {
-                        "left" => ratio += 0.02,
-                        "right" => ratio -= 0.02,
-                        "home" => ratio = RAIL_RATIO_MAX,
-                        "end" => ratio = RAIL_RATIO_MIN,
-                        _ => return,
-                    }
-                    this.view_state.set_rail_ratio(ratio);
+        let ratio = self.view_state.rail_ratio();
+        let separator = div()
+            .id("flow-rail-separator")
+            .debug_selector(|| "flow-rail-separator".into())
+            .role(gpui::Role::Splitter)
+            .aria_label("Resize the Steps rail")
+            .aria_orientation(gpui::Orientation::Vertical)
+            .aria_numeric_value(f64::from(ratio * 100.0))
+            .aria_min_numeric_value(f64::from(RAIL_RATIO_MIN * 100.0))
+            .aria_max_numeric_value(f64::from(RAIL_RATIO_MAX * 100.0))
+            .aria_value(format!("{}%", (ratio * 100.0).round() as i32))
+            .test_support()
+            .track_focus(&self.rail_focus)
+            .cursor_col_resize()
+            .flex()
+            .flex_row()
+            .justify_center()
+            .flex_shrink_0()
+            .w(px(theme::scaled(6.)))
+            .h_full()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.rail_resizing = true;
+                    window.focus(&this.rail_focus, cx);
                     cx.stop_propagation();
                     cx.notify();
-                }))
-                .child(div().w(px(1.)).h_full().bg(theme::hairline()));
-            body = body.child(separator);
-        }
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let mut ratio = this.view_state.rail_ratio();
+                match event.keystroke.key.as_str() {
+                    "left" => ratio += 0.02,
+                    "right" => ratio -= 0.02,
+                    "home" => ratio = RAIL_RATIO_MAX,
+                    "end" => ratio = RAIL_RATIO_MIN,
+                    _ => return,
+                }
+                this.view_state.set_rail_ratio(ratio);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(div().w(px(1.)).h_full().bg(theme::hairline()));
+        body = body.child(separator);
 
         body.child(self.render_run_rail(run, selected.as_deref(), rail_width, window, cx))
             .into_any_element()
@@ -890,11 +935,10 @@ impl FlowApp {
     ) -> Option<AnyElement> {
         let phase = host.map(|host| host.phase);
         if run.status.is_terminal() {
-            return Some(if matches!(run.status, RunState::Done | RunState::Merged) {
-                self.render_landed_focus(run)
-            } else {
-                self.render_closed_focus(run)
-            });
+            return match run.status {
+                RunState::Done | RunState::Merged => None,
+                _ => Some(self.render_closed_focus(run)),
+            };
         }
         if is_blocked(run, phase) {
             if is_held(run) {
@@ -1422,59 +1466,6 @@ impl FlowApp {
         }
         self.with_focus_action(band, run, plan, cx)
             .into_any_element()
-    }
-
-    /// Landed: only facts the record actually carries.
-    fn render_landed_focus(&self, run: &Run) -> AnyElement {
-        let mut band = focus_band("flow-run-focus-landed").child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(icon(
-                    "icons/icon-check.svg",
-                    px(theme::icon_small()),
-                    theme::OK,
-                ))
-                .child(
-                    div()
-                        .text_size(px(theme::font_body()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child("Landed"),
-                )
-                .child(
-                    div()
-                        .id("flow-run-focus-state")
-                        .debug_selector(|| "flow-run-focus-state".into())
-                        .role(gpui::Role::Status)
-                        .aria_label(format!("Run state: {}", run.status.as_str()))
-                        .test_support()
-                        .text_size(px(theme::font_sub()))
-                        .text_color(theme::text_muted())
-                        .child(run.status.as_str().to_owned()),
-                )
-                .child(div().flex_1())
-                .child(head_mono(run.workflow.clone())),
-        );
-        if !run.workflow.trim().is_empty() && run.workflow.trim() != "—" {
-            band = band.child(focus_fact(format!("Flow: {}", run.workflow)));
-        }
-        if run.tasks_total > 0 {
-            band = band.child(focus_fact(format!(
-                "Recorded tasks: {}/{}",
-                run.tasks_done, run.tasks_total
-            )));
-        }
-        band = band.child(focus_fact(format!("Recorded attempts: {}", run.attempts)));
-        if let Some(age) = run.age() {
-            band = band.child(focus_fact(if age == "now" {
-                "Updated now".to_owned()
-            } else {
-                format!("Updated {age} ago")
-            }));
-        }
-        band.into_any_element()
     }
 
     /// A closed run that did not land: the real status and its recorded facts.

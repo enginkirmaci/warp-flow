@@ -407,6 +407,18 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
         cx.debug_bounds("flow-run-start").is_none(),
         "Start leaves while the run is driven"
     );
+    for _ in 0..40 {
+        cx.executor().advance_clock(host::POLL_INTERVAL);
+        settle(cx);
+        if cx.debug_bounds("flow-record-log-live-0").is_some() {
+            break;
+        }
+        if cx.debug_bounds("flow-record-log").is_none()
+            && cx.debug_bounds("flow-record-tab-history").is_some()
+        {
+            click(cx, "flow-record-tab-history");
+        }
+    }
     pump_until_selector(
         cx,
         "flow-record-log-live-0",
@@ -421,6 +433,9 @@ fn start_pause_resume_done_follows_the_host_and_shows_the_live_log(cx: &mut Test
         "the driven run is not restated as a title-bar chip"
     );
 
+    if cx.debug_bounds("flow-run-pause").is_none() {
+        open_run_menu(cx);
+    }
     click(cx, "flow-run-pause");
     pump_until_phase(cx, &page, &issue, "the run to pause", |phase| {
         phase == Phase::Paused

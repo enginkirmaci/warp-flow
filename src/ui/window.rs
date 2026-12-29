@@ -1702,23 +1702,6 @@ impl FlowApp {
         cx.notify();
     }
 
-    /// Expand or collapse one changed file's inline diff in the selected-step
-    /// record. The expansion lives in the foundation view state, and choosing
-    /// a file is navigation: the view being left is pushed so Back restores
-    /// the expansion the person had before.
-    pub(crate) fn toggle_run_record_file(
-        &mut self,
-        path: impl Into<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(key) = self.selected_run.clone() else {
-            return;
-        };
-        self.push_history();
-        self.view_state.toggle_file(&key, path);
-        cx.notify();
-    }
-
     /// Select a task on the Changes desk, pushing the view being left so Back
     /// returns to the previous selection. Selecting the already-stored task is
     /// not navigation and adds no entry.

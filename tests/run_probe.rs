@@ -295,6 +295,8 @@ fn the_selected_step_record_shows_only_its_own_sessions_and_expands_them(cx: &mu
     click(cx, "flow-card-repo-a-run-sessions");
     assert!(cx.debug_bounds("flow-run").is_some());
     assert!(cx.debug_bounds("flow-run-sessions").is_none());
+    wait_for_bounds(cx, "flow-record-tab-artifacts");
+    click(cx, "flow-record-tab-artifacts");
     wait_for_bounds(cx, "flow-record-artifact-sessions-code-task-01-md");
     assert!(
         cx.debug_bounds("flow-record-artifact-sessions-analyze-md")
@@ -318,6 +320,8 @@ fn the_selected_step_record_shows_only_its_own_sessions_and_expands_them(cx: &mu
     // Selecting the analyze step brings only its own session.
     reveal_rail_step(cx, "plan", "analyze");
     click(cx, "flow-rail-step-analyze");
+    wait_for_bounds(cx, "flow-record-tab-artifacts");
+    click(cx, "flow-record-tab-artifacts");
     wait_for_bounds(cx, "flow-record-artifact-sessions-analyze-md");
     assert!(
         cx.debug_bounds("flow-record-artifact-sessions-code-task-01-md")
@@ -587,11 +591,8 @@ fn a_per_task_step_with_no_task_files_still_lists_its_rail_step(cx: &mut TestApp
             && cx.debug_bounds("flow-run-lane-code-01").is_none(),
         "no matrix column, note or cell is drawn without task files"
     );
-    assert!(
-        cx.debug_bounds("flow-selected-step-plan").is_some()
-            && cx.debug_bounds("flow-record-what-happened").is_some(),
-        "the selected plan step still has its real record"
-    );
+    assert!(cx.debug_bounds("flow-selected-step-plan").is_some());
+    wait_for_bounds(cx, "flow-record-what-happened");
     for old in [
         "flow-tasks",
         "flow-run-attempts",
@@ -919,20 +920,15 @@ fn the_record_task_selector_lists_real_tasks_and_selecting_scopes_history(cx: &m
         "Enter while the pane is open opens the run screen"
     );
 
-    // The task selector lists the real tasks in number order, one full-width
-    // row each, and the selected task's title and intent are shown below it.
+    // The task selector lists the real tasks as horizontal chips in number
+    // order, and the selected task's title and intent are shown beside them.
     assert!(cx.debug_bounds("flow-record-task-selector").is_some());
     let task1 = bounds(cx, "flow-record-task-01");
     let task2 = bounds(cx, "flow-record-task-02");
     let task3 = bounds(cx, "flow-record-task-03");
     assert!(
-        task1.origin.y < task2.origin.y && task2.origin.y < task3.origin.y,
-        "the real tasks are listed in number order, top to bottom"
-    );
-    assert!(
-        (task1.size.width - task2.size.width).abs() <= px(1.)
-            && (task2.size.width - task3.size.width).abs() <= px(1.),
-        "every task row is a full-width row of the same width"
+        task1.left() < task2.left() && task2.left() < task3.left(),
+        "the real task chips are laid out left to right in number order"
     );
     assert!(
         cx.update(|window, _| window.try_find_by_label("Task 03: Three").is_some()),

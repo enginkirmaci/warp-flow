@@ -109,7 +109,7 @@ impl RailView {
         match self {
             Self::Steps => "Steps",
             Self::Workflow => "Flow",
-            Self::Timeline => "Timeline",
+            Self::Timeline => "Time",
         }
     }
 }
@@ -715,7 +715,7 @@ mod tests {
         );
         assert_eq!(
             RailView::ALL.map(RailView::label),
-            ["Steps", "Flow", "Timeline"]
+            ["Steps", "Flow", "Time"]
         );
         assert_eq!(
             RailView::ALL.map(RailView::key),

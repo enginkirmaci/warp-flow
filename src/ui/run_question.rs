@@ -1,11 +1,11 @@
-//! The persistent Waiting on you card and the Open brief dialog.
+//! The open-question context, its sticky answer bar and the Open brief dialog.
 //!
-//! When a run has an open question, [`FlowApp::render_waiting_card`] draws the
-//! one full-bleed question band the Run tab keeps above the selected-step
-//! record for every selection. The band carries the real question's title and
-//! explanation, its evidence row, the real radio choices (side by side for two
-//! or three), an optional note, the primary Answer, a helper and Abandon; the
-//! selected step's record stays below it in the main column.
+//! When a run has an open question, the Run tab splits the decision into a
+//! scrollable [`FlowApp::render_question_context`] (human title, scope,
+//! explanation and the full `spec.md` / `summary.md` or question brief rendered
+//! once inline) above a pinned [`FlowApp::render_question_answer_bar`] (the real
+//! radio choices or option rows, an optional note or text area, the primary
+//! Answer, helper and the footer truth with Abandon).
 //!
 //! Engine approval questions (`kind: approve`) are radio-choice cards with real
 //! labels and consequences, and the primary button writes the literal `yes` or
@@ -31,13 +31,12 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Window,
-    div, px, relative,
+    AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Window, div,
+    px, relative,
 };
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::graph::{MAX_TEXT_ANSWER_CHARS, Trigger};
 use warpui_kit_core::{A11y as _, icon, shell};
-use warpui_kit_markdown::LiveEditorState;
 
 use crate::host::Phase;
 use crate::store::{self, Question, Run, RunKey};
@@ -451,306 +450,373 @@ fn approve_side<'a>(question: &Question, picked: &'a [String]) -> Option<&'a str
         .find(|choice| matches!(*choice, "yes" | "no"))
 }
 
-/// The shipped evidence one gate names on the card: the document's own file
-/// name and, when the scan read it, its body for the inline preview.
-struct GateEvidence<'a> {
-    /// The file name alone: `summary.md` or `spec.md`.
-    file: &'static str,
-    /// The word before it on the row: `Summary` or `Specification`.
-    word: &'static str,
-    /// The document's body (front matter stripped), `None` when the folder has
-    /// no readable copy. The plan gate's is `Run.spec`; the result gate's is
-    /// read by the scan into `Run.result_summary`.
-    body: Option<&'a str>,
-}
-
-fn gate_evidence<'a>(run: &'a Run, question: &Question) -> Option<GateEvidence<'a>> {
-    match gate_kind(question) {
-        GateKind::Result => Some(GateEvidence {
-            file: "summary.md",
-            word: "Summary",
-            body: run.result_summary.as_deref(),
-        }),
-        GateKind::Plan => Some(GateEvidence {
-            file: "spec.md",
-            word: "Specification",
-            body: (!run.spec.trim().is_empty()).then_some(run.spec.as_str()),
-        }),
-        GateKind::Other => None,
-    }
-}
-
-/// The first few non-empty content lines of a gate document for the inline
-/// preview: any `# ` heading is skipped (the card's own title and the evidence
-/// row already name it), markdown list and emphasis marks are dropped, and
-/// the preview stops at six lines or 400 characters.
-fn evidence_preview(body: &str) -> Vec<String> {
-    const MAX_LINES: usize = 6;
-    const MAX_CHARS: usize = 400;
-    let mut lines: Vec<String> = Vec::new();
-    let mut total = 0usize;
-    for raw in body.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("# ") {
-            continue;
-        }
-        let plain = trimmed
-            .trim_start_matches(['-', '*', '+', '>', ' '])
-            .trim_start_matches(['#', ' '])
-            .replace("**", "")
-            .replace(['`', '_'], "");
-        if plain.trim().is_empty() {
-            continue;
-        }
-        if lines.len() >= MAX_LINES {
-            break;
-        }
-        let remaining = MAX_CHARS.saturating_sub(total);
-        if remaining == 0 {
-            break;
-        }
-        let text = if plain.chars().count() > remaining {
-            let cut: String = plain.chars().take(remaining.saturating_sub(1)).collect();
-            format!("{}…", cut.trim_end())
-        } else {
-            plain
-        };
-        total += text.chars().count();
-        lines.push(text);
-        if total >= MAX_CHARS {
-            break;
-        }
-    }
-    lines
-}
-
-/// A document's body without its leading `---` front-matter block, when it
-/// has one. The scan's `Run.spec` is the parsed body, but `summary.md` and
-/// the brief's bodies arrive with their front matter, so the preview strips
-/// it before showing the first lines.
-fn skip_front_matter(body: &str) -> &str {
-    let Some(rest) = body.strip_prefix("---") else {
-        return body;
-    };
-    let Some(end) = rest.find("\n---") else {
-        return body;
-    };
-    let after = &rest[end + 4..];
-    after.strip_prefix('\n').unwrap_or(after)
-}
-
-/// The inline evidence of a shipped gate: the document's own file name with
-/// its file glyph and the first few lines of its body. The evidence row's
-/// `Open brief` button opens the whole brief. Missing evidence is a sentence,
-/// never a fabricated panel.
-fn evidence_preview_element(evidence: &GateEvidence<'_>) -> AnyElement {
-    let mut block = div()
-        .id("flow-question-evidence-preview")
-        .debug_selector(|| "flow-question-evidence-preview".into())
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .w_full()
-        .py(px(theme::scaled(8.)))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .flex_shrink_0()
-                .child(icon(
-                    "icons/icon-file.svg",
-                    px(theme::icon_tiny()),
-                    theme::text_muted(),
-                ))
-                .child(
-                    div()
-                        .id("flow-question-evidence-name")
-                        .debug_selector(|| "flow-question-evidence-name".into())
-                        .role(Role::Status)
-                        .aria_label(format!("{} · {}", evidence.word, evidence.file))
-                        .test_support()
-                        .text_size(px(theme::font_meta()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(format!("{} · {}", evidence.word, evidence.file)),
-                ),
-        );
-    match evidence.body {
-        Some(body) => {
-            let preview = evidence_preview(skip_front_matter(body));
-            if !preview.is_empty() {
-                let mut column = div()
-                    .id("flow-question-evidence-lines")
-                    .debug_selector(|| "flow-question-evidence-lines".into())
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .w_full()
-                    .min_w_0()
-                    .pl(px(theme::scaled(20.)))
-                    .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.45))
-                    .text_color(theme::text_dim());
-                for (index, line) in preview.iter().enumerate() {
-                    column = column.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "flow-question-evidence-line-{index}"
-                            )))
-                            .debug_selector({
-                                let selector = format!("flow-question-evidence-line-{index}");
-                                move || selector.clone()
-                            })
-                            .truncate()
-                            .child(line.clone())
-                            .child(div().size(px(1.)).debug_selector(|| {
-                                format!("flow-question-evidence-line-text-{index}")
-                            })),
-                    );
+/// The full document an open question reads above its answer bar: `spec.md`
+/// for the plan gate and `summary.md` for the result gate (falling back to the
+/// question's own body when the artifact is not on disk), and the question
+/// body for every other question. Rendered once inline; the answer bar does
+/// not repeat it.
+pub(super) fn question_doc_source(run: &Run, question: &Question) -> String {
+    if question.kind == "approve" {
+        match gate_kind(question) {
+            GateKind::Plan if !run.spec.trim().is_empty() => return run.spec.clone(),
+            GateKind::Result => {
+                if let Some(summary) = run
+                    .result_summary
+                    .clone()
+                    .filter(|summary| !summary.trim().is_empty())
+                {
+                    return summary;
                 }
-                block = block.child(column);
             }
-        }
-        None => {
-            block = block.child(
-                div()
-                    .id("flow-question-evidence-missing")
-                    .debug_selector(|| "flow-question-evidence-missing".into())
-                    .role(Role::Status)
-                    .aria_label(format!(
-                        "{} is not in this issue folder yet.",
-                        evidence.file
-                    ))
-                    .test_support()
-                    .pl(px(theme::scaled(20.)))
-                    .text_size(px(theme::font_sub()))
-                    .text_color(theme::text_muted())
-                    .child(format!(
-                        "{} is not in this issue folder yet.",
-                        evidence.file
-                    )),
-            );
+            _ => {}
         }
     }
-    block.into_any_element()
+    question_markdown(&question.body)
+}
+
+/// The human-readable heading above an open question's brief. Shipped gates
+/// name the decision in words; other questions drop a boilerplate
+/// `Question NN: ` prefix when one is present.
+fn human_question_title(question: &Question) -> String {
+    if question.kind == "approve" {
+        match gate_kind(question) {
+            GateKind::Plan => return "Plan approval".to_owned(),
+            GateKind::Result => return "Result approval".to_owned(),
+            GateKind::Other => {}
+        }
+    }
+    let clean = strip_question_number_prefix(&question.title);
+    if clean.is_empty() {
+        question.title.clone()
+    } else {
+        clean.to_owned()
+    }
+}
+
+/// Strip a leading `Question NN: ` prefix without slicing through UTF-8.
+fn strip_question_number_prefix(title: &str) -> &str {
+    let trimmed = title.trim_start();
+    if !trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("question"))
+    {
+        return title;
+    }
+    let after_word = trimmed[8..].trim_start();
+    let digits = after_word
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return title;
+    }
+    let Some(after_colon) = after_word[digits..].trim_start().strip_prefix(':') else {
+        return title;
+    };
+    let clean = after_colon.trim_start();
+    if clean.is_empty() { title } else { clean }
 }
 
 impl FlowApp {
-    // ---- the waiting question card -----------------------------------------
+    // ---- the open question: context above, sticky answer bar below ---------
 
-    /// The real gate row between the question's explanation and its choices:
-    /// what is being decided, how large it is and (for the two shipped gates)
-    /// the read-only brief. Counts come from the scanned run and pinned graph;
-    /// there is no fixture evidence on this row.
-    fn render_question_evidence(
+    /// The scrollable context of an open question: scope and revision meta, a
+    /// human decision title, a short explanation when it adds information and
+    /// the full `spec.md` / `summary.md` (or question brief) once inline. The
+    /// caller places this inside a `flex_1().min_h_0()` scroll container.
+    pub(super) fn render_question_context(
         &self,
         run: &Run,
         question: &Question,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let revision = run_revision(run);
-        let (glyph, word, mut stats) = match gate_kind(question) {
-            GateKind::Plan => (
-                "icons/icon-file.svg",
-                "Plan",
-                count_word(run.tasks_total, "task"),
-            ),
-            GateKind::Result => (
-                "icons/icon-check.svg",
-                "Result",
-                count_word(run.tasks_total, "task"),
-            ),
-            GateKind::Other => (
-                "icons/icon-shield.svg",
-                "Decision",
-                count_word(run.tasks_total, "task"),
-            ),
-        };
-        if let Some(revision) = revision {
-            stats.push_str(&format!(" · revision {revision}"));
-        }
+        let is_approve = question.kind == "approve";
+        let copy = is_approve.then(|| approve_copy(run, question));
+        let total = run.open_questions.len();
+        let task_meta = question
+            .task
+            .as_deref()
+            .filter(|task| !task.trim().is_empty())
+            .map(|task| format!(" · task {task}"))
+            .unwrap_or_default();
 
-        let mut row = div()
-            .debug_selector(|| "flow-question-evidence".into())
+        let mut kicker_left = div()
             .flex()
             .items_center()
+            .flex_wrap()
             .gap(px(8.))
-            .w_full()
-            .py(px(theme::scaled(10.)))
-            .my(px(theme::scaled(4.)))
-            .border_t_1()
-            .border_b_1()
-            .border_color(theme::border_light())
-            .child(icon(glyph, px(theme::icon_tiny()), theme::text_muted()))
+            .flex_1()
+            .min_w_0()
+            .font_family(theme::code_font())
+            .text_size(px(theme::font_micro()))
+            .font_weight(FontWeight::MEDIUM)
             .child(
                 div()
-                    .flex_shrink_0()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_micro()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_dim())
-                    .child(word.to_uppercase()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_muted())
-                    .child(stats),
-            );
-        if brief_scope(question).is_some() {
-            let question = question.clone();
-            row = row.child(
-                div()
-                    .id("flow-question-brief-button")
-                    .debug_selector(|| "flow-question-brief".into())
-                    .role(Role::Button)
-                    .aria_label("Open brief")
+                    .id("flow-question-heading")
+                    .debug_selector(|| "flow-question-heading".into())
+                    .role(Role::Status)
+                    .aria_label("Waiting on you")
                     .test_support()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    // The evidence row sits between the title and the radio
-                    // sides, so its action is in the tab ring right after the
-                    // title, before the choices.
-                    .tab_index(0)
-                    .focus_visible(|style| {
-                        style.border_color(theme::accent()).bg(theme::accent_soft())
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .h(px(theme::scaled(26.)))
-                    .px(px(7.))
-                    .rounded(px(6.))
-                    .text_size(px(theme::font_meta()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::accent_ink())
-                    .hover(|style| style.bg(theme::raised()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_brief(question.clone(), window, cx);
-                    }))
-                    .child(icon(
-                        "icons/icon-file.svg",
-                        px(theme::icon_tiny()),
-                        theme::accent_ink(),
-                    ))
-                    .child("Open brief"),
+                    .text_color(theme::CHANGES)
+                    .child("Waiting on you"),
+            )
+            .child(div().text_color(theme::text_muted()).child("·"))
+            .child(
+                div()
+                    .text_color(theme::text_muted())
+                    .child(format!("{}{}", question.asked_by, task_meta)),
+            );
+        if total > 1 {
+            // Several open questions arrive when a per-task question asks one
+            // per task: answering only answers this (first) open question.
+            let position = run
+                .open_questions
+                .iter()
+                .position(|open| open.path == question.path)
+                .map_or(1, |index| index + 1);
+            kicker_left = kicker_left.child(
+                div()
+                    .debug_selector(|| "flow-question-count".into())
+                    .child(tag(format!("{position} of {total}"))),
             );
         }
-        row.into_any_element()
+
+        let kicker = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w_full()
+            .px(px(theme::scaled(20.)))
+            .pt(px(theme::scaled(14.)))
+            .child(kicker_left);
+
+        let heading_text = human_question_title(question);
+        let mut heading_block = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .px(px(theme::scaled(20.)))
+            .pt(px(theme::scaled(6.)))
+            .child(
+                div()
+                    .id("flow-question-title")
+                    .debug_selector(|| "flow-question-title".into())
+                    .role(Role::Heading)
+                    .aria_label(question.title.clone())
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme::raised()))
+                    .test_support()
+                    .text_size(px(theme::font_heading()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(relative(1.3))
+                    .text_color(theme::text())
+                    .child(heading_text.clone())
+                    .when_some(self.run_ui.question_title.as_ref(), |el, handle| {
+                        el.track_focus(handle)
+                    }),
+            );
+        if heading_text != question.title && !question.title.trim().is_empty() {
+            heading_block = heading_block.child(
+                div()
+                    .id("flow-question-original-title")
+                    .debug_selector(|| "flow-question-original-title".into())
+                    .mt(px(theme::scaled(3.)))
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(question.title.clone()),
+            );
+        }
+
+        let (evidence_word, evidence_file) = match (is_approve, gate_kind(question)) {
+            (true, GateKind::Plan) => ("Plan", Some("spec.md")),
+            (true, GateKind::Result) => ("Result", Some("summary.md")),
+            _ => ("Decision", None),
+        };
+        let mut evidence_stats = count_word(run.tasks_total, "task");
+        if let Some(revision) = run_revision(run) {
+            evidence_stats.push_str(&format!(" · revision {revision}"));
+        }
+        heading_block = heading_block.child(
+            div()
+                .id("flow-question-evidence")
+                .debug_selector(|| "flow-question-evidence".into())
+                .role(Role::Status)
+                .aria_label(format!("{evidence_word} · {evidence_stats}"))
+                .test_support()
+                .mt(px(theme::scaled(6.)))
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_muted())
+                .child(format!("{evidence_word} · {evidence_stats}")),
+        );
+
+        let mut context = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .debug_selector(|| "flow-run-question".into())
+            .bg(theme::window_chrome())
+            .child(kicker)
+            .child(heading_block);
+
+        if let Some(text) = copy
+            .as_ref()
+            .map(|copy| copy.body)
+            .filter(|body| !body.is_empty())
+        {
+            context = context.child(
+                div().px(px(theme::scaled(20.))).child(
+                    div()
+                        .id("flow-question-explanation-text")
+                        .debug_selector(|| "flow-question-explanation".into())
+                        .role(Role::Status)
+                        .aria_label(text)
+                        .test_support()
+                        .mt(px(theme::scaled(6.)))
+                        .max_w(px(theme::scaled(710.)))
+                        .text_size(px(theme::font_sub()))
+                        .line_height(relative(1.6))
+                        .text_color(theme::text_dim())
+                        .child(text),
+                ),
+            );
+        }
+
+        let mut brief = div()
+            .id("flow-question-brief-doc")
+            .debug_selector(|| "flow-question-brief-doc".into())
+            .flex()
+            .flex_col()
+            .w_full()
+            .mt(px(theme::scaled(12.)))
+            .pt(px(theme::scaled(10.)))
+            .pb(px(theme::scaled(12.)))
+            .px(px(theme::scaled(20.)))
+            .border_t_1()
+            .border_color(theme::hairline());
+        let brief_title = evidence_file.map(|label| match label {
+            "spec.md" => "Specification · spec.md".to_owned(),
+            _ => format!("Summary · {label}"),
+        });
+        if brief_title.is_some() || brief_scope(question).is_some() {
+            let mut brief_head = div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .w_full()
+                .pb(px(theme::scaled(6.)));
+            if let Some(title_text) = brief_title {
+                brief_head = brief_head.child(
+                    div()
+                        .id("flow-question-brief-label")
+                        .debug_selector(|| "flow-question-brief-label".into())
+                        .role(Role::Status)
+                        .aria_label(title_text.clone())
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(title_text),
+                );
+            } else {
+                brief_head = brief_head.child(div().flex_1());
+            }
+            if brief_scope(question).is_some() {
+                let brief_question = question.clone();
+                brief_head = brief_head.child(
+                    div()
+                        .id("flow-question-brief-button")
+                        .debug_selector(|| "flow-question-brief".into())
+                        .role(Role::Button)
+                        .aria_label("Open brief")
+                        .test_support()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .focus_visible(|style| {
+                            style.border_color(theme::accent()).bg(theme::accent_soft())
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(theme::scaled(26.)))
+                        .px(px(7.))
+                        .rounded(px(6.))
+                        .text_size(px(theme::font_meta()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent_ink())
+                        .hover(|style| style.bg(theme::raised()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_brief(brief_question.clone(), window, cx);
+                        }))
+                        .child(icon(
+                            "icons/icon-file.svg",
+                            px(theme::icon_tiny()),
+                            theme::accent_ink(),
+                        ))
+                        .child("Open brief"),
+                );
+            }
+            brief = brief.child(brief_head);
+        }
+        // When the shipped gate's brief file is absent, the editor slot holds
+        // the question's own body — say so plainly instead of presenting that
+        // fallback as if it were the missing file.
+        let brief_missing = match (is_approve, gate_kind(question)) {
+            (true, GateKind::Plan) if run.spec.trim().is_empty() => {
+                Some("spec.md is not in this issue folder yet.")
+            }
+            (true, GateKind::Result)
+                if run
+                    .result_summary
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty()) =>
+            {
+                Some("summary.md is not in this issue folder yet.")
+            }
+            _ => None,
+        };
+        if let Some(missing) = brief_missing {
+            brief = brief.child(
+                div()
+                    .id("flow-question-brief-missing")
+                    .debug_selector(|| "flow-question-brief-missing".into())
+                    .role(Role::Status)
+                    .aria_label(missing.to_owned())
+                    .test_support()
+                    .pb(px(theme::scaled(6.)))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child(format!("{missing} Showing the question text instead.")),
+            );
+        }
+        brief = brief.child(match self.run_ui.question.as_ref() {
+            Some(slot) => {
+                crate::ui::document::render_flush_document(slot.editor(), theme::font_body(), cx)
+            }
+            None => div()
+                .w_full()
+                .whitespace_normal()
+                .text_size(px(theme::font_body()))
+                .line_height(relative(1.55))
+                .text_color(theme::text())
+                .child(question_doc_source(run, question))
+                .into_any_element(),
+        });
+        context.child(brief).into_any_element()
     }
 
-    /// The one persistent Waiting on you card: the real question, its
-    /// controls, the note field, the primary Answer, the helper and Abandon.
-    pub(super) fn render_waiting_card(
+    /// The sticky bottom answer bar pinned under the open question's context:
+    /// the real choices, prompt/note/text input, primary CTA, helper, reason,
+    /// error and pending lines, the footer truth and quiet Abandon. The brief
+    /// document lives only in [`Self::render_question_context`].
+    pub(super) fn render_question_answer_bar(
         &self,
         run: &Run,
         question: &Question,
-        body: Option<&Entity<LiveEditorState>>,
         phase: Option<Phase>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -759,6 +825,7 @@ impl FlowApp {
         let is_select = question.kind == "select";
         let is_multi = question.kind == "multi";
         let is_text = question.kind == "text";
+        let empty_select = is_select && question.options.is_empty();
         let selected = approve_side(question, &self.run_ui.multi);
         let pending = self.run_ui.answer_pending.as_ref() == Some(&question.path);
         let typed = self.answer_field.read(cx).value().to_string();
@@ -789,13 +856,19 @@ impl FlowApp {
         } else {
             !pending && (picked.is_some() || ticked || !typed.trim().is_empty())
         };
-        // A disabled Answer explains itself in the card, so a person, keyboard
+        // A disabled Answer explains itself in the bar, so a person, keyboard
         // user or screen reader knows what is missing. Approve keeps its
         // existing helper copy.
+        const EMPTY_SELECT_REASON: &str =
+            "This question declares select with no options, so Flow cannot write an answer.";
         let disabled_reason: Option<&'static str> = if is_approve || answer_enabled || pending {
             None
         } else if is_select {
-            Some("Choose an option before answering.")
+            Some(if empty_select {
+                EMPTY_SELECT_REASON
+            } else {
+                "Choose an option before answering."
+            })
         } else if is_multi {
             Some("Choose at least one option before answering.")
         } else if is_text {
@@ -804,212 +877,18 @@ impl FlowApp {
             Some("Write an answer before answering.")
         };
 
-        // The question band is the E2 focus: a full-bleed band of the main
-        // column, not a card inset inside it. This band carries the state,
-        // the question and its answer.
-        let total = run.open_questions.len();
-        let task_meta = question
-            .task
-            .as_deref()
-            .filter(|task| !task.trim().is_empty())
-            .map(|task| format!(" · task {task}"))
-            .unwrap_or_default();
-        // Several open questions arrive when a per-task question asks one per
-        // task: the band answers the first and names how many are behind it.
-        let mut kicker = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.))
-            .font_family(theme::code_font())
-            .text_size(px(theme::font_micro()))
-            .font_weight(FontWeight::MEDIUM)
-            .child(
-                div()
-                    .id("flow-question-heading")
-                    .debug_selector(|| "flow-question-heading".into())
-                    .role(Role::Status)
-                    .aria_label("Waiting on you")
-                    .test_support()
-                    .text_color(theme::CHANGES)
-                    .child("Waiting on you"),
-            )
-            .child(div().text_color(theme::text_muted()).child("·"))
-            .child(
-                div()
-                    .text_color(theme::text_muted())
-                    .child(format!("{}{}", question.asked_by, task_meta).to_uppercase()),
-            );
-        if total > 1 {
-            let position = run
-                .open_questions
-                .iter()
-                .position(|open| open.path == question.path)
-                .map_or(1, |index| index + 1);
-            kicker = kicker.child(
-                div()
-                    .debug_selector(|| "flow-question-count".into())
-                    .child(tag(format!("{position} of {total}"))),
-            );
-        }
-        let armed = self.run_ui.abandon_confirm.as_ref() == Some(&run.key);
-        let key = run.key.clone();
-        let issue = run.dir.clone();
-        let abandon_label = if armed {
-            "Click again to abandon run"
-        } else {
-            "Abandon run"
-        };
-        let abandon_weak = cx.entity().downgrade();
-        let activate_abandon: ActivateCallback = {
-            let key = key.clone();
-            let issue = issue.clone();
-            Rc::new(move |_window: &mut Window, cx: &mut gpui::App| {
-                let _ = abandon_weak.update(cx, |this, cx| {
-                    if this.run_ui.abandon_confirm.as_ref() == Some(&key) {
-                        this.abandon_run(issue.clone(), cx);
-                    } else {
-                        this.run_ui.abandon_confirm = Some(key.clone());
-                        cx.notify();
-                    }
-                });
-            })
-        };
-        let abandon_click = activate_abandon.clone();
-        let abandon_color = if armed {
-            theme::DANGER
-        } else {
-            theme::text_muted()
-        };
-        let abandon = div()
-            .id("flow-run-card-abandon-button")
-            .debug_selector(|| "flow-run-card-abandon".into())
-            .a11y_button(abandon_label.to_owned())
-            .test_support()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .h(px(theme::scaled(24.)))
-            .px(px(theme::scaled(6.)))
-            .rounded(px(theme::scaled(5.)))
-            .cursor_pointer()
-            // After the answer controls: the card's first Tab stop remains
-            // the choice, while the quiet abandon stays reachable.
-            .tab_index(1)
-            .focus_visible(|style| style.bg(theme::raised()))
-            .hover(|style| style.bg(theme::raised()))
-            .text_size(px(theme::font_sub()))
-            .text_color(abandon_color)
-            .when(armed, |button| button.bg(theme::danger_bg()))
-            .on_click(move |_, window, cx| abandon_click(window, cx))
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    activate_abandon(window, cx);
-                }
-            })
-            .child(icon(
-                "icons/icon-close.svg",
-                px(theme::icon_tiny()),
-                abandon_color,
-            ))
-            .child(abandon_label.to_owned());
-
-        let title_el = div()
-            .id("flow-question-title")
-            .debug_selector(|| "flow-question-title".into())
-            .role(Role::Heading)
-            .aria_label(question.title.clone())
-            .tab_index(0)
-            .focus_visible(|style| style.bg(theme::raised()))
-            .test_support()
-            .mt(px(3.))
-            .text_size(px(theme::font_heading()))
-            .font_weight(FontWeight::SEMIBOLD)
-            .line_height(relative(1.3))
-            .text_color(theme::text())
-            .child(question.title.clone())
-            .when_some(self.run_ui.question_title.as_ref(), |el, handle| {
-                el.track_focus(handle)
-            });
-        let titles = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .child(kicker)
-            .child(title_el);
-
-        let mut card = div()
-            .id("flow-run-question-card")
-            .debug_selector(|| "flow-run-question".into())
+        let mut bar = div()
+            .id("flow-question-answer-bar")
+            .debug_selector(|| "flow-question-answer-bar".into())
             .flex()
             .flex_col()
             .w_full()
-            .bg(theme::run_question_bg())
-            .border_b_1()
-            .border_color(theme::hairline())
+            .flex_shrink_0()
+            .bg(theme::window_chrome())
+            .border_t_1()
+            .border_color(theme::border_light())
             .px(px(theme::scaled(20.)))
-            .pt(px(theme::scaled(12.)))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(10.))
-                    .w_full()
-                    .child(div().flex_shrink_0().mt(px(2.)).child(icon(
-                        "icons/icon-shield.svg",
-                        px(theme::scaled(20.)),
-                        theme::CHANGES,
-                    )))
-                    .child(titles)
-                    .child(abandon),
-            );
-
-        if let Some(text) = copy
-            .as_ref()
-            .map(|copy| copy.body)
-            .filter(|body| !body.is_empty())
-        {
-            card = card.child(
-                div()
-                    .id("flow-question-explanation-text")
-                    .debug_selector(|| "flow-question-explanation".into())
-                    .role(Role::Status)
-                    .aria_label(text)
-                    .test_support()
-                    .mt(px(6.))
-                    .max_w(px(theme::scaled(710.)))
-                    .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.6))
-                    .text_color(theme::text_dim())
-                    .child(text),
-            );
-        } else if let Some(body) = body {
-            card = card.child(
-                div()
-                    .debug_selector(|| "flow-question-explanation".into())
-                    .mt(px(6.))
-                    .max_w(px(theme::scaled(710.)))
-                    .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.6))
-                    .text_color(theme::text_dim())
-                    .child(crate::ui::document::render_flush_document(
-                        body,
-                        theme::font_sub(),
-                        cx,
-                    )),
-            );
-        }
-
-        if is_approve {
-            card = card.child(self.render_question_evidence(run, question, cx));
-            if let Some(evidence) = gate_evidence(run, question) {
-                card = card.child(evidence_preview_element(&evidence));
-            }
-        }
+            .pt(px(theme::scaled(10.)));
 
         // Choices sit side by side when the question has two or three, as the
         // design's answer grid does; one or many keep the vertical stack.
@@ -1168,10 +1047,73 @@ impl FlowApp {
                     option
                 });
             }
-            card = card.child(div().mt(px(theme::scaled(10.))).w_full().child(options));
+            bar = bar.child(options);
         }
 
-        let helper = approve_helper(copy.as_ref(), question, selected, plan_prompt);
+        if empty_select {
+            // A `select` with an empty `options` list is a question-file
+            // configuration error: never invent options or a text fallback.
+            let warning = format!(
+                "This question file declares kind \"select\" with an empty option list, so Flow cannot write an answer. Add options to {} to continue.",
+                question.path.display()
+            );
+            let question_path = question.path.clone();
+            bar = bar.child(
+                div()
+                    .id("flow-answer-empty-select")
+                    .debug_selector(|| "flow-answer-empty-select".into())
+                    .role(Role::Status)
+                    .aria_label(warning.clone())
+                    .test_support()
+                    .w_full()
+                    .px(px(theme::scaled(12.)))
+                    .py(px(theme::scaled(8.)))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme::line_strong())
+                    .bg(theme::well())
+                    .text_size(px(theme::font_sub()))
+                    .line_height(relative(1.45))
+                    .text_color(theme::CHANGES)
+                    .child(warning)
+                    .child(
+                        div().flex().w_full().pt(px(theme::scaled(6.))).child(
+                            div()
+                                .id("flow-answer-open-question-file")
+                                .debug_selector(|| "flow-answer-open-question-file".into())
+                                .role(Role::Button)
+                                .aria_label("Open question file")
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .h(px(theme::scaled(26.)))
+                                .px(px(8.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(theme::border_light())
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .focus_visible(|style| {
+                                    style.border_color(theme::accent()).bg(theme::raised())
+                                })
+                                .hover(|style| style.bg(theme::raised()))
+                                .text_size(px(theme::font_meta()))
+                                .text_color(theme::text())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_artifact(question_path.clone(), window, cx);
+                                }))
+                                .child("Open question file"),
+                        ),
+                    ),
+            );
+        }
+
+        let helper = if empty_select {
+            String::new()
+        } else {
+            approve_helper(copy.as_ref(), question, selected, plan_prompt)
+        };
 
         let submit_label = match (copy.as_ref(), selected) {
             (Some(copy), Some("yes")) => copy.yes_cta.to_owned(),
@@ -1207,43 +1149,57 @@ impl FlowApp {
         );
 
         // The shape decides the input: select and multi answer through their
-        // option rows alone; text gets its own multi-line area; approve and a
-        // harness free-text question keep the existing single-line field.
-        let answer_input: AnyElement = match question.kind.as_str() {
-            "select" | "multi" => div().flex_1().into_any_element(),
-            "text" => div()
-                .flex_1()
-                .min_w_0()
-                .child(warpui_kit_core::field::area(
-                    "flow-answer-area",
-                    &self.answer_area,
-                    window,
-                    cx,
-                ))
-                .into_any_element(),
-            _ => div()
-                .flex_1()
-                .min_w_0()
-                .child(warpui_kit_core::field::text(
-                    "flow-answer-field",
-                    &self.answer_field,
-                    window,
-                    cx,
-                ))
-                .into_any_element(),
-        };
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .w_full()
-                .pt(px(theme::scaled(12.)))
-                .child(answer_input)
-                .child(answer),
-        );
+        // option rows alone (CTA right-aligned); text gets its multi-line area
+        // and approve/generic questions keep the single-line field.
+        match question.kind.as_str() {
+            "select" | "multi" => {
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .w_full()
+                        .pt(px(theme::scaled(10.)))
+                        .child(answer),
+                );
+            }
+            "text" => {
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .w_full()
+                        .pt(px(theme::scaled(10.)))
+                        .child(div().flex_1().min_w_0().child(warpui_kit_core::field::area(
+                            "flow-answer-area",
+                            &self.answer_area,
+                            window,
+                            cx,
+                        )))
+                        .child(answer),
+                );
+            }
+            _ => {
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .w_full()
+                        .pt(px(theme::scaled(10.)))
+                        .child(div().flex_1().min_w_0().child(warpui_kit_core::field::text(
+                            "flow-answer-field",
+                            &self.answer_field,
+                            window,
+                            cx,
+                        )))
+                        .child(answer),
+                );
+            }
+        }
         if !helper.is_empty() {
-            card = card.child(
+            bar = bar.child(
                 div()
                     .id("flow-question-helper")
                     .debug_selector(|| "flow-question-helper".into())
@@ -1251,7 +1207,7 @@ impl FlowApp {
                     .aria_label(helper.clone())
                     .test_support()
                     .w_full()
-                    .pt(px(theme::scaled(9.)))
+                    .pt(px(theme::scaled(8.)))
                     .text_size(px(theme::font_sub()))
                     .line_height(relative(1.45))
                     .text_color(theme::text_muted())
@@ -1259,7 +1215,7 @@ impl FlowApp {
             );
         }
         if let Some(reason) = disabled_reason {
-            card = card.child(
+            bar = bar.child(
                 div()
                     .id("flow-answer-reason")
                     .debug_selector(|| "flow-answer-reason".into())
@@ -1274,7 +1230,7 @@ impl FlowApp {
             );
         }
         if let Some(error) = &self.run_ui.answer_error {
-            card = card.child(
+            bar = bar.child(
                 div()
                     .id("flow-answer-error")
                     .debug_selector(|| "flow-answer-error".into())
@@ -1288,7 +1244,7 @@ impl FlowApp {
             );
         }
         if pending {
-            card = card.child(
+            bar = bar.child(
                 div()
                     .id("flow-answer-pending")
                     .debug_selector(|| "flow-answer-pending".into())
@@ -1301,6 +1257,7 @@ impl FlowApp {
                     .child("Answer sent; waiting for the next scan to close the card."),
             );
         }
+
         // The footer tells the truth for the phase: only a host in `Waiting`
         // resumes the run on the answer. A paused host records the answer and
         // leaves the run for Resume; any other host records it too.
@@ -1326,19 +1283,95 @@ impl FlowApp {
                 "Your choice is saved. Resume continues the run.",
             )
         };
-        card.child(
+
+        let armed = self.run_ui.abandon_confirm.as_ref() == Some(&run.key);
+        let key = run.key.clone();
+        let issue = run.dir.clone();
+        let abandon_label = if armed {
+            "Click again to abandon run"
+        } else {
+            "Abandon run"
+        };
+        let abandon_weak = cx.entity().downgrade();
+        let activate_abandon: ActivateCallback = {
+            let key = key.clone();
+            let issue = issue.clone();
+            Rc::new(move |_window: &mut Window, cx: &mut gpui::App| {
+                let _ = abandon_weak.update(cx, |this, cx| {
+                    if this.run_ui.abandon_confirm.as_ref() == Some(&key) {
+                        this.abandon_run(issue.clone(), cx);
+                    } else {
+                        this.run_ui.abandon_confirm = Some(key.clone());
+                        cx.notify();
+                    }
+                });
+            })
+        };
+        let abandon_click = activate_abandon.clone();
+        let abandon_color = if armed {
+            theme::DANGER
+        } else {
+            theme::text_muted()
+        };
+        let abandon = div()
+            .id("flow-run-card-abandon-button")
+            .debug_selector(|| "flow-run-card-abandon".into())
+            .a11y_button(abandon_label.to_owned())
+            .test_support()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .h(px(theme::scaled(24.)))
+            .px(px(theme::scaled(6.)))
+            .rounded(px(theme::scaled(5.)))
+            .cursor_pointer()
+            // After the answer controls: the bar's first Tab stop remains
+            // the choice, while the quiet abandon stays reachable.
+            .tab_index(1)
+            .focus_visible(|style| style.bg(theme::raised()))
+            .hover(|style| style.bg(theme::raised()))
+            .text_size(px(theme::font_sub()))
+            .text_color(abandon_color)
+            .when(armed, |button| button.bg(theme::danger_bg()))
+            .on_click(move |_, window, cx| abandon_click(window, cx))
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    activate_abandon(window, cx);
+                }
+            })
+            .child(icon(
+                "icons/icon-close.svg",
+                px(theme::icon_tiny()),
+                abandon_color,
+            ))
+            .child(abandon_label.to_owned());
+
+        bar.child(
             div()
-                .id("flow-answer-footer")
-                .debug_selector(move || footer_selector.into())
-                .role(Role::Status)
-                .aria_label(footer_copy)
-                .test_support()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
                 .pt(px(theme::scaled(4.)))
-                .pb(px(theme::scaled(11.)))
-                .text_size(px(theme::font_micro()))
-                .line_height(relative(1.45))
-                .text_color(theme::text_dim())
-                .child(footer_copy),
+                .pb(px(theme::scaled(10.)))
+                .child(
+                    div()
+                        .id("flow-answer-footer")
+                        .debug_selector(move || footer_selector.into())
+                        .role(Role::Status)
+                        .aria_label(footer_copy)
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(theme::font_micro()))
+                        .line_height(relative(1.45))
+                        .text_color(theme::text_dim())
+                        .child(footer_copy),
+                )
+                .child(abandon),
         )
         .into_any_element()
     }
@@ -2184,36 +2217,6 @@ pub(super) fn question_markdown(body: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn evidence_preview_keeps_the_first_few_plain_lines() {
-        let body = concat!(
-            "---\ntitle: x\n---\n\n# Summary\n\n",
-            "See the heading above.\n\n",
-            "**Done:** the work `landed`.\n\n",
-            "- first item\n- second item\n- third item\n- fourth item\n",
-            "- fifth item\n- sixth item\n- seventh item\n",
-        );
-        let preview = evidence_preview(skip_front_matter(body));
-        assert_eq!(
-            preview,
-            vec![
-                "See the heading above.",
-                "Done: the work landed.",
-                "first item",
-                "second item",
-                "third item",
-                "fourth item",
-            ],
-            "the front matter and heading are skipped, marks are dropped and the preview stops at six lines"
-        );
-        assert!(evidence_preview(skip_front_matter("   \n\n   ")).is_empty());
-        let long = "x".repeat(600);
-        let preview = evidence_preview(&long);
-        assert_eq!(preview.len(), 1);
-        assert!(preview[0].chars().count() <= 400);
-        assert!(preview[0].ends_with('…'));
-    }
-
     fn plan_question() -> Question {
         Question {
             path: PathBuf::from("/tmp/spec.md"),
@@ -2237,6 +2240,43 @@ mod tests {
             no_cta: "Reject",
             helper: "What should analyze change? Sending this rejects the plan.",
         }
+    }
+
+    #[test]
+    fn human_question_title_names_shipped_gates_and_strips_prefix() {
+        let plan = plan_question();
+        assert_eq!(human_question_title(&plan), "Plan approval");
+
+        let mut result = plan.clone();
+        result.asked_by = "approve-result".to_owned();
+        result.title = "Question 01: approve-result".to_owned();
+        assert_eq!(human_question_title(&result), "Result approval");
+
+        let mut typed = plan.clone();
+        typed.kind = "select".to_owned();
+        typed.asked_by = "choose-target".to_owned();
+        typed.title = "Question 12: Which target should ship?".to_owned();
+        assert_eq!(human_question_title(&typed), "Which target should ship?");
+
+        typed.title = "Which target should ship?".to_owned();
+        assert_eq!(human_question_title(&typed), "Which target should ship?");
+    }
+
+    #[test]
+    fn strip_question_number_prefix_is_utf8_safe() {
+        assert_eq!(
+            strip_question_number_prefix("Question 3:  Hedef hangisi?"),
+            "Hedef hangisi?"
+        );
+        assert_eq!(
+            strip_question_number_prefix("Questionnaire: keep"),
+            "Questionnaire: keep"
+        );
+        assert_eq!(strip_question_number_prefix("Question 1:"), "Question 1:");
+        assert_eq!(
+            strip_question_number_prefix("Ş_question 1: keep"),
+            "Ş_question 1: keep"
+        );
     }
 
     #[test]

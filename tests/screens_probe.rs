@@ -13,6 +13,7 @@ use gpui::{
     size,
 };
 use gpui_kit::test::TestQueryExt as _;
+use gpui_kit::test::TestWindowExt as _;
 use warp_flow::app::Launch;
 use warp_flow::store::RunFilter;
 use warp_flow::theme;
@@ -232,7 +233,15 @@ fn the_shell_routes_its_sections_and_a_runs_tabs(cx: &mut TestAppContext) {
             "the retired {old} route is gone"
         );
     }
-    let run_tabs: Vec<String> = page_tab_names(cx)
+    let run_head_tabs: Vec<String> = cx.update(|window, _| {
+        window
+            .within("flow-run-head")
+            .find_all_by_role(Role::Tab)
+            .into_iter()
+            .filter_map(|element| element.label().map(str::to_owned))
+            .collect()
+    });
+    let run_tabs: Vec<String> = run_head_tabs
         .into_iter()
         .filter(|label| !["Runs", "Repos", "Settings"].contains(&label.as_str()))
         .collect();

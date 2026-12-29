@@ -15,6 +15,7 @@ use gpui::{
     size,
 };
 use gpui_kit::test::TestQueryExt as _;
+use gpui_kit::test::TestWindowExt as _;
 use warp_flow::app::Launch;
 use warp_flow::store;
 use warp_flow::theme;
@@ -558,13 +559,14 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
     );
     assert!(
         cx.debug_bounds("flow-question-evidence-line-text-0")
-            .is_some(),
-        "the plan gate previews its evidence inline: {:?}",
+            .is_none()
+            && cx.debug_bounds("flow-question-brief-doc").is_some(),
+        "the plan gate renders its full brief once instead of a preview box: {:?}",
         labels(cx)
     );
     assert!(
         cx.debug_bounds("flow-question-brief").is_some(),
-        "the evidence preview has the single brief opener: {:?}",
+        "the brief header has the single brief opener: {:?}",
         labels(cx)
     );
     assert!(
@@ -582,22 +584,20 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
         "a side is a radio choice"
     );
 
-    let above = |cx: &mut VisualTestContext, step_selector: &str| {
-        let card = bounds(cx, "flow-run-question");
-        let step = bounds(cx, step_selector);
+    // The pinned answer bar sits below the scrollable brief context, and the
+    // question step's spec is not rendered a second time as a record below it.
+    let scroll_bounds = bounds(cx, "flow-run-scroll");
+    let bar_bounds = bounds(cx, "flow-question-answer-bar");
+    assert!(
+        bar_bounds.origin.y >= scroll_bounds.origin.y
+            && (bar_bounds.origin.y - (scroll_bounds.origin.y + scroll_bounds.size.height)).abs()
+                <= px(2.),
+        "the sticky answer bar sits directly below the question scroll viewport"
+    );
+    for duplicate in ["flow-record-primary", "flow-record-log"] {
         assert!(
-            card.origin.y + card.size.height <= step.origin.y,
-            "the card sits above the selected-step detail"
-        );
-    };
-    above(cx, "flow-selected-step");
-
-    let card = bounds(cx, "flow-run-question");
-    let bottom = card.origin.y + card.size.height;
-    for panel in ["flow-record-primary", "flow-record-log"] {
-        assert!(
-            bounds(cx, panel).origin.y >= bottom,
-            "{panel} stays below the card, not inside it"
+            cx.debug_bounds(duplicate).is_none(),
+            "{duplicate} is not repeated below the inline brief"
         );
     }
     for old in ["flow-tasks", "flow-run-attempts", "flow-run-sessions"] {
@@ -607,20 +607,24 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
         );
     }
 
-    // Selecting every other step keeps the one card above the new detail.
+    // Inspecting another step shows its record with a way back to the
+    // question rather than stacking the full question card above it.
     click(cx, "flow-rail-step-analyze");
     assert!(cx.debug_bounds("flow-selected-step-analyze").is_some());
-    assert_eq!(
-        label_count(cx, "Waiting on you"),
-        1,
-        "the card is still drawn once for another selected step"
-    );
-    above(cx, "flow-selected-step-analyze");
+    assert!(cx.debug_bounds("flow-return-to-question").is_some());
+    assert!(cx.debug_bounds("flow-question-answer-bar").is_none());
+
+    click(cx, "flow-return-to-question");
+    assert!(cx.debug_bounds("flow-question-brief-doc").is_some());
+    assert!(cx.debug_bounds("flow-question-answer-bar").is_some());
+    assert!(cx.debug_bounds("flow-record-primary").is_none());
 
     click(cx, "flow-rail-step-code");
     assert!(cx.debug_bounds("flow-selected-step-code").is_some());
+    assert!(cx.debug_bounds("flow-return-to-question").is_some());
+    click(cx, "flow-return-to-question");
+    assert!(cx.debug_bounds("flow-question-answer-bar").is_some());
     assert_eq!(label_count(cx, "Waiting on you"), 1);
-    above(cx, "flow-selected-step-code");
 
     cleanup(home);
 }
@@ -912,8 +916,9 @@ fn the_result_gate_uses_its_copy_and_writes_literal_no(cx: &mut TestAppContext) 
     );
     assert!(
         cx.debug_bounds("flow-question-evidence-line-text-0")
-            .is_some(),
-        "the result gate previews summary.md inline: {:?}",
+            .is_none()
+            && cx.debug_bounds("flow-question-brief-doc").is_some(),
+        "the result gate renders summary.md inline once: {:?}",
         labels(cx)
     );
     assert!(
@@ -1618,7 +1623,12 @@ fn the_run_header_shows_branch_worktree_run_id_and_flow_without_static_labels(
     assert!(has_label(cx, "run-result"), "the run id is shown");
     assert!(has_label(cx, "implement@3"), "the flow is shown");
     assert!(
-        !has_label(cx, "Repository") && !has_label(cx, "Run ID") && !has_label(cx, "Flow"),
+        cx.update(|window, _| {
+            let head = window.within("flow-run-head");
+            head.try_find_by_label("Repository").is_none()
+                && head.try_find_by_label("Run ID").is_none()
+                && head.try_find_by_label("Flow").is_none()
+        }),
         "the header no longer carries static labels"
     );
     assert!(

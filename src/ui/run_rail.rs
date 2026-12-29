@@ -32,9 +32,6 @@ use crate::ui::window::FlowApp;
 
 use super::{count_word, duration_ms_words, kind_word, state_color, state_icon};
 
-/// The width the collapsed rail keeps: enough for one glyph and its progress.
-pub(crate) const MINI_RAIL_WIDTH: f32 = 56.;
-
 /// The hover group one step row forms for its task-lane disclosure: the
 /// chevron is drawn only while the row is hovered (or focused).
 const RAIL_STEP_GROUP: &str = "rail-step";
@@ -329,15 +326,6 @@ pub(crate) fn progress(run: &Run) -> (usize, usize) {
     (done, run.steps.len())
 }
 
-/// The strip segment's tone: pending/skipped steps are quiet, never the bright
-/// idle glyph colour that belongs on a label.
-fn segment_color(state: StepState) -> gpui::Rgba {
-    match state {
-        StepState::Idle | StepState::Skipped => theme::line_strong(),
-        other => state_color(other),
-    }
-}
-
 /// The workflow rail's one-line state summary in the design's order.
 fn workflow_summary(run: &Run) -> Vec<String> {
     let mut done = 0;
@@ -392,48 +380,6 @@ fn back_edges(workflow: &Workflow) -> Vec<String> {
         }
     }
     edges
-}
-
-/// One 26 px compact icon button for the rail header. It is the same shape in both the
-/// Steps and Workflow views: quiet glyph, hover wash, focus ring.
-fn rail_icon_button(
-    selector: &'static str,
-    icon_path: &'static str,
-    label: &'static str,
-    cx: &mut Context<FlowApp>,
-    on_activate: impl Fn(&mut FlowApp, &mut Window, &mut Context<FlowApp>) + 'static,
-) -> AnyElement {
-    let on_activate: Rc<RailAction> = Rc::new(on_activate);
-    let click_activate = Rc::clone(&on_activate);
-    div()
-        .id(selector)
-        .debug_selector(move || selector.into())
-        .a11y_button(label)
-        .test_support()
-        .cursor_pointer()
-        .tab_index(0)
-        .focus_visible(|style| style.bg(theme::raised()))
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(theme::scaled(26.)))
-        .rounded(px(6.))
-        .hover(|style| style.bg(theme::raised()))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            click_activate(this, window, cx);
-        }))
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-            if is_activate_key(event) {
-                on_activate(this, window, cx);
-                cx.stop_propagation();
-            }
-        }))
-        .child(icon(
-            icon_path,
-            px(theme::icon_small()),
-            theme::text_muted(),
-        ))
-        .into_any_element()
 }
 
 fn current_step_id(run: &Run) -> Option<String> {
@@ -1310,8 +1256,9 @@ pub(crate) fn next_step(run: &Run) -> Option<&StepView> {
 }
 
 impl FlowApp {
-    /// The rail beside the Run tab's main column: the grouped Steps, or the
-    /// 56 px mini rail when the session collapsed it.
+    /// The rail beside the Run tab's main column: `Steps | Flow | Time` text
+    /// segments over the grouped steps, the flow graph or the timeline. Always
+    /// full width on the right; views never expand over the main column.
     pub(crate) fn render_run_rail(
         &self,
         run: &Run,
@@ -1320,9 +1267,6 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.view_state.rail_collapsed() {
-            return self.render_mini_rail(run, selected, window, cx);
-        }
         let (done, total) = progress(run);
         let view = self.view_state.rail_view(&run.key);
         let mut root = div()
@@ -1347,29 +1291,6 @@ impl FlowApp {
             .min_h_0()
             .w_full();
 
-        let key = run.key.clone();
-        let mut header = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .min_h(px(theme::scaled(40.)))
-            .pl(px(theme::scaled(16.)))
-            .pr(px(theme::scaled(10.)))
-            .border_b_1()
-            .border_color(theme::border_light());
-
-        let collapse = rail_icon_button(
-            "flow-rail-collapse",
-            "icons/icon-panel-left.svg",
-            "Collapse the Steps rail",
-            cx,
-            |this, _, cx| {
-                this.view_state.set_rail_collapsed(true);
-                cx.notify();
-            },
-        );
-
         let timeline_mode = self.view_state.timeline_mode(&run.key);
         let timeline_events = if view == RailView::Timeline {
             timeline(run, self.run_active(run), SystemTime::now())
@@ -1377,94 +1298,111 @@ impl FlowApp {
             Vec::new()
         };
 
-        match view {
-            RailView::Steps => {
-                header = header
-                    .child(
-                        div()
-                            .text_size(px(theme::font_control()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.3))
-                            .text_color(theme::text())
-                            .child("Steps"),
-                    )
-                    .child(
-                        div()
-                            .id("flow-rail-progress")
-                            .debug_selector(|| "flow-rail-progress".into())
-                            .role(Role::Status)
-                            .aria_label(format!("{done} / {total} done"))
-                            .test_support()
-                            .flex_shrink_0()
-                            .text_size(px(theme::font_micro()))
-                            .text_color(theme::text_muted())
-                            .child(format!("{done} / {total} done")),
-                    )
-                    .child(div().flex_1());
-                let timeline_key = key.clone();
-                let timeline_button = rail_icon_button(
-                    "flow-rail-mode-timeline",
-                    "icons/icon-clock.svg",
-                    "Show timeline",
-                    cx,
-                    move |this, _, cx| {
-                        this.view_state
-                            .set_rail_view(&timeline_key, RailView::Timeline);
-                        cx.notify();
-                    },
-                );
-                let graph_key = key;
-                let graph = rail_icon_button(
-                    "flow-rail-mode-workflow",
-                    "icons/icon-chart.svg",
-                    "Show flow",
-                    cx,
-                    move |this, _, cx| {
-                        this.view_state
-                            .set_rail_view(&graph_key, RailView::Workflow);
-                        cx.notify();
-                    },
-                );
-                header = header
-                    .child(
-                        div()
-                            .debug_selector(|| "flow-rail-mode".into())
-                            .flex()
-                            .items_center()
-                            .child(timeline_button)
-                            .child(graph),
-                    )
-                    .child(collapse);
-                content = content.child(header);
-
-                // One 4 px segment per pinned step: a real state strip, not a fill.
-                let mut segments = div()
-                    .debug_selector(|| "flow-rail-segments".into())
+        let mut trough = div()
+            .id("flow-rail-mode")
+            .debug_selector(|| "flow-rail-mode".into())
+            .role(Role::Group)
+            .aria_label("Run navigation")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(7.))
+            .bg(theme::well());
+        for option in RailView::ALL {
+            let selected_view = view == option;
+            let dom_id = match option {
+                RailView::Steps => "flow-rail-mode-steps",
+                RailView::Workflow => "flow-rail-mode-workflow",
+                RailView::Timeline => "flow-rail-mode-timeline",
+            };
+            let label = option.label();
+            let click_key = run.key.clone();
+            let key_down_key = run.key.clone();
+            trough = trough.child(
+                div()
+                    .id(dom_id)
+                    .debug_selector(move || dom_id.to_owned())
+                    .a11y_toggle(label, selected_view)
+                    .test_support()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .px(px(theme::scaled(11.)))
+                    .h(px(theme::scaled(26.)))
                     .flex()
                     .items_center()
-                    .gap(px(2.))
-                    .w_full()
-                    .px(px(theme::scaled(16.)))
-                    .pt(px(theme::scaled(8.)))
-                    .pb(px(theme::scaled(10.)));
-                for step in &run.steps {
-                    let selector = format!("flow-rail-segment-{}", step.id);
-                    let outcome = step_outcome(run, step);
-                    segments = segments.child(
-                        div()
-                            .id(SharedString::from(selector.clone()))
-                            .debug_selector(move || selector.clone())
-                            .role(Role::Status)
-                            .aria_label(format!("{} segment: {}", step.id, outcome))
-                            .test_support()
-                            .flex_1()
-                            .min_w(px(2.))
-                            .h(px(theme::scaled(4.)))
-                            .bg(segment_color(step.state)),
-                    );
-                }
-                content = content.child(segments);
-            }
+                    .justify_center()
+                    .rounded(px(5.))
+                    .text_size(px(theme::font_control()))
+                    .font_weight(if selected_view {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected_view {
+                        theme::text()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .when(selected_view, |segment| segment.bg(theme::raised()))
+                    .when(!selected_view, |segment| {
+                        segment.hover(|style| style.bg(theme::raised()))
+                    })
+                    .focus_visible(|style| style.bg(theme::raised()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.view_state.set_rail_view(&click_key, option);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if is_activate_key(event) {
+                            this.view_state.set_rail_view(&key_down_key, option);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(label),
+            );
+        }
+
+        let header = div().w_full().flex().flex_col().flex_shrink_0().child(
+            div()
+                .w_full()
+                .px(px(theme::scaled(10.)))
+                .py(px(theme::scaled(8.)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .min_h(px(theme::scaled(44.)))
+                .border_b_1()
+                .border_color(theme::border_light())
+                .child(trough),
+        );
+        let mut meta_row = div()
+            .w_full()
+            .px(px(theme::scaled(14.)))
+            .pt(px(theme::scaled(6.)))
+            .pb(px(theme::scaled(6.)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .text_size(px(theme::font_micro()))
+            .text_color(theme::text_muted());
+        meta_row = match view {
+            RailView::Steps => meta_row.child(
+                div()
+                    .id("flow-rail-progress")
+                    .debug_selector(|| "flow-rail-progress".into())
+                    .role(Role::Status)
+                    .aria_label(format!("{done} / {total} done"))
+                    .test_support()
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .child(format!("{done} / {total} done")),
+            ),
             RailView::Workflow => {
                 let revision = run
                     .graph
@@ -1479,15 +1417,7 @@ impl FlowApp {
                     Some(revision) => format!("{total} steps · rev {revision}"),
                     None => format!("{total} steps"),
                 };
-                header = header
-                    .child(
-                        div()
-                            .text_size(px(theme::font_control()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.3))
-                            .text_color(theme::text())
-                            .child("Flow"),
-                    )
+                meta_row
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1495,102 +1425,26 @@ impl FlowApp {
                             .text_color(theme::text_muted())
                             .child(meta),
                     )
-                    .child(div().flex_1())
-                    .child(self.render_rail_template(run, cx));
-                let timeline_key = key.clone();
-                let timeline_button = rail_icon_button(
-                    "flow-rail-mode-timeline",
-                    "icons/icon-clock.svg",
-                    "Show timeline",
-                    cx,
-                    move |this, _, cx| {
-                        this.view_state
-                            .set_rail_view(&timeline_key, RailView::Timeline);
-                        cx.notify();
-                    },
-                );
-                let steps_key = key;
-                let steps = rail_icon_button(
-                    "flow-rail-mode-steps",
-                    "icons/icon-list.svg",
-                    "Back to steps",
-                    cx,
-                    move |this, _, cx| {
-                        this.view_state.set_rail_view(&steps_key, RailView::Steps);
-                        cx.notify();
-                    },
-                );
-                header = header
-                    .child(
-                        div()
-                            .debug_selector(|| "flow-rail-mode".into())
-                            .flex()
-                            .items_center()
-                            .child(timeline_button)
-                            .child(steps),
-                    )
-                    .child(collapse);
-                content = content.child(header);
+                    .child(self.render_rail_template(run, cx))
             }
             RailView::Timeline => {
                 let meta = count_word(timeline_events.len(), "event");
-                header = header
-                    .child(
-                        div()
-                            .text_size(px(theme::font_control()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.3))
-                            .text_color(theme::text())
-                            .child("Timeline"),
-                    )
-                    .child(
-                        div()
-                            .id("flow-rail-timeline-count")
-                            .debug_selector(|| "flow-rail-timeline-count".into())
-                            .role(Role::Status)
-                            .aria_label(format!("{meta} in the timeline"))
-                            .test_support()
-                            .flex_shrink_0()
-                            .text_size(px(theme::font_micro()))
-                            .text_color(theme::text_muted())
-                            .child(meta),
-                    )
-                    .child(div().flex_1());
-                let flow_key = key.clone();
-                let flow = rail_icon_button(
-                    "flow-rail-mode-workflow",
-                    "icons/icon-chart.svg",
-                    "Show flow",
-                    cx,
-                    move |this, _, cx| {
-                        this.view_state.set_rail_view(&flow_key, RailView::Workflow);
-                        cx.notify();
-                    },
-                );
-                let steps_key = key;
-                let steps = rail_icon_button(
-                    "flow-rail-mode-steps",
-                    "icons/icon-list.svg",
-                    "Back to steps",
-                    cx,
-                    move |this, _, cx| {
-                        this.view_state.set_rail_view(&steps_key, RailView::Steps);
-                        cx.notify();
-                    },
-                );
-                header = header
-                    .child(
-                        div()
-                            .debug_selector(|| "flow-rail-mode".into())
-                            .flex()
-                            .items_center()
-                            .child(flow)
-                            .child(steps),
-                    )
-                    .child(collapse);
-                content = content.child(header);
+                meta_row.child(
+                    div()
+                        .id("flow-rail-timeline-count")
+                        .debug_selector(|| "flow-rail-timeline-count".into())
+                        .role(Role::Status)
+                        .aria_label(format!("{meta} in the timeline"))
+                        .test_support()
+                        .flex_shrink_0()
+                        .text_size(px(theme::font_micro()))
+                        .text_color(theme::text_muted())
+                        .child(meta),
+                )
             }
-        }
+        };
+        let header = header.child(meta_row);
+        content = content.child(header);
 
         if view == RailView::Workflow {
             content = content.child(self.render_rail_graph(run, selected, cx));
@@ -2732,150 +2586,6 @@ impl FlowApp {
                     .child(word),
             )
             .into_any_element()
-    }
-
-    fn render_mini_rail(
-        &self,
-        run: &Run,
-        selected: Option<&str>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let root = div()
-            .id("flow-rail-mini")
-            .debug_selector(|| "flow-rail-mini".into())
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(6.))
-            .flex_shrink_0()
-            .w(px(theme::scaled(MINI_RAIL_WIDTH)))
-            .h_full()
-            .min_h_0()
-            .bg(theme::window_chrome())
-            .border_l_1()
-            .border_color(theme::hairline())
-            .py(px(8.))
-            .child(
-                div()
-                    .id("flow-rail-expand")
-                    .debug_selector(|| "flow-rail-expand".into())
-                    .cursor_pointer()
-                    .tab_index(0)
-                    .focus_visible(|style| style.bg(theme::raised()))
-                    .a11y_button("Restore the Steps rail")
-                    .test_support()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(theme::scaled(24.)))
-                    .rounded(px(4.))
-                    .hover(|style| style.bg(theme::raised()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.view_state.set_rail_collapsed(false);
-                        cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if is_activate_key(event) {
-                            this.view_state.set_rail_collapsed(false);
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .child(icon(
-                        "icons/icon-panel-left-on.svg",
-                        px(theme::scaled(16.)),
-                        theme::text_muted(),
-                    )),
-            );
-        let mut list = div()
-            .id("flow-rail-mini-list")
-            .debug_selector(|| "flow-rail-mini-list".into())
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(2.))
-            .w_full()
-            .min_h_0()
-            .overflow_y_scroll();
-        for (index, group) in groups(run).into_iter().enumerate() {
-            if index > 0 {
-                list = list.child(
-                    div()
-                        .w(px(theme::scaled(32.)))
-                        .h(px(1.))
-                        .my(px(2.))
-                        .bg(theme::border_light()),
-                );
-            }
-            let mut group_div = div().flex().flex_col().items_center().gap(px(2.));
-            for id in &group.step_ids {
-                let Some(step) = run.steps.iter().find(|step| &step.id == id) else {
-                    continue;
-                };
-                let selector = format!("flow-rail-mini-step-{}", step.id);
-                let is_selected = selected == Some(step.id.as_str());
-                let color = state_color(step.state);
-                let id_for_key = step.id.clone();
-                let select_step: Rc<RailAction> = Rc::new(move |this, window, cx| {
-                    this.select_rail_step(id_for_key.clone(), None, window, cx);
-                });
-                let click_step = Rc::clone(&select_step);
-                group_div = group_div.child(
-                    div()
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector.clone())
-                        .role(Role::Status)
-                        .aria_label(format!("Step {}", step.id))
-                        .test_support()
-                        .cursor_pointer()
-                        .tab_index(0)
-                        .focus_visible(|style| style.bg(theme::raised()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(theme::scaled(32.)))
-                        .h(px(theme::scaled(30.)))
-                        .rounded(px(4.))
-                        .when(is_selected, |item| {
-                            item.bg(theme::raised())
-                                .border_l_2()
-                                .border_color(theme::accent())
-                        })
-                        .hover(|style| style.bg(theme::surface()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            click_step(this, window, cx);
-                        }))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                            if is_activate_key(event) {
-                                select_step(this, window, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .child(
-                            if step.state == StepState::Running
-                                && !motion::reduced()
-                                && self.run_active(run)
-                            {
-                                motion::spinner(
-                                    SharedString::from(format!(
-                                        "flow-rail-mini-spinner-{}",
-                                        step.id
-                                    )),
-                                    "icons/icon-spinner.svg",
-                                    px(theme::icon_small()),
-                                    color,
-                                )
-                            } else {
-                                icon(state_icon(step.state), px(theme::icon_small()), color)
-                                    .into_any_element()
-                            },
-                        ),
-                );
-            }
-            list = list.child(group_div);
-        }
-        root.child(list).into_any_element()
     }
 }
 

@@ -12,6 +12,7 @@ use gpui::{
     WindowHandle, px, size,
 };
 use gpui_kit::test::TestQueryExt as _;
+use gpui_kit::test::TestWindowExt as _;
 use warp_flow::app::Launch;
 use warp_flow::host::{Driver, Host};
 use warp_flow::store;
@@ -565,8 +566,9 @@ fn the_run_tab_is_a_sixty_forty_split_with_a_sticky_full_height_rail(cx: &mut Te
     assert!(
         cx.debug_bounds("flow-rail-mode").is_some()
             && cx.debug_bounds("flow-rail-mode-workflow").is_some()
-            && cx.debug_bounds("flow-rail-mode-steps").is_none(),
-        "the Steps header carries the graph button instead of a text toggle"
+            && cx.debug_bounds("flow-rail-mode-steps").is_some()
+            && cx.debug_bounds("flow-rail-mode-timeline").is_some(),
+        "the rail header carries the text segment for Steps, Flow and Time"
     );
     assert!(cx.debug_bounds("flow-run-workflow-note").is_none());
     for old in [
@@ -775,13 +777,18 @@ fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
         "there is no top-level Workflow tab: the pinned graph is reached from the Run rail"
     );
     assert_eq!(
-        cx.update(|window, _| window.find_by_label("Show flow").role()),
+        cx.update(|window, _| window.within("flow-rail-mode").find_by_label("Flow").role()),
         Some(Role::Button),
-        "the Steps header's graph button is a real button"
+        "the rail segment's Flow tab is a real button"
     );
     assert!(
-        cx.update(|window, _| window.try_find_by_label("Back to steps").is_none()),
-        "the Workflow-only back button is not drawn while Steps is open"
+        cx.update(|window, _| {
+            window
+                .within("flow-rail-mode")
+                .try_find_by_label("Steps")
+                .is_some_and(|item| item.role() == Some(Role::Button))
+        }),
+        "the rail segment's Steps tab stays visible while Steps is open"
     );
 
     // Workflow draws the pinned graph with the shared ui::graph layout.
@@ -803,9 +810,12 @@ fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
         "the Workflow rail header carries Template"
     );
     assert_eq!(
-        cx.update(|window, _| window.find_by_label("Back to steps").role()),
+        cx.update(|window, _| window
+            .within("flow-rail-mode")
+            .find_by_label("Steps")
+            .role()),
         Some(Role::Button),
-        "the Workflow header's list button returns to Steps"
+        "the rail segment's Steps tab returns to Steps"
     );
     for id in ["draft", "build", "check", "sign-off", "off"] {
         let name = format!("flow-rail-node-{id}");
@@ -889,16 +899,15 @@ fn the_rail_toggles_between_steps_and_the_pinned_graph_with_real_node_states(
     assert_eq!(check_node.selected(), Some(true));
     assert!(cx.debug_bounds("flow-rail-node-selected-check").is_some());
 
-    // The mini rail keeps showing Steps even while Workflow is the stored view.
-    click(cx, "flow-rail-collapse");
-    assert!(cx.debug_bounds("flow-rail-mini").is_some());
-    assert!(cx.debug_bounds("flow-rail-mini-step-draft").is_some());
+    // Switching through the text segment and back restores the graph view.
+    click(cx, "flow-rail-mode-steps");
+    assert!(cx.debug_bounds("flow-rail-list").is_some());
     assert!(cx.debug_bounds("flow-rail-graph").is_none());
-    click(cx, "flow-rail-expand");
+    click(cx, "flow-rail-mode-workflow");
     assert!(cx.debug_bounds("flow-rail-graph").is_some());
     assert!(
         cx.debug_bounds("flow-rail-graph-scroll").is_some(),
-        "restoring the rail restores the stored Workflow view"
+        "returning to Flow restores the Workflow view"
     );
     let check_node = cx.update(|window, _| window.find_by_label("Step check"));
     assert_eq!(
@@ -1275,7 +1284,7 @@ fn the_separator_resizes_with_left_right_home_and_end(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
-fn the_rail_collapses_to_a_56_px_mini_rail_and_keeps_its_ratio(cx: &mut TestAppContext) {
+fn the_rail_switches_views_through_the_text_segment_and_keeps_its_ratio(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("collapse");
     cx.update(gpui_kit::init);
@@ -1322,41 +1331,37 @@ fn the_rail_collapses_to_a_56_px_mini_rail_and_keeps_its_ratio(cx: &mut TestAppC
     let ratio = ratio_of(cx, &page);
     assert!((ratio - 0.42).abs() < 0.001);
 
-    click(cx, "flow-rail-collapse");
-    assert!(
-        cx.debug_bounds("flow-run-rail").is_none(),
-        "the full rail is replaced by the mini rail"
+    assert!(cx.debug_bounds("flow-rail-separator").is_some());
+    for tab in [
+        "flow-rail-mode-steps",
+        "flow-rail-mode-workflow",
+        "flow-rail-mode-timeline",
+    ] {
+        assert!(
+            cx.debug_bounds(tab).is_some(),
+            "text segment tab {tab} is always visible"
+        );
+    }
+    assert_eq!(
+        ratio_of(cx, &page),
+        ratio,
+        "segment header keeps the fraction"
     );
-    assert!(
-        cx.debug_bounds("flow-rail-separator").is_none(),
-        "there is nothing to drag while collapsed"
-    );
-    let mini = bounds(cx, "flow-rail-mini");
-    let width = f32::from(mini.size.width);
-    assert!(
-        (48.0..=60.0).contains(&width),
-        "the mini rail is 56 px wide: {width}"
-    );
-    assert!(
-        cx.debug_bounds("flow-rail-expand").is_some(),
-        "the mini rail offers the restore button"
-    );
-    assert!(
-        page.read_with(cx, |page, _| page.view_state_for_probe().rail_collapsed()),
-        "collapse is the session's view state"
-    );
-    assert_eq!(ratio_of(cx, &page), ratio, "collapsing keeps the fraction");
 
-    // The collapsed rail and the selected step survive a tab switch.
-    click(cx, "flow-nav-documents");
-    click(cx, "flow-nav-run");
-    assert!(cx.debug_bounds("flow-rail-mini").is_some());
+    click(cx, "flow-rail-mode-timeline");
+    assert!(cx.debug_bounds("flow-rail-timeline").is_some());
     assert_eq!(selected_step(cx, &page).as_deref(), Some("draft"));
 
-    click(cx, "flow-rail-expand");
+    // The chosen rail view and the selected step survive a tab switch.
+    click(cx, "flow-nav-documents");
+    click(cx, "flow-nav-run");
+    assert!(cx.debug_bounds("flow-rail-timeline").is_some());
+    assert_eq!(selected_step(cx, &page).as_deref(), Some("draft"));
+
+    click(cx, "flow-rail-mode-steps");
     assert!(cx.debug_bounds("flow-run-rail").is_some());
+    assert!(cx.debug_bounds("flow-rail-list").is_some());
     assert!(cx.debug_bounds("flow-rail-separator").is_some());
-    assert!(!page.read_with(cx, |page, _| page.view_state_for_probe().rail_collapsed()));
     assert!((ratio_of(cx, &page) - ratio).abs() < 0.001);
     assert!((selected_step(cx, &page).as_deref()) == Some("draft"));
 
@@ -2955,26 +2960,20 @@ fn the_landed_focus_shows_only_real_record_facts(cx: &mut TestAppContext) {
     settle(cx);
     open_card_from_end(cx, &page, 0);
 
-    assert!(cx.debug_bounds("flow-run-focus-landed").is_some());
+    assert!(
+        cx.debug_bounds("flow-run-focus-landed").is_none(),
+        "no extra Landed banner stacks above the step record"
+    );
     assert!(cx.debug_bounds("flow-run-focus-start").is_none());
     assert!(cx.debug_bounds("flow-run-focus-resume").is_none());
     assert!(cx.debug_bounds("flow-run-focus-retry").is_none());
     assert!(cx.debug_bounds("flow-run-held").is_none());
     assert!(cx.debug_bounds("flow-run-approve-result").is_none());
-    let state = cx.update(|window, _| window.find_by_label("Run state: merged"));
-    assert_eq!(state.role(), Some(Role::Status));
     assert!(
-        cx.update(
-            |window, _| window.find_by_label("Flow: implement@7").role() == Some(Role::Status)
-        ),
-        "the recorded workflow is a landing fact"
+        has_label_containing(cx, "Landed"),
+        "the run head already carries the Landed state pill"
     );
-    assert!(
-        cx.update(
-            |window, _| window.find_by_label("Recorded attempts: 2").role() == Some(Role::Status)
-        ),
-        "the record's attempt count is a landing fact"
-    );
+    assert!(cx.debug_bounds("flow-selected-step").is_some());
     let labels = labels(cx);
     assert!(
         !labels
@@ -3043,16 +3042,11 @@ fn the_waiting_question_and_the_selected_step_record_share_the_left_column(
             && cx.debug_bounds("flow-run-approve-result").is_none(),
         "an open question never shows the held-result focus"
     );
-    assert!(cx.debug_bounds("flow-selected-step").is_some());
-    for _ in 0..20 {
-        settle(cx);
-        if cx.debug_bounds("flow-record-primary").is_some() {
-            break;
-        }
-    }
+    assert!(cx.debug_bounds("flow-question-brief-doc").is_some());
     assert!(
-        cx.debug_bounds("flow-record-primary").is_some(),
-        "the selected approve-plan step renders its real spec fallback below the card"
+        cx.debug_bounds("flow-selected-step").is_none()
+            && cx.debug_bounds("flow-record-primary").is_none(),
+        "the question's full brief renders inside the question context once, not again as a separate step record below"
     );
     for old in [
         "flow-tasks",
@@ -3407,8 +3401,8 @@ fn a_cleaned_up_run_with_a_stale_held_marker_never_offers_the_held_approval(
     open_card_from_end(cx, &page, 0);
 
     assert!(
-        cx.debug_bounds("flow-run-focus-landed").is_some(),
-        "a cleaned-up record is landed"
+        cx.debug_bounds("flow-run-focus-landed").is_none(),
+        "a cleaned-up record opens straight into its step record"
     );
     assert!(
         cx.debug_bounds("flow-run-held").is_none()
@@ -3623,32 +3617,35 @@ fn per_task_steps_fold_their_task_lanes_and_a_click_selects_that_task(cx: &mut T
         "the record's task strip marks the clicked task"
     );
 
-    // Every task of the strip is reachable at the 1500 px probe width, and
-    // each task is a full-width row: its title truncates at the pane's edge
-    // and its state word sits at the right.
+    // Every task chip of the horizontal strip is reachable at the 1500 px
+    // probe width: chips stay inside the strip and never overlap each other.
     let strip = bounds(cx, "flow-record-task-selector");
-    let mut widths = Vec::new();
+    let mut rects: Vec<gpui::Bounds<gpui::Pixels>> = Vec::new();
     for number in ["01", "02", "03"] {
         let tab = bounds(cx, &format!("flow-record-task-{number}"));
         assert!(
-            tab.left() >= strip.left() + px(19.)
-                && tab.left() <= strip.left() + px(21.)
-                && tab.right() >= strip.right() - px(21.)
-                && tab.right() <= strip.right() - px(19.),
-            "task {number} fills the strip's row: {tab:?} in {strip:?}"
+            tab.left() >= strip.left() - px(1.)
+                && tab.right() <= strip.right() + px(1.)
+                && tab.top() >= strip.top() - px(1.)
+                && tab.bottom() <= strip.bottom() + px(1.),
+            "task chip {number} stays inside the strip: {tab:?} in {strip:?}"
         );
         assert!(
             tab.size.height > px(0.) && tab.size.width > px(0.),
-            "task {number} is laid out and clickable"
+            "task chip {number} is laid out and clickable"
         );
-        widths.push(tab.size.width);
+        for other in &rects {
+            let overlaps = tab.left() < other.right()
+                && other.left() < tab.right()
+                && tab.top() < other.bottom()
+                && other.top() < tab.bottom();
+            assert!(
+                !overlaps,
+                "task chip {number} overlaps another chip: {tab:?} vs {other:?}"
+            );
+        }
+        rects.push(tab);
     }
-    assert!(
-        widths
-            .iter()
-            .all(|width| (*width - widths[0]).abs() <= px(1.)),
-        "every task row is the same full width: {widths:?}"
-    );
     click(cx, "flow-record-task-03");
     assert_eq!(
         selected_task(cx, "code"),
@@ -4055,16 +4052,17 @@ fn the_run_screen_shows_the_budget_and_last_known_live_state_without_a_driver(
     settle(cx);
     open_card_from_end(cx, &page, 0);
 
-    // The budget is surfaced in the Run screen and in the selected record.
-    assert!(cx.debug_bounds("flow-run-budget").is_some());
+    // The budget is a compact fact chip in the step bar, not a separate band.
+    assert!(cx.debug_bounds("flow-run-budget").is_none());
+    assert!(cx.debug_bounds("flow-record-budget-chip").is_some());
     assert!(
-        has_label_containing(cx, "Attempt budget: 5"),
+        has_label_containing(cx, "Attempt budget 5"),
         "the recorded budget is visible: {:?}",
         labels(cx)
     );
     assert!(
-        has_label_containing(cx, "attempt budget 5"),
-        "the step header repeats the run's budget: {:?}",
+        cx.debug_bounds("flow-record-budget-meta").is_none(),
+        "the step header does not repeat the run's budget: {:?}",
         labels(cx)
     );
 
@@ -4072,7 +4070,10 @@ fn the_run_screen_shows_the_budget_and_last_known_live_state_without_a_driver(
     // never live motion: it names the open session and its last known state.
     assert!(cx.debug_bounds("flow-run-focus-spinner").is_none());
     assert!(cx.debug_bounds("flow-run-live").is_some());
-    assert!(cx.debug_bounds("flow-record-live").is_some());
+    assert!(
+        cx.debug_bounds("flow-record-live").is_none(),
+        "the live session line is not repeated a second time inside the record"
+    );
     for needle in [
         "Last known state:",
         "session ses_live",

@@ -769,6 +769,26 @@ fn run_scroll_restores_with_the_run_view_and_creates_no_entry(cx: &mut TestAppCo
     click(cx, "flow-card-repo-a-tall-run");
     assert!(cx.debug_bounds("flow-run-scroll").is_some());
     assert_eq!(history_len(handle, cx), 1);
+    // Open the step carrying the 60 log rows on its History tab so the center
+    // scroller has real overflow to wheel through.
+    handle
+        .update(cx, |app, _, cx| {
+            if let Some(key) = app.selected_run_for_probe().cloned() {
+                app.view_state_mut_for_probe()
+                    .select_step(&key, "step-40".to_owned());
+                cx.notify();
+            }
+        })
+        .expect("window open");
+    settle(cx);
+    for _ in 0..20 {
+        settle(cx);
+        if cx.debug_bounds("flow-record-tab-history").is_some() {
+            break;
+        }
+    }
+    click(cx, "flow-record-tab-history");
+    settle(cx);
 
     // Wheel the Run screen down; the scroll itself is not a history step.
     let scroll = bounds(cx, "flow-run-scroll");

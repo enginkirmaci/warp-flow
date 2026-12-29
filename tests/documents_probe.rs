@@ -978,6 +978,13 @@ fn selecting_and_revealing_documents_follow_history_and_restore_scroll(cx: &mut 
     assert!(cx.debug_bounds("flow-run").is_some());
     for _ in 0..30 {
         settle(cx);
+        if cx.debug_bounds("flow-record-tab-artifacts").is_some() {
+            break;
+        }
+    }
+    click(cx, "flow-record-tab-artifacts");
+    for _ in 0..30 {
+        settle(cx);
         if cx
             .debug_bounds(selector("flow-record-artifact-sessions-analyze-md"))
             .is_some()

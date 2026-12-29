@@ -9,18 +9,12 @@
 //! background executor with a [`ReadGeneration`] token, so a slow read for an
 //! old step/task can never paint into the selected one.
 //!
-//! Sections appear only when real data exists, in the design's order:
-//! What happened, Primary document, Gate, Changed files, Artifacts, Attempts
-//! and Log. Primary documents are rendered unframed through
-//! `warpui-kit-markdown`; a review verdict is read only from front matter; a
-//! declared artifact that is absent is a one-line explanation. Changed files
-//! come from the selected task's [`task_read::TaskRead`] and expand inline as
-//! a unified diff with old/new line numbers and hunk headers (parsed by
-//! `warpui-kit-diff`, never by a second parser). Artifact/session documents
-//! expand inline as reading panels, with Open in Documents in the open panel.
-//! Attempts and Log are
-//! scoped to the selected task: another task's files, repairs, sessions or
-//! log lines never enter the record.
+//! The record body is Concept A's compact step bar, horizontal task chips and
+//! tabbed output surface. A gate shows its command and recorded output directly
+//! (with History under a tab); other steps prefer their primary document, then
+//! their session report, then their changed-file kit diff (Split by default via
+//! `warpui-kit-diff`), and keep Artifacts and History under their own tabs.
+//! Attempts, log rows, artifacts and files stay scoped to the selected task.
 //!
 //! Expansion and selection state lives in the foundation [`ViewState`]; the
 //! window pushes history for task/file selection. Nothing here reads a file
@@ -30,18 +24,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, MouseButton, Role, SharedString, Window, div,
-    px, relative,
+    AnyElement, ClipboardItem, Context, FontWeight, KeyDownEvent, Role, ScrollHandle, SharedString,
+    Window, div, px, relative,
 };
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use warp_flow_core::artifact::Document as ArtifactDocument;
 use warp_flow_core::graph::StepKind;
-use warpui_kit_core::tooltip::tooltip_text;
-use warpui_kit_core::{A11y as _, icon, motion};
+use warpui_kit_core::{A11y as _, icon, motion, text_menu};
+use warpui_kit_diff::{DiffMode, DiffOptions, DiffScrollHandles, render_diff_with_scroll};
 
 use crate::host::RerunFromStepEligibility;
 use crate::store::{
@@ -50,7 +45,6 @@ use crate::store::{
 use crate::theme;
 use crate::ui::document::{self, DocumentKind, FolderRead};
 use crate::ui::review_modal::review_button_action;
-use crate::ui::run_timing::LiveProgress;
 use crate::ui::task_read::{self, ReadGeneration, TaskRead};
 use crate::ui::view_state::ViewState;
 use crate::ui::window::{DocSlot, FlowApp, ensure_document};
@@ -58,7 +52,7 @@ use crate::ui::window::{DocSlot, FlowApp, ensure_document};
 use super::run_rail;
 use super::{
     attempt_duration, attempt_repair, count_word, duration_ms_words, is_session_placeholder,
-    kind_word, state_color, state_icon,
+    state_color, state_icon,
 };
 
 /// The run/step/task a record read belongs to, with the scan it came from.
@@ -93,8 +87,26 @@ struct Selection {
     per_task: bool,
 }
 
+/// The tab of a non-gate record body (or a gate's Output/History switch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordOutputTab {
+    GateOutput,
+    Doc,
+    Report,
+    Diff,
+    Artifacts,
+    History,
+    Overview,
+}
+
+/// One rendered tab in the record's tab strip.
+struct RecordTabItem {
+    tab: RecordOutputTab,
+    selector: &'static str,
+    label: String,
+}
+
 /// One run's record read state, kept on the open Run screen.
-#[derive(Default)]
 pub(crate) struct RecordState {
     data: Option<RecordData>,
     pending: Option<RecordScope>,
@@ -116,6 +128,37 @@ pub(crate) struct RecordState {
     pub(crate) menu_row_count: std::cell::Cell<usize>,
     /// The row Arrow keys last focused, when the menu is open.
     pub(crate) menu_cursor: Option<usize>,
+    /// The person's explicit tab choice for this scope; `None` follows the
+    /// record's preferred default tab.
+    record_tab: Option<RecordOutputTab>,
+    /// The file picked in the record's Diff tab; reset to the first non-binary
+    /// file when `(run, step, task)` changes.
+    diff_file: Option<String>,
+    diff_mode: DiffMode,
+    diff_wrap: bool,
+    diff_scroll: DiffScrollHandles,
+    scope_key: Option<(RunKey, String, Option<u32>)>,
+}
+
+impl Default for RecordState {
+    fn default() -> Self {
+        Self {
+            data: None,
+            pending: None,
+            reads: ReadGeneration::default(),
+            slots: BTreeMap::new(),
+            menu_trigger: None,
+            menu_rows: Vec::new(),
+            menu_row_count: std::cell::Cell::new(0),
+            menu_cursor: None,
+            record_tab: None,
+            diff_file: None,
+            diff_mode: DiffMode::Split,
+            diff_wrap: false,
+            diff_scroll: DiffScrollHandles::default(),
+            scope_key: None,
+        }
+    }
 }
 
 /// A primary document rendered inline: the real body and its front-matter
@@ -137,6 +180,7 @@ struct RecordArtifact {
     description: String,
     body: Option<String>,
     note: Option<String>,
+    is_session: bool,
 }
 
 /// A declared artifact the record expects but the issue folder does not have.
@@ -231,6 +275,17 @@ impl FlowApp {
             self.begin_run_record_read(run, desired.clone(), cx);
         }
 
+        {
+            let scope_key = (key.clone(), desired.step.clone(), desired.task);
+            let record = &mut self.run_ui.record;
+            if record.scope_key.as_ref() != Some(&scope_key) {
+                record.scope_key = Some(scope_key);
+                record.record_tab = None;
+                record.diff_file = None;
+                record.diff_scroll = DiffScrollHandles::default();
+            }
+        }
+
         let mut record = std::mem::take(&mut self.run_ui.record);
         {
             let RecordState { data, slots, .. } = &mut record;
@@ -253,7 +308,8 @@ impl FlowApp {
                 }
                 for artifact in &data.artifacts {
                     if let Some(body) = &artifact.body
-                        && self.view_state.artifact_expanded(key, &artifact.path)
+                        && (artifact.is_session
+                            || self.view_state.artifact_expanded(key, &artifact.path))
                     {
                         ensure_record_slot(slots, key, issue_dir, &artifact.path, body, window, cx);
                     }
@@ -316,21 +372,16 @@ impl FlowApp {
     pub(super) fn render_selected_step_record(
         &self,
         run: &Run,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let selection = selected_record(run, &self.view_state)?;
         let step = run.steps.iter().find(|step| step.id == selection.step)?;
         let state = scoped_state(run, step, selection.task);
-        let outcome = outcome_line(run, step, selection.task, state);
         let data = self.run_ui.record.data.as_ref().filter(|data| {
             data.scope
                 .matches_selection(&run.key, &step.id, selection.task, selection.per_task)
         });
-        // What happened is the fallback when no real document could be read;
-        // a declared-but-missing artifact (or an unreadable folder) is still
-        // "no document", so it keeps the prose and adds its explanation below.
-        let has_primary = data.is_some_and(|data| !data.primary.is_empty());
-        let awaiting_primary = step.kind == Some(StepKind::Question) && data.is_none();
 
         let mut root = div()
             .id("flow-selected-step")
@@ -341,35 +392,115 @@ impl FlowApp {
             .child(self.render_record_header(run, step, &selection, state, data, cx));
 
         if step.kind == Some(StepKind::Gate) {
-            if let Some(gate) = self.render_record_gate(run, step, &selection, &outcome, data, cx) {
-                root = root.child(gate);
+            let tabs = record_tabs(run, step, &selection, data);
+            let active = self
+                .run_ui
+                .record
+                .record_tab
+                .filter(|tab| tabs.iter().any(|item| item.tab == *tab))
+                .unwrap_or(RecordOutputTab::GateOutput);
+            root = root.child(self.render_record_tabs(&tabs, active, cx));
+            match active {
+                RecordOutputTab::History => {
+                    root = root.child(self.render_record_history_body(run, step, &selection));
+                }
+                RecordOutputTab::Artifacts => {
+                    root = root.child(self.render_record_artifacts_body(run, step, data, cx));
+                }
+                _ => {
+                    if let Some(gate) = self.render_record_gate(run, step, &selection, data, cx) {
+                        root = root.child(gate);
+                    }
+                }
             }
-        } else {
-            // A document replaces the prose; What happened is the fallback
-            // when the step declares no primary artifact (or it is still being
-            // read for a question step).
-            if !has_primary && !awaiting_primary {
+            return Some(root.into_any_element());
+        }
+
+        let Some(data) = data else {
+            if step.kind != Some(StepKind::Question) {
+                root = root.child(
+                    div()
+                        .id("flow-record-reading")
+                        .debug_selector(|| "flow-record-reading".into())
+                        .px(px(theme::scaled(20.)))
+                        .py(px(theme::scaled(12.)))
+                        .text_size(px(theme::font_sub()))
+                        .text_color(theme::text_muted())
+                        .child("Reading the step record…"),
+                );
+            }
+            return Some(root.into_any_element());
+        };
+
+        let tabs = record_tabs(run, step, &selection, Some(data));
+        let active = self
+            .run_ui
+            .record
+            .record_tab
+            .filter(|tab| tabs.iter().any(|item| item.tab == *tab))
+            .unwrap_or_else(|| preferred_tab(run, step, &selection, data, &tabs));
+        root = root.child(self.render_record_tabs(&tabs, active, cx));
+
+        if state == StepState::Failed
+            && active != RecordOutputTab::Overview
+            && let Some(failure) = scoped_failure(run, step, selection.task)
+        {
+            root = root.child(
+                div()
+                    .id("flow-record-failure")
+                    .debug_selector(|| "flow-record-failure".into())
+                    .role(Role::Status)
+                    .aria_label(format!("Failure: {failure}"))
+                    .test_support()
+                    .mx(px(theme::scaled(20.)))
+                    .my(px(theme::scaled(8.)))
+                    .rounded(px(6.))
+                    .bg(theme::well())
+                    .px(px(10.))
+                    .py(px(8.))
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .line_height(relative(1.6))
+                    .text_color(theme::text_dim())
+                    .child(failure),
+            );
+        }
+
+        let outcome = outcome_line(run, step, selection.task, state);
+        match active {
+            RecordOutputTab::Doc => {
+                if let Some(primary) = self.render_record_primary(step, Some(data), cx) {
+                    root = root.child(primary);
+                } else {
+                    root = root
+                        .child(self.render_record_what_happened(run, step, &selection, &outcome));
+                }
+            }
+            RecordOutputTab::Report => {
+                if let Some(report) = session_report_artifact(data) {
+                    root = root.child(self.render_record_report(report, cx));
+                } else {
+                    root = root
+                        .child(self.render_record_what_happened(run, step, &selection, &outcome));
+                }
+            }
+            RecordOutputTab::Diff => {
+                root = root.child(self.render_record_diff_tab(&selection, Some(data), window, cx));
+            }
+            RecordOutputTab::Artifacts => {
+                root = root.child(self.render_record_artifacts_body(run, step, Some(data), cx));
+            }
+            RecordOutputTab::History => {
+                root = root.child(self.render_record_history_body(run, step, &selection));
+            }
+            RecordOutputTab::Overview => {
                 root =
                     root.child(self.render_record_what_happened(run, step, &selection, &outcome));
+                if let Some(primary) = self.render_record_primary(step, Some(data), cx) {
+                    root = root.child(primary);
+                }
             }
-            if let Some(primary) = self.render_record_primary(step, data, cx) {
-                root = root.child(primary);
-            }
-        }
-        if let Some(changed) = self.render_record_changed_files(run, step, &selection, data, cx) {
-            root = root.child(changed);
-        }
-        if let Some(artifacts) = self.render_record_run_artifacts(run, step, data, cx) {
-            root = root.child(artifacts);
-        }
-        if let Some(artifacts) = self.render_record_artifacts(run, data, cx) {
-            root = root.child(artifacts);
-        }
-        if let Some(attempts) = self.render_record_attempts(run, step, &selection) {
-            root = root.child(attempts);
-        }
-        if let Some(log) = self.render_record_log(run, step, &selection) {
-            root = root.child(log);
+            RecordOutputTab::GateOutput => {}
         }
         Some(root.into_any_element())
     }
@@ -385,58 +516,38 @@ impl FlowApp {
     ) -> AnyElement {
         let id_selector = format!("flow-selected-step-{}", step.id);
         let state_selector = format!("flow-selected-step-state-{}", step.id);
-        let word = kind_word(step.kind);
-        // The design's meta line names the scope only when it is per task;
-        // a once-per-run step needs no extra words.
-        let flag = step.per_task.then_some("per task");
         let tone = state_color(state);
         let outcome = outcome_line(run, step, selection.task, state);
-        let running = evidence_for(run, &step.id, selection.task)
-            .filter(|evidence| evidence.outcome == "running")
-            .and_then(|evidence| {
-                LiveProgress::read(run, evidence, self.run_active(run), SystemTime::now())
-            });
+        let spoken = scoped_outcome(run, step, selection.task, state);
 
-        let mut meta = div()
+        let mut facts = div()
             .id("flow-selected-step-facts")
             .debug_selector(|| "flow-selected-step-facts".into())
             .flex()
-            .flex_wrap()
             .items_center()
             .gap(px(6.))
+            .flex_shrink_0()
             .text_size(px(theme::font_micro()))
             .text_color(theme::text_muted());
-        meta = meta.child(record_meta(
-            "flow-record-kind",
-            format!("Kind: {word}"),
-            word.to_owned(),
-        ));
-        if let Some(flag) = flag {
-            meta = meta.child(meta_dot()).child(record_meta(
-                "flow-record-flag",
-                format!("Task scope: {flag}"),
-                flag.to_owned(),
-            ));
-        }
         if let Some(revision) = run.graph.as_ref().map(|graph| graph.revision) {
-            meta = meta.child(meta_dot()).child(record_meta(
+            facts = facts.child(record_meta(
                 "flow-record-revision",
                 format!("pinned revision {revision}"),
                 format!("revision {revision}"),
             ));
         }
         if let Some(budget) = run.attempt_budget {
-            meta = meta.child(meta_dot()).child(record_meta(
-                "flow-record-budget-meta",
-                format!("attempt budget {budget}"),
-                format!("attempt budget {budget}"),
+            facts = facts.child(meta_dot()).child(record_meta(
+                "flow-record-budget-chip",
+                format!("Attempt budget {budget}"),
+                format!("budget {budget}"),
             ));
         }
         if let Some(evidence) = evidence_for(run, &step.id, selection.task) {
             if evidence.kind == "question" {
                 if let Some(waited) = evidence.waited_ms.filter(|waited| *waited > 0) {
                     let words = duration_ms_words(waited);
-                    meta = meta.child(meta_dot()).child(record_meta(
+                    facts = facts.child(meta_dot()).child(record_meta(
                         "flow-record-waited",
                         format!("waited {words}"),
                         format!("waited {words}"),
@@ -444,7 +555,7 @@ impl FlowApp {
                 }
             } else {
                 let duration = duration_ms_words(evidence.duration_ms);
-                meta = meta.child(meta_dot()).child(record_meta(
+                facts = facts.child(meta_dot()).child(record_meta(
                     "flow-record-duration",
                     format!("duration {duration}"),
                     duration,
@@ -453,124 +564,12 @@ impl FlowApp {
         } else if !matches!(state, StepState::Idle | StepState::Skipped)
             && step.kind != Some(StepKind::Question)
         {
-            meta = meta.child(meta_dot()).child(record_meta(
+            facts = facts.child(meta_dot()).child(record_meta(
                 "flow-record-duration",
                 "duration not recorded".to_owned(),
                 "duration not recorded".to_owned(),
             ));
         }
-
-        // The step header is the E2 state-ruled banner: a full-bleed 2 px top
-        // rule in the step's tone, a square 40 px state tile, the large step id,
-        // its human outcome and one metadata line. The old status pill and the
-        // rounded card are gone; state is carried by the rule and the tile.
-        let mut header = div()
-            .id("flow-selected-step-header")
-            .debug_selector(|| "flow-selected-step-header".into())
-            .flex()
-            .flex_col()
-            .w_full()
-            .child(
-                div()
-                    .debug_selector(|| "flow-selected-step-rule".into())
-                    .w_full()
-                    .h(px(2.))
-                    .bg(tone),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::scaled(12.)))
-                    .w_full()
-                    .px(px(theme::scaled(20.)))
-                    .pt(px(theme::scaled(14.)))
-                    .pb(px(theme::scaled(12.)))
-                    .bg(theme::surface())
-                    .border_b_1()
-                    .border_color(theme::border_light())
-                    .child(
-                        div()
-                            .debug_selector(move || state_selector.clone())
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(theme::scaled(40.)))
-                            .bg(theme::tint(tone))
-                            .child(
-                                if state == StepState::Running
-                                    && !motion::reduced()
-                                    && self.run_active(run)
-                                {
-                                    // The selected step's tile is the same promise
-                                    // the rail row keeps: motion only while this
-                                    // window's worker drives the run.
-                                    div()
-                                        .id("flow-record-state-spinner")
-                                        .debug_selector(|| "flow-record-state-spinner".into())
-                                        .test_support()
-                                        .child(motion::spinner(
-                                            "flow-record-state-spin",
-                                            "icons/icon-spinner.svg",
-                                            px(theme::scaled(22.)),
-                                            tone,
-                                        ))
-                                        .into_any_element()
-                                } else {
-                                    icon(state_icon(state), px(theme::scaled(22.)), tone)
-                                        .into_any_element()
-                                },
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .id(SharedString::from(id_selector.clone()))
-                                    .debug_selector(move || id_selector.clone())
-                                    .truncate()
-                                    .text_size(px(theme::font_screen_title()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .line_height(relative(1.3))
-                                    .text_color(theme::text())
-                                    .child(step.id.clone()),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(|| "flow-selected-step-outcome-line".into())
-                                    .truncate()
-                                    .text_size(px(theme::font_sub()))
-                                    .line_height(relative(1.45))
-                                    .text_color(theme::text_dim())
-                                    .child(outcome),
-                            )
-                            .child(meta)
-                            .children(running.as_ref().map(|progress| {
-                                let words = progress.words();
-                                div()
-                                    .id("flow-record-live")
-                                    .debug_selector(|| "flow-record-live".into())
-                                    .role(Role::Status)
-                                    .aria_label(words.clone())
-                                    .test_support()
-                                    .text_size(px(theme::font_micro()))
-                                    .line_height(relative(1.45))
-                                    .text_color(if progress.live {
-                                        theme::BEHIND
-                                    } else {
-                                        theme::text_muted()
-                                    })
-                                    .child(words)
-                                    .into_any_element()
-                            })),
-                    ),
-            );
 
         let (rerun_enabled, rerun_reason, rerun_modal_eligibility) =
             match data.map(|data| &data.rerun_eligibility) {
@@ -613,61 +612,132 @@ impl FlowApp {
                 cx,
             );
         });
-        let mut rerun_row = div()
-            .id("flow-selected-step-actions")
-            .debug_selector(|| "flow-selected-step-actions".into())
+
+        let mut header = div()
+            .id("flow-selected-step-header")
+            .debug_selector(|| "flow-selected-step-header".into())
             .flex()
-            .items_center()
-            .gap(px(8.))
+            .flex_col()
             .w_full()
-            .px(px(theme::scaled(20.)))
-            .py(px(8.))
-            .bg(theme::surface())
-            .border_b_1()
-            .border_color(theme::border_light())
-            .child(review_button_action(
-                "flow-selected-step-rerun",
-                "Rerun from this step…",
-                None,
-                rerun_enabled,
-                move |window, cx| {
-                    activate(&(), window, cx);
-                },
-            ));
-        if let Some(reason) = rerun_reason {
-            rerun_row = rerun_row.child(
+            .child(
                 div()
-                    .id("flow-selected-step-rerun-reason")
-                    .debug_selector(|| "flow-selected-step-rerun-reason".into())
-                    .role(Role::Status)
-                    .aria_label(reason.clone())
-                    .test_support()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.45))
-                    .text_color(theme::text_dim())
-                    .child(reason),
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::scaled(10.)))
+                    .w_full()
+                    .min_h(px(theme::scaled(46.)))
+                    .px(px(theme::scaled(20.)))
+                    .py(px(theme::scaled(6.)))
+                    .bg(theme::surface())
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .child(
+                        div()
+                            .debug_selector(move || state_selector.clone())
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(theme::scaled(16.)))
+                            .child(
+                                if state == StepState::Running
+                                    && !motion::reduced()
+                                    && self.run_active(run)
+                                {
+                                    div()
+                                        .id("flow-record-state-spinner")
+                                        .debug_selector(|| "flow-record-state-spinner".into())
+                                        .test_support()
+                                        .child(motion::spinner(
+                                            "flow-record-state-spin",
+                                            "icons/icon-spinner.svg",
+                                            px(theme::scaled(14.)),
+                                            tone,
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    icon(state_icon(state), px(theme::icon_tiny()), tone)
+                                        .into_any_element()
+                                },
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(id_selector.clone()))
+                            .debug_selector(move || id_selector.clone())
+                            .flex_shrink_0()
+                            .max_w(px(theme::scaled(320.)))
+                            .truncate()
+                            .text_size(px(theme::font_control()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(relative(1.3))
+                            .text_color(theme::text())
+                            .child(step.id.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("flow-selected-step-outcome")
+                            .debug_selector(|| "flow-selected-step-outcome".into())
+                            .role(Role::Status)
+                            .aria_label(format!("Selected step {}: {spoken}", step.id))
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .debug_selector(|| "flow-selected-step-outcome-line".into())
+                                    .truncate()
+                                    .text_size(px(theme::font_sub()))
+                                    .line_height(relative(1.45))
+                                    .text_color(theme::text_dim())
+                                    .child(outcome),
+                            ),
+                    )
+                    .child(facts)
+                    .children(rerun_reason.map(|reason| {
+                        div()
+                            .id("flow-selected-step-rerun-reason")
+                            .debug_selector(|| "flow-selected-step-rerun-reason".into())
+                            .role(Role::Status)
+                            .aria_label(reason.clone())
+                            .test_support()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_micro()))
+                            .line_height(relative(1.45))
+                            .text_color(theme::text_dim())
+                            .child(short_rerun_reason(&reason))
+                            .into_any_element()
+                    }))
+                    .child(
+                        div()
+                            .id("flow-selected-step-actions")
+                            .debug_selector(|| "flow-selected-step-actions".into())
+                            .flex_shrink_0()
+                            .child(review_button_action(
+                                "flow-selected-step-rerun",
+                                "Rerun from this step…",
+                                None,
+                                rerun_enabled,
+                                move |window, cx| {
+                                    activate(&(), window, cx);
+                                },
+                            )),
+                    ),
             );
-        }
-        header = header.child(rerun_row);
 
         if step.per_task {
             let tasks: Vec<&TaskRow> = run.task_rows.iter().collect();
-            if tasks.len() > 1 {
+            if !tasks.is_empty() {
                 let mut selector = div()
                     .id("flow-record-task-selector")
                     .debug_selector(|| "flow-record-task-selector".into())
-                    // One task per full-width row instead of a clipped or
-                    // scrolled strip: a horizontal scroller has no visible
-                    // bar in this shell, so a task past the edge was
-                    // unreachable. Each row expands to the pane's width, so
-                    // its title truncates at the real edge and its state word
-                    // sits at the right even when the row is selected.
                     .flex()
-                    .flex_col()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
                     .w_full()
                     .px(px(theme::scaled(20.)))
+                    .py(px(theme::scaled(6.)))
                     .bg(theme::window_chrome())
                     .border_b_1()
                     .border_color(theme::hairline());
@@ -677,7 +747,7 @@ impl FlowApp {
                     let step_id = step.id.clone();
                     let number = task.number;
                     let task_state = scoped_state(run, step, Some(task.number));
-                    let mut tab = div()
+                    let tab = div()
                         .id(SharedString::from(row_selector.clone()))
                         .debug_selector(move || row_selector.clone())
                         .a11y_tab(format!("Task {:02}: {}", task.number, task.title), selected)
@@ -687,19 +757,16 @@ impl FlowApp {
                         .focus_visible(|style| style.bg(theme::raised()))
                         .flex()
                         .items_center()
-                        .gap(px(7.))
-                        .w_full()
-                        .h(px(theme::scaled(42.)))
-                        .px(px(14.))
-                        // The selection is a vertical bar down the row's left
-                        // edge, the rail's marker, not a tab underline. The
-                        // border is reserved on every row so the text does not
-                        // shift by 2 px when the selection moves.
-                        .border_l_2()
+                        .flex_shrink_0()
+                        .gap(px(5.))
+                        .h(px(theme::scaled(26.)))
+                        .px(px(theme::scaled(8.)))
+                        .rounded(px(6.))
+                        .border_1()
                         .border_color(if selected {
                             theme::accent()
                         } else {
-                            theme::window_chrome()
+                            theme::hairline()
                         })
                         .when(selected, |tab| tab.bg(theme::raised()))
                         .hover(|style| style.bg(theme::raised()))
@@ -718,79 +785,68 @@ impl FlowApp {
                                 })
                                 .child(format!("{:02}", task.number)),
                         )
+                        .child(icon(
+                            state_icon(task_state),
+                            px(theme::scaled(12.)),
+                            state_color(task_state),
+                        ))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(theme::font_sub()))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(theme::text())
-                                .child(task.title.clone()),
+                                .text_size(px(theme::font_micro()))
+                                .text_color(theme::text_dim())
+                                .child(task_lane_word(run, step, task.number, task_state)),
                         );
-                    tab = tab.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .flex_shrink_0()
-                            .text_size(px(theme::font_micro()))
-                            .text_color(state_color(task_state))
-                            .when(task_state == StepState::Done, |state| {
-                                state.child(icon(
-                                    "icons/icon-check.svg",
-                                    px(theme::icon_tiny()),
-                                    theme::OK,
-                                ))
-                            })
-                            .child(task_tab_word(task_state)),
-                    );
                     selector = selector.child(tab);
                 }
-                header = header.child(selector);
-            }
-            if let Some(number) = selection.task
-                && let Some(task) = run.task_rows.iter().find(|task| task.number == number)
-            {
-                let title = format!("Task {number:02} · {}", task.title);
-                let mut info = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .w_full()
-                    .px(px(theme::scaled(20.)))
-                    .pt(px(theme::scaled(8.)))
-                    .pb(px(theme::scaled(10.)))
-                    .bg(theme::window_chrome());
-                info = info.child(record_status(
-                    "flow-record-task-title",
-                    title.clone(),
-                    title,
-                ));
-                let intent = data
-                    .and_then(|data| data.task.as_ref())
-                    .and_then(|read| read.as_ref().ok())
-                    .and_then(|read| read.intent.clone())
-                    .or_else(|| task.intent.clone());
-                if let Some(intent) = intent.filter(|intent| !intent.trim().is_empty()) {
-                    info = info.child(
-                        div()
-                            .id("flow-record-task-intent")
-                            .debug_selector(|| "flow-record-task-intent".into())
-                            .role(Role::Status)
-                            .aria_label(intent.clone())
-                            .test_support()
-                            .line_height(relative(1.45))
-                            .text_size(px(theme::font_sub()))
-                            .text_color(theme::text_muted())
-                            .child(intent),
-                    );
+                if let Some(number) = selection.task
+                    && let Some(task) = run.task_rows.iter().find(|task| task.number == number)
+                {
+                    let title = format!("Task {number:02} · {}", task.title);
+                    let intent = data
+                        .and_then(|data| data.task.as_ref())
+                        .and_then(|read| read.as_ref().ok())
+                        .and_then(|read| read.intent.clone())
+                        .or_else(|| task.intent.clone())
+                        .filter(|intent| !intent.trim().is_empty());
+                    let mut current = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w(px(theme::scaled(140.)))
+                        .flex_1()
+                        .child(
+                            div()
+                                .id("flow-record-task-title")
+                                .debug_selector(|| "flow-record-task-title".into())
+                                .role(Role::Status)
+                                .aria_label(title.clone())
+                                .test_support()
+                                .max_w(px(theme::scaled(320.)))
+                                .truncate()
+                                .text_size(px(theme::font_sub()))
+                                .text_color(theme::text_dim())
+                                .child(title),
+                        );
+                    if let Some(intent) = intent {
+                        current = current.child(
+                            div()
+                                .id("flow-record-task-intent")
+                                .debug_selector(|| "flow-record-task-intent".into())
+                                .role(Role::Status)
+                                .aria_label(intent.clone())
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .line_height(relative(1.45))
+                                .text_size(px(theme::font_sub()))
+                                .text_color(theme::text_muted())
+                                .child(intent),
+                        );
+                    }
+                    selector = selector.child(current);
                 }
-                header = header.child(info);
+                header = header.child(selector);
             }
         }
         header.into_any_element()
@@ -825,22 +881,13 @@ impl FlowApp {
         outcome: &str,
     ) -> AnyElement {
         let mut body = div().flex().flex_col().gap(px(theme::scaled(6.))).w_full();
-        // The visible line drops the bare `running` word (the header's tile is
-        // the spinner), but the accessible name keeps the step's own state
-        // sentence: a screen reader has no motion to read.
-        let spoken = scoped_outcome(
-            run,
-            step,
-            selection.task,
-            scoped_state(run, step, selection.task),
-        );
+        // The compact header carries `flow-selected-step-outcome` and the
+        // spoken sentence; here only the plain outcome text is repeated inside
+        // the fallback prose.
         body = body.child(
             div()
-                .id("flow-selected-step-outcome")
-                .debug_selector(|| "flow-selected-step-outcome".into())
-                .role(Role::Status)
-                .aria_label(format!("Selected step {}: {spoken}", step.id))
-                .test_support()
+                .id("flow-record-what-happened-outcome")
+                .debug_selector(|| "flow-record-what-happened-outcome".into())
                 .text_size(px(theme::font_body()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text())
@@ -1048,7 +1095,6 @@ impl FlowApp {
         run: &Run,
         step: &StepView,
         selection: &Selection,
-        outcome: &str,
         data: Option<&RecordData>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1070,9 +1116,10 @@ impl FlowApp {
                     .and_then(|graph_step| graph_step.command.clone())
                     .filter(|command| !command.trim().is_empty())
             });
+        let gate_state = scoped_state(run, step, selection.task);
         let gate_outcome = latest_row(run, &step.id, selection.task)
             .map(|row| row.outcome.clone())
-            .unwrap_or_else(|| outcome.to_owned());
+            .unwrap_or_else(|| outcome_line(run, step, selection.task, gate_state));
         let result = if step.per_task {
             selection
                 .task
@@ -1086,7 +1133,7 @@ impl FlowApp {
             .flex()
             .flex_col()
             .w_full()
-            .bg(theme::well())
+            .bg(theme::window_chrome())
             .border_b_1()
             .border_color(theme::hairline())
             .px(px(theme::scaled(20.)))
@@ -1119,7 +1166,8 @@ impl FlowApp {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(state_color(step.state))
                     .child(result),
-            );
+            )
+            .children(exit_code_pill(run, step, selection.task));
         section = section.child(head);
         if let Some(command) = command {
             section = section.child(
@@ -1139,7 +1187,7 @@ impl FlowApp {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme::hairline())
-                    .bg(theme::window_chrome())
+                    .bg(theme::well())
                     .font_family(theme::code_font())
                     .text_size(px(theme::font_mono_meta()))
                     .line_height(relative(1.45))
@@ -1152,13 +1200,6 @@ impl FlowApp {
                     )
                     .child(div().flex_1().min_w_0().child(command)),
             );
-        }
-        if let Some(attempt) = latest_attempt_fact(run, step, selection.task) {
-            section = section.child(record_status(
-                "flow-record-gate-attempt",
-                attempt.clone(),
-                attempt,
-            ));
         }
         if let Some(failure) = scoped_failure(run, step, selection.task) {
             section = section.child(record_status(
@@ -1260,25 +1301,6 @@ impl FlowApp {
                 message.to_owned(),
             ));
         }
-        section = section
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .pt(px(theme::scaled(8.)))
-                    .pb(px(theme::scaled(4.)))
-                    .border_t_1()
-                    .border_color(theme::border_light())
-                    .child(
-                        div()
-                            .text_size(px(theme::font_micro()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_muted())
-                            .child("WHAT HAPPENED"),
-                    ),
-            )
-            .child(self.record_what_happened_body(run, step, selection, outcome));
         Some(section.into_any_element())
     }
 
@@ -1445,64 +1467,252 @@ impl FlowApp {
         card.into_any_element()
     }
 
-    fn render_record_changed_files(
+    fn render_record_tabs(
         &self,
-        run: &Run,
-        step: &StepView,
+        tabs: &[RecordTabItem],
+        active: RecordOutputTab,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut bar = div()
+            .id("flow-record-tabs")
+            .debug_selector(|| "flow-record-tabs".into())
+            .flex()
+            .items_center()
+            .gap(px(theme::scaled(14.)))
+            .w_full()
+            .h(px(theme::scaled(36.)))
+            .px(px(theme::scaled(20.)))
+            .bg(theme::window_chrome())
+            .border_b_1()
+            .border_color(theme::hairline());
+        for item in tabs {
+            let tab = item.tab;
+            let selected = tab == active;
+            let selector = item.selector;
+            let label = item.label.clone();
+            bar = bar.child(
+                div()
+                    .id(selector)
+                    .debug_selector(move || selector.to_owned())
+                    .a11y_tab(label.clone(), selected)
+                    .test_support()
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .focus_visible(|style| style.bg(theme::raised()))
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .border_b_1()
+                    .border_color(if selected {
+                        theme::accent()
+                    } else {
+                        theme::window_chrome()
+                    })
+                    .text_size(px(theme::font_sub()))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if selected {
+                        theme::text()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_ui.record.record_tab = Some(tab);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            this.run_ui.record.record_tab = Some(tab);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(label),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    fn render_record_report(&self, report: &RecordArtifact, cx: &mut Context<Self>) -> AnyElement {
+        let body = match self.record_editor(&report.path) {
+            Some(editor) => {
+                crate::ui::document::render_flush_document(editor, theme::font_body(), cx)
+            }
+            None => div()
+                .whitespace_normal()
+                .text_size(px(theme::font_body()))
+                .text_color(theme::text_dim())
+                .child(report.body.clone().unwrap_or_default())
+                .into_any_element(),
+        };
+        let open_path = report.path.clone();
+        let open_label = format!("Open {} in Documents", report.relative);
+        div()
+            .id("flow-record-report")
+            .debug_selector(|| "flow-record-report".into())
+            .flex()
+            .flex_col()
+            .w_full()
+            .bg(theme::window_chrome())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .px(px(theme::scaled(20.)))
+                    .py(px(theme::scaled(8.)))
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .child(icon(
+                        "icons/icon-file.svg",
+                        px(theme::icon_tiny()),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_sub()))
+                            .text_color(theme::text_dim())
+                            .child("Session report"),
+                    )
+                    .child(
+                        div()
+                            .id("flow-record-report-path")
+                            .debug_selector(|| "flow-record-report-path".into())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme::code_font())
+                            .text_size(px(theme::font_mono_meta()))
+                            .text_color(theme::text_muted())
+                            .child(report.relative.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("flow-record-report-open")
+                            .debug_selector(|| "flow-record-report-open".into())
+                            .role(Role::Button)
+                            .a11y_button(open_label)
+                            .test_support()
+                            .cursor_pointer()
+                            .tab_index(0)
+                            .focus_visible(|style| style.bg(theme::raised()))
+                            .flex_shrink_0()
+                            .rounded(px(5.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .text_size(px(theme::font_micro()))
+                            .text_color(theme::accent_ink())
+                            .hover(|style| style.bg(theme::raised()).text_color(theme::text()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_artifact(open_path.clone(), window, cx);
+                            }))
+                            .child("Open in Documents"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("flow-record-report-body")
+                    .debug_selector(|| "flow-record-report-body".into())
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(theme::scaled(20.)))
+                    .pt(px(theme::scaled(12.)))
+                    .pb(px(theme::scaled(24.)))
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn render_record_diff_tab(
+        &self,
         selection: &Selection,
         data: Option<&RecordData>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        // A gate step runs a command over the task's work; it does not own the
-        // task's files, so its record shows its own Gate section instead of
-        // repeating the task's Changed files list.
-        if step.kind == Some(StepKind::Gate) {
-            return None;
-        }
-        if !step.per_task {
-            return None;
-        }
-        let task = selection.task?;
-        let data = data?;
-        let read = data.task.as_ref()?;
-        let read = match read {
-            Ok(read) => read,
-            Err(error) => {
-                let mut section =
-                    record_section("Changed files", "flow-record-changed-files", true);
-                section = section.child(
-                    div()
-                        .px(px(theme::scaled(20.)))
-                        .pb(px(theme::scaled(10.)))
-                        .child(status_text(
-                            "flow-record-changed-error".to_owned(),
-                            format!("Could not read task {task:02}'s changed files: {error}"),
-                        )),
-                );
-                return Some(section.into_any_element());
-            }
+    ) -> AnyElement {
+        let Some(task) = selection.task else {
+            return status_text(
+                "flow-record-changed-note".to_owned(),
+                "Select a task to inspect its changed files.".to_owned(),
+            );
+        };
+        let read = data
+            .and_then(|data| data.task.as_ref())
+            .and_then(|read| read.as_ref().ok());
+        let Some(read) = read else {
+            let mut note = div()
+                .debug_selector(|| "flow-record-changed-files".into())
+                .flex()
+                .flex_col()
+                .w_full()
+                .px(px(theme::scaled(20.)))
+                .py(px(theme::scaled(12.)))
+                .bg(theme::surface());
+            let text = match data.and_then(|data| data.task.as_ref()) {
+                Some(Err(error)) => {
+                    format!("Could not read task {task:02}'s changed files: {error}")
+                }
+                _ => "Reading the task's changed files…".to_owned(),
+            };
+            note = note.child(status_text("flow-record-changed-note".to_owned(), text));
+            return note.into_any_element();
         };
         if read.diff.files.is_empty() {
-            let note = read.diff.note.as_deref()?;
-            let mut section = record_section("Changed files", "flow-record-changed-files", true);
-            section = section.child(
-                div()
-                    .px(px(theme::scaled(20.)))
-                    .pb(px(theme::scaled(10.)))
-                    .child(status_text(
-                        "flow-record-changed-note".to_owned(),
-                        note.to_owned(),
-                    )),
-            );
-            return Some(section.into_any_element());
+            let note = read.diff.note.clone().unwrap_or_else(|| {
+                "No changed files are recorded for this task's scope.".to_owned()
+            });
+            return div()
+                .id("flow-record-changed-files")
+                .debug_selector(|| "flow-record-changed-files".into())
+                .flex()
+                .flex_col()
+                .w_full()
+                .px(px(theme::scaled(20.)))
+                .py(px(theme::scaled(12.)))
+                .bg(theme::surface())
+                .border_b_1()
+                .border_color(theme::hairline())
+                .child(status_text("flow-record-changed-note".to_owned(), note))
+                .into_any_element();
         }
-        let title = format!(
-            "Changed files · {}",
-            count_word(read.diff.files.len(), "file")
-        );
-        // The section's one labelled action sits in its head: the provenance
-        // line below is plain meta, and each file row reveals its own quiet
-        // glyph on hover, so the word is said once.
+
+        let files = &read.diff.files;
+        let chosen_path = self
+            .run_ui
+            .record
+            .diff_file
+            .as_ref()
+            .filter(|path| files.iter().any(|file| &file.path == *path))
+            .cloned()
+            .or_else(|| {
+                files
+                    .iter()
+                    .find(|file| !file.binary)
+                    .or_else(|| files.first())
+                    .map(|file| file.path.clone())
+            });
+        let Some(chosen) = files
+            .iter()
+            .find(|file| Some(&file.path) == chosen_path.as_ref())
+            .or_else(|| files.first())
+        else {
+            return status_text(
+                "flow-record-changed-note".to_owned(),
+                "No changed files are recorded for this task's scope.".to_owned(),
+            );
+        };
+        let chosen_key = artifact_key(&chosen.path);
+        let chosen_path = chosen.path.clone();
         let open_changes = record_action(
             "flow-record-open-changes",
             "Changes",
@@ -1511,51 +1721,64 @@ impl FlowApp {
                 this.open_run_changes(task, None, window, cx);
             }),
         );
+        let title = format!("Changed files · {}", count_word(files.len(), "file"));
         let mut section = record_section_action(&title, "flow-record-changed-files", open_changes);
         let provenance = format!("Task {task:02} · {} → {}", read.diff.branch, read.diff.base);
         section = section.child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .w_full()
                 .px(px(theme::scaled(20.)))
-                .pb(px(theme::scaled(6.)))
-                .child(div().flex_1().min_w_0().child(record_status(
+                .pb(px(theme::scaled(4.)))
+                .child(record_status(
                     "flow-record-changed-provenance",
                     provenance.clone(),
                     provenance,
-                ))),
+                )),
         );
-        for file in &read.diff.files {
+
+        let mut chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .w_full()
+            .px(px(theme::scaled(20.)))
+            .py(px(theme::scaled(8.)));
+        for file in files {
             let key = artifact_key(&file.path);
-            let expanded = self.view_state.file_expanded(&run.key, &file.path);
-            let row_selector = format!("flow-record-file-{key}");
-            let body_selector = format!("flow-record-file-{key}-body");
+            let chip_selector = format!("flow-record-file-{key}");
             let meta_selector = format!("flow-record-file-{key}-meta");
-            let open_selector = format!("flow-record-file-open-{key}");
-            let stats = if file.binary {
-                "binary".to_owned()
-            } else {
-                format!("+{} −{}", file.added, file.removed)
-            };
+            let is_selected = file.path == chosen.path;
             let toggle_path = file.path.clone();
-            let open_path = file.path.clone();
-            let row_body = div()
-                .id(SharedString::from(row_selector.clone()))
-                .debug_selector(move || row_selector.clone())
-                .a11y_toggle(format!("Changed file {}", file.path), expanded)
+            let mut chip = div()
+                .id(SharedString::from(chip_selector.clone()))
+                .debug_selector(move || chip_selector.clone())
+                .a11y_toggle(format!("Changed file {}", file.path), is_selected)
                 .test_support()
                 .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|style| style.bg(theme::raised()))
                 .flex()
-                .flex_1()
-                .min_w_0()
                 .items_center()
-                .gap(px(8.))
-                .px(px(theme::scaled(20.)))
-                .py(px(theme::scaled(8.)))
+                .gap(px(5.))
+                .h(px(theme::scaled(26.)))
+                .max_w(px(theme::scaled(360.)))
+                .px(px(theme::scaled(8.)))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if is_selected {
+                    theme::accent()
+                } else {
+                    theme::hairline()
+                })
+                .when(is_selected, |chip| chip.bg(theme::raised()))
                 .hover(|style| style.bg(theme::raised()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_run_record_file(toggle_path.clone(), cx);
+                    this.run_ui.record.diff_file = Some(toggle_path.clone());
+                    this.run_ui.record.diff_scroll = DiffScrollHandles::default();
+                    cx.notify();
                 }))
                 .child(
                     div()
@@ -1563,98 +1786,434 @@ impl FlowApp {
                         .font_family(theme::code_font())
                         .text_size(px(theme::font_micro()))
                         .text_color(theme::text_muted())
-                        .child(file.status.letter().to_owned()),
+                        .child(file.status.letter()),
                 )
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .font_family(theme::code_font())
                         .text_size(px(theme::font_mono_meta()))
                         .text_color(theme::text())
                         .child(file.path.clone()),
+                );
+            let stats = div()
+                .id(SharedString::from(meta_selector.clone()))
+                .debug_selector(move || meta_selector.clone())
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .font_family(theme::code_font())
+                .text_size(px(theme::font_micro()));
+            chip = chip.child(if file.binary {
+                stats.text_color(theme::text_muted()).child("binary")
+            } else {
+                stats
+                    .child(
+                        div()
+                            .text_color(theme::ADD)
+                            .child(format!("+{}", file.added)),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme::DANGER)
+                            .child(format!("−{}", file.removed)),
+                    )
+            });
+            chips = chips.child(chip);
+        }
+        section = section.child(chips);
+
+        let diff_mode = self.run_ui.record.diff_mode;
+        let diff_wrap = self.run_ui.record.diff_wrap;
+        let section_patch = task_read::patch_section(&read.diff.patch, &chosen.path);
+        let hunk_count = section_patch
+            .as_deref()
+            .map(|patch| patch.lines().filter(|line| line.starts_with("@@")).count())
+            .unwrap_or(0);
+        let path_label = format!(
+            "{} · {} (+{} −{})",
+            chosen.path,
+            count_word(hunk_count, "hunk"),
+            chosen.added,
+            chosen.removed
+        );
+        let open_file_selector = format!("flow-record-file-open-{chosen_key}");
+        let open_file_path = chosen.path.clone();
+        let open_file_label = format!("Open {} in Changes", chosen.path);
+        section = section.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .px(px(theme::scaled(20.)))
+                .py(px(theme::scaled(6.)))
+                .border_t_1()
+                .border_color(theme::hairline())
+                .bg(theme::well())
+                .child(
+                    div()
+                        .id("flow-record-diff-path")
+                        .debug_selector(|| "flow-record-diff-path".into())
+                        .flex_1()
+                        .min_w(px(theme::scaled(140.)))
+                        .truncate()
+                        .font_family(theme::code_font())
+                        .text_size(px(theme::font_mono_meta()))
+                        .text_color(theme::text())
+                        .child(path_label),
                 )
                 .child(
                     div()
-                        .relative()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .justify_end()
-                        .min_w(px(theme::scaled(24.)))
-                        .h(px(theme::scaled(24.)))
+                        .gap(px(6.))
                         .child(
                             div()
-                                .id(SharedString::from(meta_selector.clone()))
-                                .debug_selector(move || meta_selector.clone())
-                                .flex_shrink_0()
+                                .id("flow-record-diff-mode")
+                                .debug_selector(|| "flow-record-diff-mode".into())
                                 .flex()
                                 .items_center()
-                                .justify_end()
-                                .gap(px(5.))
-                                .font_family(theme::code_font())
-                                .text_size(px(theme::font_micro()))
-                                // Hovering the row swaps the counts for the
-                                // Changes glyph, which takes their right edge
-                                // instead of squeezing in beside them.
-                                .group_hover(CHANGED_FILE_ROW_GROUP, |style| style.opacity(0.))
-                                .when(file.binary, |meta| {
-                                    meta.text_color(theme::text_muted()).child(stats.clone())
-                                })
-                                .when(!file.binary, |meta| {
-                                    meta.child(
-                                        div()
-                                            .text_color(theme::ADD)
-                                            .child(format!("+{}", file.added)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme::DANGER)
-                                            .child(format!("−{}", file.removed)),
-                                    )
-                                }),
+                                .gap(px(2.))
+                                .rounded(px(7.))
+                                .bg(theme::surface())
+                                .p(px(2.))
+                                .child(self.record_diff_mode_segment(
+                                    "Unified",
+                                    diff_mode == DiffMode::Unified,
+                                    DiffMode::Unified,
+                                    "flow-record-diff-mode-unified",
+                                    cx,
+                                ))
+                                .child(self.record_diff_mode_segment(
+                                    "Split",
+                                    diff_mode == DiffMode::Split,
+                                    DiffMode::Split,
+                                    "flow-record-diff-mode-split",
+                                    cx,
+                                )),
                         )
-                        .child(record_file_action(
-                            open_selector,
-                            file.path.clone(),
-                            task,
-                            open_path,
+                        .child(
+                            div()
+                                .id("flow-record-diff-wrap")
+                                .debug_selector(|| "flow-record-diff-wrap".into())
+                                .a11y_toggle("Wrap long diff lines", diff_wrap)
+                                .test_support()
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .h(px(theme::scaled(26.)))
+                                .px(px(8.))
+                                .rounded(px(5.))
+                                .text_size(px(theme::font_row_meta()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .focus_visible(|style| {
+                                    style.bg(theme::raised()).text_color(theme::text())
+                                })
+                                .when(diff_wrap, |button| {
+                                    button.bg(theme::raised()).text_color(theme::text())
+                                })
+                                .when(!diff_wrap, |button| {
+                                    button
+                                        .text_color(theme::text_dim())
+                                        .hover(|style| style.bg(theme::raised()))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_ui.record.diff_wrap = !this.run_ui.record.diff_wrap;
+                                    this.run_ui.record.diff_scroll = DiffScrollHandles::default();
+                                    cx.notify();
+                                }))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if matches!(
+                                        event.keystroke.key.as_str(),
+                                        "enter" | "space" | " "
+                                    ) {
+                                        this.run_ui.record.diff_wrap =
+                                            !this.run_ui.record.diff_wrap;
+                                        this.run_ui.record.diff_scroll =
+                                            DiffScrollHandles::default();
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(if diff_wrap { "Wrap on" } else { "Wrap" }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(open_file_selector.clone()))
+                                .debug_selector(move || open_file_selector.clone())
+                                .role(Role::Button)
+                                .a11y_button(open_file_label)
+                                .test_support()
+                                .cursor_pointer()
+                                .tab_index(0)
+                                .focus_visible(|style| style.bg(theme::raised()))
+                                .flex_shrink_0()
+                                .rounded(px(5.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .text_size(px(theme::font_micro()))
+                                .text_color(theme::accent_ink())
+                                .hover(|style| style.text_color(theme::text()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_run_changes(
+                                        task,
+                                        Some(open_file_path.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("Open file in Changes"),
+                        ),
+                ),
+        );
+
+        let body_selector = format!("flow-record-file-{chosen_key}-body");
+        let note_selector = format!("flow-record-file-{chosen_key}-note");
+        let body_wrap = div()
+            .id(SharedString::from(body_selector.clone()))
+            .debug_selector(move || body_selector.clone())
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .bg(theme::well())
+            .border_t_1()
+            .border_color(theme::hairline());
+
+        let note_wrap = |text: String| {
+            div()
+                .px(px(theme::scaled(20.)))
+                .py(px(theme::scaled(10.)))
+                .child(status_text(note_selector.clone(), text))
+        };
+        if chosen.binary {
+            section = section.child(body_wrap.child(note_wrap(format!(
+                "Binary file — no line diff is recorded for {}.",
+                chosen.path
+            ))));
+        } else {
+            match section_patch {
+                Some(section_patch) if hunk_count > 0 => {
+                    let menu_surface = div()
+                        .id("flow-record-diff-menu")
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(render_diff_with_scroll(
+                            &section_patch,
+                            Some(chosen_path.as_str()),
+                            DiffOptions {
+                                mode: diff_mode,
+                                wrap: diff_wrap,
+                                search: None,
+                            },
+                            &self.run_ui.record.diff_scroll,
+                            theme::font_mono_meta(),
+                            window,
                             cx,
-                        )),
-                )
-                .child(icon(
-                    if expanded {
-                        "icons/icon-chevron-down.svg"
+                        ));
+                    let menu_surface = if let Some(focus) = text_menu::focus(cx) {
+                        menu_surface
+                            .context_menu(text_menu::menu(focus, Some("Ctrl C".into())))
+                            .into_any_element()
                     } else {
-                        "icons/icon-chevron-right.svg"
-                    },
-                    px(theme::icon_tiny()),
-                    theme::text_muted(),
-                ));
-            let row = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .border_t_1()
-                .border_color(theme::border_light())
-                .group(CHANGED_FILE_ROW_GROUP)
-                .child(row_body);
-            section = section.child(row);
-            if expanded {
-                let mut body = div()
-                    .id(SharedString::from(body_selector.clone()))
-                    .debug_selector(move || body_selector.clone())
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .w_full()
-                    .min_w_0();
-                body = body.child(render_file_diff(&key, file, &read.diff.patch));
-                section = section.child(body);
+                        menu_surface.into_any_element()
+                    };
+                    let bars = (!diff_wrap)
+                        .then(|| record_diff_scrollbars(&self.run_ui.record.diff_scroll));
+                    let viewport_h =
+                        (f32::from(window.viewport_size().height) - 340.).clamp(280., 680.);
+                    section = section.child(
+                        body_wrap
+                            .px(px(theme::scaled(20.)))
+                            .py(px(theme::scaled(10.)))
+                            .child(
+                                div()
+                                    .id("flow-record-diff-patch")
+                                    .debug_selector(|| "flow-record-diff-patch".into())
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .h(px(viewport_h))
+                                    .overflow_hidden()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(theme::hairline())
+                                    .child(menu_surface)
+                                    .children(bars),
+                            ),
+                    );
+                }
+                Some(_) => {
+                    section = section.child(
+                        body_wrap.child(note_wrap(format!("{} changes no line.", chosen.path))),
+                    );
+                }
+                None => {
+                    section = section.child(body_wrap.child(note_wrap(format!(
+                        "No unified diff was recorded for {}.",
+                        chosen.path
+                    ))));
+                }
             }
         }
-        Some(section.into_any_element())
+        section.into_any_element()
+    }
+
+    fn record_diff_mode_segment(
+        &self,
+        label: &'static str,
+        selected: bool,
+        mode: DiffMode,
+        selector: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(selector)
+            .debug_selector(move || selector.to_owned())
+            .a11y_toggle(label, selected)
+            .test_support()
+            .tab_index(0)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .h(px(theme::scaled(24.)))
+            .px(px(8.))
+            .rounded(px(5.))
+            .text_size(px(theme::font_row_meta()))
+            .font_weight(FontWeight::MEDIUM)
+            .focus_visible(|style| style.bg(theme::raised()).text_color(theme::text()))
+            .when(selected, |segment| {
+                segment.bg(theme::raised()).text_color(theme::text())
+            })
+            .when(!selected, |segment| {
+                segment
+                    .text_color(theme::text_dim())
+                    .hover(|style| style.text_color(theme::text()))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.run_ui.record.diff_mode = mode;
+                this.run_ui.record.diff_scroll = DiffScrollHandles::default();
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let target = match event.keystroke.key.as_str() {
+                    "enter" | "space" | " " => Some(mode),
+                    "left" => Some(DiffMode::Unified),
+                    "right" => Some(DiffMode::Split),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    this.run_ui.record.diff_mode = target;
+                    this.run_ui.record.diff_scroll = DiffScrollHandles::default();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_record_artifacts_body(
+        &self,
+        run: &Run,
+        step: &StepView,
+        data: Option<&RecordData>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = div()
+            .id("flow-record-artifacts-tab")
+            .debug_selector(|| "flow-record-artifacts-tab".into())
+            .flex()
+            .flex_col()
+            .w_full();
+        let mut any = false;
+        if let Some(run_artifacts) = self.render_record_run_artifacts(run, step, data, cx) {
+            body = body.child(run_artifacts);
+            any = true;
+        }
+        if let Some(artifacts) = self.render_record_artifacts(run, data, cx) {
+            body = body.child(artifacts);
+            any = true;
+        }
+        if let Some(data) = data.filter(|data| !data.primary_missing.is_empty()) {
+            let mut missing_list = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .w_full()
+                .px(px(theme::scaled(20.)))
+                .py(px(theme::scaled(10.)));
+            for missing in &data.primary_missing {
+                missing_list = missing_list.child(status_text(
+                    format!("flow-record-artifacts-missing-{}", missing.key),
+                    format!(
+                        "Declared artifact {} is not in this issue folder.",
+                        missing.relative
+                    ),
+                ));
+            }
+            body = body.child(missing_list);
+            any = true;
+        }
+        if !any {
+            body = body.child(
+                div()
+                    .id("flow-record-artifacts-empty")
+                    .debug_selector(|| "flow-record-artifacts-empty".into())
+                    .px(px(theme::scaled(20.)))
+                    .py(px(theme::scaled(14.)))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child("No additional artifact files recorded for this step."),
+            );
+        }
+        body.into_any_element()
+    }
+
+    fn render_record_history_body(
+        &self,
+        run: &Run,
+        step: &StepView,
+        selection: &Selection,
+    ) -> AnyElement {
+        let attempts = self.render_record_attempts(run, step, selection);
+        let log = self.render_record_log(run, step, selection);
+        let mut body = div()
+            .id("flow-record-history")
+            .debug_selector(|| "flow-record-history".into())
+            .flex()
+            .flex_col()
+            .w_full();
+        let any = attempts.is_some() || log.is_some();
+        if let Some(attempts) = attempts {
+            body = body.child(attempts);
+        }
+        if let Some(log) = log {
+            body = body.child(log);
+        }
+        if !any {
+            body = body.child(
+                div()
+                    .id("flow-record-history-empty")
+                    .debug_selector(|| "flow-record-history-empty".into())
+                    .px(px(theme::scaled(20.)))
+                    .py(px(theme::scaled(14.)))
+                    .text_size(px(theme::font_sub()))
+                    .text_color(theme::text_muted())
+                    .child("No attempts or log rows recorded for this scope."),
+            );
+        }
+        body.into_any_element()
     }
 
     /// The selected task's `.scratch/` bookkeeping paths, in their own
@@ -2272,6 +2831,208 @@ pub(crate) fn task_tab_word(state: StepState) -> &'static str {
     }
 }
 
+/// The state word on a per-task chip: gate lanes read their recorded gate
+/// outcome (`passed`/`failed`) rather than the engine's generic `done`.
+fn task_lane_word(run: &Run, step: &StepView, task: u32, state: StepState) -> &'static str {
+    if step.kind == Some(StepKind::Gate) {
+        if let Some(evidence) = evidence_for(run, &step.id, Some(task)) {
+            match evidence.outcome.as_str() {
+                "passed" => return "passed",
+                "failed" | "gate-failed" => return "failed",
+                "running" => return "running",
+                _ => {}
+            }
+        }
+        if let Some(row) = latest_row(run, &step.id, Some(task)) {
+            match row.outcome.as_str() {
+                "passed" => return "passed",
+                "failed" | "gate-failed" => return "failed",
+                _ => {}
+            }
+        }
+    }
+    task_tab_word(state)
+}
+
+fn exit_code_pill(run: &Run, step: &StepView, task: Option<u32>) -> Option<AnyElement> {
+    let code = evidence_for(run, &step.id, task).and_then(|evidence| evidence.exit_code)?;
+    let passed = code == 0;
+    let label = format!("exit {code}");
+    Some(
+        div()
+            .id("flow-record-gate-exit")
+            .debug_selector(|| "flow-record-gate-exit".into())
+            .role(Role::Status)
+            .aria_label(label.clone())
+            .test_support()
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(if passed {
+                theme::ok_bg()
+            } else {
+                theme::danger_bg()
+            })
+            .px(px(8.))
+            .py(px(1.))
+            .text_size(px(theme::font_micro()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if passed { theme::ADD } else { theme::DANGER })
+            .child(label)
+            .into_any_element(),
+    )
+}
+
+fn session_report_artifact(data: &RecordData) -> Option<&RecordArtifact> {
+    data.artifacts
+        .iter()
+        .find(|artifact| artifact.is_session && artifact.body.is_some())
+}
+
+fn record_diff_files(data: Option<&RecordData>) -> &[warp_flow_core::diff::FileChange] {
+    data.and_then(|data| data.task.as_ref())
+        .and_then(|read| read.as_ref().ok())
+        .map(|read| read.diff.files.as_slice())
+        .unwrap_or(&[])
+}
+
+fn record_tabs(
+    _run: &Run,
+    step: &StepView,
+    selection: &Selection,
+    data: Option<&RecordData>,
+) -> Vec<RecordTabItem> {
+    if step.kind == Some(StepKind::Gate) {
+        let mut tabs = vec![
+            RecordTabItem {
+                tab: RecordOutputTab::GateOutput,
+                selector: "flow-record-tab-output",
+                label: "Output".to_owned(),
+            },
+            RecordTabItem {
+                tab: RecordOutputTab::History,
+                selector: "flow-record-tab-history",
+                label: "History".to_owned(),
+            },
+        ];
+        if data.is_some_and(|data| {
+            !data.artifacts.is_empty()
+                || !data.run_artifacts.is_empty()
+                || !data.primary_missing.is_empty()
+        }) {
+            tabs.push(RecordTabItem {
+                tab: RecordOutputTab::Artifacts,
+                selector: "flow-record-tab-artifacts",
+                label: "Artifacts".to_owned(),
+            });
+        }
+        return tabs;
+    }
+
+    let has_primary_doc = data.is_some_and(|data| !data.primary.is_empty());
+    let has_primary_slot = data.is_some_and(|data| {
+        !data.primary.is_empty() || !data.primary_missing.is_empty() || data.folder_error.is_some()
+    });
+    let has_report = data.and_then(session_report_artifact).is_some();
+    let file_count = record_diff_files(data).len();
+    let mut tabs = Vec::new();
+    if has_primary_slot {
+        let label = data
+            .and_then(|data| data.primary.first())
+            .map(|document| primary_kicker(step, &document.relative))
+            .unwrap_or("Document");
+        tabs.push(RecordTabItem {
+            tab: RecordOutputTab::Doc,
+            selector: "flow-record-tab-doc",
+            label: label.to_owned(),
+        });
+    }
+    if has_report {
+        tabs.push(RecordTabItem {
+            tab: RecordOutputTab::Report,
+            selector: "flow-record-tab-report",
+            label: "Agent report".to_owned(),
+        });
+    }
+    if step.per_task && selection.task.is_some() {
+        tabs.push(RecordTabItem {
+            tab: RecordOutputTab::Diff,
+            selector: "flow-record-tab-diff",
+            label: format!("Diff · {file_count}"),
+        });
+    }
+    if !has_primary_doc && !has_report && file_count == 0 {
+        tabs.push(RecordTabItem {
+            tab: RecordOutputTab::Overview,
+            selector: "flow-record-tab-overview",
+            label: "Status".to_owned(),
+        });
+    }
+    tabs.push(RecordTabItem {
+        tab: RecordOutputTab::Artifacts,
+        selector: "flow-record-tab-artifacts",
+        label: "Artifacts".to_owned(),
+    });
+    tabs.push(RecordTabItem {
+        tab: RecordOutputTab::History,
+        selector: "flow-record-tab-history",
+        label: "History".to_owned(),
+    });
+    tabs
+}
+
+fn preferred_tab(
+    run: &Run,
+    step: &StepView,
+    selection: &Selection,
+    data: &RecordData,
+    tabs: &[RecordTabItem],
+) -> RecordOutputTab {
+    let has = |tab: RecordOutputTab| tabs.iter().any(|item| item.tab == tab);
+    let has_primary_doc = !data.primary.is_empty();
+    let has_report = session_report_artifact(data).is_some();
+    let files = record_diff_files(Some(data));
+    if scoped_state(run, step, selection.task) == StepState::Failed {
+        if has_report && has(RecordOutputTab::Report) {
+            return RecordOutputTab::Report;
+        }
+        if has_primary_doc && has(RecordOutputTab::Doc) {
+            return RecordOutputTab::Doc;
+        }
+        if has(RecordOutputTab::Overview) {
+            return RecordOutputTab::Overview;
+        }
+        if has(RecordOutputTab::History) {
+            return RecordOutputTab::History;
+        }
+    }
+    if has_primary_doc && has(RecordOutputTab::Doc) {
+        return RecordOutputTab::Doc;
+    }
+    if has_report && has(RecordOutputTab::Report) {
+        return RecordOutputTab::Report;
+    }
+    // A live step with no document or session report yet shows its running
+    // output directly instead of resting on a static Status paragraph.
+    if scoped_state(run, step, selection.task) == StepState::Running
+        && !has_primary_doc
+        && data.primary_missing.is_empty()
+        && data.folder_error.is_none()
+        && !has_report
+        && has(RecordOutputTab::History)
+    {
+        return RecordOutputTab::History;
+    }
+    if step.per_task && selection.task.is_some() && !files.is_empty() && has(RecordOutputTab::Diff)
+    {
+        return RecordOutputTab::Diff;
+    }
+    if has(RecordOutputTab::Overview) {
+        return RecordOutputTab::Overview;
+    }
+    tabs.first()
+        .map_or(RecordOutputTab::Overview, |item| item.tab)
+}
+
 /// The latest recorded evidence for one step/task, if the run has any.
 fn evidence_for<'a>(run: &'a Run, step_id: &str, task: Option<u32>) -> Option<&'a StepEvidence> {
     run.evidence
@@ -2327,33 +3088,6 @@ fn scoped_failure(run: &Run, step: &StepView, task: Option<u32>) -> Option<Strin
             format!(
                 "{} · task {} · attempt {} · {} · {}",
                 row.step, row.task, row.attempt, row.outcome, row.at
-            )
-        })
-}
-
-fn latest_attempt_fact(run: &Run, step: &StepView, task: Option<u32>) -> Option<String> {
-    if let Some(row) = latest_row(run, &step.id, task) {
-        let attempt_word = match run.attempt_budget {
-            Some(budget) => format!("{} of {budget}", row.attempt),
-            None => row.attempt.clone(),
-        };
-        return Some(format!(
-            "Attempt {attempt_word} · {} · {}",
-            row.outcome, row.at
-        ));
-    }
-    run.repairs
-        .iter()
-        .rev()
-        .find(|repair| repair.step == step.id && task_field_matches(repair.task.as_deref(), task))
-        .map(|repair| {
-            let attempt_word = match run.attempt_budget {
-                Some(budget) => format!("{} of {budget}", repair.attempt),
-                None => repair.attempt.clone(),
-            };
-            format!(
-                "Attempt {attempt_word} · {} · {}",
-                repair.outcome, repair.at
             )
         })
 }
@@ -2510,6 +3244,7 @@ fn build_record_data(
                 description,
                 body,
                 note,
+                is_session: false,
             });
         }
     }
@@ -2580,6 +3315,7 @@ fn build_record_data(
                 ),
                 description: format!("attempt {} · {}", session.attempt, session.status),
                 body: None,
+                is_session: true,
                 note: Some(format!(
                     "The session file {relative} is not in this issue folder."
                 )),
@@ -2603,6 +3339,7 @@ fn build_record_data(
                     repair.step, repair.attempt, repair.outcome
                 ),
                 body: None,
+                is_session: false,
                 note: Some(format!(
                     "The repair file {relative} is not in this issue folder."
                 )),
@@ -2736,6 +3473,7 @@ fn add_artifact_doc(
         description: document.description.clone(),
         body: Some(body),
         note: None,
+        is_session: matches!(document.kind, DocumentKind::Session),
     });
 }
 
@@ -2929,10 +3667,6 @@ fn record_section_text(title: String, selector: &'static str, _framed: bool) -> 
         .child(heading)
 }
 
-/// The hover group one changed-file row forms for its Changes glyph: the
-/// glyph is drawn only while the row is hovered (or the control is focused).
-const CHANGED_FILE_ROW_GROUP: &str = "flow-changed-file-row";
-
 /// The Changed files section with its one labelled head action: the shared
 /// heading row plus the action at its right edge.
 fn record_section_action(title: &str, selector: &'static str, action: AnyElement) -> gpui::Div {
@@ -3029,52 +3763,6 @@ fn record_action(
         .into_any_element()
 }
 
-/// One changed file's own Changes action: a quiet glyph that appears in the
-/// change counts' place while its row is hovered (or the glyph is focused)
-/// and opens that file in the Changes tab. The row click stays the
-/// inline-diff toggle.
-fn record_file_action(
-    selector: String,
-    path: String,
-    task: u32,
-    open_path: String,
-    cx: &mut Context<FlowApp>,
-) -> AnyElement {
-    let tip = format!("Open {path} in Changes");
-    div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .a11y_button(tip.clone())
-        .test_support()
-        .absolute()
-        .right_0()
-        .top_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(theme::scaled(24.)))
-        .h(px(theme::scaled(24.)))
-        .rounded(px(5.))
-        .cursor_pointer()
-        .tab_index(0)
-        .opacity(0.)
-        .group_hover(CHANGED_FILE_ROW_GROUP, |style| style.opacity(1.))
-        .focus_visible(|style| style.bg(theme::raised()).opacity(1.))
-        .hover(|style| style.bg(theme::panel()))
-        .tooltip(tooltip_text(tip))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(move |this, _, window, cx| {
-            cx.stop_propagation();
-            this.open_run_changes(task, Some(open_path.clone()), window, cx);
-        }))
-        .child(icon(
-            "icons/icon-arrow-right.svg",
-            px(theme::icon_tiny()),
-            theme::accent(),
-        ))
-        .into_any_element()
-}
-
 fn record_status(selector: &'static str, text: String, visible: String) -> AnyElement {
     div()
         .id(SharedString::from(selector))
@@ -3128,133 +3816,46 @@ fn status_text(selector: String, text: String) -> AnyElement {
         .into_any_element()
 }
 
-/// One changed file's inline unified diff. `warpui-kit-diff` parses the patch
-/// into its own hunks and rows (the family's diff model carries both line
-/// numbers); its unified view hides hunk headers and old numbers, which the
-/// record's design asks for, so the rows are drawn from that parsed model.
-fn render_file_diff(key: &str, file: &warp_flow_core::diff::FileChange, patch: &str) -> AnyElement {
-    if file.binary {
-        return status_text(
-            format!("flow-record-file-{key}-note"),
-            format!("Binary file — no line diff is recorded for {}.", file.path),
-        );
-    }
-    let Some(section) = task_read::patch_section(patch, &file.path) else {
-        return status_text(
-            format!("flow-record-file-{key}-note"),
-            format!("No unified diff was recorded for {}.", file.path),
-        );
+/// Pinned horizontal scrollbar footer under the record's kit diff body,
+/// outside the kit's vertical viewport (`changes.rs`'s pattern).
+fn record_diff_scrollbars(handles: &DiffScrollHandles) -> AnyElement {
+    let split = handles.effective_mode() == DiffMode::Split;
+    let bar = |handle: &ScrollHandle, id: &str| {
+        let selector = id.to_owned();
+        let element_id: SharedString = id.into();
+        div()
+            .debug_selector(move || selector.clone())
+            .flex_1()
+            .min_w_0()
+            .relative()
+            .child(
+                Scrollbar::horizontal(handle)
+                    .id(element_id)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            )
     };
-    let document = warpui_kit_diff::DiffDocument::parse(&section);
-    let hunks: Vec<&warpui_kit_diff::DiffHunk> = document
-        .files
-        .iter()
-        .flat_map(|diff_file| diff_file.hunks.iter())
-        .collect();
-    if hunks.is_empty() {
-        return status_text(
-            format!("flow-record-file-{key}-note"),
-            format!("{} changes no line.", file.path),
-        );
-    }
-    let mut body = div()
-        .debug_selector({
-            let selector = format!("flow-record-file-{key}-diff");
-            move || selector.clone()
-        })
-        .flex()
-        .flex_col()
+    let mut footer = div()
+        .id("flow-record-diff-scrollbars")
+        .debug_selector(|| "flow-record-diff-scrollbars".into())
+        .flex_shrink_0()
         .w_full()
-        .min_w_0()
-        .rounded(px(6.))
+        .h(px(16.))
+        .px_1()
+        .flex()
+        .flex_row()
         .bg(theme::well())
-        .py(px(4.));
-    for (hunk_index, hunk) in hunks.iter().enumerate() {
-        let header_selector = format!("flow-record-file-{key}-hunk-{hunk_index}-header");
-        body = body.child(
-            div()
-                .id(SharedString::from(header_selector.clone()))
-                .debug_selector(move || header_selector.clone())
-                .role(Role::Status)
-                .aria_label(hunk.header.clone())
-                .test_support()
-                .w_full()
-                .px(px(8.))
-                .py(px(2.))
-                .font_family(theme::code_font())
-                .text_size(px(theme::font_mono_meta()))
-                .text_color(theme::text_muted())
-                .child(hunk.header.clone()),
-        );
-        for (row_index, row) in hunk.rows.iter().enumerate() {
-            let row_selector = format!("flow-record-file-{key}-hunk-{hunk_index}-row-{row_index}");
-            let old = row
-                .old
-                .map(|number| number.to_string())
-                .unwrap_or_else(|| "—".to_owned());
-            let new = row
-                .new
-                .map(|number| number.to_string())
-                .unwrap_or_else(|| "—".to_owned());
-            let marker = match row.kind {
-                warpui_kit_diff::RowKind::Add => "+",
-                warpui_kit_diff::RowKind::Del => "−",
-                warpui_kit_diff::RowKind::Context => " ",
-            };
-            let label = match row.kind {
-                warpui_kit_diff::RowKind::Context => {
-                    format!("old {old} · new {new} · {}", row.text)
-                }
-                warpui_kit_diff::RowKind::Add | warpui_kit_diff::RowKind::Del => {
-                    format!("old {old} · new {new} · {marker} {}", row.text)
-                }
-            };
-            let color = match row.kind {
-                warpui_kit_diff::RowKind::Add => theme::ADD,
-                warpui_kit_diff::RowKind::Del => theme::DANGER,
-                warpui_kit_diff::RowKind::Context => theme::text_dim(),
-            };
-            body = body.child(
-                div()
-                    .id(SharedString::from(row_selector.clone()))
-                    .debug_selector(move || row_selector.clone())
-                    .role(Role::Status)
-                    .aria_label(label)
-                    .test_support()
-                    .flex()
-                    .items_start()
-                    .w_full()
-                    .px(px(8.))
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .line_height(relative(1.6))
-                    .text_color(color)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(36.))
-                            .text_color(theme::text_muted())
-                            .child(old),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(36.))
-                            .text_color(theme::text_muted())
-                            .child(new),
-                    )
-                    .child(div().flex_shrink_0().w(px(14.)).child(marker))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .child(row.text.clone()),
-                    ),
-            );
-        }
-    }
-    body.into_any_element()
+        .border_t_1()
+        .border_color(theme::hairline());
+    footer = if split {
+        footer
+            .child(bar(&handles.left, "flow-record-diff-scrollbar-left"))
+            .child(div().flex_shrink_0().w(px(1.)).bg(theme::hairline()))
+            .child(bar(&handles.right, "flow-record-diff-scrollbar-right"))
+    } else {
+        footer.child(bar(&handles.unified, "flow-record-diff-scrollbar-unified"))
+    };
+    footer.into_any_element()
 }
 
 fn ensure_record_slot(
@@ -3276,6 +3877,20 @@ fn ensure_record_slot(
     }
     let slot = slots.entry(path.to_path_buf()).or_insert(None);
     ensure_document(slot, key, body.to_owned(), base_dir, window, cx);
+}
+
+/// Short, readable label for the compact step bar; the full engine sentence
+/// stays on the element's accessible label.
+fn short_rerun_reason(reason: &str) -> &'static str {
+    if reason.contains("closed") {
+        "Closed run"
+    } else if reason.contains("already landed") {
+        "Already merged"
+    } else if reason.contains("live") || reason.contains("driver") {
+        "Live run"
+    } else {
+        "Unavailable"
+    }
 }
 
 #[cfg(test)]
@@ -3344,5 +3959,22 @@ mod tests {
         );
         assert_eq!(artifact_key("src/lib.rs"), "src-lib-rs");
         assert_eq!(artifact_key("issues/01-task.md"), "issues-01-task-md");
+    }
+
+    #[test]
+    fn short_rerun_reason_keeps_labels_scannable() {
+        assert_eq!(
+            short_rerun_reason("`run-1` is closed (done); rerun is refused on a closed record."),
+            "Closed run"
+        );
+        assert_eq!(
+            short_rerun_reason("task 1 already landed on main; rerun is refused"),
+            "Already merged"
+        );
+        assert_eq!(
+            short_rerun_reason("A live driver holds the run lock."),
+            "Live run"
+        );
+        assert_eq!(short_rerun_reason("other refusal detail"), "Unavailable");
     }
 }

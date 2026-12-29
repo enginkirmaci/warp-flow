@@ -377,6 +377,14 @@ fn role_of(cx: &mut VisualTestContext, label: &str) -> Option<Role> {
     cx.update(|window, _| window.find_by_label(label).role())
 }
 
+fn toggle_checked(cx: &mut VisualTestContext, label: &str) -> Option<bool> {
+    cx.update(|window, _| window.try_find_by_label(label).and_then(|el| el.checked()))
+}
+
+fn tab_selected(cx: &mut VisualTestContext, label: &str) -> Option<bool> {
+    cx.update(|window, _| window.try_find_by_label(label).and_then(|el| el.selected()))
+}
+
 fn any_label_contains(cx: &mut VisualTestContext, needle: &str) -> bool {
     labels(cx).iter().any(|label| label.contains(needle))
 }
@@ -390,15 +398,6 @@ fn selected_task_for(
         let key = page.selected_run_for_probe()?;
         page.view_state_for_probe()
             .selected_task_for_step(key, step)
-    })
-}
-
-fn file_expanded(cx: &mut VisualTestContext, page: &gpui::Entity<FlowApp>, path: &str) -> bool {
-    page.read_with(cx, |page, _| {
-        let Some(key) = page.selected_run_for_probe() else {
-            return false;
-        };
-        page.view_state_for_probe().file_expanded(key, path)
     })
 }
 
@@ -615,8 +614,8 @@ fn the_record_header_and_task_selector_are_real_and_scoped_selection_pushes_hist
     assert!(cx.debug_bounds("flow-record-task-selector").is_some());
     assert!(cx.debug_bounds("flow-record-task-01").is_some());
     assert!(cx.debug_bounds("flow-record-task-02").is_some());
-    assert_eq!(role_of(cx, "Kind: harness"), Some(Role::Status));
-    assert_eq!(role_of(cx, "Task scope: per task"), Some(Role::Status));
+    assert!(cx.debug_bounds("flow-record-kind").is_none());
+    assert!(cx.debug_bounds("flow-record-flag").is_none());
     assert_eq!(role_of(cx, "pinned revision 7"), Some(Role::Status));
     assert_eq!(role_of(cx, "duration 3m 00s"), Some(Role::Status));
     assert!(
@@ -636,6 +635,21 @@ fn the_record_header_and_task_selector_are_real_and_scoped_selection_pushes_hist
     assert!(
         !has_label(cx, "Build the first thing."),
         "another task's intent is not mixed into the selected record"
+    );
+
+    // Default output for a code task with a session report is Agent report.
+    wait_for_bounds(cx, "flow-record-report-body");
+    assert_eq!(tab_selected(cx, "Agent report"), Some(true));
+    assert!(cx.debug_bounds("flow-record-what-happened").is_none());
+    let chip1 = bounds(cx, "flow-record-task-01");
+    let chip2 = bounds(cx, "flow-record-task-02");
+    assert!(
+        (chip1.origin.y - chip2.origin.y).abs() <= px(1.) && chip1.size.width < px(180.),
+        "task chips sit horizontally on a compact row: {chip1:?} vs {chip2:?}"
+    );
+    assert_eq!(
+        cx.update(|window, _| window.find_by_label("Task 02: Second task").selected()),
+        Some(true)
     );
 
     // Selecting task 01 scopes every section and pushes one history step.
@@ -662,33 +676,30 @@ fn the_record_header_and_task_selector_are_real_and_scoped_selection_pushes_hist
     assert!(has_label(cx, "Task 02 · Second task"));
     assert!(!has_label(cx, "Build the first thing."));
 
-    // The design's section order, only for sections with real data. The code
-    // step has no primary document or gate.
+    // Tabbed output: Diff, Artifacts and History live under their own tabs and
+    // only the active tab's body is mounted. The code step has no primary doc.
+    wait_for_bounds(cx, "flow-record-tab-diff");
+    click(cx, "flow-record-tab-diff");
     wait_for_bounds(cx, "flow-record-changed-files");
-    wait_for_bounds(cx, "flow-record-artifacts");
-    assert!(cx.debug_bounds("flow-record-what-happened").is_some());
-    assert!(cx.debug_bounds("flow-record-attempts").is_some());
-    assert!(cx.debug_bounds("flow-record-log").is_some());
+    assert!(cx.debug_bounds("flow-record-file-src-other-rs").is_some());
+    assert!(cx.debug_bounds("flow-record-file-src-lib-rs").is_none());
     assert!(cx.debug_bounds("flow-record-primary").is_none());
     assert!(cx.debug_bounds("flow-record-gate").is_none());
-    let what = bounds(cx, "flow-record-what-happened");
-    let changed = bounds(cx, "flow-record-changed-files");
-    let artifacts = bounds(cx, "flow-record-artifacts");
+
+    click(cx, "flow-record-tab-artifacts");
+    wait_for_bounds(cx, "flow-record-artifacts");
+    assert!(cx.debug_bounds("flow-record-changed-files").is_none());
+
+    click(cx, "flow-record-tab-history");
+    wait_for_bounds(cx, "flow-record-attempts");
+    wait_for_bounds(cx, "flow-record-log");
     let attempts = bounds(cx, "flow-record-attempts");
     let log = bounds(cx, "flow-record-log");
     assert!(
-        what.origin.y < changed.origin.y,
-        "What happened comes first"
+        attempts.origin.y < log.origin.y,
+        "Attempts precedes Log in History"
     );
-    assert!(
-        changed.origin.y < artifacts.origin.y,
-        "Changed files precedes Artifacts"
-    );
-    assert!(
-        artifacts.origin.y < attempts.origin.y,
-        "Artifacts precedes Attempts"
-    );
-    assert!(attempts.origin.y < log.origin.y, "Attempts precedes Log");
+    assert_eq!(tab_selected(cx, "History"), Some(true));
 
     // No fixed budget is invented when the record carries none.
     let labels = labels(cx);
@@ -787,7 +798,9 @@ fn primary_documents_show_real_declared_artifacts_verdicts_and_missing_explanati
     click(cx, "flow-card-repo-a-run-primary");
     assert!(cx.debug_bounds("flow-selected-step-review").is_some());
     // One task: no selector, but the selected task's title and intent are real.
-    assert!(cx.debug_bounds("flow-record-task-selector").is_none());
+    assert!(cx.debug_bounds("flow-record-task-selector").is_some());
+    assert!(cx.debug_bounds("flow-record-task-01").is_some());
+    assert!(cx.debug_bounds("flow-record-task-02").is_none());
     assert!(has_label(cx, "Task 01 · Only task"));
     assert!(has_label(cx, "Do the work."));
 
@@ -859,9 +872,7 @@ fn primary_documents_show_real_declared_artifacts_verdicts_and_missing_explanati
 }
 
 #[gpui_kit::gpui::test]
-fn changed_files_expand_their_real_unified_diff_and_never_show_another_task(
-    cx: &mut TestAppContext,
-) {
+fn changed_files_render_the_kit_split_diff_and_switch_files_and_tasks(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("changed");
     cx.update(gpui_kit::init);
@@ -873,69 +884,23 @@ fn changed_files_expand_their_real_unified_diff_and_never_show_another_task(
     settle(cx);
     click(cx, "flow-card-repo-a-run-record");
     click(cx, "flow-record-task-01");
+    wait_for_bounds(cx, "flow-record-tab-diff");
+    click(cx, "flow-record-tab-diff");
     wait_for_bounds(cx, "flow-record-changed-files");
+    wait_for_bounds(cx, "flow-record-diff-patch");
     assert!(
         has_label(cx, "Changed files · 1 file"),
         "Changed files counts only the task's real work: {:?}",
         labels(cx)
     );
-    // The section's one labelled action sits at the head's right edge; the
-    // provenance line below is plain meta with no button at all.
-    let section = bounds(cx, "flow-record-changed-files");
-    let head_action = bounds(cx, "flow-record-open-changes");
-    assert!(
-        head_action.top() <= section.top() + px(44.)
-            && head_action.right() >= section.right() - px(30.),
-        "the Changes action sits at the section head's right edge: {head_action:?} in {section:?}"
-    );
-    assert_eq!(
-        role_of(cx, "Open in Changes"),
-        Some(Role::Button),
-        "the head action names its destination once"
-    );
-    let provenance = bounds(cx, "flow-record-changed-provenance");
-    assert!(
-        provenance.top() >= head_action.bottom() - px(1.),
-        "the provenance line sits below the head and carries no button"
-    );
+    assert_eq!(role_of(cx, "Open in Changes"), Some(Role::Button));
+    assert!(has_label(cx, "Task 01 · agent/01-first → main"));
     assert_eq!(
         cx.update(|window, _| window.find_all_by_label("Open in Changes").len()),
         1,
-        "the section says Open in Changes once, not per row"
+        "the record says Open in Changes once"
     );
-    // Each file row keeps its own quiet glyph, which names its file and, on
-    // hover, takes the change counts' place inside the row ahead of the
-    // inline-diff chevron. Counts and glyph share one right edge.
-    let file_row = bounds(cx, "flow-record-file-src-lib-rs");
-    let file_action = bounds(cx, "flow-record-file-open-src-lib-rs");
-    let file_meta = bounds(cx, "flow-record-file-src-lib-rs-meta");
-    assert!(
-        file_action.top() >= file_row.top() - px(2.)
-            && file_action.bottom() <= file_row.bottom() + px(2.)
-            && file_action.right() < file_row.right(),
-        "the file's glyph sits inside its row: {file_action:?} in {file_row:?}"
-    );
-    assert!(
-        (file_meta.right() - file_action.right()).abs() <= px(1.),
-        "the counts and the glyph share the row's right edge: {file_meta:?} vs {file_action:?}"
-    );
-    assert_eq!(
-        role_of(cx, "Open src/lib.rs in Changes"),
-        Some(Role::Button),
-        "the file glyph names the file it opens"
-    );
-    // Hovering replaces the counts with the glyph in the same slot: neither
-    // moves, so the row stays right-aligned instead of reflowing.
-    cx.simulate_mouse_move(file_row.center(), None, Modifiers::default());
-    settle(cx);
-    let hovered_meta = bounds(cx, "flow-record-file-src-lib-rs-meta");
-    let hovered_action = bounds(cx, "flow-record-file-open-src-lib-rs");
-    assert!(
-        (hovered_meta.right() - file_meta.right()).abs() <= px(1.)
-            && (hovered_action.right() - file_action.right()).abs() <= px(1.),
-        "hovering leaves the counts and glyph on the same right edge: {hovered_meta:?} / \
-         {hovered_action:?} vs {file_meta:?} / {file_action:?}"
-    );
+
     assert!(cx.debug_bounds("flow-record-file-src-lib-rs").is_some());
     assert!(
         cx.debug_bounds("flow-record-file-src-other-rs").is_none(),
@@ -946,43 +911,75 @@ fn changed_files_expand_their_real_unified_diff_and_never_show_another_task(
             .is_none(),
         "the .scratch/ bookkeeping is not a Changed files row"
     );
-    // The .scratch/ bookkeeping is its own collapsed section, separate from
-    // Changed files, and the path is named there rather than among the work.
+    assert!(
+        cx.debug_bounds("flow-record-file-src-lib-rs-body")
+            .is_some()
+    );
+
+    // Kit diff renders Split by default, and the mode/wrap toggles switch the
+    // kit's renderer rather than a hand-drawn row list.
+    assert_eq!(toggle_checked(cx, "Split"), Some(true));
+    assert_eq!(toggle_checked(cx, "Unified"), Some(false));
+    assert!(
+        cx.debug_bounds("flow-record-file-src-lib-rs-hunk-0-row-0")
+            .is_none(),
+        "hand-drawn hunk rows are replaced by the kit diff renderer"
+    );
+    assert!(cx.debug_bounds("flow-record-diff-scrollbars").is_some());
+    assert!(cx.debug_bounds("flow-record-diff-scrollbar-left").is_some());
+
+    click(cx, "flow-record-diff-mode-unified");
+    assert_eq!(toggle_checked(cx, "Unified"), Some(true));
+    assert_eq!(toggle_checked(cx, "Split"), Some(false));
+    assert!(cx.debug_bounds("flow-record-diff-patch").is_some());
+    assert!(
+        cx.debug_bounds("flow-record-diff-scrollbar-unified")
+            .is_some()
+    );
+
+    click(cx, "flow-record-diff-mode-split");
+    assert_eq!(toggle_checked(cx, "Split"), Some(true));
+    click(cx, "flow-record-diff-wrap");
+    assert_eq!(toggle_checked(cx, "Wrap long diff lines"), Some(true));
+    click(cx, "flow-record-diff-wrap");
+    assert_eq!(toggle_checked(cx, "Wrap long diff lines"), Some(false));
+
+    // Head action opens the whole task in Changes; Back restores the Diff tab.
+    let base = history_len(cx, &page);
+    click(cx, "flow-record-open-changes");
+    wait_for_bounds(cx, "flow-diff-patch");
+    assert_eq!(screen_of(cx, &page), Some(Screen::Changes));
+    assert_eq!(history_len(cx, &page), base + 1);
+    click(cx, "flow-back");
+    wait_for_bounds(cx, "flow-record-diff-patch");
+    assert_eq!(history_len(cx, &page), base);
+
+    // A selected file's own action opens Changes at that task and file.
+    let before_open = history_len(cx, &page);
+    click(cx, "flow-record-file-open-src-lib-rs");
+    assert_eq!(history_len(cx, &page), before_open + 1);
+    wait_for_bounds(cx, "flow-diff-patch");
+    assert_eq!(screen_of(cx, &page), Some(Screen::Changes));
+    let changes = page.read_with(cx, |page, _| page.screens_for_probe().changes_for_probe());
+    assert_eq!(
+        changes.read_with(cx, |screen, _| {
+            screen.selected_file_for_probe().map(str::to_owned)
+        }),
+        Some("src/lib.rs".to_owned()),
+    );
+    click(cx, "flow-back");
+    wait_for_bounds(cx, "flow-record-diff-patch");
+    assert_eq!(history_len(cx, &page), before_open);
+
+    // Run bookkeeping (.scratch/) lives on the Artifacts tab, not among code files.
+    click(cx, "flow-record-tab-artifacts");
     wait_for_bounds(cx, "flow-record-run-artifacts");
-    assert_eq!(
-        role_of(cx, "Run artifacts · 1 item"),
-        Some(Role::Heading),
-        "Run artifacts is its own section heading: {:?}",
-        labels(cx)
-    );
-    let run_artifacts_row = cx.update(|window, _| {
-        window
-            .elements()
-            .into_iter()
-            .find(|element| {
-                element.label().is_some_and(|label| {
-                    label.starts_with("Run artifact ") && label.contains(".scratch")
-                })
-            })
-            .expect("a Run artifact row names the .scratch/ path")
-    });
-    assert_eq!(
-        run_artifacts_row.checked(),
-        Some(false),
-        "the row announces its collapsed state; the body stays folded"
-    );
+    assert_eq!(role_of(cx, "Run artifacts · 1 item"), Some(Role::Heading),);
     assert!(
         cx.debug_bounds("flow-record-run-artifact-body--scratch-run-record-notes-md")
             .is_none(),
         "Run artifacts starts collapsed"
     );
-    let changed_region = bounds(cx, "flow-record-changed-files");
-    let artifacts_region = bounds(cx, "flow-record-run-artifacts");
-    assert!(
-        changed_region.origin.y < artifacts_region.origin.y,
-        "Run artifacts follows Changed files"
-    );
-    // Expanding the run artifact grows its real markdown inline.
     click(cx, "flow-record-run-artifact--scratch-run-record-notes-md");
     wait_for_bounds(
         cx,
@@ -991,123 +988,30 @@ fn changed_files_expand_their_real_unified_diff_and_never_show_another_task(
     assert!(
         cx.debug_bounds("flow-record-run-artifact-markdown--scratch-run-record-notes-md")
             .is_some(),
-        "the expanded run artifact renders its real document: {:?}",
-        labels(cx)
-    );
-    assert!(
-        has_label(cx, "Task 01 · agent/01-first → main"),
-        "the changed-files provenance is the task's real branch and base"
-    );
-    let base = history_len(cx, &page);
-
-    // Expanding a file grows its unified diff inline with hunks and old/new
-    // line numbers; it pushes history and preserves the expansion.
-    click(cx, "flow-record-file-src-lib-rs");
-    assert_eq!(history_len(cx, &page), base + 1);
-    assert!(file_expanded(cx, &page, "src/lib.rs"));
-    wait_for_bounds(cx, "flow-record-file-src-lib-rs-body");
-    let labels = labels(cx);
-    assert!(
-        labels
-            .iter()
-            .any(|label| label.starts_with("@@") && label.contains("-1,2 +1,2")),
-        "the real hunk header is shown: {labels:?}"
-    );
-    assert!(
-        labels
-            .iter()
-            .any(|label| label.contains("old — · new 2 · + beta")),
-        "the added line carries its new number: {labels:?}"
-    );
-    assert!(
-        labels
-            .iter()
-            .any(|label| label.contains("old 2 · new — · − gamma")),
-        "the removed line carries its old number: {labels:?}"
-    );
-    assert!(
-        labels
-            .iter()
-            .any(|label| label.contains("old 1 · new 1") && label.contains("alpha")),
-        "the context line carries both numbers: {labels:?}"
     );
 
-    // The head action opens the whole task in Changes with no file picked.
-    let before_head = history_len(cx, &page);
-    click(cx, "flow-record-open-changes");
-    wait_for_bounds(cx, "flow-diff-patch");
-    assert_eq!(screen_of(cx, &page), Some(Screen::Changes));
-    assert_eq!(
-        page.read_with(cx, |page, _| {
-            let key = page.selected_run_for_probe().expect("a run is open");
-            page.view_state_for_probe().selected_task(key)
-        }),
-        Some(1),
-        "the head action opens the selected task in Changes"
-    );
-    assert_eq!(
-        history_len(cx, &page),
-        before_head + 1,
-        "the head action is one history step"
-    );
-    click(cx, "flow-back");
-    wait_for_bounds(cx, "flow-record-file-src-lib-rs-body");
-
-    // A changed file's own glyph opens Changes at that task and file as one
-    // history step; Back returns to the expanded Run record.
-    let before_open = history_len(cx, &page);
-    click(cx, "flow-record-file-open-src-lib-rs");
-    assert_eq!(
-        history_len(cx, &page),
-        before_open + 1,
-        "Run → Changes is one history step"
-    );
-    wait_for_bounds(cx, "flow-diff-patch");
-    assert_eq!(screen_of(cx, &page), Some(Screen::Changes));
-    let key = page.read_with(cx, |page, _| {
-        page.selected_run_for_probe()
-            .cloned()
-            .expect("a run is open")
-    });
-    assert_eq!(
-        page.read_with(cx, |page, _| {
-            page.view_state_for_probe().selected_task(&key)
-        }),
-        Some(1),
-        "the file's task is selected in Changes"
-    );
-    let changes = page.read_with(cx, |page, _| page.screens_for_probe().changes_for_probe());
-    assert_eq!(
-        changes.read_with(cx, |screen, _| {
-            screen.selected_file_for_probe().map(str::to_owned)
-        }),
-        Some("src/lib.rs".to_owned()),
-        "the clicked file is selected in Changes"
-    );
-    click(cx, "flow-back");
-    wait_for_bounds(cx, "flow-record-file-src-lib-rs-body");
-    assert_eq!(history_len(cx, &page), before_open);
-
-    // Selecting task 02 swaps in only task 02's files.
+    // Selecting task 02 resets the tab to that task's default; opening Diff
+    // there shows task 02's first file with Split still selected.
     click(cx, "flow-record-task-02");
+    wait_for_bounds(cx, "flow-record-tab-diff");
+    click(cx, "flow-record-tab-diff");
     wait_for_bounds(cx, "flow-record-file-src-other-rs");
     assert!(cx.debug_bounds("flow-record-file-src-lib-rs").is_none());
     assert!(
         cx.debug_bounds("flow-record-file-src-other-rs-body")
-            .is_none()
+            .is_some()
     );
+    assert_eq!(toggle_checked(cx, "Split"), Some(true));
 
-    // Back restores task 01 with its expanded file; Back again collapses it.
-    click(cx, "flow-back");
-    wait_for_bounds(cx, "flow-record-file-src-lib-rs-body");
-    assert_eq!(history_len(cx, &page), base + 1);
-    click(cx, "flow-back");
-    assert_eq!(history_len(cx, &page), base);
+    click(cx, "flow-record-task-01");
+    wait_for_bounds(cx, "flow-record-tab-diff");
+    click(cx, "flow-record-tab-diff");
+    wait_for_bounds(cx, "flow-record-file-src-lib-rs");
     assert!(
         cx.debug_bounds("flow-record-file-src-lib-rs-body")
-            .is_none()
+            .is_some()
     );
-    assert!(!file_expanded(cx, &page, "src/lib.rs"));
+    assert!(cx.debug_bounds("flow-record-file-src-other-rs").is_none());
 
     cleanup(home);
 }
@@ -1219,6 +1123,8 @@ fn artifacts_expand_inline_scope_to_the_task_and_open_in_documents(cx: &mut Test
     let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     settle(cx);
     click(cx, "flow-card-repo-a-run-artifacts");
+    wait_for_bounds(cx, "flow-record-tab-artifacts");
+    click(cx, "flow-record-tab-artifacts");
     wait_for_bounds(cx, "flow-record-artifact-sessions-code-task-02-md");
     wait_for_bounds(cx, "flow-record-artifact-repairs-02-md");
     assert!(
@@ -1272,6 +1178,8 @@ fn artifacts_expand_inline_scope_to_the_task_and_open_in_documents(cx: &mut Test
 
     // Selecting task 01 swaps the artifacts, never mixing tasks.
     click(cx, "flow-record-task-01");
+    wait_for_bounds(cx, "flow-record-tab-artifacts");
+    click(cx, "flow-record-tab-artifacts");
     wait_for_bounds(cx, "flow-record-artifact-sessions-code-task-01-md");
     wait_for_bounds(cx, "flow-record-artifact-repairs-01-md");
     assert!(
@@ -1286,6 +1194,8 @@ fn artifacts_expand_inline_scope_to_the_task_and_open_in_documents(cx: &mut Test
     // Selecting another step shows that step's own artifact set.
     reveal_rail_step(cx, "plan", "analyze");
     click(cx, "flow-rail-step-analyze");
+    wait_for_bounds(cx, "flow-record-tab-artifacts");
+    click(cx, "flow-record-tab-artifacts");
     wait_for_bounds(cx, "flow-record-artifact-sessions-analyze-md");
     assert!(
         cx.debug_bounds("flow-record-artifact-sessions-code-task-01-md")
@@ -1402,47 +1312,47 @@ fn gate_attempts_and_log_show_only_the_selected_task_and_the_real_budget(cx: &mu
     open_card_from_end(cx, &page, 0);
     click(cx, "flow-rail-step-test");
 
-    assert!(cx.debug_bounds("flow-record-gate").is_some());
+    // Default gate view: command and recorded output directly, with no
+    // WHAT HAPPENED or stacked ATTEMPTS prose ahead of the failure output.
+    wait_for_bounds(cx, "flow-record-gate");
     assert!(cx.debug_bounds("flow-record-gate-output").is_some());
+    assert!(cx.debug_bounds("flow-record-what-happened").is_none());
+    assert!(cx.debug_bounds("flow-record-attempts").is_none());
+    assert!(!any_label_contains(cx, "WHAT HAPPENED"));
+    assert_eq!(tab_selected(cx, "Output"), Some(true));
     assert!(
         any_label_contains(cx, "OUTPUT · last 20 lines · exit code 101"),
         "the recorded output names the exit code: {:?}",
         labels(cx)
     );
-    assert!(
-        any_label_contains(cx, "Gate output: test failed on task two"),
-        "the recorded 20-line tail is shown: {:?}",
-        labels(cx)
-    );
-    assert!(cx.debug_bounds("flow-record-attempts").is_some());
-    assert!(cx.debug_bounds("flow-record-log").is_some());
+    assert!(any_label_contains(
+        cx,
+        "Gate output: test failed on task two"
+    ));
+    assert!(any_label_contains(
+        cx,
+        "Gate failure: test attempt 2: the gate exited 101: still failing on task two"
+    ));
     assert_cx_label(cx, "Command: cargo test --locked");
     assert_cx_label(cx, "Task 02 · gate-failed");
-    assert!(
-        any_label_contains(cx, "Attempt 2 of 3 · gate-failed · 2026-11-21T12:06:00Z"),
-        "the gate's real attempt facts are shown: {:?}",
-        labels(cx)
-    );
-    assert!(
-        any_label_contains(
-            cx,
-            "test attempt 2: the gate exited 101: still failing on task two"
-        ),
-        "the gate's real failure line is shown: {:?}",
-        labels(cx)
-    );
-    assert!(
-        any_label_contains(
-            cx,
-            "attempt 2: the gate exited 101: still failing on task two"
-        ),
-        "What happened quotes the same repair"
-    );
-    assert_cx_label(cx, "Attempt budget: 3");
+    assert!(any_label_contains(cx, "exit 101"));
+    assert!(has_label(cx, "duration 2m 00s"));
+    assert!(cx.debug_bounds("flow-record-changed-files").is_none());
+    assert!(cx.debug_bounds("flow-record-primary").is_none());
+
+    // Attempts and Log live under History, scoped to task 02 and its budget.
+    click(cx, "flow-record-tab-history");
+    wait_for_bounds(cx, "flow-record-attempts");
+    wait_for_bounds(cx, "flow-record-log");
     assert!(has_label(
         cx,
         "Attempt 1 of 3 · gate-failed · 2026-11-21T12:04:00Z"
     ));
+    assert!(any_label_contains(
+        cx,
+        "Attempt 2 of 3 · gate-failed · 2026-11-21T12:06:00Z"
+    ));
+    assert_cx_label(cx, "Attempt budget: 3");
     assert!(any_label_contains(
         cx,
         "the gate exited 101: test failed on task two"
@@ -1460,11 +1370,7 @@ fn gate_attempts_and_log_show_only_the_selected_task_and_the_real_budget(cx: &mu
         !shown
             .iter()
             .any(|label| label.contains("task 01 · attempt 1 · passed")),
-        "task 01's log line is not in task 02's record: {shown:?}"
-    );
-    assert!(
-        !shown.iter().any(|label| label.contains("passed")),
-        "task 01's passing attempt is not in task 02's record: {shown:?}"
+        "task 01's log line is not in task 02's History: {shown:?}"
     );
     assert!(
         !shown
@@ -1472,56 +1378,44 @@ fn gate_attempts_and_log_show_only_the_selected_task_and_the_real_budget(cx: &mu
             .any(|label| label.to_ascii_lowercase().contains("timeout")),
         "no fixed timeout is shown for a gate that declares none: {shown:?}"
     );
-
-    // Gate < Artifacts < Attempts < Log; Changed files is omitted (no branch
-    // files) and Primary document is omitted (a gate writes no document).
-    wait_for_bounds(cx, "flow-record-artifacts");
-    assert!(cx.debug_bounds("flow-record-changed-files").is_none());
-    assert!(cx.debug_bounds("flow-record-primary").is_none());
-    let gate = bounds(cx, "flow-record-gate");
-    let artifacts = bounds(cx, "flow-record-artifacts");
     let attempts = bounds(cx, "flow-record-attempts");
     let log = bounds(cx, "flow-record-log");
-    assert!(gate.origin.y < artifacts.origin.y);
-    assert!(artifacts.origin.y < attempts.origin.y);
-    assert!(attempts.origin.y < log.origin.y);
+    assert!(attempts.origin.y < log.origin.y, "Attempts precedes Log");
 
-    // Task 01 shows only its own passing attempt and log.
+    // Task 01 shows only its own passing attempt, no evidence output, and its
+    // own task file under Artifacts.
     click(cx, "flow-record-task-01");
+    wait_for_bounds(cx, "flow-record-gate");
     assert_cx_label(cx, "Task 01 · passed");
     assert!(
         cx.debug_bounds("flow-record-gate-no-output").is_some(),
         "a gate without evidence says so instead of showing generic prose"
     );
-    assert!(
-        has_label(cx, "duration not recorded"),
-        "a step without recorded evidence names the missing duration: {:?}",
-        labels(cx)
-    );
+    assert!(has_label(cx, "duration not recorded"));
+    assert!(cx.debug_bounds("flow-record-gate-failure").is_none());
+
+    click(cx, "flow-record-tab-history");
+    wait_for_bounds(cx, "flow-record-log");
     assert!(has_label(
         cx,
         "task 01 · attempt 1 · passed · 2026-11-21T12:02:00Z"
     ));
-    wait_for_bounds(cx, "flow-record-artifact-issues-01-task-md");
-    assert!(
-        cx.debug_bounds("flow-record-artifact-repairs-02-md")
-            .is_none(),
-        "task 02's repair is not in task 01's artifacts"
-    );
-    assert!(
-        cx.debug_bounds("flow-record-attempt-1").is_none(),
-        "task 02's second attempt is not in task 01's attempts"
-    );
-    assert!(
-        cx.debug_bounds("flow-record-gate-failure").is_none(),
-        "task 02's failure line is not in task 01's gate section"
-    );
+    assert!(cx.debug_bounds("flow-record-attempt-1").is_none());
     let shown = labels(cx);
     assert!(
         !shown
             .iter()
             .any(|label| label.contains("task 02 · attempt")),
         "task 02's log rows are not in task 01's record: {shown:?}"
+    );
+
+    wait_for_bounds(cx, "flow-record-tab-artifacts");
+    click(cx, "flow-record-tab-artifacts");
+    wait_for_bounds(cx, "flow-record-artifact-issues-01-task-md");
+    assert!(
+        cx.debug_bounds("flow-record-artifact-repairs-02-md")
+            .is_none(),
+        "task 02's repair is not in task 01's artifacts"
     );
 
     cleanup(home);
@@ -1607,8 +1501,8 @@ fn custom_step_ids_render_generically_and_empty_sections_are_omitted(cx: &mut Te
         cx.debug_bounds("flow-selected-step-quality-check")
             .is_some()
     );
-    assert_cx_label(cx, "Kind: gate");
-    assert_cx_label(cx, "Task scope: per task");
+    assert!(cx.debug_bounds("flow-record-kind").is_none());
+    assert!(cx.debug_bounds("flow-record-flag").is_none());
     assert_cx_label(cx, "pinned revision 7");
     assert_cx_label(cx, "Command: python3 scripts/check.py");
     assert_cx_label(cx, "Task 02 · gate-failed");
@@ -1672,7 +1566,7 @@ fn custom_step_ids_render_generically_and_empty_sections_are_omitted(cx: &mut Te
             "empty section {empty} is omitted"
         );
     }
-    assert_cx_label(cx, "Kind: harness");
+    assert!(cx.debug_bounds("flow-record-kind").is_none());
     assert!(
         !has_label(cx, "Task scope: once per run"),
         "a once-per-run step carries no redundant scope word"
@@ -1817,9 +1711,9 @@ fn live_log_lines_are_scoped_to_the_selected_step_and_task(cx: &mut TestAppConte
         Phase::is_driving,
     );
 
-    // Let the file scan pick up the run.md the driver wrote and the host poll
-    // pick up its log lines.
-    for _ in 0..10 {
+    // Live and durable log rows live on the History tab. Selection can settle
+    // onto the driven step on a later scan, so open History if it moves off it.
+    for _ in 0..40 {
         cx.executor()
             .advance_clock(store::POLL_INTERVAL + Duration::from_millis(1));
         cx.executor()
@@ -1827,6 +1721,11 @@ fn live_log_lines_are_scoped_to_the_selected_step_and_task(cx: &mut TestAppConte
         settle(cx);
         if cx.debug_bounds("flow-record-log-live-0").is_some() {
             break;
+        }
+        if cx.debug_bounds("flow-record-log").is_none()
+            && cx.debug_bounds("flow-record-tab-history").is_some()
+        {
+            click(cx, "flow-record-tab-history");
         }
     }
     wait_for_bounds(cx, "flow-record-log-live-0");
@@ -1863,8 +1762,11 @@ fn live_log_lines_are_scoped_to_the_selected_step_and_task(cx: &mut TestAppConte
         "another task's durable row is never shown: {shown:?}"
     );
 
-    // Selecting task 02 switches the scoped live line with it.
+    // Selecting task 02 switches the scoped live line with it (task change
+    // resets the tab to its default, so reopen History).
     click(cx, "flow-record-task-02");
+    wait_for_bounds(cx, "flow-record-tab-history");
+    click(cx, "flow-record-tab-history");
     wait_for(cx, "task 02's live line", |cx| {
         any_label_contains(cx, "code/02 attempt 1: waiting")
     });
@@ -2252,8 +2154,8 @@ fn live_progress_shows_start_elapsed_session_state_and_the_budget(cx: &mut TestA
         "a driven attempt is never called stale: {:?}",
         labels(cx)
     );
-    assert!(cx.debug_bounds("flow-run-budget").is_some());
-    assert!(any_label_contains(cx, "Attempt budget: 5"));
+    assert!(cx.debug_bounds("flow-run-budget").is_none());
+    assert!(cx.debug_bounds("flow-record-budget-chip").is_some());
 
     release.store(true, Ordering::SeqCst);
     stop_host(cx, &page);
