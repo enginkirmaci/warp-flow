@@ -2353,6 +2353,28 @@ fn a_gate_step_edits_its_folder_and_timeout(cx: &mut TestAppContext) {
         "an omitted disable_mcp keeps TOML compact: {toml}"
     );
 
+    // Switching kind away from harness clears disable_mcp so the hidden switch
+    // never strands Save behind a non-harness-disable-mcp error.
+    click(cx, "switch-Disable MCP");
+    click(cx, "flow-step-kind-gate");
+    let graph = handle
+        .read_with(cx, |host, cx| host.0.read(cx).graph_for_probe().cloned())
+        .expect("window open")
+        .expect("graph");
+    assert!(
+        !graph.steps[0].disable_mcp,
+        "leaving harness clears disable_mcp"
+    );
+    let blocking_mcp = handle
+        .read_with(cx, |host, cx| host.0.read(cx).validation_for_probe())
+        .expect("window open")
+        .into_iter()
+        .any(|(_, _, blocking, message, _)| blocking && message.contains("disable_mcp"));
+    assert!(
+        !blocking_mcp,
+        "no blocking disable_mcp finding after kind switch"
+    );
+
     let _ = std::fs::remove_dir_all(&home);
 }
 

@@ -1677,7 +1677,7 @@ fn the_next_step_band_names_one_step_id_without_repeating_its_kind(cx: &mut Test
             .collect::<Vec<String>>()
     });
     assert!(
-        labels.iter().any(|label| label == "Next step: cleanup"),
+        labels.iter().any(|label| label == "Next step cleanup"),
         "the Next step line names the cleanup step once: {labels:?}"
     );
     assert!(

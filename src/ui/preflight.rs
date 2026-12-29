@@ -7,11 +7,11 @@
 //! report keeps a frame from running git again on every paint.
 //!
 //! The findings a surface already states itself are skipped: the New run page
-//! has its own flow and placeholder callouts, so its preflight adds what that
-//! section does not say (branch, dirty tree, `.scratch`, toolchain, lock, the
-//! flow's agent policy). The Run screen shows the whole report.
+//! has its own flow and placeholder callouts (and its own dirty-tree banner),
+//! so its preflight adds what those sections do not say — including
+//! `no-enabled-step`, which the flow callout also refuses on. The Run screen
+//! shows the whole report.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,9 +34,10 @@ pub(crate) const MAX_ROWS: usize = 7;
 /// checkout can change under a screen that has not moved.
 const RECOMPUTE_SECONDS: u64 = 10;
 
-/// Doctor codes the New run page already states in its own flow and
-/// placeholder section; the page's preflight skips them so the same sentence
-/// is not drawn twice.
+/// Doctor codes the New run page already states in its own flow, placeholder
+/// or dirty-tree section; the page's preflight skips them so the same sentence
+/// is not drawn twice. `no-enabled-step` is deliberately NOT skipped: a flow
+/// with every step off must be visible in preflight as well as refusing Create.
 pub(crate) const NEW_RUN_SKIP: &[&str] = &[
     "flow-set",
     "flow-broken",
@@ -48,10 +49,29 @@ pub(crate) const NEW_RUN_SKIP: &[&str] = &[
     "flow-pin-mismatch",
     "flow-unreadable",
     "replace-placeholder",
-    "no-enabled-step",
     // The page's own checkout banner names the dirty tree and its consequence;
     // the preflight adds the checks the page does not already state.
     "dirty-tree",
+];
+
+/// Preflight findings that make a run refuse to start under `prepare` or
+/// `Runner::build`, and so also turn Create run off. Deliberately narrow:
+/// passive machine/session checks (`gate-path-missing`, door or `warp-agent`
+/// availability, agent fallback) and `dirty-tree` (Create only writes
+/// `.scratch/` and the page already warns that Start refuses a dirty tree) do
+/// not block creating the issue folder. Flow-set codes are likewise left to
+/// `new_run_flow_for_create`, which validates the one chosen flow rather than
+/// refusing an unrelated broken file in `.flow/`.
+pub(crate) const NEW_RUN_CREATE_BLOCKING_CODES: &[&str] = &[
+    "not-a-repository",    // prepare: Repo::open refuses a non-repository path
+    "branch-not-main",     // prepare/Runner: require_main_checkout refuses off-main/detached
+    "no-enabled-step",     // prepare: a run with every step disabled refuses
+    "skill-missing",       // prepare: check_skills refuses an unshipped skill
+    "replace-placeholder", // prepare: validate_runtime_readiness refuses REPLACE: gates
+    "gate-no-command",     // Workflow::validate: an enabled gate without a command
+    "produces-collision",  // prepare: validate_runtime_readiness
+    "produces-reserved",   // prepare: validate_runtime_readiness
+    "gate-timeout-zero",   // prepare: validate_runtime_readiness
 ];
 
 /// A coarse clock so an open surface notices a checkout that changed under it
@@ -80,31 +100,6 @@ pub(crate) struct RunPreflightKey {
     pub repo_dirty: bool,
     pub repo_driver: Option<String>,
     pub bucket: u64,
-}
-
-/// One cached [`DoctorReport`] per key, held in the run screen's state so
-/// leaving the run clears it with the rest.
-#[derive(Default)]
-pub(crate) struct PreflightCache {
-    cached: RefCell<Option<(RunPreflightKey, DoctorReport)>>,
-}
-
-impl PreflightCache {
-    /// Return the report for `key`, computing it once when the key moved.
-    pub(crate) fn report(
-        &self,
-        key: RunPreflightKey,
-        compute: impl FnOnce() -> DoctorReport,
-    ) -> DoctorReport {
-        if let Some((cached_key, cached)) = self.cached.borrow().as_ref()
-            && *cached_key == key
-        {
-            return cached.clone();
-        }
-        let report = compute();
-        *self.cached.borrow_mut() = Some((key, report.clone()));
-        report
-    }
 }
 
 /// One scanned flow's identity in the New run preflight key: id, revision,
@@ -146,6 +141,17 @@ pub(crate) fn run_preflight_key(
         repo_driver,
         bucket: time_bucket(),
     }
+}
+
+/// The reason Create run stays off because of the latest completed New run
+/// preflight report, or `None` when no engine-start blocker is in that report
+/// (or the first report is still being computed on a background thread).
+pub(crate) fn new_run_create_preflight_blocker(report: Option<&DoctorReport>) -> Option<String> {
+    let report = report?;
+    report.findings.iter().find_map(|finding| {
+        (finding.severity.is_blocking() && NEW_RUN_CREATE_BLOCKING_CODES.contains(&finding.code))
+            .then(|| format!("{} Fix: {}", finding.message.trim(), finding.fix.trim()))
+    })
 }
 
 /// The New run page's doctor report for `repo` with an explicit flow, built
@@ -285,7 +291,7 @@ pub(crate) fn render_band(
                             div()
                                 .whitespace_normal()
                                 .text_size(px(theme::font_sub()))
-                                .line_height(relative(1.4))
+                                .line_height(relative(1.45))
                                 .text_color(theme::text_dim())
                                 .child(finding.message.clone()),
                         )
@@ -293,7 +299,7 @@ pub(crate) fn render_band(
                             div()
                                 .whitespace_normal()
                                 .text_size(px(theme::font_meta()))
-                                .line_height(relative(1.4))
+                                .line_height(relative(1.45))
                                 .text_color(theme::text_muted())
                                 .child(format!("Fix: {}", finding.fix)),
                         ),
@@ -415,6 +421,47 @@ mod tests {
             fix: "nothing".into(),
         }]);
         assert!(render_band(&report, "flow-run-preflight", "Preflight", &[]).is_none());
+    }
+
+    #[test]
+    fn no_enabled_step_is_not_hidden_from_new_run_preflight() {
+        assert!(!NEW_RUN_SKIP.contains(&"no-enabled-step"));
+        let report = report(vec![Diagnostic::error(
+            "no-enabled-step",
+            "implement",
+            "flow `implement` has no enabled step",
+            "enable at least one step",
+        )]);
+        assert!(
+            render_band(&report, "flow-new-run-preflight", "Preflight", NEW_RUN_SKIP).is_some()
+        );
+    }
+
+    #[test]
+    fn create_blockers_cover_engine_refusals_and_not_passive_checks() {
+        assert!(new_run_create_preflight_blocker(None).is_none());
+        for code in NEW_RUN_CREATE_BLOCKING_CODES {
+            let report = report(vec![Diagnostic::error(code, "x", "refused", "repair it")]);
+            let reason = new_run_create_preflight_blocker(Some(&report)).expect("blocking code");
+            assert!(
+                reason.contains("refused") && reason.contains("repair it"),
+                "{reason}"
+            );
+        }
+        for code in ["gate-path-missing", "dirty-tree", "repo-busy"] {
+            let report = report(vec![Diagnostic::error(code, "x", "passive", "later")]);
+            assert!(
+                new_run_create_preflight_blocker(Some(&report)).is_none(),
+                "{code}"
+            );
+        }
+        let warning = report(vec![Diagnostic::warning(
+            "skill-missing",
+            "x",
+            "advisory only",
+            "nothing",
+        )]);
+        assert!(new_run_create_preflight_blocker(Some(&warning)).is_none());
     }
 
     #[test]

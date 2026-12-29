@@ -182,7 +182,7 @@ pub(crate) fn first_run_checklist(state: ChecklistState) -> AnyElement {
                         .w(px(14.))
                         .text_size(px(theme::font_sub()))
                         .text_color(if done {
-                            theme::accent()
+                            theme::accent_ink()
                         } else {
                             theme::text_muted()
                         })

@@ -861,6 +861,24 @@ fn the_selected_task_shows_task_rail_branch_base_files_and_patch(cx: &mut TestAp
         "the added line is a rendered row"
     );
 
+    // Pinned horizontal bars stay hidden while word wrap is on and appear when
+    // wrap is toggled off, without removing the patch viewport.
+    assert!(
+        cx.debug_bounds("flow-diff-scrollbars").is_none(),
+        "wrapped patch draws no horizontal bar footer"
+    );
+    click(cx, "flow-diff-wrap");
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-diff-scrollbars").is_some()
+            && cx.debug_bounds("flow-diff-scrollbar-unified").is_some(),
+        "unwrapped unified patch draws the pinned horizontal bar"
+    );
+    assert!(
+        cx.debug_bounds("flow-diff-patch").is_some(),
+        "patch still renders beside the horizontal bars"
+    );
+
     // The Task and Gates cards belong to the Run step record now.
     assert!(
         cx.debug_bounds("flow-diff-task-file").is_none(),
@@ -2101,7 +2119,7 @@ fn open_result_gate_hold_answers_no_through_the_same_answer_seam(cx: &mut TestAp
         labels(cx)
     );
     assert!(
-        has_label_containing(cx, "nothing is sent until you confirm"),
+        has_label_containing(cx, "Nothing is sent until you confirm"),
         "the modal says nothing is sent early: {:?}",
         labels(cx)
     );

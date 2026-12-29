@@ -22,8 +22,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, FocusHandle, KeyDownEvent, Pixels, SharedString, Window,
-    anchored, div, point, px,
+    AnyElement, App, Bounds, ClickEvent, FocusHandle, KeyDownEvent, Pixels, Role, SharedString,
+    Window, anchored, div, point, px,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::ElementExt as _;
@@ -108,8 +108,24 @@ pub struct Select<'a> {
 /// One trigger's drawn position: the field's selector base and where it was.
 type Slot = (String, Bounds<Pixels>);
 
+#[derive(Default)]
+struct AnchorState {
+    slots: Vec<Slot>,
+    /// Roving keyboard cursor for an open select (`0` is the clear row, then
+    /// `1..=choices.len()` in choice order). Kept beside the trigger bounds so
+    /// `row` and the separately rendered `panel` share it without changing
+    /// either's public signature or adding global state.
+    cursors: Vec<(String, usize)>,
+    /// Programmatic focus handle for the open list, created lazily by the
+    /// first keyboard event so no new handle is minted per frame.
+    panel_focus: Vec<(String, FocusHandle)>,
+    /// The trigger's handle, so Escape or a pick on the list can return focus
+    /// to the trigger even when the list opened from a mouse click.
+    trigger_focus: Vec<(String, FocusHandle)>,
+}
+
 #[derive(Clone, Default)]
-pub struct Anchors(Rc<RefCell<Vec<Slot>>>);
+pub struct Anchors(Rc<RefCell<AnchorState>>);
 
 impl Anchors {
     pub fn new() -> Self {
@@ -121,10 +137,10 @@ impl Anchors {
     /// Every field keeps its own slot: all three triggers prepaint in one
     /// frame, and the last one to prepaint is not the one whose list is open.
     fn set(&self, id: &str, bounds: Bounds<Pixels>) {
-        let mut slots = self.0.borrow_mut();
-        match slots.iter_mut().find(|(slot, _)| slot == id) {
+        let mut state = self.0.borrow_mut();
+        match state.slots.iter_mut().find(|(slot, _)| slot == id) {
             Some((_, slot)) => *slot = bounds,
-            None => slots.push((id.to_owned(), bounds)),
+            None => state.slots.push((id.to_owned(), bounds)),
         }
     }
 
@@ -132,10 +148,112 @@ impl Anchors {
     pub fn bounds_of(&self, id: &str) -> Option<Bounds<Pixels>> {
         self.0
             .borrow()
+            .slots
             .iter()
             .find(|(slot, _)| slot == id)
             .map(|(_, bounds)| *bounds)
     }
+
+    fn cursor_of(&self, id: &str) -> Option<usize> {
+        self.0
+            .borrow()
+            .cursors
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, cursor)| *cursor)
+    }
+
+    fn set_cursor(&self, id: &str, cursor: usize) {
+        let mut state = self.0.borrow_mut();
+        match state.cursors.iter_mut().find(|(key, _)| key == id) {
+            Some((_, slot)) => *slot = cursor,
+            None => state.cursors.push((id.to_owned(), cursor)),
+        }
+    }
+
+    fn panel_focus(&self, id: &str) -> Option<FocusHandle> {
+        self.0
+            .borrow()
+            .panel_focus
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, handle)| handle.clone())
+    }
+
+    fn panel_focus_or_insert(&self, id: &str, cx: &mut App) -> FocusHandle {
+        if let Some(handle) = self.panel_focus(id) {
+            return handle;
+        }
+        let handle = cx.focus_handle();
+        self.0
+            .borrow_mut()
+            .panel_focus
+            .push((id.to_owned(), handle.clone()));
+        handle
+    }
+
+    fn record_trigger_focus(&self, id: &str, focus: &FocusHandle) {
+        let mut state = self.0.borrow_mut();
+        match state.trigger_focus.iter_mut().find(|(key, _)| key == id) {
+            Some((_, slot)) => *slot = focus.clone(),
+            None => state.trigger_focus.push((id.to_owned(), focus.clone())),
+        }
+    }
+
+    fn trigger_focus(&self, id: &str) -> Option<FocusHandle> {
+        self.0
+            .borrow()
+            .trigger_focus
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, handle)| handle.clone())
+    }
+}
+
+/// The cursor row when a list opens: the picked choice, or the clear row when
+/// nothing is picked. Slot `0` is always the clear row.
+fn initial_cursor(value: Option<&str>, choices: &[Choice]) -> usize {
+    match value {
+        None => 0,
+        Some(value) => choices
+            .iter()
+            .position(|choice| choice.value == value)
+            .map_or(0, |index| index + 1),
+    }
+}
+
+/// Move the roving cursor for a navigation key, wrapping at either end.
+fn move_cursor(cursor: usize, count: usize, key: &str) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let cursor = cursor.min(count - 1);
+    match key {
+        "down" | "arrowdown" => Some((cursor + 1) % count),
+        "up" | "arrowup" => Some(if cursor == 0 { count - 1 } else { cursor - 1 }),
+        "home" => Some(0),
+        "end" => Some(count - 1),
+        _ => None,
+    }
+}
+
+/// The value the row at `cursor` picks (`""` clears the field).
+fn cursor_value(cursor: usize, choices: &[Choice]) -> String {
+    if cursor == 0 {
+        String::new()
+    } else {
+        choices
+            .get(cursor - 1)
+            .map(|choice| choice.value.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn is_open_key(key: &str) -> bool {
+    matches!(
+        key,
+        "enter" | "space" | " " | "down" | "arrowdown" | "up" | "arrowup"
+    )
 }
 
 /// One field of the form: its label, its trigger, and the click that opens it.
@@ -157,15 +275,30 @@ pub fn row(
     let measured_id = id.to_owned();
     let value = select.value.clone();
     let open = select.open;
+    let count = select.choices.len() + 1;
+    let initial = initial_cursor(select.value.as_deref(), &select.choices);
+    anchors.record_trigger_focus(id, focus);
+
+    // `cx.focus_handle()` defaults to `tab_stop(false)`, which overrides an
+    // element's `.tab_index(0)`; turn the caller's handle into a real tab stop.
+    let tab_focus = focus.clone().tab_index(0).tab_stop(true);
+    let click_toggle = Rc::new(on_toggle);
+    let key_toggle = Rc::clone(&click_toggle);
+    let key_dismiss = Rc::new(on_dismiss);
+    let dismiss_on_escape = Rc::clone(&key_dismiss);
+    let key_anchors = anchors.clone();
+    let key_id = id.to_owned();
+    let trigger_focus = focus.clone();
 
     // the id becomes the box's element id (and its debug selector), which the
     // kit takes as an owned name
     let trigger = warpui_kit_core::field::boxed(
         SharedString::from(id.to_owned()),
-        focus,
+        &tab_focus,
         window,
         shell::field_height(),
     )
+    .tab_index(0)
     .cursor_pointer()
     .a11y_button(format!(
         "{}: {}",
@@ -173,10 +306,45 @@ pub fn row(
         value.as_deref().unwrap_or(select.unset)
     ))
     .aria_expanded(open)
-    .on_click(on_toggle)
-    .on_key_down(move |event: &KeyDownEvent, _, cx| {
-        if event.keystroke.key == "escape" {
-            on_dismiss(cx);
+    .on_click(move |event, window, cx| click_toggle(event, window, cx))
+    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            if open {
+                dismiss_on_escape(cx);
+                window.focus(&trigger_focus, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if !open {
+            if is_open_key(key) {
+                key_anchors.set_cursor(&key_id, initial);
+                key_toggle(&ClickEvent::default(), window, cx);
+                let panel_focus = key_anchors.panel_focus_or_insert(&key_id, cx);
+                window.focus(&panel_focus, cx);
+                window.refresh();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if let Some(next) = move_cursor(
+            key_anchors
+                .cursor_of(&key_id)
+                .unwrap_or(initial)
+                .min(count - 1),
+            count,
+            key,
+        ) {
+            key_anchors.set_cursor(&key_id, next);
+            let panel_focus = key_anchors.panel_focus_or_insert(&key_id, cx);
+            window.focus(&panel_focus, cx);
+            window.refresh();
+            cx.stop_propagation();
+        } else if matches!(key, "enter" | "space" | " ") {
+            // While open and still focused on the trigger (for example after a
+            // mouse open), Enter/Space toggles the list closed.
+            key_toggle(&ClickEvent::default(), window, cx);
             cx.stop_propagation();
         }
     })
@@ -251,14 +419,68 @@ pub fn panel(
     let at = anchors.bounds_of(select.id)?;
     let position = point(at.origin.x, at.origin.y + at.size.height);
     let width = at.size.width.max(px(shell::scaled(PANEL_MIN_WIDTH)));
+    let count = select.choices.len() + 1;
+    let initial = initial_cursor(select.value.as_deref(), &select.choices);
+    let cursor = anchors
+        .cursor_of(select.id)
+        .unwrap_or(initial)
+        .min(count - 1);
+    let panel_focus = anchors.panel_focus(select.id);
 
     let mut rows = div()
         .id(SharedString::from(format!("{}-rows", select.id)))
+        .debug_selector({
+            let selector = format!("{}-rows", select.id);
+            move || selector.clone()
+        })
+        .role(Role::ListBox)
+        .aria_label(format!("{} options", select.label))
         .max_h(px(shell::scaled(PANEL_MAX_HEIGHT)))
         .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(px(2.));
+    if let Some(handle) = &panel_focus {
+        rows = rows.track_focus(handle);
+    }
+    {
+        let key_anchors = anchors.clone();
+        let key_id = select.id.to_owned();
+        let choices_for_keys = select.choices.clone();
+        let key_pick = Rc::clone(&on_pick);
+        let key_dismiss = Rc::clone(&on_dismiss);
+        rows = rows.on_key_down(move |event: &KeyDownEvent, window, cx| {
+            let key = event.keystroke.key.as_str();
+            let current = key_anchors
+                .cursor_of(&key_id)
+                .unwrap_or(initial)
+                .min(count - 1);
+            if let Some(next) = move_cursor(current, count, key) {
+                key_anchors.set_cursor(&key_id, next);
+                window.refresh();
+                cx.stop_propagation();
+                return;
+            }
+            match key {
+                "enter" | "space" | " " => {
+                    let value = cursor_value(current, &choices_for_keys);
+                    key_pick(value.as_str(), window, cx);
+                    if let Some(handle) = key_anchors.trigger_focus(&key_id) {
+                        window.focus(&handle, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                "escape" => {
+                    key_dismiss(cx);
+                    if let Some(handle) = key_anchors.trigger_focus(&key_id) {
+                        window.focus(&handle, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        });
+    }
     if let Some(note) = &select.note {
         let note_id = format!("{}-note", select.id);
         let debug_note = note_id.clone();
@@ -281,18 +503,20 @@ pub fn panel(
         select.unset,
         None,
         select.value.is_none(),
+        cursor == 0,
         {
             let on_pick = Rc::clone(&on_pick);
             move |_: &ClickEvent, window, cx| on_pick.as_ref()("", window, cx)
         },
     ));
-    for choice in &select.choices {
+    for (index, choice) in select.choices.iter().enumerate() {
         let selected = select.value.as_deref() == Some(choice.value.as_str());
         rows = rows.child(option_row(
             &format!("{}-{}", select.id, choice.value),
             &choice.label,
             choice.hint.as_deref(),
             selected,
+            cursor == index + 1,
             {
                 let on_pick = Rc::clone(&on_pick);
                 let value = choice.value.clone();
@@ -358,6 +582,7 @@ fn option_row(
     label: &str,
     hint: Option<&str>,
     selected: bool,
+    highlighted: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let selector = id.to_owned();
@@ -374,6 +599,7 @@ fn option_row(
         .gap(px(8.))
         .rounded(px(6.))
         .cursor_pointer()
+        .when(highlighted, |row| row.bg(theme::accent_soft()))
         .hover(|style| style.bg(theme::HOVER))
         .on_click(on_click)
         .child(
@@ -416,4 +642,56 @@ fn option_row(
                 .child(hint.to_owned())
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choices() -> Vec<Choice> {
+        ["dsh", "oc"].iter().map(|id| Choice::new(id)).collect()
+    }
+
+    #[test]
+    fn initial_cursor_starts_on_the_picked_row_or_clear() {
+        let choices = choices();
+        assert_eq!(initial_cursor(None, &choices), 0);
+        assert_eq!(initial_cursor(Some("oc"), &choices), 2);
+        assert_eq!(initial_cursor(Some("ghost"), &choices), 0);
+    }
+
+    #[test]
+    fn cursor_navigation_wraps_and_handles_home_end() {
+        let count = 3;
+        assert_eq!(move_cursor(0, count, "down"), Some(1));
+        assert_eq!(move_cursor(2, count, "arrowdown"), Some(0));
+        assert_eq!(move_cursor(0, count, "up"), Some(2));
+        assert_eq!(move_cursor(1, count, "arrowup"), Some(0));
+        assert_eq!(move_cursor(1, count, "home"), Some(0));
+        assert_eq!(move_cursor(0, count, "end"), Some(2));
+        assert_eq!(move_cursor(0, count, "enter"), None);
+        assert_eq!(move_cursor(0, 0, "down"), None);
+    }
+
+    #[test]
+    fn cursor_value_maps_clear_and_choices_and_clamps_garbage() {
+        let choices = choices();
+        assert_eq!(cursor_value(0, &choices), "");
+        assert_eq!(cursor_value(1, &choices), "dsh");
+        assert_eq!(cursor_value(2, &choices), "oc");
+        assert_eq!(cursor_value(99, &choices), "");
+    }
+
+    #[test]
+    fn open_keys_cover_enter_space_and_arrows_only() {
+        assert!(is_open_key("enter"));
+        assert!(is_open_key("space"));
+        assert!(is_open_key("down"));
+        assert!(is_open_key("arrowdown"));
+        assert!(is_open_key("up"));
+        assert!(is_open_key("arrowup"));
+        assert!(!is_open_key("tab"));
+        assert!(!is_open_key("escape"));
+        assert!(!is_open_key("a"));
+    }
 }

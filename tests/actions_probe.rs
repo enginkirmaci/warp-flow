@@ -1552,6 +1552,75 @@ fn an_abandoned_run_is_deleted_after_one_confirmation(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
+fn run_head_abandon_and_delete_use_the_shared_confirmation(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("head-abandon-delete");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let (repo, issue) = seed_repo(&home, "repo-a", true);
+    let (handle, page) = open_app(cx, vec![repo], fake_host());
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    settle(cx);
+
+    open_run_screen(cx);
+    click(cx, "flow-run-start");
+    pump_until_phase(cx, &page, &issue, "the run to be driven", |phase| {
+        phase == Phase::Running
+    });
+
+    assert!(
+        cx.debug_bounds("flow-run-head-abandon").is_some()
+            && cx.debug_bounds("flow-run-head-pause").is_some(),
+        "the driven run head shows Abandon and Pause without opening the menu"
+    );
+    click(cx, "flow-run-head-abandon");
+    assert!(
+        cx.debug_bounds("flow-palette-confirm").is_some(),
+        "the head Abandon opens the shared confirmation modal"
+    );
+    assert!(
+        phase_of(cx, &page, &issue).is_some_and(Phase::is_driving),
+        "opening the confirmation does not yet abandon the run"
+    );
+    click(cx, "flow-palette-confirm-cancel");
+    assert!(
+        cx.debug_bounds("flow-palette-confirm").is_none()
+            && phase_of(cx, &page, &issue).is_some_and(Phase::is_driving),
+        "Cancel leaves the run driving"
+    );
+
+    click(cx, "flow-run-head-abandon");
+    click(cx, "flow-palette-confirm-go");
+    pump_until_phase(cx, &page, &issue, "the run to abandon", |phase| {
+        phase == Phase::Abandoned
+    });
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-head-delete").is_some()
+            && cx.debug_bounds("flow-run-head-abandon").is_none(),
+        "an abandoned run head offers Delete and no second Abandon"
+    );
+
+    click(cx, "flow-run-head-delete");
+    assert!(
+        cx.debug_bounds("flow-palette-confirm").is_some() && issue.exists(),
+        "Delete asks in the shared modal before touching disk"
+    );
+    click(cx, "flow-palette-confirm-go");
+    assert!(
+        !issue.exists(),
+        "confirming the head Delete removes the abandoned issue folder: {:?}",
+        page.read_with(cx, |page, _| {
+            page.action_error_for_probe().map(str::to_owned)
+        })
+    );
+
+    stop_host(cx, &page);
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
 fn a_run_archives_from_its_menu_and_comes_back_through_the_archived_lens(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("archive-run");

@@ -451,7 +451,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// another step belongs to that wait, so this step keeps the legacy
     /// newest-file rule; a binding whose file is gone, malformed or names this
     /// step is authoritative and never falls back to a newest file.
-    fn binding_applies_to(&self, step: &Step, task: Option<&Task>) -> bool {
+    pub(crate) fn binding_applies_to(&self, step: &Step, task: Option<&Task>) -> bool {
         let Some(relative) = self.waiting_question.as_deref() else {
             return false;
         };
@@ -567,7 +567,19 @@ impl<H: Harness + Send + 'static> Runner<H> {
             return Ok(None);
         };
         if row.outcome != "waiting" {
-            return Ok(None);
+            // A refused answer blocked this question after the run recorded
+            // the wait and reopened the file. The repair names that same file
+            // and `run.md` still binds it (`waiting_question` + `waiting_nonce`),
+            // so a correction written back into it with the matching nonce is
+            // still this run's answer — never a file planted before any ask.
+            let bound_nonce = self
+                .waiting_nonce
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|nonce| !nonce.is_empty());
+            if row.outcome != "blocked" || !bound_nonce || !self.binding_applies_to(step, task) {
+                return Ok(None);
+            }
         }
         self.answered_question(step, task)
     }
@@ -605,6 +617,16 @@ impl<H: Harness + Send + 'static> Runner<H> {
             self.waiting_nonce = None;
         }
         Ok(())
+    }
+
+    /// Reopen a question whose answer was refused, keeping its nonce and the
+    /// run's `waiting_question`/`waiting_nonce` binding so a person editing the
+    /// file named by the repair (or the CLI `answer` verb) is read on resume.
+    pub(crate) fn reopen_question_for_answer(&self, path: &Path) -> Result<()> {
+        let mut document = Document::read(path)?;
+        document.front.set("state", "open");
+        document.front.remove("answer");
+        document.write_atomic(path)
     }
 
     /// The newest question for this step and task that is still open.
@@ -999,14 +1021,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
             ))
         })?;
         let mut document = Document::read(path)?;
-        // The nonce is the engine's fresh value, never one the session chose:
-        // overwrite whatever an ask file carried so the recorded binding is
-        // the engine's own (ADR-0031).
-        let nonce = fresh_nonce();
-        document.front.set("nonce", nonce.clone());
-        document.write_atomic(path)?;
-        // The adopted file must name the step and task it is waiting for; the
-        // binding is what later answers are checked against.
+        // Validate everything before touching the file: a failed adoption must
+        // leave the on-disk ask exactly as the session wrote it, with no engine
+        // nonce stamped onto an unbound file.
+        self.validate_ask(step, task, path, &document)?;
         if document.front.get("asked_by").map(str::trim) != Some(step.id.as_str()) {
             return Err(Error::malformed_file(
                 "question",
@@ -1016,7 +1034,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         }
         if let Some(task) = task
             && let Some(value) = document.front.get("task").map(str::trim)
-            && value != format!("{:02}", task.number)
+            && value.parse::<u32>().ok() != Some(task.number)
         {
             return Err(Error::malformed_file(
                 "question",
@@ -1024,6 +1042,12 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 format!("`task` is `{value}`, not task {:02}", task.number),
             ));
         }
+        // The nonce is the engine's fresh value, never one the session chose:
+        // overwrite whatever an ask file carried so the recorded binding is
+        // the engine's own (ADR-0031).
+        let nonce = fresh_nonce();
+        document.front.set("nonce", nonce.clone());
+        document.write_atomic(path)?;
         self.waiting_question = Some(relative);
         self.waiting_nonce = Some(nonce);
         Ok(())
@@ -1451,9 +1475,20 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // `running:` names every step in flight, comma separated. It replaced
         // `step:` when a run could have more than one: a single field could
         // only ever name one of them, and a screen reading it would show a
-        // parallel run as if it were serial.
-        if let Some(step) = &self.current_step {
+        // parallel run as if it were serial. A `Paused` record has nothing in
+        // flight (its `current_step` is only the resume position), so it never
+        // writes `running:`. `FrontMatter` is built fresh above, so no stale
+        // key survives from an earlier write.
+        if self.status != RunStatus::Paused
+            && let Some(step) = &self.current_step
+        {
             front.set("running", step.clone());
+        } else if self.status == RunStatus::Paused
+            && let Some(step) = &self.current_step
+        {
+            // A paused run records where it resumes without claiming an in-flight
+            // `running:` step to liveness readers.
+            front.set("paused_at", step.clone());
         }
         if !self.retried.is_empty() {
             front.set("retried", self.retried.join(", "));

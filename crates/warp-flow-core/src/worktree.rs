@@ -470,16 +470,23 @@ pub fn branch_name(task: &Task) -> String {
     branch_for(task)
 }
 
-/// The worktree registered on `branch`, if any.
+/// The worktree registered on `branch` inside this repository's `.worktrees/`, if any.
 ///
 /// The match is exact. A worktree whose branch only shares the task's number
 /// prefix belongs to another issue folder: its task number is a position in
-/// that folder's plan, so it is not this task's work.
+/// that folder's plan, so it is not this task's work. A worktree checked out
+/// outside this repository's `.worktrees/` is never adopted either (mirroring
+/// [`restore_blocker`]), so cleanup never tries to remove a foreign checkout.
 fn lookup(repo: &Repo, task_number: u32, branch: &str) -> Result<Option<TaskWorktree>> {
     let entries = kit::list(&repo.root).map_err(|error| kit_error("list the worktrees", error))?;
     Ok(entries
         .into_iter()
-        .find(|entry| !entry.main && !entry.prunable && entry.branch.as_deref() == Some(branch))
+        .find(|entry| {
+            !entry.main
+                && !entry.prunable
+                && entry.branch.as_deref() == Some(branch)
+                && root_of(&entry.path).ok() == Some(repo.root.as_path())
+        })
         .and_then(|entry| {
             entry.branch.map(|entry_branch| TaskWorktree {
                 task: task_number,
@@ -960,5 +967,50 @@ mod tests {
         );
         assert_eq!(run_git(&root, &["rev-parse", &branch]).trim(), head);
         assert!(outside.join("dirty.txt").is_file());
+    }
+
+    #[test]
+    fn lookup_never_adopts_a_worktree_outside_the_task_worktrees_folder() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        run_git(&root, &["branch", "agent/01-this-title"]);
+        let outside = dir.path().join("outside");
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                outside.to_str().expect("utf-8"),
+                "agent/01-this-title",
+            ],
+        );
+        let repo = Repo::open(&root).expect("repo opens");
+        let mut task = task(1, "This title");
+        task.branch = Some("agent/01-this-title".to_owned());
+
+        assert!(
+            TaskWorktree::find(&repo, &task).expect("lookup").is_none(),
+            "an external worktree on the same branch is not this task's worktree"
+        );
+        assert!(outside.join("readme.md").is_file(), "left untouched");
+
+        // Once the branch is checked out in this repository's own `.worktrees/`,
+        // `find` matches it again.
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                outside.to_str().expect("utf-8"),
+            ],
+        );
+        let inside = TaskWorktree::create(&repo, &task).expect("reattached inside .worktrees");
+        let found = TaskWorktree::find(&repo, &task)
+            .expect("lookup")
+            .expect("found");
+        assert_eq!(found.path, inside.path);
+        assert_eq!(root_of(&found.path).ok(), Some(root.as_path()));
     }
 }

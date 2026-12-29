@@ -1210,8 +1210,10 @@ pub fn duplicate_flow(
 
 /// Import a flow from validated TOML into a repository.
 ///
-/// The text must parse and validate as a graph, and its `name` must be a
-/// valid, non-reserved flow id. A new import writes `.flow/<id>.toml` at
+/// The text must parse and validate as a graph, pass the runtime-readiness
+/// checks (`prepare`'s placeholder, zero-timeout and `produces`-collision
+/// rules), and its `name` must be a valid, non-reserved flow id. A new import
+/// writes `.flow/<id>.toml` at
 /// revision 1. When a flow with that identity already exists, the import is
 /// refused unless `replace` is `true`; a replace rewrites the existing flow's
 /// own slot (legacy or named) at the next revision and carries an existing
@@ -1232,6 +1234,7 @@ pub fn import_flow(
     let repo_root = repo_root.as_ref();
     let parsed = Workflow::parse(toml_text)?;
     parsed.validate()?;
+    crate::prepare::validate_runtime_readiness(&parsed)?;
     let id = parsed.name.clone();
     validate_id(&id)?;
     let set = FlowSet::discover(repo_root)?;
@@ -3048,6 +3051,63 @@ command = "true"
         let error = import_flow(root, &gate_only("alpha", 1), false).expect_err("orphan policy");
         assert!(error.to_string().contains("already names it"), "{error}");
         assert!(!flow_path(root, &FlowRef::Named("alpha".into())).exists());
+    }
+
+    #[test]
+    fn import_refuses_placeholders_collisions_zero_timeouts_and_reserved_produces() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let cases = [
+            (
+                "ph",
+                "schema = 3\nname = \"ph\"\nrevision = 1\n\n[[step]]\n\
+                 id = \"t\"\nkind = \"gate\"\ncommand = \"REPLACE: run tests\"\n"
+                    .to_owned(),
+                "REPLACE:",
+                true,
+            ),
+            (
+                "col",
+                "schema = 3\nname = \"col\"\nrevision = 1\n\n[[step]]\nid = \"first\"\n\
+                 kind = \"harness\"\nskill = \"code\"\nproduces = \"x.md\"\n\n[[step]]\n\
+                 id = \"second\"\nkind = \"harness\"\nskill = \"review\"\nproduces = \"x.md\"\n"
+                    .to_owned(),
+                "both write",
+                true,
+            ),
+            (
+                "tmo",
+                "schema = 3\nname = \"tmo\"\nrevision = 1\n\n[[step]]\nid = \"t\"\n\
+                 kind = \"gate\"\ncommand = \"true\"\ntimeout_secs = 0\n"
+                    .to_owned(),
+                "timeout_secs = 0",
+                true,
+            ),
+            (
+                "res",
+                "schema = 3\nname = \"res\"\nrevision = 1\n\n[[step]]\nid = \"s\"\n\
+                 kind = \"summary\"\nproduces = \"workflow.toml\"\n"
+                    .to_owned(),
+                "workflow.toml",
+                false,
+            ),
+        ];
+        for (name, text, needle, validate_accepts) in cases {
+            let parsed = Workflow::parse(&text).expect("parses");
+            if validate_accepts {
+                parsed.validate().expect("validate alone stays lenient");
+            } else {
+                parsed
+                    .validate()
+                    .expect_err("validate refuses reserved produces");
+            }
+            let error = import_flow(root, &text, false).expect_err("import refuses");
+            assert!(error.to_string().contains(needle), "{name}: {error}");
+            assert!(
+                !flow_path(root, &FlowRef::Named(name.to_owned())).exists(),
+                "a refused import writes nothing"
+            );
+        }
     }
 
     #[test]

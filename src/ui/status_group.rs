@@ -28,7 +28,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     Anchor, AnyElement, Bounds, Context, FontWeight, KeyDownEvent, MouseButton, Pixels,
-    SharedString, anchored, deferred, div, point, px,
+    SharedString, Subscription, Window, anchored, deferred, div, point, px,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::ElementExt as _;
@@ -56,9 +56,32 @@ const POPOVER_MAX_HEIGHT: f32 = 680.;
 pub(crate) struct StatusState {
     pub(crate) open: bool,
     anchor: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Whether the popover's roving list currently holds keyboard focus. The
+    /// cursor row draws the full accent wash only while this is true.
+    list_focused: bool,
+    /// The focus/blur listeners on `status_list_focus`, registered once and
+    /// kept alive for the window's lifetime.
+    list_focus_tracking: bool,
+    list_focus_subscriptions: Vec<Subscription>,
+    /// Explicit tab stop for the close button, so Tab/Shift+Tab between it and
+    /// the roving list visits both without relying on implicit handle order.
+    close_focus: std::cell::RefCell<Option<gpui::FocusHandle>>,
 }
 
 impl FlowApp {
+    /// The close button's explicit focus handle, for keyboard probes.
+    #[doc(hidden)]
+    pub fn status_close_focus_for_probe(&self) -> gpui::FocusHandle {
+        self.status
+            .close_focus
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                // Constructed lazily without App access only via cx paths; fall back
+                // is never used because render creates it first.
+                unreachable!("popover was not rendered before reading close focus")
+            })
+            .clone()
+    }
     /// The title bar's one lane-status control, or `None` when no runs exist.
     ///
     /// The caller places it after the search area; the group itself does not
@@ -131,15 +154,26 @@ impl FlowApp {
             .on_prepaint(move |bounds, _, _| {
                 *anchor.borrow_mut() = Some(bounds);
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 // The popover's own mouse-down-out has already closed it when
                 // the second press lands, so use the state this frame drew.
+                this.ensure_status_list_focus_tracking(window, cx);
                 this.set_status_open(!open, cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
                     let open = this.status.open;
-                    this.set_status_open(!open, cx);
+                    if open {
+                        this.set_status_open(false, cx);
+                        window.focus(&this.status_focus, cx);
+                    } else {
+                        this.set_status_open(true, cx);
+                        this.focus_status_list(window, cx);
+                    }
+                    cx.stop_propagation();
+                } else if event.keystroke.key.as_str() == "down" && !this.status.open {
+                    this.set_status_open(true, cx);
+                    this.focus_status_list(window, cx);
                     cx.stop_propagation();
                 }
             }));
@@ -203,9 +237,42 @@ impl FlowApp {
         }
         if open {
             *self.status_cursor.borrow_mut() = 0;
+        } else {
+            self.status.list_focused = false;
         }
         self.status.open = open;
         cx.notify();
+    }
+
+    /// Move keyboard focus onto the popover's roving list with its cursor on
+    /// the first listed run, so `Down` and `Enter` act on rows right away.
+    fn focus_status_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_status_list_focus_tracking(window, cx);
+        if self.active_runs().next().is_none() {
+            return;
+        }
+        *self.status_cursor.borrow_mut() = 0;
+        window.focus(&self.status_list_focus, cx);
+        self.status.list_focused = true;
+        cx.notify();
+    }
+
+    /// Observe `status_list_focus` focus and blur once, storing the
+    /// subscriptions on [`StatusState`] so the cursor wash follows focus.
+    fn ensure_status_list_focus_tracking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.status.list_focus_tracking {
+            return;
+        }
+        self.status.list_focus_tracking = true;
+        let focus_sub = cx.on_focus(&self.status_list_focus, window, |this, _, cx| {
+            this.status.list_focused = true;
+            cx.notify();
+        });
+        let blur_sub = cx.on_blur(&self.status_list_focus, window, |this, _, cx| {
+            this.status.list_focused = false;
+            cx.notify();
+        });
+        self.status.list_focus_subscriptions = vec![focus_sub, blur_sub];
     }
 
     /// Every run the popover lists, in draw order: lane sections in workflow
@@ -275,13 +342,7 @@ impl FlowApp {
                 }
                 let key = event.keystroke.key.as_str();
                 let cursor = (*this.status_cursor.borrow()).min(keys.len() - 1);
-                let next = match key {
-                    "down" | "right" => Some((cursor + 1).min(keys.len() - 1)),
-                    "up" | "left" => Some(cursor.saturating_sub(1)),
-                    "home" => Some(0),
-                    "end" => Some(keys.len() - 1),
-                    _ => None,
-                };
+                let next = status_cursor_step(key, cursor, keys.len());
                 if let Some(next) = next {
                     if next != cursor {
                         *this.status_cursor.borrow_mut() = next;
@@ -317,6 +378,12 @@ impl FlowApp {
     /// The popover's header: its title, the total runs and repositories, and
     /// the × that closes it.
     fn render_status_popover_head(&self, count: String, cx: &mut Context<Self>) -> AnyElement {
+        let close_focus = self
+            .status
+            .close_focus
+            .borrow_mut()
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
         div()
             .debug_selector(|| "flow-status-head".into())
             .flex()
@@ -348,7 +415,7 @@ impl FlowApp {
                     .child(count),
             )
             .child(div().flex_1())
-            .child(status_close_button(cx))
+            .child(status_close_button(close_focus, cx))
             .into_any_element()
     }
 
@@ -433,6 +500,7 @@ impl FlowApp {
             let cursor = (*self.status_cursor.borrow()).min(keys.len().saturating_sub(1));
             keys.get(cursor).is_some_and(|key| key == &run.key)
         };
+        let highlight_cursor = cursor_row_highlighted(is_cursor, self.status.list_focused);
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -447,7 +515,7 @@ impl FlowApp {
             .pl(px(32.))
             .pr(px(14.))
             .py(px(5.))
-            .when(is_cursor, |row| row.bg(theme::accent_soft()))
+            .when(highlight_cursor, |row| row.bg(theme::accent_soft()))
             .hover(|style| style.bg(theme::raised()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -533,7 +601,7 @@ fn attention_entry(attention: usize, scope: &ScopeCounts) -> AnyElement {
         .flex()
         .items_center()
         .flex_shrink_0()
-        .text_color(ATTENTION_HUE)
+        .text_color(group_entry_hue(Column::Waiting))
         .font_weight(ATTENTION_WEIGHT)
         .child(text)
         .into_any_element()
@@ -568,7 +636,7 @@ fn compact_total(total: usize) -> AnyElement {
 /// visible label and no individual background; the icon carries the hue and
 /// the lane's word lives in its tooltip and accessible name.
 fn lane_count_item(column: Column, count: usize) -> AnyElement {
-    let hue = state_hue(column);
+    let hue = group_entry_hue(column);
     let selector = format!("flow-status-item-{}", column.key());
     let id = format!("flow-status-item-{}", column.key());
     let label = format!("{}: {}", column.label(), plural(count, "run"));
@@ -614,10 +682,11 @@ fn lane_icon(column: Column, spinner_id: &'static str) -> AnyElement {
 }
 
 /// The popover's ×: the one close button, named for a screen reader.
-fn status_close_button(cx: &mut Context<FlowApp>) -> AnyElement {
+fn status_close_button(close_focus: gpui::FocusHandle, cx: &mut Context<FlowApp>) -> AnyElement {
     div()
         .id("flow-status-close")
         .debug_selector(|| "flow-status-close".into())
+        .track_focus(&close_focus)
         .a11y_button("Close the run statuses list")
         .test_support()
         .tab_index(0)
@@ -635,13 +704,18 @@ fn status_close_button(cx: &mut Context<FlowApp>) -> AnyElement {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, window, cx| {
             this.set_status_open(false, cx);
-            window.focus(&this.status_focus, cx);
+            cx.defer_in(window, |this, window, cx| {
+                window.focus(&this.status_focus, cx);
+            });
         }))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                this.set_status_open(false, cx);
-                window.focus(&this.status_focus, cx);
+                window.prevent_default();
                 cx.stop_propagation();
+                this.set_status_open(false, cx);
+                cx.defer_in(window, |this, window, cx| {
+                    window.focus(&this.status_focus, cx);
+                });
             }
         }))
         .child(icon(
@@ -731,4 +805,59 @@ fn status_header_count(runs: usize, repositories: usize) -> String {
         format!("{repositories} repositories")
     };
     format!("{} · {repositories}", plural(runs, "run"))
+}
+
+/// The next cursor index for one list navigation key, or `None` when the key
+/// is not a cursor movement.
+fn status_cursor_step(key: &str, cursor: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let cursor = cursor.min(len - 1);
+    match key {
+        "down" | "right" => Some((cursor + 1).min(len - 1)),
+        "up" | "left" => Some(cursor.saturating_sub(1)),
+        "home" => Some(0),
+        "end" => Some(len - 1),
+        _ => None,
+    }
+}
+
+/// The cursor's row takes the accent wash only while the list itself has
+/// keyboard focus; an unfocused list shows no stray selected row.
+fn cursor_row_highlighted(is_cursor: bool, list_focused: bool) -> bool {
+    is_cursor && list_focused
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_steps_clamp_and_skip_non_navigation_keys() {
+        assert_eq!(status_cursor_step("down", 0, 3), Some(1));
+        assert_eq!(status_cursor_step("down", 2, 3), Some(2));
+        assert_eq!(status_cursor_step("up", 0, 3), Some(0));
+        assert_eq!(status_cursor_step("up", 2, 3), Some(1));
+        assert_eq!(status_cursor_step("home", 2, 3), Some(0));
+        assert_eq!(status_cursor_step("end", 0, 3), Some(2));
+        assert_eq!(status_cursor_step("enter", 1, 3), None);
+        assert_eq!(status_cursor_step("down", 0, 0), None);
+    }
+
+    #[test]
+    fn cursor_wash_requires_both_cursor_and_list_focus() {
+        assert!(cursor_row_highlighted(true, true));
+        assert!(!cursor_row_highlighted(true, false));
+        assert!(!cursor_row_highlighted(false, true));
+    }
+
+    #[test]
+    fn group_entry_hue_uses_attention_hue_only_for_attention_lanes() {
+        assert_eq!(group_entry_hue(Column::Waiting), ATTENTION_HUE);
+        assert_eq!(group_entry_hue(Column::Blocked), ATTENTION_HUE);
+        for column in Column::ALL.into_iter().filter(|c| !c.is_attention()) {
+            assert_eq!(group_entry_hue(column), state_hue(column));
+        }
+    }
 }

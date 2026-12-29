@@ -83,6 +83,7 @@ impl Diagram<'_> {
             let enabled = node.enabled;
             let step_id = node.id.clone();
             let handler = Rc::clone(&on_select);
+            let key_handler = Rc::clone(&on_select);
             let mut card = div()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector({
@@ -90,6 +91,7 @@ impl Diagram<'_> {
                     move || selector.clone()
                 })
                 .a11y_option(label, is_selected)
+                .tab_index(0)
                 .test_support()
                 .absolute()
                 .left(px(node.x))
@@ -114,9 +116,21 @@ impl Diagram<'_> {
                 .flex_col()
                 .justify_center()
                 .gap(px(2.))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    handler(this, &step_id, window, cx);
-                }));
+                .on_click(cx.listener({
+                    let step_id = step_id.clone();
+                    move |this, _, window, cx| {
+                        handler(this, &step_id, window, cx);
+                    }
+                }))
+                .on_key_down(
+                    cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            key_handler(this, &step_id, window, cx);
+                        }
+                    }),
+                );
             card = card.child(
                 div()
                     .flex()

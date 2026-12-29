@@ -27,6 +27,7 @@
 //! opens the same document in Documents.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -34,7 +35,7 @@ use gpui::{
     div, px, relative,
 };
 use gpui_kit::TestSupportExt as _;
-use warp_flow_core::graph::Trigger;
+use warp_flow_core::graph::{MAX_TEXT_ANSWER_CHARS, Trigger};
 use warpui_kit_core::{A11y as _, icon, shell};
 use warpui_kit_markdown::LiveEditorState;
 
@@ -405,22 +406,31 @@ fn graph_consequences(run: &Run, question: &Question) -> (String, String) {
 }
 
 /// The helper line under the answer controls. The plan gate's prompt is the
-/// literal answer `no` until the person picks `yes`, so the helper says so
-/// beside the field; once `yes` is picked a note is a note again and the
-/// helper goes quiet.
+/// literal answer `no` until the person picks `yes`, so the helper stays
+/// visible before and while a rejection prompt is typed and while `no` is
+/// picked; once `yes` is picked a note is a note again and the helper goes
+/// quiet.
 fn approve_helper(
     copy: Option<&ApproveCopy>,
     question: &Question,
     selected: Option<&str>,
-    plan_prompt: bool,
+    _plan_prompt: bool,
 ) -> String {
     let Some(copy) = copy else {
         return generic_helper(&question.kind).to_owned();
     };
-    if gate_kind(question) == GateKind::Plan && (selected == Some("yes") || plan_prompt) {
+    if gate_kind(question) == GateKind::Plan && selected == Some("yes") {
         return String::new();
     }
     copy.helper.to_owned()
+}
+
+/// The reason a `text` answer cannot be sent because it exceeds the engine's
+/// `MAX_TEXT_ANSWER_CHARS` limit; `None` when it fits.
+fn text_answer_limit_reason(typed: &str) -> Option<&'static str> {
+    const REASON: &str =
+        "Answers are limited to 4,000 characters; shorten the answer before sending";
+    (typed.chars().count() > MAX_TEXT_ANSWER_CHARS).then_some(REASON)
 }
 
 fn generic_helper(kind: &str) -> &'static str {
@@ -452,8 +462,6 @@ struct GateEvidence<'a> {
     /// no readable copy. The plan gate's is `Run.spec`; the result gate's is
     /// read by the scan into `Run.result_summary`.
     body: Option<&'a str>,
-    /// What the action that opens the whole document says.
-    action: &'static str,
 }
 
 fn gate_evidence<'a>(run: &'a Run, question: &Question) -> Option<GateEvidence<'a>> {
@@ -462,13 +470,11 @@ fn gate_evidence<'a>(run: &'a Run, question: &Question) -> Option<GateEvidence<'
             file: "summary.md",
             word: "Summary",
             body: run.result_summary.as_deref(),
-            action: "Read the whole summary",
         }),
         GateKind::Plan => Some(GateEvidence {
             file: "spec.md",
             word: "Specification",
             body: (!run.spec.trim().is_empty()).then_some(run.spec.as_str()),
-            action: "Read the whole brief",
         }),
         GateKind::Other => None,
     }
@@ -534,13 +540,10 @@ fn skip_front_matter(body: &str) -> &str {
 }
 
 /// The inline evidence of a shipped gate: the document's own file name with
-/// its file glyph, the first few lines of its body, and the action that opens
-/// the whole brief. Missing evidence is a sentence, never a fabricated panel.
-fn evidence_preview_element(
-    question: &Question,
-    evidence: &GateEvidence<'_>,
-    cx: &mut Context<FlowApp>,
-) -> AnyElement {
+/// its file glyph and the first few lines of its body. The evidence row's
+/// `Open brief` button opens the whole brief. Missing evidence is a sentence,
+/// never a fabricated panel.
+fn evidence_preview_element(evidence: &GateEvidence<'_>) -> AnyElement {
     let mut block = div()
         .id("flow-question-evidence-preview")
         .debug_selector(|| "flow-question-evidence-preview".into())
@@ -587,7 +590,7 @@ fn evidence_preview_element(
                     .min_w_0()
                     .pl(px(theme::scaled(20.)))
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.5))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_dim());
                 for (index, line) in preview.iter().enumerate() {
                     column = column.child(
@@ -630,40 +633,7 @@ fn evidence_preview_element(
             );
         }
     }
-    let question = question.clone();
-    let action = evidence.action;
-    block
-        .child(
-            div()
-                .id("flow-question-evidence-read")
-                .debug_selector(|| "flow-question-evidence-read".into())
-                .role(Role::Button)
-                .aria_label(action)
-                .test_support()
-                .flex_shrink_0()
-                .cursor_pointer()
-                // In the tab ring right after the evidence the action opens,
-                // before the radio sides, so it is reachable without Shift+Tab.
-                .tab_index(0)
-                .focus_visible(|style| style.border_color(theme::accent()).bg(theme::accent_soft()))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .h(px(theme::scaled(26.)))
-                .px(px(7.))
-                .rounded(px(6.))
-                .pl(px(theme::scaled(20.)))
-                .text_size(px(theme::font_meta()))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::accent_ink())
-                .hover(|style| style.bg(theme::raised()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.open_brief(question.clone(), window, cx);
-                }))
-                .child(action),
-        )
-        .into_any_element()
+    block.into_any_element()
 }
 
 impl FlowApp {
@@ -813,7 +783,9 @@ impl FlowApp {
         } else if is_multi {
             !pending && ticked
         } else if is_text {
-            !pending && !typed_area.trim().is_empty()
+            !pending
+                && !typed_area.trim().is_empty()
+                && text_answer_limit_reason(&typed_area).is_none()
         } else {
             !pending && (picked.is_some() || ticked || !typed.trim().is_empty())
         };
@@ -826,6 +798,8 @@ impl FlowApp {
             Some("Choose an option before answering.")
         } else if is_multi {
             Some("Choose at least one option before answering.")
+        } else if is_text {
+            text_answer_limit_reason(&typed_area).or(Some("Write an answer before answering."))
         } else {
             Some("Write an answer before answering.")
         };
@@ -886,6 +860,22 @@ impl FlowApp {
         } else {
             "Abandon run"
         };
+        let abandon_weak = cx.entity().downgrade();
+        let activate_abandon: ActivateCallback = {
+            let key = key.clone();
+            let issue = issue.clone();
+            Rc::new(move |_window: &mut Window, cx: &mut gpui::App| {
+                let _ = abandon_weak.update(cx, |this, cx| {
+                    if this.run_ui.abandon_confirm.as_ref() == Some(&key) {
+                        this.abandon_run(issue.clone(), cx);
+                    } else {
+                        this.run_ui.abandon_confirm = Some(key.clone());
+                        cx.notify();
+                    }
+                });
+            })
+        };
+        let abandon_click = activate_abandon.clone();
         let abandon_color = if armed {
             theme::DANGER
         } else {
@@ -912,14 +902,14 @@ impl FlowApp {
             .text_size(px(theme::font_sub()))
             .text_color(abandon_color)
             .when(armed, |button| button.bg(theme::danger_bg()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.run_ui.abandon_confirm.as_ref() == Some(&key) {
-                    this.abandon_run(issue.clone(), cx);
-                } else {
-                    this.run_ui.abandon_confirm = Some(key.clone());
-                    cx.notify();
+            .on_click(move |_, window, cx| abandon_click(window, cx))
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    activate_abandon(window, cx);
                 }
-            }))
+            })
             .child(icon(
                 "icons/icon-close.svg",
                 px(theme::icon_tiny()),
@@ -927,34 +917,30 @@ impl FlowApp {
             ))
             .child(abandon_label.to_owned());
 
+        let title_el = div()
+            .id("flow-question-title")
+            .debug_selector(|| "flow-question-title".into())
+            .role(Role::Heading)
+            .aria_label(question.title.clone())
+            .tab_index(0)
+            .focus_visible(|style| style.bg(theme::raised()))
+            .test_support()
+            .mt(px(3.))
+            .text_size(px(theme::font_heading()))
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_height(relative(1.3))
+            .text_color(theme::text())
+            .child(question.title.clone())
+            .when_some(self.run_ui.question_title.as_ref(), |el, handle| {
+                el.track_focus(handle)
+            });
         let titles = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .child(kicker)
-            .child(
-                div()
-                    .id("flow-question-title")
-                    .debug_selector(|| "flow-question-title".into())
-                    .role(Role::Heading)
-                    .aria_label(question.title.clone())
-                    .track_focus(
-                        self.run_ui
-                            .question_title
-                            .as_ref()
-                            .expect("the question title has a focus handle"),
-                    )
-                    .tab_index(0)
-                    .focus_visible(|style| style.bg(theme::raised()))
-                    .test_support()
-                    .mt(px(3.))
-                    .text_size(px(theme::font_heading()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(relative(1.3))
-                    .text_color(theme::text())
-                    .child(question.title.clone()),
-            );
+            .child(title_el);
 
         let mut card = div()
             .id("flow-run-question-card")
@@ -1010,11 +996,10 @@ impl FlowApp {
                     .text_size(px(theme::font_sub()))
                     .line_height(relative(1.6))
                     .text_color(theme::text_dim())
-                    .child(warpui_kit_core::text_menu::attach(
-                        "flow-run-question-menu",
-                        crate::ui::document::render_flush_document(body, theme::font_sub(), cx),
-                        warpui_kit_core::text_menu::focus(cx),
-                        Some("Ctrl C".into()),
+                    .child(crate::ui::document::render_flush_document(
+                        body,
+                        theme::font_sub(),
+                        cx,
                     )),
             );
         }
@@ -1022,7 +1007,7 @@ impl FlowApp {
         if is_approve {
             card = card.child(self.render_question_evidence(run, question, cx));
             if let Some(evidence) = gate_evidence(run, question) {
-                card = card.child(evidence_preview_element(question, &evidence, cx));
+                card = card.child(evidence_preview_element(&evidence));
             }
         }
 
@@ -1030,69 +1015,71 @@ impl FlowApp {
         // design's answer grid does; one or many keep the vertical stack.
         let mut option_elements: Vec<AnyElement> = Vec::new();
         if is_approve {
-            let copy = copy.as_ref().expect("an approval has its copy");
-            // The safe side stays on the left; the approval CTA side is the
-            // right-hand card.
-            for (side, label, consequence, selector) in [
-                (
-                    "no",
-                    copy.no_label,
-                    copy.no_consequence.as_str(),
-                    "flow-answer-no",
-                ),
-                (
-                    "yes",
-                    copy.yes_label,
-                    copy.yes_consequence.as_str(),
-                    "flow-answer-yes",
-                ),
-            ] {
-                let picked_here = selected == Some(side);
-                let side = side.to_owned();
-                let focus = if side == "yes" {
-                    self.run_ui
-                        .question_yes
-                        .clone()
-                        .expect("the plan gate has a yes focus handle")
-                } else {
-                    self.run_ui
-                        .question_no
-                        .clone()
-                        .expect("the plan gate has a no focus handle")
-                };
-                let other_side = if side == "yes" { "no" } else { "yes" };
-                let on_click = cx.listener(
-                    move |this, _, _window: &mut Window, cx: &mut Context<Self>| {
-                        if this.run_ui.answer_pending.is_some() {
-                            return;
-                        }
-                        this.run_ui.abandon_confirm = None;
-                        this.run_ui.multi = vec![side.clone()];
-                        this.run_ui.answer_error = None;
-                        cx.notify();
-                    },
-                );
-                let on_arrow = cx.listener(
-                    move |this, _: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>| {
-                        if this.run_ui.answer_pending.is_some() {
-                            return;
-                        }
-                        this.run_ui.abandon_confirm = None;
-                        this.run_ui.multi = vec![other_side.to_owned()];
-                        this.run_ui.answer_error = None;
-                        cx.stop_propagation();
-                        cx.notify();
-                    },
-                );
-                option_elements.push(radio_card(
-                    selector,
-                    label,
-                    consequence,
-                    picked_here,
-                    focus,
-                    on_click,
-                    on_arrow,
-                ));
+            if let Some(copy) = copy.as_ref() {
+                // The safe side stays on the left; the approval CTA side is the
+                // right-hand card.
+                for (side, label, consequence, selector) in [
+                    (
+                        "no",
+                        copy.no_label,
+                        copy.no_consequence.as_str(),
+                        "flow-answer-no",
+                    ),
+                    (
+                        "yes",
+                        copy.yes_label,
+                        copy.yes_consequence.as_str(),
+                        "flow-answer-yes",
+                    ),
+                ] {
+                    let picked_here = selected == Some(side);
+                    let side = side.to_owned();
+                    let focus = if side == "yes" {
+                        self.run_ui.question_yes.clone()
+                    } else {
+                        self.run_ui.question_no.clone()
+                    };
+                    let Some(focus) = focus else {
+                        continue;
+                    };
+                    let other_side = if side == "yes" { "no" } else { "yes" };
+                    let weak = cx.entity().downgrade();
+                    let on_activate = move |_: &mut Window, cx: &mut gpui::App| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.run_ui.answer_pending.is_some() {
+                                return;
+                            }
+                            this.run_ui.abandon_confirm = None;
+                            this.run_ui.multi = vec![side.clone()];
+                            this.run_ui.answer_error = None;
+                            cx.notify();
+                        });
+                    };
+                    let on_arrow = cx.listener(
+                        move |this,
+                              _: &KeyDownEvent,
+                              _window: &mut Window,
+                              cx: &mut Context<Self>| {
+                            if this.run_ui.answer_pending.is_some() {
+                                return;
+                            }
+                            this.run_ui.abandon_confirm = None;
+                            this.run_ui.multi = vec![other_side.to_owned()];
+                            this.run_ui.answer_error = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        },
+                    );
+                    option_elements.push(radio_card(
+                        selector,
+                        label,
+                        consequence,
+                        picked_here,
+                        focus,
+                        on_activate,
+                        on_arrow,
+                    ));
+                }
             }
         } else {
             match question.kind.as_str() {
@@ -1100,8 +1087,9 @@ impl FlowApp {
                     for (index, option) in question.options.iter().enumerate() {
                         let picked_here = picked == Some(option.as_str());
                         let choice = option.clone();
-                        let on_click = cx.listener(
-                            move |this, _, _window: &mut Window, cx: &mut Context<Self>| {
+                        let weak = cx.entity().downgrade();
+                        let on_activate = move |_: &mut Window, cx: &mut gpui::App| {
+                            let _ = weak.update(cx, |this, cx| {
                                 if this.run_ui.answer_pending.is_some() {
                                     return;
                                 }
@@ -1110,14 +1098,14 @@ impl FlowApp {
                                 this.run_ui.multi.push(choice.clone());
                                 this.run_ui.answer_error = None;
                                 cx.notify();
-                            },
-                        );
+                            });
+                        };
                         option_elements.push(option_row(
                             format!("flow-answer-option-{index}"),
                             option,
                             picked_here,
                             false,
-                            on_click,
+                            on_activate,
                         ));
                     }
                 }
@@ -1125,8 +1113,9 @@ impl FlowApp {
                     for (index, option) in question.options.iter().enumerate() {
                         let picked_here = self.run_ui.multi.contains(option);
                         let choice = option.clone();
-                        let on_click = cx.listener(
-                            move |this, _, _window: &mut Window, cx: &mut Context<Self>| {
+                        let weak = cx.entity().downgrade();
+                        let on_activate = move |_: &mut Window, cx: &mut gpui::App| {
+                            let _ = weak.update(cx, |this, cx| {
                                 if this.run_ui.answer_pending.is_some() {
                                     return;
                                 }
@@ -1134,14 +1123,14 @@ impl FlowApp {
                                 this.toggle_multi(choice.clone());
                                 this.run_ui.answer_error = None;
                                 cx.notify();
-                            },
-                        );
+                            });
+                        };
                         option_elements.push(option_row(
                             format!("flow-answer-option-{index}"),
                             option,
                             picked_here,
                             true,
-                            on_click,
+                            on_activate,
                         ));
                     }
                 }
@@ -1423,6 +1412,11 @@ impl FlowApp {
                 let answer = self.answer_area.read(cx).value().trim().to_owned();
                 if answer.is_empty() {
                     self.run_ui.answer_error = Some("Write an answer before answering.".to_owned());
+                    cx.notify();
+                    return;
+                }
+                if let Some(reason) = text_answer_limit_reason(&self.answer_area.read(cx).value()) {
+                    self.run_ui.answer_error = Some(reason.to_owned());
                     cx.notify();
                     return;
                 }
@@ -1898,8 +1892,9 @@ fn option_row(
     label: &str,
     picked: bool,
     multi: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_activate: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let activate: ActivateCallback = Rc::new(on_activate);
     let row = div()
         .id(SharedString::from(format!("{selector}-row")))
         .debug_selector(move || selector.clone())
@@ -1941,7 +1936,7 @@ fn option_row(
                 style.bg(theme::raised())
             }
         })
-        .on_click(on_click)
+        .on_click(move |_, window, cx| activate(window, cx))
         // The empty state is an outline — a circle for one answer, a square for
         // several — and the picked one carries an inset accent dot.
         .child(radio_marker(picked, multi))
@@ -1978,10 +1973,12 @@ fn radio_card(
     consequence: &str,
     picked: bool,
     focus: gpui::FocusHandle,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_activate: impl Fn(&mut Window, &mut gpui::App) + 'static,
     on_arrow: impl Fn(&KeyDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let consequence_label = consequence.to_owned();
+    let activate: ActivateCallback = Rc::new(on_activate);
+    let click_activate = activate.clone();
     div()
         .id(SharedString::from(format!("{selector}-card")))
         .debug_selector(move || selector.to_owned())
@@ -2029,7 +2026,7 @@ fn radio_card(
                 style.bg(theme::raised())
             }
         })
-        .on_click(on_click)
+        .on_click(move |_, window, cx| click_activate(window, cx))
         .on_key_down(
             move |event: &KeyDownEvent, window: &mut Window, cx: &mut gpui::App| {
                 if matches!(
@@ -2037,6 +2034,10 @@ fn radio_card(
                     "up" | "down" | "left" | "right"
                 ) {
                     on_arrow(event, window, cx);
+                } else if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    activate(window, cx);
                 }
             },
         )
@@ -2098,6 +2099,8 @@ fn radio_card(
 /// The radio (or checkbox) mark of one choice: a 16 px outline with an inset
 /// accent dot when picked. It is decorative; the surrounding row/card carries
 /// the radio role, name and toggled state.
+type ActivateCallback = Rc<dyn Fn(&mut Window, &mut gpui::App)>;
+
 fn radio_marker(picked: bool, multi: bool) -> AnyElement {
     div()
         .flex_shrink_0()
@@ -2209,5 +2212,75 @@ mod tests {
         assert_eq!(preview.len(), 1);
         assert!(preview[0].chars().count() <= 400);
         assert!(preview[0].ends_with('…'));
+    }
+
+    fn plan_question() -> Question {
+        Question {
+            path: PathBuf::from("/tmp/spec.md"),
+            kind: "approve".to_owned(),
+            title: "Approve the plan?".to_owned(),
+            body: String::new(),
+            asked_by: "approve-plan".to_owned(),
+            task: None,
+            options: Vec::new(),
+        }
+    }
+
+    fn plan_copy() -> ApproveCopy {
+        ApproveCopy {
+            body: "",
+            yes_label: "Approve",
+            yes_consequence: String::new(),
+            yes_cta: "Approve",
+            no_label: "Reject",
+            no_consequence: String::new(),
+            no_cta: "Reject",
+            helper: "What should analyze change? Sending this rejects the plan.",
+        }
+    }
+
+    #[test]
+    fn approve_helper_warns_until_yes_is_picked() {
+        let question = plan_question();
+        let copy = plan_copy();
+        // Typing a plan prompt (`selected = None`, non-empty text -> plan_prompt
+        // true) must NOT silence the rejection warning.
+        let typed_prompt = approve_helper(Some(&copy), &question, None, true);
+        assert!(!typed_prompt.is_empty());
+        assert_eq!(typed_prompt, copy.helper);
+        // Unpicked and clean, `no` picked, and prompt=false with no selection
+        // all keep the warning.
+        assert_eq!(
+            approve_helper(Some(&copy), &question, None, false),
+            copy.helper
+        );
+        assert_eq!(
+            approve_helper(Some(&copy), &question, Some("no"), false),
+            copy.helper
+        );
+        // Picking `yes` is the only state that silences it.
+        assert_eq!(
+            approve_helper(Some(&copy), &question, Some("yes"), false),
+            ""
+        );
+        assert_eq!(
+            approve_helper(Some(&copy), &question, Some("yes"), true),
+            ""
+        );
+    }
+
+    #[test]
+    fn text_answer_limit_counts_characters_not_bytes() {
+        let max = "a".repeat(MAX_TEXT_ANSWER_CHARS);
+        assert_eq!(text_answer_limit_reason(&max), None);
+        let over = "é".repeat(MAX_TEXT_ANSWER_CHARS + 1);
+        assert!(text_answer_limit_reason(&over).is_some());
+        assert_eq!(
+            text_answer_limit_reason(&over).map(|reason| reason.to_owned()),
+            Some(
+                "Answers are limited to 4,000 characters; shorten the answer before sending"
+                    .to_owned()
+            )
+        );
     }
 }

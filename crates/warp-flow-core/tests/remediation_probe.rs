@@ -596,18 +596,43 @@ fn rerun_from_step_refuses_a_closed_record_a_live_driver_and_merged_work() {
     assert!(live.contains("being driven"), "{live}");
     drop(held);
 
-    // A recorded merge turn refuses the rerun.
+    // A recorded merge turn refuses the rerun only while a live lock holder
+    // proves the merge is still in flight; stale `running:` alone does not.
     let world = World::new(MERGE_BARRIER_WORKFLOW);
     world.task(1, "First task", "ready-for-agent", "None", "");
     world.write_run(
         "running: merge@01\n",
         "| code | 01 | 1 | done | 2026-01-01T00:00:00Z |\n",
     );
-    let inflight = match rerun_from_step(&world.issue, "code").expect("rerun") {
+    let repo_root = warp_flow_core::worktree::Repo::open(&world.issue)
+        .ok()
+        .map(|repo| repo.root);
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(warp_flow_core::lock::lock_path(
+            repo_root.as_deref(),
+            &world.issue,
+        ))
+        .expect("open run lock file");
+    lock_file.lock().expect("hold exclusive run lock");
+    let held = match rerun_from_step(&world.issue, "code").expect("rerun") {
         RerunFromStepOutcome::Refused { reason } => reason,
-        other => panic!("merge turn should refuse: {other:?}"),
+        other => panic!("live merge turn should refuse: {other:?}"),
     };
-    assert!(inflight.contains("unfinished merge"), "{inflight}");
+    assert!(held.contains("being driven"), "{held}");
+    lock_file.unlock().expect("release run lock");
+    drop(lock_file);
+    match warp_flow_core::review::rerun_from_step_eligibility(&world.issue, "code")
+        .expect("eligibility")
+    {
+        warp_flow_core::review::RerunFromStepEligibility::Eligible { .. } => {}
+        warp_flow_core::review::RerunFromStepEligibility::Refused { reason } => {
+            panic!("stale running: merge@01 without a live lock holder must not refuse: {reason}")
+        }
+    }
 
     // With a landed task, a per-task/merge closure is refused while the
     // downstream summary step is allowed.

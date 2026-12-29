@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnyElement, ClipboardItem, Context, FontWeight, KeyDownEvent, MouseButton,
+    Anchor, AnyElement, App, ClipboardItem, Context, FontWeight, KeyDownEvent, MouseButton,
     MouseDownEvent, SharedString, Window, anchored, deferred, div, point, px,
 };
 use gpui_kit::TestSupportExt as _;
@@ -40,6 +40,120 @@ use crate::ui::window::FlowApp;
 
 /// The name a row's group gets, so its children can react to the row's hover.
 const ROW_GROUP: &str = "flow-repo-row";
+
+/// The actions in a repository row's context menu, in render order. Keyboard
+/// cursor and rendered rows both come from this one list so they never drift.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RepoMenuAction {
+    OpenStation,
+    OpenFlows,
+    CopyPath,
+    Archive,
+    Remove,
+}
+
+impl RepoMenuAction {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::OpenStation,
+        Self::OpenFlows,
+        Self::CopyPath,
+        Self::Archive,
+        Self::Remove,
+    ];
+}
+
+struct RepoMenuRowSpec {
+    selector: &'static str,
+    label: String,
+    glyph: &'static str,
+    ink_danger: bool,
+    destructive: bool,
+}
+
+fn repo_menu_row_spec(
+    action: RepoMenuAction,
+    archived: bool,
+    remove_armed: bool,
+) -> RepoMenuRowSpec {
+    match action {
+        RepoMenuAction::OpenStation => RepoMenuRowSpec {
+            selector: "flow-repo-menu-open-station",
+            label: "Open in Station".into(),
+            glyph: "icons/icon-external.svg",
+            ink_danger: false,
+            destructive: false,
+        },
+        RepoMenuAction::OpenFlows => RepoMenuRowSpec {
+            selector: "flow-repo-menu-open-flows",
+            label: "Open flows".into(),
+            glyph: "icons/icon-flow.svg",
+            ink_danger: false,
+            destructive: false,
+        },
+        RepoMenuAction::CopyPath => RepoMenuRowSpec {
+            selector: "flow-repo-menu-copy-path",
+            label: "Copy folder path".into(),
+            glyph: "icons/icon-copy.svg",
+            ink_danger: false,
+            destructive: false,
+        },
+        RepoMenuAction::Archive => RepoMenuRowSpec {
+            selector: "flow-repo-menu-archive",
+            label: if archived { "Restore" } else { "Archive" }.into(),
+            glyph: "icons/icon-archive.svg",
+            ink_danger: false,
+            destructive: false,
+        },
+        RepoMenuAction::Remove => RepoMenuRowSpec {
+            selector: "flow-repo-menu-remove",
+            label: if remove_armed {
+                "Remove from repositories?"
+            } else {
+                "Remove from repositories"
+            }
+            .into(),
+            glyph: "icons/icon-trash.svg",
+            ink_danger: true,
+            destructive: true,
+        },
+    }
+}
+
+/// Roving cursor for a popup menu's highlight. Up/Down wrap around the rows,
+/// Home/End jump to the ends; other keys leave the cursor alone.
+fn menu_cursor_step(current: usize, len: usize, key: ListKey) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let current = current.min(len - 1);
+    match key {
+        ListKey::Up => Some(if current == 0 { len - 1 } else { current - 1 }),
+        ListKey::Down => Some((current + 1) % len),
+        ListKey::Home => Some(0),
+        ListKey::End => Some(len - 1),
+        _ => None,
+    }
+}
+
+/// Popup menu cursor positions kept per `App` (C13/D3 fix without adding
+/// `FlowApp` fields). The repo menu and sort menu are mutually exclusive.
+#[derive(Clone, Copy, Default)]
+struct MenuCursorState {
+    repo: usize,
+    sort: usize,
+}
+
+impl gpui::Global for MenuCursorState {}
+
+fn read_menu_cursors(cx: &App) -> MenuCursorState {
+    cx.try_global::<MenuCursorState>()
+        .copied()
+        .unwrap_or_default()
+}
+
+fn write_menu_cursors(cx: &mut App, cursors: MenuCursorState) {
+    cx.set_global(cursors);
+}
 
 impl FlowApp {
     /// The Repos section's list pane: the compact head, the segmented
@@ -546,7 +660,6 @@ impl FlowApp {
             .rounded(px(6.))
             .cursor_pointer()
             .tab_index(0)
-            .track_focus(&self.repo_sort_focus)
             .focus_visible(|style| style.bg(theme::raised()))
             .text_size(px(theme::font_row_meta()))
             .font_weight(FontWeight::MEDIUM)
@@ -562,6 +675,12 @@ impl FlowApp {
                     .hover(|style| style.text_color(theme::text()))
             })
             .on_click(cx.listener(move |this, _, _, cx| this.set_repo_filter(filter, cx)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.set_repo_filter(filter, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(filter.label())
             // A quiet badge, not part of the word: the segment keeps its
             // selection even at 0, so clicking it again leaves.
@@ -607,6 +726,7 @@ impl FlowApp {
             .rounded(px(theme::scaled(6.)))
             .cursor_pointer()
             .tab_index(0)
+            .track_focus(&self.repo_sort_focus)
             .focus_visible(|style| style.bg(theme::raised()))
             .when(open, |trigger| trigger.bg(theme::raised()))
             .hover(|style| style.bg(theme::raised()))
@@ -616,17 +736,36 @@ impl FlowApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.repo_sort_open = !open;
                 this.repo_menu = None;
-                window.focus(&this.repo_sort_focus, cx);
+                if this.repo_sort_open {
+                    this.reset_sort_menu_cursor(cx);
+                    window.focus(&this.repo_menu_focus, cx);
+                } else {
+                    window.focus(&this.repo_sort_focus, cx);
+                }
                 cx.notify();
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if matches!(
+                if event.keystroke.key == "escape" && this.repo_sort_open {
+                    this.repo_sort_open = false;
+                    window.focus(&this.repo_sort_focus, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if matches!(
                     event.keystroke.key.as_str(),
                     "enter" | "space" | " " | "down"
                 ) {
-                    this.repo_sort_open = true;
+                    this.repo_sort_open = if event.keystroke.key == "down" {
+                        true
+                    } else {
+                        !open
+                    };
                     this.repo_menu = None;
-                    window.focus(&this.repo_sort_focus, cx);
+                    if this.repo_sort_open {
+                        this.reset_sort_menu_cursor(cx);
+                        window.focus(&this.repo_menu_focus, cx);
+                    } else {
+                        window.focus(&this.repo_sort_focus, cx);
+                    }
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -677,6 +816,7 @@ impl FlowApp {
     fn render_repo_sort_menu(&self, prefix: &str, cx: &mut Context<Self>) -> AnyElement {
         let menu_selector = format!("{prefix}sort-menu");
         let menu_id = format!("{prefix}sort-menu");
+        let sort_cursor = self.sort_menu_cursor(cx);
         let mut menu = controls::popover_card()
             .id(SharedString::from(menu_id))
             .debug_selector(move || menu_selector.clone())
@@ -687,13 +827,20 @@ impl FlowApp {
             .flex_col()
             .gap(px(2.))
             .occlude()
+            .when(self.repo_menu.is_none(), |menu| {
+                menu.track_focus(&self.repo_menu_focus)
+            })
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_sort_menu_key(event, window, cx);
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.repo_sort_open = false;
                 cx.notify();
             }));
-        for sort in store::RepoSort::ALL {
+        for (index, sort) in store::RepoSort::ALL.into_iter().enumerate() {
             let active = self.repo_sort == sort;
+            let highlighted = index == sort_cursor;
             let selector = format!("{prefix}sort-{}", sort.key());
             // Warp Station's sort rows: the word alone, the active order
             // marked by the arrow at the right edge.
@@ -714,13 +861,10 @@ impl FlowApp {
                     .text_color(theme::text())
                     .hover(|row| row.bg(theme::HOVER))
                     .focus_visible(|row| row.bg(theme::HOVER))
+                    .when(highlighted, |row| row.bg(theme::HOVER))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.repo_sort = sort;
-                        this.repo_sort_open = false;
-                        store::Settings::update(|saved| saved.repo_sort = sort);
-                        window.focus(&this.repo_sort_focus, cx);
-                        cx.notify();
+                        this.choose_repo_sort(sort, window, cx);
                     }))
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
@@ -729,13 +873,10 @@ impl FlowApp {
                             cx.notify();
                             cx.stop_propagation();
                         } else if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                            this.repo_sort = sort;
-                            this.repo_sort_open = false;
-                            store::Settings::update(|saved| saved.repo_sort = sort);
-                            window.focus(&this.repo_sort_focus, cx);
-                            cx.notify();
+                            this.choose_repo_sort(sort, window, cx);
                             cx.stop_propagation();
                         }
+                        // Arrow keys bubble up to the menu card's roving handler.
                     }))
                     .child(sort.label())
                     .when(active, |row| row.child("↓")),
@@ -828,6 +969,12 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) {
         if self.repo_menu.is_some() {
+            if event.keystroke.key == "escape"
+                || matches!(list_nav::list_key(event), Some(ListKey::Menu))
+            {
+                self.close_repo_menu(window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
         if self.repo_sort_open {
@@ -917,22 +1064,85 @@ impl FlowApp {
         }
     }
 
+    fn sort_menu_cursor(&self, cx: &App) -> usize {
+        let len = store::RepoSort::ALL.len();
+        read_menu_cursors(cx).sort.min(len.saturating_sub(1))
+    }
+
+    fn reset_sort_menu_cursor(&mut self, cx: &mut App) {
+        let active = store::RepoSort::ALL
+            .iter()
+            .position(|sort| *sort == self.repo_sort)
+            .unwrap_or(0);
+        let mut cursors = read_menu_cursors(cx);
+        cursors.sort = active;
+        write_menu_cursors(cx, cursors);
+    }
+
+    fn choose_repo_sort(
+        &mut self,
+        sort: store::RepoSort,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.repo_sort = sort;
+        self.repo_sort_open = false;
+        store::Settings::update(|saved| saved.repo_sort = sort);
+        window.focus(&self.repo_sort_focus, cx);
+        cx.notify();
+    }
+
+    fn handle_sort_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = store::RepoSort::ALL.len();
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.repo_sort_open = false;
+                window.focus(&self.repo_sort_focus, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "enter" | "space" | " " => {
+                let cursor = self.sort_menu_cursor(cx);
+                self.choose_repo_sort(store::RepoSort::ALL[cursor], window, cx);
+                cx.stop_propagation();
+            }
+            "up" | "down" | "home" | "end" => {
+                let key = match event.keystroke.key.as_str() {
+                    "up" => ListKey::Up,
+                    "down" => ListKey::Down,
+                    "home" => ListKey::Home,
+                    _ => ListKey::End,
+                };
+                if let Some(next) = menu_cursor_step(self.sort_menu_cursor(cx), len, key) {
+                    let mut cursors = read_menu_cursors(cx);
+                    cursors.sort = next;
+                    write_menu_cursors(cx, cursors);
+                }
+                window.focus(&self.repo_menu_focus, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
     /// The context menu's row for one repository, and the overlay that catches
     /// outside clicks and Escape.
     pub(crate) fn render_repo_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.repo_menu.clone()?;
-        let Some(repo) = self.snapshot.repo(&menu.path).cloned() else {
+        if self.snapshot.repo(&menu.path).is_none() {
             self.repo_menu = None;
             return None;
-        };
+        }
         let archived = self.settings.is_archived(&menu.path);
-        let station_path = repo.root.clone().unwrap_or_else(|| repo.path.clone());
-        let folder = repo
-            .root
-            .clone()
-            .unwrap_or_else(|| repo.path.clone())
-            .display()
-            .to_string();
+        let cursor = read_menu_cursors(cx)
+            .repo
+            .min(RepoMenuAction::ALL.len() - 1);
 
         let mut card = controls::popover_card()
             .id("flow-repo-menu")
@@ -941,114 +1151,66 @@ impl FlowApp {
             .aria_label("Repository actions")
             .min_w(px(theme::scaled(220.)))
             .occlude()
+            .track_focus(&self.repo_menu_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_repo_menu_key(event, window, cx);
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
-        let open_path = menu.path.clone();
-        card = card.child(controls::menu_row_with_icon(
-            "flow-repo-menu-open-station",
-            "Open in Station",
-            "icons/icon-external.svg",
-            theme::text_dim(),
-            None,
-            false,
-            theme::font_control(),
-            cx.listener(move |this, _, _, cx| {
-                this.close_repo_menu(cx);
-                open_station_repo(&station_path);
-            }),
-        ));
-        let flows_path = open_path.clone();
-        card = card.child(controls::menu_row_with_icon(
-            "flow-repo-menu-open-flows",
-            "Open flows",
-            "icons/icon-flow.svg",
-            theme::text_dim(),
-            None,
-            false,
-            theme::font_control(),
-            cx.listener(move |this, _, window, cx| {
-                this.close_repo_menu(cx);
-                this.open_repo_flows(flows_path.clone(), window, cx);
-            }),
-        ));
-        card = card.child(controls::menu_row_with_icon(
-            "flow-repo-menu-copy-path",
-            "Copy folder path",
-            "icons/icon-copy.svg",
-            theme::text_dim(),
-            None,
-            false,
-            theme::font_control(),
-            cx.listener(move |this, _, _, cx| {
-                this.close_repo_menu(cx);
-                cx.write_to_clipboard(ClipboardItem::new_string(folder.clone()));
-                cx.notify();
-            }),
-        ));
-        card = card.child(
-            div()
-                .h(px(1.))
-                .mx(px(theme::scaled(4.)))
-                .my(px(theme::scaled(4.)))
-                .bg(theme::hairline()),
-        );
-        let archive_path = open_path.clone();
-        card = card.child(controls::menu_row_with_icon(
-            "flow-repo-menu-archive",
-            if archived { "Restore" } else { "Archive" },
-            "icons/icon-archive.svg",
-            theme::text_dim(),
-            None,
-            false,
-            theme::font_control(),
-            cx.listener(move |this, _, _, cx| {
-                this.close_repo_menu(cx);
-                this.toggle_archived(archive_path.clone(), cx);
-            }),
-        ));
-        let remove_path = open_path.clone();
-        card = card.child(controls::menu_row_with_icon(
-            "flow-repo-menu-remove",
-            if menu.remove_armed {
-                "Remove from repositories?"
+        for (index, action) in RepoMenuAction::ALL.into_iter().enumerate() {
+            if action == RepoMenuAction::Archive {
+                card = card.child(
+                    div()
+                        .h(px(1.))
+                        .mx(px(theme::scaled(4.)))
+                        .my(px(theme::scaled(4.)))
+                        .bg(theme::hairline()),
+                );
+            }
+            let spec = repo_menu_row_spec(action, archived, menu.remove_armed);
+            let ink = if spec.ink_danger {
+                theme::DANGER
             } else {
-                "Remove from repositories"
-            },
-            "icons/icon-trash.svg",
-            theme::DANGER,
-            None,
-            true,
-            theme::font_control(),
-            cx.listener(move |this, _, _, cx| {
-                if this
-                    .repo_menu
-                    .as_ref()
-                    .is_some_and(|menu| menu.remove_armed)
-                {
-                    this.close_repo_menu(cx);
-                    this.forget_repository(&remove_path, cx);
-                } else if let Some(menu) = this.repo_menu.as_mut() {
-                    menu.remove_armed = true;
-                    cx.notify();
-                }
-            }),
-        ));
-
-        let close_click =
-            |this: &mut FlowApp, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<FlowApp>| {
-                this.close_repo_menu(cx);
+                theme::text_dim()
             };
+            let highlighted = index == cursor;
+            card = card.child(
+                div()
+                    .rounded(px(6.))
+                    .when(highlighted, |row| row.bg(theme::HOVER))
+                    .child(controls::menu_row_with_icon(
+                        spec.selector,
+                        spec.label,
+                        spec.glyph,
+                        ink,
+                        None,
+                        spec.destructive,
+                        theme::font_control(),
+                        cx.listener(move |this, _, window, cx| {
+                            this.activate_repo_menu_action(action, window, cx);
+                        }),
+                    )),
+            );
+        }
+
+        let close_click = |this: &mut FlowApp,
+                           _: &MouseDownEvent,
+                           window: &mut Window,
+                           cx: &mut Context<FlowApp>| {
+            this.close_repo_menu(window, cx);
+        };
         let catcher = div()
             .id("flow-repo-menu-catcher")
             .debug_selector(|| "flow-repo-menu-catcher".into())
             .absolute()
             .inset_0()
             .occlude()
-            .track_focus(&self.repo_menu_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close_repo_menu(cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    || matches!(list_nav::list_key(event), Some(ListKey::Menu))
+                {
+                    this.close_repo_menu(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -1078,13 +1240,117 @@ impl FlowApp {
             at,
             remove_armed: false,
         });
+        let mut cursors = read_menu_cursors(cx);
+        cursors.repo = 0;
+        write_menu_cursors(cx, cursors);
         window.focus(&self.repo_menu_focus, cx);
         cx.notify();
     }
 
-    pub(crate) fn close_repo_menu(&mut self, cx: &mut Context<Self>) {
+    /// Close the row menu and return focus to the repository/scope list pane
+    /// (both track `runs_list_focus`), so the keyboard never stays on an
+    /// unmounted menu handle (D3).
+    pub(crate) fn close_repo_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.repo_menu.take().is_some() {
+            window.focus(&self.runs_list_focus, cx);
             cx.notify();
+        }
+    }
+
+    fn handle_repo_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape"
+            || matches!(list_nav::list_key(event), Some(ListKey::Menu))
+        {
+            self.close_repo_menu(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+            let index = read_menu_cursors(cx)
+                .repo
+                .min(RepoMenuAction::ALL.len() - 1);
+            self.activate_repo_menu_action(RepoMenuAction::ALL[index], window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(key) = list_nav::list_key(event)
+            && matches!(
+                key,
+                ListKey::Up | ListKey::Down | ListKey::Home | ListKey::End
+            )
+        {
+            let current = read_menu_cursors(cx)
+                .repo
+                .min(RepoMenuAction::ALL.len() - 1);
+            if let Some(next) = menu_cursor_step(current, RepoMenuAction::ALL.len(), key) {
+                let mut cursors = read_menu_cursors(cx);
+                cursors.repo = next;
+                write_menu_cursors(cx, cursors);
+            }
+            window.focus(&self.repo_menu_focus, cx);
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    /// One shared action body for mouse clicks and Enter/Space on the menu
+    /// cursor, so the two can never diverge.
+    fn activate_repo_menu_action(
+        &mut self,
+        action: RepoMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.repo_menu.clone() else {
+            return;
+        };
+        let repo_root = self
+            .snapshot
+            .repo(&menu.path)
+            .and_then(|repo| repo.root.clone())
+            .unwrap_or_else(|| menu.path.clone());
+        match action {
+            RepoMenuAction::OpenStation => {
+                self.close_repo_menu(window, cx);
+                open_station_repo(&repo_root);
+            }
+            RepoMenuAction::OpenFlows => {
+                let path = menu.path.clone();
+                self.close_repo_menu(window, cx);
+                self.open_repo_flows(path, window, cx);
+            }
+            RepoMenuAction::CopyPath => {
+                self.close_repo_menu(window, cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(repo_root.display().to_string()));
+                cx.notify();
+            }
+            RepoMenuAction::Archive => {
+                let path = menu.path.clone();
+                self.close_repo_menu(window, cx);
+                self.toggle_archived(path, cx);
+            }
+            RepoMenuAction::Remove => {
+                if menu.remove_armed {
+                    let path = menu.path.clone();
+                    self.close_repo_menu(window, cx);
+                    self.forget_repository(&path, cx);
+                } else if let Some(open_menu) = self.repo_menu.as_mut() {
+                    open_menu.remove_armed = true;
+                    let mut cursors = read_menu_cursors(cx);
+                    cursors.repo = RepoMenuAction::ALL
+                        .iter()
+                        .position(|known| *known == RepoMenuAction::Remove)
+                        .unwrap_or(0);
+                    write_menu_cursors(cx, cursors);
+                    window.focus(&self.repo_menu_focus, cx);
+                    cx.notify();
+                }
+            }
         }
     }
 }
@@ -1419,4 +1685,52 @@ fn forget_affordance(
     }
     chip.child(if armed { "Click again" } else { "Forget" })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_cursor_steps_wrap_and_jump_to_the_ends() {
+        let len = RepoMenuAction::ALL.len();
+        assert_eq!(menu_cursor_step(0, 0, ListKey::Down), None);
+        assert_eq!(menu_cursor_step(0, len, ListKey::Down), Some(1));
+        assert_eq!(menu_cursor_step(len - 1, len, ListKey::Down), Some(0));
+        assert_eq!(menu_cursor_step(0, len, ListKey::Up), Some(len - 1));
+        assert_eq!(menu_cursor_step(2, len, ListKey::Home), Some(0));
+        assert_eq!(menu_cursor_step(2, len, ListKey::End), Some(len - 1));
+        assert_eq!(menu_cursor_step(2, len, ListKey::Enter), None);
+        assert_eq!(menu_cursor_step(2, len, ListKey::Menu), None);
+    }
+
+    #[test]
+    fn repo_menu_specs_share_the_rendered_order_and_selectors() {
+        let selectors: Vec<&str> = RepoMenuAction::ALL
+            .into_iter()
+            .map(|action| repo_menu_row_spec(action, false, false).selector)
+            .collect();
+        assert_eq!(
+            selectors,
+            [
+                "flow-repo-menu-open-station",
+                "flow-repo-menu-open-flows",
+                "flow-repo-menu-copy-path",
+                "flow-repo-menu-archive",
+                "flow-repo-menu-remove",
+            ]
+        );
+        assert_eq!(
+            repo_menu_row_spec(RepoMenuAction::Archive, true, false).label,
+            "Restore"
+        );
+        assert_eq!(
+            repo_menu_row_spec(RepoMenuAction::Archive, false, false).label,
+            "Archive"
+        );
+        assert_eq!(
+            repo_menu_row_spec(RepoMenuAction::Remove, false, true).label,
+            "Remove from repositories?"
+        );
+    }
 }

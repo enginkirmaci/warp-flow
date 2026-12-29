@@ -468,6 +468,10 @@ pub(crate) fn write_atomic_raw(path: &Path, text: &str) -> Result<(), String> {
 /// exist until the first save — and the rename means a reader never sees half
 /// a file.
 pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -479,15 +483,30 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "artifact".to_owned());
-    let temp = path.with_file_name(format!(".{name}.tmp-warp-flow"));
-    let mut file = fs::File::create(&temp)
-        .map_err(|error| format!("could not write {}: {error}", temp.display()))?;
-    file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|error| {
-            let _ = fs::remove_file(&temp);
-            format!("could not write {}: {error}", temp.display())
-        })?;
+    // Unique per process and call: a fixed `.{name}.tmp-warp-flow` can collide
+    // with an existing sibling file or a second concurrent writer of `path`.
+    let (temp, mut file) = loop {
+        let temp = path.with_file_name(format!(
+            ".{name}.tmp.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("could not write {}: {error}", temp.display())),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("could not write {}: {error}", temp.display()));
+    }
     fs::rename(&temp, path).map_err(|error| {
         let _ = fs::remove_file(&temp);
         format!("could not replace {}: {error}", path.display())

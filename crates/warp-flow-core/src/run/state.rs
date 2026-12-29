@@ -127,13 +127,15 @@ pub fn closed_record_refusal(id: &str, status: &str) -> String {
 /// RSK-06: `run.md`'s `running:` field is what a crashed engine leaves behind,
 /// so it is trusted only while this answers true. An issue outside a repository
 /// keeps its lock in the issue folder (the same choice [`Runner::build`] makes);
-/// inside a repository the lock lives in `.git/` when it is a directory and
-/// `.scratch/` otherwise.
+/// inside a repository `RunLock`'s `resolve_acquire_folder` resolves `.git/` or
+/// `.scratch/` to the repository's common git directory. A holder whose owner
+/// line names another issue in the same repository does not make this issue's
+/// `running:` label live; a holder naming no issue (legacy) still counts.
 pub(crate) fn live_run_holder(issue: &Path) -> bool {
     let repo = crate::worktree::Repo::open(issue)
         .ok()
         .map(|repo| repo.root);
-    crate::lock::run_driver(repo.as_deref(), issue).is_some()
+    crate::lock::live_driver_for(repo.as_deref(), issue).is_some()
 }
 
 /// The engine status a closed record stands for: a finished record (`done`,
@@ -668,6 +670,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             return Err(Error::Run("max_attempts must be at least 1".to_owned()));
         }
         workflow.validate()?;
+        crate::prepare::validate_runtime_readiness(&workflow)?;
         if let Some(policy) = &policy {
             policy.validate(&workflow, &workflow.name)?;
         }
@@ -755,14 +758,19 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // sees this process, so the lock is what stops the CLI and a window
         // from writing the same issue folder at once.
         // A repository lock lives inside `.git/`, where it cannot make the
-        // checkout dirty; a run without a repository (the engine's unit tests)
-        // keeps its lock in the issue folder, which is already the engine's.
+        // checkout dirty — `resolve_acquire_folder` resolves the `.git/` or
+        // `.scratch/` folder below to the repository's common git directory,
+        // shared with linked worktrees. A run without a repository (the
+        // engine's unit tests) keeps its lock in the issue folder, which is
+        // already the engine's. `acquire_for` records `issue` on the owner
+        // line so `live_run_holder` can tell this issue's driver apart from
+        // another issue's driver sharing the repository lock.
         let lock_folder = match &repo {
             Some(repo) if repo.root.join(".git").is_dir() => repo.root.join(".git"),
             Some(repo) => repo.root.join(".scratch"),
             None => issue.clone(),
         };
-        let run_lock = crate::lock::RunLock::acquire(&lock_folder)?;
+        let run_lock = crate::lock::RunLock::acquire_for(&lock_folder, &issue)?;
 
         let mut runner = Self {
             issue,

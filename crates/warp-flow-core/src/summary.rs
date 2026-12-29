@@ -15,7 +15,8 @@ use std::path::Path;
 use crate::Result;
 use crate::artifact::{Document, Issue};
 use crate::evidence::StepEvidence;
-use crate::graph::Workflow;
+use crate::graph::{StepKind, Trigger, Workflow};
+use crate::run::steps::artifact_name_for;
 use crate::worktree::Repo;
 
 /// The issue's title: `spec.md`'s front-matter `title:`, else its first
@@ -224,7 +225,7 @@ pub(crate) fn render(issue: &Path, workflow: &Workflow, repo: Option<&Repo>) -> 
         }
     }
 
-    let reviews = front_matter_rows(issue, "review", &["verdict"]);
+    let reviews = review_rows(issue, workflow, &tasks);
     let _ = writeln!(out);
     let _ = writeln!(out, "## Reviews");
     let _ = writeln!(out);
@@ -320,13 +321,14 @@ pub(crate) fn render(issue: &Path, workflow: &Workflow, repo: Option<&Repo>) -> 
         let mut grouped: Vec<((String, Option<u32>), u32, Vec<String>)> = Vec::new();
         for row in &rows {
             let key = (row.step.clone(), row.task);
+            let spent = u32::from(counts_as_attempt(workflow, row));
             if let Some(entry) = grouped.iter_mut().find(|(existing, _, _)| *existing == key) {
-                entry.1 += 1;
+                entry.1 += spent;
                 if !entry.2.contains(&row.outcome) {
                     entry.2.push(row.outcome.clone());
                 }
             } else {
-                grouped.push((key, 1, vec![row.outcome.clone()]));
+                grouped.push((key, spent, vec![row.outcome.clone()]));
             }
         }
         for ((step, task), attempts, outcomes) in grouped {
@@ -426,6 +428,92 @@ fn files_in(dir: &Path) -> Vec<std::path::PathBuf> {
     paths
 }
 
+/// The review artifacts the flow actually produces, with their `verdict`.
+///
+/// Reads the pinned `<issue>/workflow.toml` when it is readable (falling back
+/// to `workflow`), finds enabled review steps — those with a `verdict_changes`
+/// edge or `skill = "review"` — and resolves their `produces` paths per task
+/// through the same naming rule the engine prompts with. Matching canonical
+/// paths means `produces = "quality.md"` is found and an unrelated
+/// `review-notes.md` never lands in Reviews or Open items. When the graph names
+/// no review artifact, the legacy `review*.md` prefix lookup is kept for old
+/// records. Only artifacts that exist on disk are listed.
+fn review_rows(
+    issue: &Path,
+    workflow: &Workflow,
+    tasks: &[crate::artifact::Task],
+) -> Vec<(String, Vec<String>)> {
+    let pinned = Workflow::read(issue.join("workflow.toml")).ok();
+    let graph = pinned.as_ref().unwrap_or(workflow);
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for step in graph.enabled_steps() {
+        if step.produces.is_none() {
+            continue;
+        }
+        let is_review = step.skill.as_deref() == Some("review")
+            || step
+                .edges
+                .iter()
+                .any(|edge| edge.when == Trigger::VerdictChanges);
+        if !is_review {
+            continue;
+        }
+        if step.per_task {
+            for task in tasks {
+                if let Some(name) = artifact_name_for(step, Some(task.number)) {
+                    names.insert(name.replace('\\', "/"));
+                }
+            }
+        } else if let Some(name) = artifact_name_for(step, None) {
+            names.insert(name.replace('\\', "/"));
+        }
+    }
+    if names.is_empty() {
+        return front_matter_rows(issue, "review", &["verdict"]);
+    }
+    let mut rows = Vec::new();
+    for name in names {
+        let path = issue.join(&name);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(document) = Document::read(&path) else {
+            rows.push((name, vec!["(unreadable)".to_owned()]));
+            continue;
+        };
+        let values = vec![
+            document
+                .front
+                .get("verdict")
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default(),
+        ];
+        rows.push((name, values));
+    }
+    rows
+}
+
+/// Whether a log row is a spent attempt, mirroring the engine's replay rule
+/// (`counts_as_attempt` in `run/graph.rs`) plus the non-attempt markers:
+/// `skipped` (attempt 0), a question's `waiting` ask (replaced by its answer
+/// row), `held`, and `sent-back` rows.
+fn counts_as_attempt(workflow: &Workflow, row: &LogRow) -> bool {
+    if row.attempt == 0 || row.outcome == "skipped" || row.outcome == "held" {
+        return false;
+    }
+    if row.outcome.starts_with("sent-back") || row.step.starts_with("sent-back:") {
+        return false;
+    }
+    if row.outcome == "waiting"
+        && workflow
+            .step(&row.step)
+            .is_some_and(|step| step.kind == StepKind::Question)
+    {
+        return false;
+    }
+    true
+}
+
 /// Read every `prefix*.md` file in `dir` and return the named front-matter
 /// values, in file order.
 fn front_matter_rows(dir: &Path, prefix: &str, keys: &[&str]) -> Vec<(String, Vec<String>)> {
@@ -460,6 +548,7 @@ fn front_matter_rows(dir: &Path, prefix: &str, keys: &[&str]) -> Vec<(String, Ve
 struct LogRow {
     step: String,
     task: Option<u32>,
+    attempt: u32,
     outcome: String,
 }
 
@@ -493,6 +582,7 @@ fn log_rows(issue: &Path) -> Vec<LogRow> {
         rows.push(LogRow {
             step: cells[0].to_owned(),
             task,
+            attempt: cells[2].parse::<u32>().unwrap_or(1),
             outcome: cells[3].to_owned(),
         });
     }
@@ -634,5 +724,239 @@ push = false
                 .expect("renders")
                 .contains("# Summary — folder-title")
         );
+    }
+
+    #[test]
+    fn reviews_match_canonical_workflow_produces_and_ignore_review_prefix_noise() {
+        let dir = TempDir::new();
+        let issue = dir.path().join("demo-issue");
+        fs::create_dir_all(issue.join("issues")).expect("issues dir");
+        fs::write(issue.join("spec.md"), "# Title\n").expect("spec");
+        fs::write(
+            issue.join("issues/01-first.md"),
+            "# 01: First task\n\n**Status:** ready-for-agent\n**Category:** feature\n\
+             **Blocked by:** None\n\n## What to build\n\nDo it.\n",
+        )
+        .expect("task file");
+        let toml = r#"
+schema = 3
+name = "implement"
+revision = 3
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+produces = "quality.md"
+depends_on = ["code"]
+edges = [{ to = "code", when = "verdict_changes" }]
+
+[[step]]
+id = "deep"
+kind = "harness"
+skill = "review"
+per_task = true
+produces = "reviews/deep.md"
+depends_on = ["code"]
+"#;
+        fs::write(issue.join("workflow.toml"), toml).expect("pinned workflow");
+        fs::write(
+            issue.join("quality.md"),
+            "---\nverdict: changes\n---\n\n# Review\n",
+        )
+        .expect("quality.md");
+        fs::create_dir_all(issue.join("reviews")).expect("reviews dir");
+        fs::write(
+            issue.join("reviews/deep-01.md"),
+            "---\nverdict: ready\n---\n\n# Deep\n",
+        )
+        .expect("deep review");
+        fs::write(
+            issue.join("review-notes.md"),
+            "---\nverdict: not-a-verdict\n---\n\nNotes.\n",
+        )
+        .expect("review notes");
+        fs::write(
+            issue.join("review-99.md"),
+            "---\nverdict: ready\n---\n\nUnrelated.\n",
+        )
+        .expect("review 99");
+
+        let workflow = Workflow::parse(toml).expect("workflow parses");
+        let text = render(&issue, &workflow, None).expect("renders");
+
+        assert!(text.contains("| `quality.md` | changes |"), "{text}");
+        assert!(
+            text.contains("| `reviews/deep-01.md` | ready |"),
+            "per-task canonical path is found: {text}"
+        );
+        assert!(!text.contains("review-notes"), "{text}");
+        assert!(!text.contains("review-99"), "{text}");
+        assert!(
+            text.contains("- review `quality.md` verdict is `changes`"),
+            "Open items checks canonical review verdict: {text}"
+        );
+    }
+
+    #[test]
+    fn attempts_count_only_real_attempts_not_skips_waits_held_or_sent_back() {
+        let dir = TempDir::new();
+        let issue = dir.path().join("demo-issue");
+        fs::create_dir_all(&issue).expect("issue dir");
+        fs::write(issue.join("spec.md"), "# Title\n").expect("spec");
+        let toml = r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+ask = "approve"
+depends_on = ["code"]
+
+[[step]]
+id = "approve-result"
+kind = "question"
+ask = "approve"
+depends_on = ["approve-plan"]
+"#;
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\n---\n\n| Step | Task | Attempt | Outcome | At |\n\
+             | --- | --- | --- | --- | --- |\n\
+             | approve-plan | - | 1 | waiting | x |\n\
+             | approve-plan | - | 1 | done | x |\n\
+             | approve-result | - | 1 | waiting | x |\n\
+             | approve-result | - | 1 | held | x |\n\
+             | off-step | - | 0 | skipped | x |\n\
+             | code | 01 | 1 | done | x |\n\
+             | code | 01 | 1 | sent-back:analyze:verdict_changes | x |\n\
+             | sent-back:code | 01 | 1 | sent-back:code | x |\n",
+        )
+        .expect("run.md");
+        let workflow = Workflow::parse(toml).expect("workflow parses");
+        let text = render(&issue, &workflow, None).expect("renders");
+
+        assert!(
+            text.contains("| approve-plan | — | 1 | waiting, done |"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| approve-result | — | 0 | waiting, held |"),
+            "{text}"
+        );
+        assert!(text.contains("| off-step | — | 0 | skipped |"), "{text}");
+        assert!(
+            text.contains("| code | 01 | 1 | done, sent-back:analyze:verdict_changes |"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| sent-back:code | 01 | 0 | sent-back:code |"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn rerun_summary_after_cleanup_has_identical_files_changed_per_task() {
+        use std::process::Command;
+
+        fn git(dir: &Path, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+
+        let dir = TempDir::new();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).expect("root");
+        git(&root, &["init", "--initial-branch=main", "--quiet"]);
+        git(&root, &["config", "user.email", "engine@example.com"]);
+        git(&root, &["config", "user.name", "Engine"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("README.md"), "base\n").expect("readme");
+        git(&root, &["add", "README.md"]);
+        git(&root, &["commit", "--quiet", "-m", "init"]);
+        let base = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        git(&root, &["checkout", "-q", "-b", "agent/01-alpha"]);
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        fs::write(root.join("src/alpha.rs"), "alpha\n").expect("alpha");
+        git(&root, &["add", "src/alpha.rs"]);
+        git(&root, &["commit", "--quiet", "-m", "alpha work"]);
+        git(&root, &["checkout", "-q", "main"]);
+        git(&root, &["merge", "--squash", "--quiet", "agent/01-alpha"]);
+        git(
+            &root,
+            &["commit", "--quiet", "-m", "flow: merge task 01 (alpha)"],
+        );
+        let merged1 = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        git(&root, &["checkout", "-q", "-b", "agent/02-beta"]);
+        fs::write(root.join("src/beta.rs"), "beta\n").expect("beta");
+        git(&root, &["add", "src/beta.rs"]);
+        git(&root, &["commit", "--quiet", "-m", "beta work"]);
+        git(&root, &["checkout", "-q", "main"]);
+        git(&root, &["merge", "--squash", "--quiet", "agent/02-beta"]);
+        git(
+            &root,
+            &["commit", "--quiet", "-m", "flow: merge task 02 (beta)"],
+        );
+        let merged2 = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+        let issue = root.join(".scratch/demo");
+        fs::create_dir_all(issue.join("issues")).expect("issue dir");
+        fs::write(issue.join("spec.md"), "# Demo\n").expect("spec");
+        fs::write(
+            issue.join("issues/01-first.md"),
+            format!(
+                "# 01: First\n\n**Status:** resolved\n**Category:** feature\n**Blocked by:** None\n\
+                 **Branch:** agent/01-alpha\n**Base:** {base}\n**Merged:** {merged1}\n\n\
+                 ## What to build\n\nAlpha.\n"
+            ),
+        )
+        .expect("task 1");
+        fs::write(
+            issue.join("issues/02-second.md"),
+            format!(
+                "# 02: Second\n\n**Status:** resolved\n**Category:** feature\n**Blocked by:** None\n\
+                 **Branch:** agent/02-beta\n**Base:** {base}\n**Merged:** {merged2}\n\n\
+                 ## What to build\n\nBeta.\n"
+            ),
+        )
+        .expect("task 2");
+        let workflow = Workflow::parse(WORKFLOW).expect("workflow parses");
+        let repo = Repo::open(&root).expect("repo opens");
+
+        let before = render(&issue, &workflow, Some(&repo)).expect("render before cleanup");
+        git(&root, &["branch", "-D", "agent/01-alpha"]);
+        git(&root, &["branch", "-D", "agent/02-beta"]);
+        git(&root, &["reflog", "expire", "--expire=now", "--all"]);
+        git(&root, &["gc", "--prune=now", "--quiet"]);
+        let after = render(&issue, &workflow, Some(&repo)).expect("render after cleanup");
+
+        assert_eq!(before, after, "branch deletion never changes summary bytes");
+        assert!(after.contains("| src/alpha.rs | 1 | 0 | 01 |"), "{after}");
+        assert!(after.contains("| src/beta.rs | 1 | 0 | 02 |"), "{after}");
+        assert!(!after.contains("| 01, 02 |"), "{after}");
     }
 }

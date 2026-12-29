@@ -23,7 +23,9 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path};
 
-use warp_flow_core::graph::{Edge, OnExhausted, Step, StepKind, Trigger, Workflow};
+use warp_flow_core::graph::{
+    DEFAULT_QUESTION_ASK, Edge, OnExhausted, Step, StepKind, Trigger, Workflow,
+};
 use warp_flow_core::layout;
 
 use crate::store::FlowView;
@@ -235,13 +237,17 @@ fn general_facts(step: &Step) -> Vec<Fact> {
 }
 
 fn harness_facts(step: &Step) -> Vec<Fact> {
-    vec![
+    let mut facts = vec![
         declared_fact("skill", "Skill", step.skill.as_deref(), "not set"),
         declared_fact("harness", "Harness", step.harness.as_deref(), "not set"),
         declared_fact("agent", "Agent", step.agent.as_deref(), "not set"),
         declared_fact("model", "Model", step.model.as_deref(), "not set"),
         declared_fact("effort", "Effort", step.effort.as_deref(), "not set"),
-    ]
+    ];
+    if step.disable_mcp {
+        facts.push(Fact::new("disable_mcp", "Disable MCP", "yes"));
+    }
+    facts
 }
 
 fn gate_facts(step: &Step) -> Vec<Fact> {
@@ -249,11 +255,40 @@ fn gate_facts(step: &Step) -> Vec<Fact> {
         Some(secs) => format!("{secs}s"),
         None => format!("{DEFAULT_GATE_TIMEOUT_SECS}s (default)"),
     };
-    vec![
-        declared_fact("command", "Command", step.command.as_deref(), "not set"),
-        declared_fact("cwd", "Folder", step.cwd.as_deref(), "the tree root"),
-        Fact::new("timeout", "Timeout", timeout),
-    ]
+    let mut facts = vec![declared_fact(
+        "command",
+        "Command",
+        step.command.as_deref(),
+        "not set",
+    )];
+    if declared(step.command_windows.as_deref()).is_some() {
+        facts.push(declared_fact(
+            "command_windows",
+            "Windows command",
+            step.command_windows.as_deref(),
+            "not set",
+        ));
+    }
+    facts.push(declared_fact(
+        "cwd",
+        "Folder",
+        step.cwd.as_deref(),
+        "the tree root",
+    ));
+    facts.push(Fact::new("timeout", "Timeout", timeout));
+    facts
+}
+
+fn question_facts(step: &Step) -> Vec<Fact> {
+    let mut facts = vec![Fact::new(
+        "ask",
+        "Ask",
+        step.ask.as_deref().unwrap_or(DEFAULT_QUESTION_ASK),
+    )];
+    if let Some(options) = step.options.as_ref().filter(|options| !options.is_empty()) {
+        facts.push(Fact::new("options", "Options", options.join(", ")).mono(true));
+    }
+    facts
 }
 
 fn merge_facts(step: &Step) -> Vec<Fact> {
@@ -375,7 +410,12 @@ pub fn step_reading(workflow: &Workflow, step: &Step) -> StepReading {
             title: "Merge",
             facts: merge_facts(step),
         }),
-        StepKind::Question | StepKind::Summary | StepKind::Cleanup => {}
+        StepKind::Question => sections.push(FactSection {
+            key: "question",
+            title: "Question",
+            facts: question_facts(step),
+        }),
+        StepKind::Summary | StepKind::Cleanup => {}
     }
     sections.push(FactSection {
         key: "dependencies",
@@ -471,4 +511,102 @@ pub fn relative_flow_path(path: &Path) -> String {
             .join("/");
     }
     layout::file_name(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn question_reading_names_ask_and_options() {
+        let mut workflow = Workflow {
+            schema: 3,
+            name: "q".to_owned(),
+            revision: 1,
+            max_parallel: 1,
+            steps: vec![Step {
+                id: "choose".to_owned(),
+                kind: StepKind::Question,
+                enabled: true,
+                skill: None,
+                harness: None,
+                model: None,
+                effort: None,
+                agent: None,
+                disable_mcp: false,
+                command: None,
+                command_windows: None,
+                cwd: None,
+                timeout_secs: None,
+                depends_on: None,
+                produces: None,
+                edges: Vec::new(),
+                per_task: false,
+                ask: Some("select".to_owned()),
+                options: Some(vec!["a".to_owned(), "b".to_owned()]),
+                mode: None,
+                push: false,
+                on_conflict: None,
+                on_gate_failed: None,
+            }],
+            repo_map_cmd: None,
+            repo_map: Default::default(),
+            env: Default::default(),
+            reviewer_read_only: false,
+        };
+        let reading = step_reading(&workflow, &workflow.steps[0]);
+        assert_eq!(
+            reading.fact("ask").map(|f| f.value.as_str()),
+            Some("select")
+        );
+        assert_eq!(
+            reading.fact("options").map(|f| f.value.as_str()),
+            Some("a, b")
+        );
+
+        workflow.steps[0].ask = None;
+        workflow.steps[0].options = None;
+        let reading = step_reading(&workflow, &workflow.steps[0]);
+        assert_eq!(
+            reading.fact("ask").map(|f| f.value.as_str()),
+            Some("approve")
+        );
+        assert!(reading.fact("options").is_none());
+    }
+
+    #[test]
+    fn mcp_and_windows_command_facts_appear_only_when_declared() {
+        let step = Step {
+            id: "s".to_owned(),
+            kind: StepKind::Harness,
+            enabled: true,
+            skill: Some("code".to_owned()),
+            harness: None,
+            model: None,
+            effort: None,
+            agent: None,
+            disable_mcp: false,
+            command: Some("cargo test".to_owned()),
+            command_windows: None,
+            cwd: None,
+            timeout_secs: None,
+            depends_on: None,
+            produces: None,
+            edges: Vec::new(),
+            per_task: false,
+            ask: None,
+            options: None,
+            mode: None,
+            push: false,
+            on_conflict: None,
+            on_gate_failed: None,
+        };
+        assert!(harness_facts(&step).iter().all(|f| f.key != "disable_mcp"));
+        let mut step = step;
+        step.disable_mcp = true;
+        assert!(harness_facts(&step).iter().any(|f| f.key == "disable_mcp"));
+        assert!(gate_facts(&step).iter().all(|f| f.key != "command_windows"));
+        step.command_windows = Some("cargo test --release".to_owned());
+        assert!(gate_facts(&step).iter().any(|f| f.key == "command_windows"));
+    }
 }

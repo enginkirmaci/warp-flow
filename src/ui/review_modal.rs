@@ -15,8 +15,10 @@
 //! held result uses [`Host::approve_held_result`].
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
@@ -27,7 +29,9 @@ use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::controls;
 use warpui_kit_core::shell;
 
-use crate::host::{ApproveHeldResultEligibility, RerunFromStepEligibility, ReviewEligibility};
+use crate::host::{
+    ApproveHeldResultEligibility, Host, RerunFromStepEligibility, ReviewEligibility,
+};
 use crate::store::RunKey;
 use crate::theme;
 use crate::ui::changes_model::{
@@ -97,6 +101,9 @@ pub(crate) struct ReviewModalState {
     run_key: RunKey,
     issue: PathBuf,
     action: ReviewAction,
+    /// Identifies this exact opening of the confirmation so a background
+    /// result from an earlier dialog never lands on a newer one.
+    request_id: u64,
     eligibility: Option<ReviewEligibility>,
     held_eligibility: Option<ApproveHeldResultEligibility>,
     rerun_eligibility: Option<RerunFromStepEligibility>,
@@ -108,6 +115,12 @@ pub(crate) struct ReviewModalState {
     /// Whether opening added the history entry this dialog owns. A duplicate
     /// view collapses inside the stack; closing must then consume nothing.
     created_step: bool,
+}
+
+static NEXT_REVIEW_MODAL_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_review_modal_request_id() -> u64 {
+    NEXT_REVIEW_MODAL_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 impl ReviewModalState {
@@ -173,6 +186,7 @@ impl FlowApp {
             run_key: request.key.clone(),
             issue: run.dir.clone(),
             action: request.action.clone(),
+            request_id: next_review_modal_request_id(),
             eligibility: request.eligibility,
             held_eligibility: request.held_eligibility,
             rerun_eligibility: request.rerun_eligibility,
@@ -234,6 +248,62 @@ impl FlowApp {
                 };
                 modal.stats.extend(loaded.0);
                 modal.branches.extend(loaded.1);
+                modal.content = changes_model::confirmation(ConfirmContext {
+                    run: &run,
+                    action: &modal.action,
+                    eligibility: modal.eligibility.as_ref(),
+                    held_eligibility: modal.held_eligibility.as_ref(),
+                    rerun_eligibility: modal.rerun_eligibility.as_ref(),
+                    stats: &modal.stats,
+                    branches: &modal.branches,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open the held-result confirmation immediately and read the host's
+    /// run-scoped eligibility on the background executor, so the click never
+    /// runs git or branch queries on the UI thread. Until the verdict lands
+    /// the dialog shows its real scope with `held_eligibility: None`; confirm
+    /// remains authoritative on the host regardless of the cached verdict.
+    pub(crate) fn request_held_result_modal(
+        &mut self,
+        key: RunKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_held_result_modal(key.clone(), None, window, cx);
+        let Some((request_id, issue)) = self
+            .run_ui
+            .review_modal
+            .as_ref()
+            .filter(|modal| modal.run_key == key && modal.action == ReviewAction::ApproveResultHeld)
+            .map(|modal| (modal.request_id, modal.issue.clone()))
+        else {
+            return;
+        };
+        let host = Arc::clone(&self.host);
+        cx.spawn(async move |this, cx| {
+            let held = cx
+                .background_executor()
+                .spawn(async move { host.held_result_eligibility(&issue).ok() })
+                .await;
+            let _ = this.update(cx, move |this, cx| {
+                let Some(current) = this.run_ui.review_modal.as_ref() else {
+                    return;
+                };
+                if current.request_id != request_id || current.pending {
+                    return;
+                }
+                let Some(run) = this.snapshot.find(&key).cloned() else {
+                    return;
+                };
+                let Some(modal) = this.run_ui.review_modal.as_mut() else {
+                    return;
+                };
+                modal.held_eligibility = held;
                 modal.content = changes_model::confirmation(ConfirmContext {
                     run: &run,
                     action: &modal.action,
@@ -329,7 +399,7 @@ impl FlowApp {
         }
         let action = modal.action.clone();
         let issue = modal.issue.clone();
-        let modal_created_step = modal.created_step;
+        let run_key = modal.run_key.clone();
         let note = self.review_note.read(cx).value().trim().to_owned();
         if action.note_required() && note.is_empty() {
             let message = match action {
@@ -344,54 +414,55 @@ impl FlowApp {
             cx.notify();
             return;
         }
+        let request_id = next_review_modal_request_id();
         if let Some(modal) = self.run_ui.review_modal.as_mut() {
             modal.pending = true;
             modal.error = None;
+            modal.request_id = request_id;
         }
         cx.notify();
 
-        let outcome: std::result::Result<(), String> = match &action {
-            ReviewAction::ApproveResultOpen { question }
-            | ReviewAction::HoldResultOpen { question } => self
-                .host
-                .answer(&issue, question, action.result_answer().unwrap_or("yes"))
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            ReviewAction::ApproveResultHeld => self
-                .host
-                .approve_held_result(&issue)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            ReviewAction::RequestChanges { task } => self
-                .host
-                .request_changes(&issue, *task, &note)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            ReviewAction::RestartFromCode { task } => self
-                .host
-                .restart_from_code(&issue, *task)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            ReviewAction::RestoreLastGood { task } => self
-                .host
-                .restore_last_good(&issue, *task)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            ReviewAction::SkipTask { task } => self
-                .host
-                .skip_task(&issue, *task, &note)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-            ReviewAction::RerunFromStep { step } => self
-                .host
-                .rerun_from_step(&issue, step)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-        };
+        // Paint the pending state now and run the blocking host verb off the
+        // UI thread; the modal only closes or shows the engine's error once
+        // the worker reports back to the foreground.
+        let host = Arc::clone(&self.host);
+        cx.spawn_in(window, async move |this, cx| {
+            let verb_action = action.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { run_review_modal_verb(&host, &issue, &verb_action, &note) })
+                .await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                this.finish_review_modal_confirm(
+                    request_id, &run_key, &action, outcome, window, cx,
+                );
+            });
+        })
+        .detach();
+    }
 
+    fn finish_review_modal_confirm(
+        &mut self,
+        request_id: u64,
+        run_key: &RunKey,
+        action: &ReviewAction,
+        outcome: std::result::Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.run_ui.review_modal.as_ref() else {
+            return;
+        };
+        if current.request_id != request_id
+            || current.run_key != *run_key
+            || current.action != *action
+        {
+            return;
+        }
+        let modal_created_step = current.created_step;
         match outcome {
             Ok(()) => {
-                match &action {
+                match action {
                     ReviewAction::ApproveResultOpen { question }
                     | ReviewAction::HoldResultOpen { question } => {
                         self.run_ui.answer_pending = Some(question.clone());
@@ -416,7 +487,7 @@ impl FlowApp {
                 // opening pushed without re-applying the view, so the engine's
                 // next scan is what paints the result.
                 if modal_created_step {
-                    let _ = self.history.pop();
+                    let _ = self.history.back();
                 }
                 self.focus_screen(window, cx);
                 cx.notify();
@@ -621,10 +692,14 @@ impl FlowApp {
                 .gap_2()
                 .child(
                     div()
+                        .id("flow-review-confirm-notice")
                         .flex_1()
                         .min_w(px(0.))
                         .text_size(px(theme::font_sub()))
                         .text_color(theme::text_muted())
+                        .role(Role::Status)
+                        .aria_label("Nothing is sent until you confirm.")
+                        .test_support()
                         .child("Nothing is sent until you confirm."),
                 )
                 .child(cancel)
@@ -700,56 +775,60 @@ fn confirm_row(row: &ConfirmRow) -> AnyElement {
         .into_any_element()
 }
 
-/// One observed review control: a filled primary when `accent` is set, else
-/// the quiet outlined chip. It is a real button with its accessible name and
-/// label, and a disabled one stays visible at half opacity while its handler
-/// guards the click.
-pub(crate) fn review_button(
-    id: impl Into<SharedString>,
-    label: &str,
-    accent: Option<gpui::Rgba>,
-    enabled: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let selector: SharedString = id.into();
-    let debug = selector.clone();
-    let mut button = div()
-        .id(selector)
-        .debug_selector(move || debug.to_string())
-        .role(Role::Button)
-        .aria_label(label.to_owned())
-        .test_support()
-        .flex_shrink_0()
-        .h(shell::control_height())
-        .px(px(12.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .rounded(px(6.))
-        .text_size(px(theme::font_control()))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(label.to_owned());
-    button = match accent {
-        Some(fill) => button
-            .bg(fill)
-            .text_color(theme::on_accent())
-            .when(enabled, |button| button.hover(|style| style.opacity(0.9))),
-        None => button
-            .border_1()
-            .border_color(theme::line_strong())
-            .bg(theme::panel())
-            .text_color(theme::text())
-            .when(enabled, |button| {
-                button.hover(|style| style.bg(theme::raised()))
-            }),
-    };
-    if !enabled {
-        button = button.opacity(0.5);
+/// Run one confirmed review verb against the engine host. Blocking: callers
+/// run this on the background executor, never on the UI thread.
+fn run_review_modal_verb(
+    host: &Host,
+    issue: &Path,
+    action: &ReviewAction,
+    note: &str,
+) -> std::result::Result<(), String> {
+    match action {
+        ReviewAction::ApproveResultOpen { question }
+        | ReviewAction::HoldResultOpen { question } => host
+            .answer(issue, question, action.result_answer().unwrap_or("yes"))
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ReviewAction::ApproveResultHeld => host
+            .approve_held_result(issue)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ReviewAction::RequestChanges { task } => host
+            .request_changes(issue, *task, note)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ReviewAction::RestartFromCode { task } => host
+            .restart_from_code(issue, *task)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ReviewAction::RestoreLastGood { task } => host
+            .restore_last_good(issue, *task)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ReviewAction::SkipTask { task } => host
+            .skip_task(issue, *task, note)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ReviewAction::RerunFromStep { step } => host
+            .rerun_from_step(issue, step)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
     }
-    button.into_any_element()
+}
+
+/// Keys that activate a button from its keyboard handler.
+pub(crate) fn is_activation_key(key: &str) -> bool {
+    matches!(key, "enter" | "space" | " ")
+}
+
+/// The label ink for a filled button: `DANGER` carries `ON_DANGER`, other
+/// fills carry the palette's `on_accent`.
+fn filled_text_color(fill: gpui::Rgba) -> gpui::Rgba {
+    if fill == theme::DANGER {
+        warpui_kit_core::palette::ON_DANGER
+    } else {
+        theme::on_accent()
+    }
 }
 
 /// The keyboard-operable review control used by the shared confirmation and
@@ -801,7 +880,8 @@ pub(crate) fn review_button_action(
             }
         })
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+            if is_activation_key(event.keystroke.key.as_str()) {
+                window.prevent_default();
                 cx.stop_propagation();
                 if enabled {
                     key_activate(window, cx);
@@ -812,7 +892,7 @@ pub(crate) fn review_button_action(
     button = match accent {
         Some(fill) => button
             .bg(fill)
-            .text_color(theme::on_accent())
+            .text_color(filled_text_color(fill))
             .when(enabled, |button| button.hover(|style| style.opacity(0.9))),
         None => button
             .border_1()
@@ -827,4 +907,29 @@ pub(crate) fn review_button_action(
         button = button.opacity(0.5);
     }
     button.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{filled_text_color, is_activation_key};
+    use crate::theme;
+
+    #[test]
+    fn activation_keys_are_enter_and_space_only() {
+        assert!(is_activation_key("enter"));
+        assert!(is_activation_key("space"));
+        assert!(is_activation_key(" "));
+        for key in ["escape", "tab", "up", "down", "a", ""] {
+            assert!(!is_activation_key(key), "{key} must not activate a button");
+        }
+    }
+
+    #[test]
+    fn danger_fill_uses_on_danger_and_other_fills_use_on_accent() {
+        assert_eq!(
+            filled_text_color(theme::DANGER),
+            warpui_kit_core::palette::ON_DANGER
+        );
+        assert_eq!(filled_text_color(theme::accent()), theme::on_accent());
+    }
 }

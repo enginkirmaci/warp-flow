@@ -245,6 +245,7 @@ impl FlowApp {
         }
 
         let copy_id = run.key.id.clone();
+        let copy_id_key = run.key.id.clone();
         let mut ids = div()
             .flex()
             .items_center()
@@ -295,6 +296,19 @@ impl FlowApp {
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
                             }))
+                            .on_key_down(cx.listener(
+                                move |_, event: &gpui::KeyDownEvent, _, cx| {
+                                    if matches!(
+                                        event.keystroke.key.as_str(),
+                                        "enter" | "space" | " "
+                                    ) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_id_key.clone(),
+                                        ));
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .child(icon(
                                 "icons/icon-copy.svg",
                                 px(theme::icon_tiny()),
@@ -396,6 +410,13 @@ impl FlowApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_detail(cx);
                         cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            this.close_detail(cx);
+                            this.focus_screen(window, cx);
+                            cx.stop_propagation();
+                        }
                     }))
                     .child(icon(
                         "icons/icon-arrow-left.svg",
@@ -717,7 +738,7 @@ fn run_timing_block(timing: &RunTiming, updated: &str) -> AnyElement {
                         .whitespace_nowrap()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(theme::font_list_title()))
-                        .line_height(relative(1.1))
+                        .line_height(relative(1.3))
                         .text_color(theme::text())
                         .child(total),
                 ),
@@ -809,13 +830,15 @@ fn state_pill(run: &Run, driving: bool) -> AnyElement {
             let hue = state_hue(run.column);
             let word = if run.question.is_some() && !run.status.is_terminal() {
                 "waiting on you".to_owned()
-            } else if matches!(
-                run.status,
-                RunState::Paused | RunState::Abandoned | RunState::Done
-            ) {
-                run.status.as_str().to_owned()
             } else {
-                run.column.state_word().to_owned()
+                match run.status {
+                    // One terminal vocabulary across Run body, Changes bar and
+                    // this pill: Done and Merged landed; Abandoned is closed.
+                    RunState::Done => "landed".to_owned(),
+                    RunState::Abandoned => "closed".to_owned(),
+                    RunState::Paused => run.status.as_str().to_owned(),
+                    _ => run.column.state_word().to_owned(),
+                }
             };
             (
                 hue,
@@ -877,5 +900,13 @@ fn run_tab(tab: RunTab, open: RunTab, cx: &mut Context<FlowApp>) -> AnyElement {
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_run_tab(tab, window, cx);
         }))
+        .on_key_down(
+            cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.open_run_tab(tab, window, cx);
+                    cx.stop_propagation();
+                }
+            }),
+        )
         .into_any_element()
 }

@@ -96,6 +96,10 @@ pub struct DocumentsScreen {
     status: Option<String>,
     /// What went wrong, in the engine's or the filesystem's words.
     error: Option<String>,
+    /// The token of the Save currently writing, while one is in flight.
+    saving: Option<u64>,
+    /// The monotonically increasing token handed to each Save.
+    save_token: u64,
     loading: bool,
     /// The newest folder read; an older read that lands late is ignored.
     generation: ReadGeneration,
@@ -154,6 +158,8 @@ impl DocumentsScreen {
             editing: None,
             status: None,
             error: None,
+            saving: None,
+            save_token: 0,
             loading: false,
             generation: ReadGeneration::default(),
             wanted: None,
@@ -260,6 +266,7 @@ impl DocumentsScreen {
         self.loading = false;
         self.error = read.error.clone();
         self.commit_editor(cx);
+        let previous_files = self.loaded.files.clone();
         let previous_active = self.tabs.get(self.active).map(|tab| tab.path.clone());
         let tabs = read.files;
         let files: BTreeMap<PathBuf, String> = tabs
@@ -270,8 +277,6 @@ impl DocumentsScreen {
         self.loaded.files = files;
         self.loaded.drafts = drafts;
         self.tabs = tabs;
-        self.editor = None;
-        self.shown = None;
 
         // The pending reveal wins, then the document the screen showed, then
         // the first real one. A missing request falls back to the first entry
@@ -308,6 +313,32 @@ impl DocumentsScreen {
             }
             _ => None,
         };
+        // Keep the open editor (and its cursor, selection and undo history)
+        // when it is still showing the active document and either the loaded
+        // baseline is unchanged or an unsaved local draft is in the buffer.
+        let keep = match (&self.shown, &self.editor, &active_path) {
+            (Some((shown_dir, shown_path)), Some(editor), Some(new_path)) => {
+                let same_document = shown_path == new_path
+                    && self
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| &run.run.dir == shown_dir);
+                let old_text = previous_files.get(shown_path);
+                let new_text = self.loaded.files.get(shown_path);
+                let editor_value = editor.read(cx).value().to_string();
+                keep_editor_on_adopt(
+                    same_document,
+                    old_text.map(String::as_str),
+                    new_text.map(String::as_str),
+                    &editor_value,
+                )
+            }
+            _ => false,
+        };
+        if !keep {
+            self.editor = None;
+            self.shown = None;
+        }
         if let Some(path) = active_path {
             self.notify_resolved(path, cx);
         }
@@ -549,6 +580,9 @@ impl DocumentsScreen {
 
     /// The one write: the active document's text, through the screen seam.
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.saving.is_some() {
+            return;
+        }
         let Some(run) = self.run.clone() else {
             return;
         };
@@ -569,8 +603,12 @@ impl DocumentsScreen {
         let run_dir = run.run.dir.clone();
         let store_run = Arc::clone(&run.run);
         let host = Arc::clone(&self.host);
+        self.save_token = self.save_token.wrapping_add(1);
+        let token = self.save_token;
+        self.saving = Some(token);
         self.status = None;
         self.error = None;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -578,38 +616,45 @@ impl DocumentsScreen {
                     async move { write_artifact(&host, &store_run, &path, &text).map(|()| text) },
                 )
                 .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(text) => {
-                    if this
-                        .run
-                        .as_ref()
-                        .is_none_or(|shown| shown.run.dir != run_dir)
-                    {
-                        return;
-                    }
-                    this.loaded.files.insert(saved_path.clone(), text.clone());
-                    if this
-                        .loaded
-                        .drafts
-                        .get(&saved_path)
-                        .is_some_and(|draft| draft == &text)
-                    {
-                        this.loaded.drafts.remove(&saved_path);
-                    }
-                    this.status = Some(format!("Saved {}", now_word()));
-                    cx.notify();
+            let _ = this.update(cx, |this, cx| {
+                if this.saving != Some(token) {
+                    return;
                 }
-                Err(error) => {
-                    if this
-                        .run
-                        .as_ref()
-                        .is_none_or(|shown| shown.run.dir != run_dir)
-                    {
-                        return;
+                this.saving = None;
+                let same_run = this
+                    .run
+                    .as_ref()
+                    .is_some_and(|shown| shown.run.dir == run_dir);
+                let active_matches = same_run
+                    && this
+                        .tabs
+                        .get(this.active)
+                        .is_some_and(|tab| tab.path == saved_path);
+                match result {
+                    Ok(text) => {
+                        if same_run {
+                            this.loaded.files.insert(saved_path.clone(), text.clone());
+                            if this
+                                .loaded
+                                .drafts
+                                .get(&saved_path)
+                                .is_some_and(|draft| draft == &text)
+                            {
+                                this.loaded.drafts.remove(&saved_path);
+                            }
+                        }
+                        if active_matches {
+                            this.status = Some(format!("Saved {}", now_word()));
+                            this.error = None;
+                        }
                     }
-                    this.error = Some(error);
-                    cx.notify();
+                    Err(error) => {
+                        if active_matches {
+                            this.error = Some(error);
+                        }
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -1017,7 +1062,7 @@ impl DocumentsScreen {
                             BtnKind::Primary(theme::on_accent()),
                             theme::accent(),
                             theme::font_control(),
-                            true,
+                            self.saving.is_none(),
                             cx.listener(|this, _, _, cx| this.save(cx)),
                         )),
                 );
@@ -1147,18 +1192,6 @@ impl DocumentsScreen {
                 Some(editor) => warpui_kit_markdown::render_read_only_document(editor, cx),
                 None => note_line("There is nothing to read yet."),
             }
-        };
-        // A read-only document is selectable prose: the family's right-click
-        // Copy menu is what a selected paragraph expects.
-        let content = if editing {
-            content
-        } else {
-            warpui_kit_core::text_menu::attach(
-                "flow-documents-menu",
-                content,
-                warpui_kit_core::text_menu::focus(cx),
-                Some("Ctrl C".into()),
-            )
         };
         // The editable editor fills a sized parent and scrolls its own text;
         // a read-only document is content-sized and the body's scroller moves
@@ -1400,12 +1433,26 @@ fn file_name(path: &Path) -> String {
 
 /// The clock, for the save line: `14:03`.
 fn now_word() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let seconds = now % 86_400;
-    format!("{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60)
+    crate::ui::run_timing::local_clock(std::time::SystemTime::now())
+        .chars()
+        .take(5)
+        .collect()
+}
+
+/// Whether a folder scan's `adopt` keeps the open editor instead of rebuilding
+/// it: the active document is still the one in the editor and either its
+/// loaded text did not change or the buffer holds unsaved local edits that a
+/// rebuild would discard.
+fn keep_editor_on_adopt(
+    same_document: bool,
+    old_baseline: Option<&str>,
+    new_baseline: Option<&str>,
+    editor_value: &str,
+) -> bool {
+    if !same_document {
+        return false;
+    }
+    old_baseline == new_baseline || editor_value != old_baseline.unwrap_or("")
 }
 
 /// A quiet one-line note.
@@ -1415,4 +1462,63 @@ fn note_line(text: &'static str) -> AnyElement {
         .text_color(theme::text_dim())
         .child(text)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_word_is_local_hh_mm() {
+        let word = now_word();
+        assert_eq!(word.len(), 5, "HH:MM is five characters: {word}");
+        assert_eq!(
+            word.as_bytes()[2],
+            b':',
+            "colon separates hours and minutes"
+        );
+        assert!(word[..2].bytes().all(|b| b.is_ascii_digit()));
+        assert!(word[3..].bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn adopt_keeps_editor_for_same_baseline_or_local_draft_only() {
+        // Same path, unchanged baseline, clean buffer: keep (cursor/undo stay).
+        assert!(keep_editor_on_adopt(
+            true,
+            Some("base"),
+            Some("base"),
+            "base"
+        ));
+        // Same path, unchanged baseline, dirty local draft: keep draft.
+        assert!(keep_editor_on_adopt(
+            true,
+            Some("base"),
+            Some("base"),
+            "draft"
+        ));
+        // Switched document (different active path from shown editor): rebuild.
+        assert!(!keep_editor_on_adopt(
+            false,
+            Some("base"),
+            Some("base"),
+            "draft"
+        ));
+        // Same path, baseline changed externally, no local draft: rebuild so
+        // the new disk text is shown.
+        assert!(!keep_editor_on_adopt(
+            true,
+            Some("base"),
+            Some("external"),
+            "base"
+        ));
+        // Same path, baseline changed externally, local draft open: preserve
+        // the person's draft rather than clobbering it.
+        assert!(keep_editor_on_adopt(
+            true,
+            Some("base"),
+            Some("external"),
+            "draft"
+        ));
+    }
 }

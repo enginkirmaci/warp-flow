@@ -115,19 +115,7 @@ impl FlowApp {
         // selected member's Build and Legal cards and the license stay: the
         // filter is for the list, not for the page around it.
         let query = self.query.trim().to_owned();
-        let filtered: Vec<Member> = if query.is_empty() {
-            members
-        } else {
-            members
-                .into_iter()
-                .filter(|member| {
-                    crate::ui::search::matches(
-                        &format!("{} {}", member.app.name, member.app.short),
-                        &query,
-                    )
-                })
-                .collect()
-        };
+        let filtered = filter_about_members(&members, &query);
         let list = if !query.is_empty() && filtered.is_empty() {
             // Nothing answers the query: one honest line naming it, in the
             // family list's place; the detail still shows the picked member.
@@ -214,7 +202,7 @@ impl FlowApp {
                     .child(about::detail(
                         selected,
                         current,
-                        &filtered,
+                        &members,
                         "Open Station",
                         on_action,
                         on_link,
@@ -222,6 +210,23 @@ impl FlowApp {
             )
             .into_any_element()
     }
+}
+
+/// The family list narrowed by the title-bar query, leaving the full member
+/// list intact so the detail, its links and Copy version still resolve the
+/// picked member rather than the first match (C13).
+fn filter_about_members(members: &[Member], query: &str) -> Vec<Member> {
+    let query = query.trim();
+    if query.is_empty() {
+        return members.to_vec();
+    }
+    members
+        .iter()
+        .filter(|member| {
+            crate::ui::search::matches(&format!("{} {}", member.app.name, member.app.short), query)
+        })
+        .cloned()
+        .collect()
 }
 
 /// What the About detail's buttons do. Flow can launch its siblings but cannot
@@ -251,5 +256,44 @@ fn apply_action(action: about::Action, state: &Entity<AboutState>, cx: &mut App)
 fn open_sibling(binary: &'static str) {
     if let Err(error) = warpui_kit_platform::sibling::open(binary) {
         tracing::warn!("about: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_only_narrows_the_list_and_never_steals_the_picked_member() {
+        let build = warpui_kit_core::build_info!();
+        let members = vec![
+            about::current_member(AppId::Flow, &build),
+            about::current_member(AppId::Station, &build),
+        ];
+        let selected = AppId::Flow;
+
+        let narrowed = filter_about_members(&members, "station");
+        assert_eq!(narrowed.len(), 1);
+        assert_eq!(narrowed[0].id(), AppId::Station);
+        // Detail and Copy version resolve on the full list, so both still land
+        // on the picked member even though it is absent from the narrowed list.
+        assert_eq!(
+            about::selected_member(&members, selected, AppId::Flow).map(Member::id),
+            Some(AppId::Flow),
+        );
+
+        let empty = filter_about_members(&members, "zzzz");
+        assert!(empty.is_empty());
+        assert_eq!(
+            about::selected_member(&members, selected, AppId::Flow).map(Member::id),
+            Some(AppId::Flow),
+        );
+
+        assert_eq!(filter_about_members(&members, "  ").len(), 2);
+        assert_eq!(
+            members.len(),
+            2,
+            "the source list is not consumed or mutated"
+        );
     }
 }

@@ -854,7 +854,8 @@ impl Workflow {
     ///
     /// - **Structural**, applied to every step, disabled ones included: the file
     ///   uses this engine's schema, the graph has at least one step, ids are
-    ///   non-empty, unique and not a `run.md` table marker, every `depends_on`
+    ///   non-empty, unique, contain no `-task-` and are not a `run.md` table
+    ///   marker, `produces` never targets `run.md` or `workflow.toml`, every `depends_on`
     ///   names a real step, a merge step is per task and carries no skill or
     ///   command, a step that is not a gate step carries no command, Windows
     ///   command, folder or timeout and a gate's folder stays a relative path
@@ -943,6 +944,12 @@ impl Workflow {
                     step.id
                 )));
             }
+            // Per-task step evidence and session files are named
+            // `<step>-task-NN`: a run-wide `code-task-01` and task 01 of `code`
+            // would write the same files and mix their attempt counters.
+            if step.id.contains("-task-") {
+                return Err(Error::Workflow(step_id_task_marker_reason(&step.id)));
+            }
             // `produces` is resolved inside the issue folder: a path that
             // climbs out of it, or names an absolute one, would let a step
             // write (and the engine read) a file the issue folder does not own.
@@ -962,6 +969,10 @@ impl Workflow {
                          the issue folder (no `..`, no absolute path)",
                         step.id
                     )));
+                }
+                let key = artifact_key(produces);
+                if key == "run.md" || key == "workflow.toml" {
+                    return Err(Error::Workflow(produces_reserved_reason(&step.id, &key)));
                 }
             }
             if by_id.insert(step.id.as_str(), step).is_some() {
@@ -1374,9 +1385,8 @@ impl Workflow {
     /// and a fix hint. Lint findings add checks the engine tolerates but a
     /// flow author needs to see: unfilled `REPLACE:` placeholders on enabled
     /// gates, `timeout_secs = 0`, duplicate gate commands, `produces`
-    /// collisions or overwrites of `run.md`/`workflow.toml`, edges to
-    /// non-ancestors, steps that can never become ready, per-task gates off
-    /// the merge path and `=` in step ids.
+    /// collisions, edges to non-ancestors, steps that can never become ready,
+    /// per-task gates off the merge path and `=` in step ids.
     ///
     /// The result is sorted blocking findings first, then warnings, then
     /// notes, preserving collection order within a severity. A graph with a
@@ -1513,6 +1523,14 @@ impl Workflow {
                     "rename the step id; `Step` and all-dash ids collide with `run.md`'s log table",
                 ));
             }
+            if step.id.contains("-task-") {
+                out.push(Diagnostic::error(
+                    "step-id-reserved",
+                    step.id.clone(),
+                    step_id_task_marker_reason(&step.id),
+                    "rename the step id without `-task-` (for example `code-pass` or `code_pass`)",
+                ));
+            }
             if let Some(produces) = step.produces.as_deref() {
                 let path = Path::new(produces);
                 if produces.trim().is_empty()
@@ -1533,6 +1551,19 @@ impl Workflow {
                             step.id
                         ),
                         "use a relative path inside the issue folder with no `..` or leading `/`",
+                    ));
+                }
+                let key = artifact_key(produces);
+                if key == "run.md" || key == "workflow.toml" {
+                    out.push(Diagnostic::error(
+                        "produces-reserved",
+                        step.id.clone(),
+                        produces_reserved_reason(&step.id, &key),
+                        format!(
+                            "choose another artifact path (for example `step-{}.md`); `run.md` \
+                             and `workflow.toml` belong to the engine",
+                            step.id
+                        ),
                     ));
                 }
             }
@@ -2164,7 +2195,8 @@ impl Workflow {
             }
         }
 
-        // `produces` collisions and overwrites of engine-owned files.
+        // `produces` collisions between enabled steps (`produces-reserved` is
+        // collected with the structural checks for every step above).
         let artifacts: Vec<(String, String, bool)> = enabled
             .iter()
             .filter_map(|step| {
@@ -2177,27 +2209,6 @@ impl Workflow {
             })
             .collect();
         let mut reported_collisions: BTreeSet<String> = BTreeSet::new();
-        for (step_id, key, _) in &artifacts {
-            if key == "run.md" || key == "workflow.toml" {
-                let what = if key == "run.md" {
-                    "the engine writes as the run record"
-                } else {
-                    "the engine writes as the pinned workflow"
-                };
-                out.push(Diagnostic::error(
-                    "produces-reserved",
-                    step_id.clone(),
-                    format!(
-                        "step `{step_id}` produces `{key}`, which {what}; a step artifact would \
-                         overwrite it"
-                    ),
-                    format!(
-                        "choose another artifact path (for example `step-{step_id}.md`); `run.md` \
-                         and `workflow.toml` belong to the engine"
-                    ),
-                ));
-            }
-        }
         for (index, (left_id, left_key, left_per_task)) in artifacts.iter().enumerate() {
             for (right_id, right_key, right_per_task) in artifacts.iter().skip(index + 1) {
                 let collision = if left_per_task == right_per_task {
@@ -3173,6 +3184,27 @@ fn artifact_key(path: &str) -> String {
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Why a `produces` path colliding with an engine-owned file is refused, shared
+/// by [`Workflow::validate`] and [`Workflow::diagnostics`].
+fn produces_reserved_reason(step_id: &str, key: &str) -> String {
+    let what = if key == "run.md" {
+        "the engine writes as the run record"
+    } else {
+        "the engine writes as the pinned workflow"
+    };
+    format!("step `{step_id}` produces `{key}`, which {what}; a step artifact would overwrite it")
+}
+
+/// Why a step id carrying `-task-` is refused, shared by validation and
+/// diagnostics.
+fn step_id_task_marker_reason(step_id: &str) -> String {
+    format!(
+        "step id `{step_id}` contains `-task-`; per-task evidence and session files use \
+         `<step>-task-NN`, so a run-wide `{step_id}` would collide with a per-task step's \
+         files and attempt counters"
+    )
 }
 
 /// The cycle as a readable path, for [`Error::Workflow`].
@@ -5414,11 +5446,13 @@ to = "test"
 when = "gate_failed"
 "#,
         );
-        // None of these is a structural refusal; validate still accepts the
-        // flow so authoring saves keep working exactly as before.
-        workflow
+        // Reserved `produces` is refused by `validate` too (it would overwrite
+        // `run.md`), while placeholders, timeout 0 and collisions stay lints
+        // for `prepare`/`import_flow` to enforce.
+        let error = workflow
             .validate()
-            .expect("the structural contract still accepts the graph");
+            .expect_err("reserved produces is a validation refusal");
+        assert!(error.to_string().contains("run.md"), "{error}");
         let findings = workflow.diagnostics();
         let codes: BTreeSet<&str> = findings.iter().map(|finding| finding.code).collect();
         for expected in [
@@ -5434,6 +5468,10 @@ when = "gate_failed"
                 "missing `{expected}` in {codes:?}"
             );
         }
+        assert!(
+            !codes.contains("workflow-invalid"),
+            "the collected pass covers produces-reserved without the fallback: {findings:?}"
+        );
         let duplicate = findings
             .iter()
             .find(|finding| finding.code == "duplicate-gate-command")
@@ -5454,6 +5492,61 @@ when = "gate_failed"
             "{}",
             edge.message
         );
+    }
+
+    #[test]
+    fn validate_refuses_reserved_produces_and_task_marker_step_ids() {
+        for produces in ["run.md", "./run.md", "workflow.toml", "./workflow.toml"] {
+            let workflow = parse(&format!(
+                "schema = 3\nname = \"reserved\"\nrevision = 1\n\n[[step]]\n\
+                 id = \"report\"\nkind = \"harness\"\nskill = \"code\"\nproduces = \"{produces}\"\n"
+            ));
+            let error = workflow
+                .validate()
+                .expect_err("run.md and workflow.toml belong to the engine");
+            assert!(error.to_string().contains("overwrite"), "{error}");
+            let findings = workflow.diagnostics();
+            assert!(
+                findings.iter().any(|finding| {
+                    finding.code == "produces-reserved"
+                        && finding.severity == Severity::Error
+                        && finding.message == workflow_error_reason(&error)
+                }),
+                "diagnostics reports produces-reserved with the same reason: {findings:?}"
+            );
+        }
+
+        for id in ["code-task-01", "review-task-2", "a-task-b"] {
+            let workflow = parse(&format!(
+                "schema = 3\nname = \"ids\"\nrevision = 1\n\n[[step]]\n\
+                 id = \"{id}\"\nkind = \"harness\"\nskill = \"code\"\n"
+            ));
+            let error = workflow
+                .validate()
+                .expect_err("`-task-` in a step id collides with per-task evidence names");
+            assert!(error.to_string().contains("-task-"), "{error}");
+            let findings = workflow.diagnostics();
+            assert!(
+                findings
+                    .iter()
+                    .any(|finding| { finding.code == "step-id-reserved" && finding.subject == id }),
+                "step-id-reserved maps to the id field: {findings:?}"
+            );
+            assert!(
+                !findings
+                    .iter()
+                    .any(|finding| finding.code == "workflow-invalid"),
+                "no fallback diagnostic needed: {findings:?}"
+            );
+        }
+
+        for id in ["code", "code-task", "code-tasks"] {
+            let workflow = parse(&format!(
+                "schema = 3\nname = \"ids-ok\"\nrevision = 1\n\n[[step]]\n\
+                 id = \"{id}\"\nkind = \"harness\"\nskill = \"code\"\n"
+            ));
+            workflow.validate().expect("id without `-task-` is fine");
+        }
     }
 
     #[test]

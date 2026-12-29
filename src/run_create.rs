@@ -61,10 +61,13 @@ impl Attachment {
     pub fn markdown_reference(&self) -> String {
         let path = self.relative_path();
         let href = markdown_href(&path);
+        // Escape label brackets so a name containing `](` cannot close the
+        // label early and inject its own link destination.
+        let label = path.replace('[', "\\[").replace(']', "\\]");
         if self.mime.starts_with("image/") {
             format!("![]({href})")
         } else {
-            format!("[{path}]({href})")
+            format!("[{label}]({href})")
         }
     }
 }
@@ -288,13 +291,27 @@ fn git_ignored_paths(root: &Path, candidates: &[PathBuf]) -> HashSet<String> {
     let Ok(mut child) = command.spawn() else {
         return HashSet::new();
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        for candidate in candidates {
-            let _ = stdin.write_all(candidate.to_string_lossy().as_bytes());
-            let _ = stdin.write_all(b"\0");
+    // Feed stdin on a scoped thread while this thread drains stdout via
+    // `wait_with_output`: if many candidates are ignored, git's stdout would
+    // fill the pipe buffer and deadlock a parent still writing stdin. A write
+    // error (including BrokenPipe from an early-exiting child) simply stops the
+    // feeder and lets `wait_with_output` collect the real exit status.
+    let output = std::thread::scope(|scope| {
+        if let Some(mut stdin) = child.stdin.take() {
+            scope.spawn(move || {
+                for candidate in candidates {
+                    let written = stdin
+                        .write_all(candidate.to_string_lossy().as_bytes())
+                        .and_then(|()| stdin.write_all(b"\0"));
+                    if written.is_err() {
+                        break;
+                    }
+                }
+            });
         }
-    }
-    let Ok(output) = child.wait_with_output() else {
+        child.wait_with_output()
+    });
+    let Ok(output) = output else {
         return HashSet::new();
     };
     if !output.status.success() && output.status.code() != Some(1) {
@@ -442,7 +459,7 @@ pub fn slugify(title: &str) -> String {
 
 /// `base`, or the first free `base-2`, `base-3`, … in `scratch`.
 pub fn unique_slug(scratch: &Path, base: &str) -> String {
-    let taken = |slug: &str| scratch.join(slug).exists();
+    let taken = |slug: &str| fs::symlink_metadata(scratch.join(slug)).is_ok();
     if !taken(base) {
         return base.to_owned();
     }
@@ -488,7 +505,18 @@ pub fn title_for_request_or_sources(request: &str, sources: &[Source]) -> String
     if request.trim().is_empty() {
         sources
             .first()
-            .map(|source| cut_title(source.title()))
+            .map(|source| {
+                // A file stem or name can contain a line break; fold it onto
+                // one line so `title:` and the `#` heading stay the same line.
+                let folded = source
+                    .title()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                cut_title(&folded)
+            })
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "Run".to_owned())
     } else {
@@ -875,8 +903,9 @@ pub fn read_attachment(path: &Path, taken: &[String]) -> Result<Attachment, Stri
 /// returned run key's repository, so a repository added by a subfolder still
 /// matches the board's scan at its git root. Every file is written through a
 /// temporary file and a rename — the scan reads the folder twice a second and
-/// must never see half a document — and `spec.md` is written last, so a folder
-/// without a document is not a half-made run. The request's first line becomes
+/// must never see half a document — and `spec.md` is written before the
+/// workflow pin, so a pin on disk always has its `spec.md` beside it. The
+/// request's first line becomes
 /// the document's heading, and the rest of the request its body.
 ///
 /// # Errors
@@ -1073,21 +1102,56 @@ pub fn create_issue_with_naming(
     }
     let mut all_attachments = attachments.to_vec();
     all_attachments.extend(resolved);
+    // Source-derived attachments carry file names from disk, which can contain
+    // control characters on Unix; validate the merged list before any folder
+    // exists, not only the caller-supplied `attachments`.
+    validate_attachment_names(&all_attachments)?;
 
     let scratch = root.join(".scratch");
     fs::create_dir_all(&scratch)
         .map_err(|error| format!("could not create {}: {error}", scratch.display()))?;
-    let identity = resolve_identity(&scratch, request, sources, naming);
-    let title = identity.title;
-    let slug = identity.slug;
-    let issue = scratch.join(&slug);
-    fs::create_dir(&issue)
-        .map_err(|error| format!("could not create {}: {error}", issue.display()))?;
+    // Match `resolve_identity`'s derivation, then claim the folder atomically
+    // with `create_dir` rather than an `.exists()` check followed by a create:
+    // two concurrent creators cannot both win `base`, and a taken name (file,
+    // folder or dangling symlink — `create_dir` reports AlreadyExists for all)
+    // falls through to the next `-N` suffix. Both derived and typed slugs are
+    // made unique here, matching the preview's `resolve_identity` contract.
+    let title = resolve_title(request, sources, naming.title);
+    let base_slug = naming
+        .slug
+        .and_then(sanitize_slug)
+        .unwrap_or_else(|| slugify(&title));
+    let mut claimed = None;
+    for attempt in 0..9_999u32 {
+        let candidate_slug = if attempt == 0 {
+            base_slug.clone()
+        } else {
+            format!("{base_slug}-{}", attempt + 1)
+        };
+        let candidate = scratch.join(&candidate_slug);
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                claimed = Some((candidate_slug, candidate));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("could not create {}: {error}", candidate.display())),
+        }
+    }
+    let Some((slug, issue)) = claimed else {
+        return Err(format!(
+            "could not find a free run folder for `{base_slug}` in {}",
+            scratch.display()
+        ));
+    };
 
     let spec = spec_document_for(&title, request, &labels, &all_attachments);
+    // `is_issue_folder` counts the pinned `workflow.toml` alone as an issue
+    // folder, so write the pin last: a scanner that sees the pin also sees a
+    // complete, already-renamed `spec.md` (and attachments are already done).
     let written = write_attachments(&issue, &all_attachments)
-        .and_then(|()| write_pinned_flow(&issue, pinned_flow.as_ref()))
-        .and_then(|()| write_atomic_bytes(&issue.join("spec.md"), spec.as_bytes()));
+        .and_then(|()| write_atomic_bytes(&issue.join("spec.md"), spec.as_bytes()))
+        .and_then(|()| write_pinned_flow(&issue, pinned_flow.as_ref()));
     if let Err(error) = written {
         // A folder that holds `attachments/` needs `remove_dir_all`; one file
         // of a run is not a run, so nothing of it is left behind.
@@ -1151,6 +1215,11 @@ fn validate_attachment_names(attachments: &[Attachment]) -> Result<(), String> {
         {
             return Err(format!(
                 "`{name}` is not a file name, so the run was not created."
+            ));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(format!(
+                "`{name}` contains a control or line-break character, so the run was not created."
             ));
         }
         if attachments[..index]
@@ -1293,6 +1362,10 @@ fn source_brief(labels: &[String]) -> String {
 /// a second, so no reader may see half a file. The parent folder is created
 /// when it is missing and the rename is what makes the file appear whole.
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1304,15 +1377,30 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "artifact".to_owned());
-    let temp = path.with_file_name(format!(".{name}.tmp-warp-flow"));
-    let mut file = fs::File::create(&temp)
-        .map_err(|error| format!("could not write {}: {error}", temp.display()))?;
-    file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|error| {
-            let _ = fs::remove_file(&temp);
-            format!("could not write {}: {error}", temp.display())
-        })?;
+    // Unique per process and call: a fixed `.{name}.tmp-warp-flow` clobbers an
+    // attachment literally named `.{name}.tmp-warp-flow` when `name` follows it.
+    let (temp, mut file) = loop {
+        let temp = path.with_file_name(format!(
+            ".{name}.tmp.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("could not write {}: {error}", temp.display())),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("could not write {}: {error}", temp.display()));
+    }
     fs::rename(&temp, path).map_err(|error| {
         let _ = fs::remove_file(&temp);
         format!("could not replace {}: {error}", path.display())
@@ -2925,6 +3013,237 @@ mod tests {
         );
         assert_eq!(fallback.title, "Warp Flow");
         assert_eq!(fallback.slug, "warp-flow");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_temp_named_attachment_and_its_base_both_survive_create() {
+        let dir = scratch("temp-collision");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        let first = Attachment {
+            name: ".a.tmp-warp-flow".to_owned(),
+            mime: "text/plain",
+            bytes: Arc::new(b"first attachment bytes".to_vec()),
+            image: None,
+        };
+        let second = Attachment {
+            name: "a".to_owned(),
+            mime: "text/plain",
+            bytes: Arc::new(b"second attachment bytes".to_vec()),
+            image: None,
+        };
+        let key = create_issue(&repo, "Temp names collide", &[first, second])
+            .expect("both attachments are written");
+        let issue = repo.join(".scratch").join(&key.id);
+        assert_eq!(
+            fs::read(issue.join("attachments/.a.tmp-warp-flow")).expect("dotfile attachment"),
+            b"first attachment bytes"
+        );
+        assert_eq!(
+            fs::read(issue.join("attachments/a")).expect("plain attachment"),
+            b"second attachment bytes"
+        );
+        let spec = fs::read_to_string(issue.join("spec.md")).expect("spec.md");
+        assert!(
+            spec.contains("[attachments/.a.tmp-warp-flow](attachments/.a.tmp-warp-flow)"),
+            "{spec}"
+        );
+        assert!(spec.contains("[attachments/a](attachments/a)"), "{spec}");
+        assert!(
+            !issue.join("attachments/.tmp-a.tmp-warp-flow").exists(),
+            "no leftover temp files"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_characters_in_attachment_names_are_refused() {
+        let dir = scratch("control-name");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        for name in ["a\nb.md", "a\rb.md", "a\0b.md", "a\tb.md", "\u{7}bell"] {
+            let error = create_issue(&repo, "Control characters", &[attachment(name)])
+                .expect_err("control characters are refused");
+            assert!(
+                error.contains("contains a control or line-break character"),
+                "{name:?}: {error}"
+            );
+        }
+        assert!(!repo.join(".scratch/control-characters").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_source_with_a_control_character_file_name_is_refused_before_create() {
+        let dir = scratch("source-control-name");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        let source_path = dir.join("line\nbreak.md");
+        fs::write(&source_path, "# Line break\n").expect("source file");
+        let source = Source::local(&source_path).expect("local source");
+        let error = create_issue_with_sources(&repo, "", &[], std::slice::from_ref(&source))
+            .expect_err("source attachment with newline is refused");
+        assert!(
+            error.contains("contains a control or line-break character"),
+            "{error}"
+        );
+        assert!(!repo.join(".scratch/line-break-md").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_link_labels_escape_brackets_without_changing_plain_names() {
+        let evil = attachment("a[b](c).md");
+        assert_eq!(
+            evil.markdown_reference(),
+            "[attachments/a\\[b\\](c).md](attachments/a%5Bb%5D%28c%29.md)"
+        );
+        let plain = attachment("foo.txt");
+        assert_eq!(
+            plain.markdown_reference(),
+            "[attachments/foo.txt](attachments/foo.txt)"
+        );
+    }
+
+    #[test]
+    fn a_multiline_source_title_folds_to_one_line_for_front_matter_and_heading() {
+        let dir = scratch("multiline-source-title");
+        let source = Source {
+            kind: SourceKind::LocalFile,
+            path: dir.join("stem"),
+            label: "stem".to_owned(),
+            title: "  First line\n\n   second line  \n third ".to_owned(),
+        };
+        let title = title_for_request_or_sources("", std::slice::from_ref(&source));
+        assert_eq!(title, "First line second line third");
+        assert!(!title.contains('\n'));
+        let spec = spec_document(&title, "", &[]);
+        assert!(
+            spec.starts_with(
+                "---\ntitle: First line second line third\n---\n# First line second line third\n"
+            ),
+            "{spec}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_creators_with_the_same_slug_all_get_their_own_folder() {
+        let dir = scratch("concurrent-slugs");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+
+        let repo_path = &repo;
+        let keys = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|index| {
+                    scope.spawn(move || {
+                        create_issue_with_naming(
+                            repo_path,
+                            &format!("Concurrent title\nThread {index}"),
+                            &[],
+                            &[],
+                            None,
+                            RunEffort::default(),
+                            RunNaming {
+                                title: Some("Shared title"),
+                                slug: None,
+                            },
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .expect("creator did not panic")
+                        .expect("run created")
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let mut ids: Vec<&str> = keys.iter().map(|key| key.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 8, "every creator got a distinct slug: {ids:?}");
+        for key in &keys {
+            assert!(
+                repo.join(".scratch")
+                    .join(&key.id)
+                    .join("spec.md")
+                    .is_file(),
+                "spec.md exists for {}",
+                key.id
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slug_allocation_skips_dangling_symlinks_and_plain_files() {
+        let dir = scratch("slug-symlink");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        let scratch_dir = repo.join(".scratch");
+        fs::create_dir_all(&scratch_dir).expect("scratch folder");
+        let target = scratch_dir.join("file-run");
+        fs::write(&target, "a plain file, not a folder\n").expect("plain file");
+        assert_eq!(unique_slug(&scratch_dir, "file-run"), "file-run-2");
+        let file_key = create_issue(&repo, "File run", &[]).expect("file collision gets -2");
+        assert_eq!(file_key.id, "file-run-2");
+
+        #[cfg(unix)]
+        {
+            let dangling = scratch_dir.join("link-run");
+            std::os::unix::fs::symlink(dir.join("does-not-exist"), &dangling)
+                .expect("dangling symlink");
+            assert_eq!(unique_slug(&scratch_dir, "link-run"), "link-run-2");
+            let link_key = create_issue(&repo, "Link run", &[]).expect("dangling symlink skipped");
+            assert_eq!(link_key.id, "link-run-2");
+            assert!(
+                fs::symlink_metadata(&dangling)
+                    .expect("dangling link still present")
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_ignored_paths_handles_output_larger_than_the_pipe_buffer() {
+        let dir = scratch("check-ignore-pipe");
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).expect("repository");
+        git(&repo, &["init", "--quiet"]);
+        fs::write(repo.join(".gitignore"), "ignored/\n").expect(".gitignore");
+
+        let mut candidates: Vec<PathBuf> = (0..20_000)
+            .map(|index| PathBuf::from(format!("ignored/document-{index:05}.md")))
+            .collect();
+        for index in 0..200 {
+            candidates.push(PathBuf::from(format!("kept/document-{index:03}.md")));
+        }
+
+        let ignored = git_ignored_paths(&repo, &candidates);
+        assert_eq!(ignored.len(), 20_000, "all ignored paths came back");
+        for index in (0..20_000).step_by(997) {
+            let expected = format!("ignored/document-{index:05}.md");
+            assert!(ignored.contains(&expected), "missing {expected}");
+        }
+        assert!(!ignored.contains("kept/document-000.md"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

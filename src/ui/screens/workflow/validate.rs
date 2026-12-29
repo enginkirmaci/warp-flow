@@ -305,17 +305,10 @@ fn field_of(finding: &Diagnostic) -> Option<&'static str> {
             }
         }
         "gate-cwd-invalid" => "cwd",
-        "non-harness-field" => {
-            if message.contains("agent") {
-                "agent"
-            } else if message.contains("model") {
-                "model"
-            } else if message.contains("effort") {
-                "effort"
-            } else {
-                "harness"
-            }
-        }
+        // The core message lists every non-harness field together ("names a
+        // harness, model, effort or agent"), so guessing from substrings always
+        // labels `agent`. Leave the field unset; the message names the fields.
+        "non-harness-field" => "",
         "agent-name-invalid" => "agent",
         "merge-not-per-task" => "per_task",
         "merge-carries-skill" | "non-harness-skill" | "harness-no-skill" => "skill",
@@ -393,6 +386,7 @@ fn carried_field(message: &str) -> Option<&'static str> {
         "harness",
         "model",
         "effort",
+        "disable_mcp",
         "mode",
         "push",
         "produces",
@@ -416,5 +410,59 @@ fn non_gate_field(message: &str) -> &'static str {
         "timeout_secs"
     } else {
         "command"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warp_flow_core::graph::Severity;
+
+    fn diagnostic(code: &'static str, message: &str) -> Diagnostic {
+        Diagnostic {
+            code,
+            severity: Severity::Error,
+            subject: "code".to_owned(),
+            message: message.to_owned(),
+            fix: "fix".to_owned(),
+        }
+    }
+
+    #[test]
+    fn non_harness_field_does_not_blame_agent_for_shared_message() {
+        let finding = diagnostic(
+            "non-harness-field",
+            "step `code` of kind `gate` names a harness, model, effort or agent",
+        );
+        assert_eq!(field_of(&finding), None);
+        let model_only = diagnostic(
+            "non-harness-field",
+            "step `code` of kind `gate` names model `m` (harness, model, effort or agent)",
+        );
+        assert_eq!(field_of(&model_only), None);
+    }
+
+    #[test]
+    fn step_id_reserved_maps_to_id() {
+        let finding = diagnostic("step-id-reserved", "step `code` uses a reserved id");
+        assert_eq!(field_of(&finding), Some("id"));
+    }
+
+    #[test]
+    fn disable_mcp_is_recognized_in_carried_field_findings() {
+        assert_eq!(
+            carried_field("step carries `disable_mcp`"),
+            Some("disable_mcp")
+        );
+        let finding = diagnostic(
+            "summary-carries-field",
+            "summary step carries `disable_mcp`",
+        );
+        assert_eq!(field_of(&finding), Some("disable_mcp"));
+        let finding = diagnostic(
+            "cleanup-carries-field",
+            "cleanup step carries `disable_mcp`",
+        );
+        assert_eq!(field_of(&finding), Some("disable_mcp"));
     }
 }

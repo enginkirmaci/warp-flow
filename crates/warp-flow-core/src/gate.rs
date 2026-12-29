@@ -276,21 +276,39 @@ fn execute(_gate: &Gate, _cwd: &Path, _limit: usize) -> Result<Executed> {
 /// value.
 #[cfg(any(unix, windows))]
 fn gate_environment(env: &[(String, String)]) -> Vec<(String, String)> {
-    use std::ffi::OsString;
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     env.iter()
         .map(|(key, value)| {
-            if key == "PATH" {
-                let mut paths = vec![std::path::PathBuf::from(value)];
-                paths.extend(std::env::split_paths(&inherited));
-                let joined =
-                    std::env::join_paths(paths).unwrap_or_else(|_| OsString::from(value.clone()));
-                (key.clone(), joined.to_string_lossy().into_owned())
+            let is_path = if cfg!(windows) {
+                key.eq_ignore_ascii_case("PATH")
+            } else {
+                key == "PATH"
+            };
+            if is_path {
+                (key.clone(), prepend_to_path(value, &inherited))
             } else {
                 (key.clone(), value.clone())
             }
         })
         .collect()
+}
+
+/// Prepend every non-empty directory in `value` to `inherited`, keeping
+/// `inherited` reachable. An empty or whitespace-only `value` prepends nothing;
+/// if `value` cannot be joined (for example a stray quote on Windows), the
+/// inherited `PATH` is kept rather than dropped.
+#[cfg(any(unix, windows))]
+fn prepend_to_path(value: &str, inherited: &std::ffi::OsStr) -> String {
+    let mut paths: Vec<std::path::PathBuf> = if value.trim().is_empty() {
+        Vec::new()
+    } else {
+        std::env::split_paths(value)
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect()
+    };
+    paths.extend(std::env::split_paths(inherited));
+    let joined = std::env::join_paths(&paths).unwrap_or_else(|_| inherited.to_os_string());
+    joined.to_string_lossy().into_owned()
 }
 
 /// The shell command for `line`, ready for `spawn`.
@@ -658,5 +676,53 @@ mod tests {
             report.tail
         );
         assert!(report.tail.contains("<redacted>"), "{:?}", report.tail);
+    }
+
+    #[test]
+    fn path_env_prepends_all_directories_and_preserves_inherited() {
+        let inherited = std::ffi::OsStr::new("/usr/bin:/bin");
+        let multi = prepend_to_path("/opt/toolchain/bin:/opt/node/bin", inherited);
+        let dirs: Vec<_> = std::env::split_paths(&multi).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/opt/toolchain/bin"),
+                PathBuf::from("/opt/node/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ],
+            "both prepended directories and inherited PATH survive"
+        );
+
+        let single = prepend_to_path("/opt/toolchain/bin", inherited);
+        let dirs: Vec<_> = std::env::split_paths(&single).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/opt/toolchain/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+
+        for empty in ["", "   ", ":"] {
+            assert_eq!(prepend_to_path(empty, inherited), "/usr/bin:/bin");
+        }
+
+        let with_empty_segment = prepend_to_path("/opt/a::/opt/b", inherited);
+        let dirs: Vec<_> = std::env::split_paths(&with_empty_segment).collect();
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/opt/a"),
+                PathBuf::from("/opt/b"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ],
+            "empty components never prepend a working-directory entry"
+        );
+
+        let pairs = gate_environment(&[("FOO".to_owned(), "bar".to_owned())]);
+        assert_eq!(pairs, vec![("FOO".to_owned(), "bar".to_owned())]);
     }
 }

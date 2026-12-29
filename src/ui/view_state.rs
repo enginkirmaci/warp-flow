@@ -593,24 +593,6 @@ impl ViewState {
         steps.first().cloned()
     }
 
-    /// Resolve one run's selected task against the tasks that still exist.
-    ///
-    /// The stored task wins while it is in `tasks`; otherwise `current` wins
-    /// when it is in `tasks`; otherwise the first task is used.
-    pub fn resolve_task<I>(&self, key: &RunKey, tasks: I, current: Option<u32>) -> Option<u32>
-    where
-        I: IntoIterator<Item = u32>,
-    {
-        let tasks: Vec<u32> = tasks.into_iter().collect();
-        if let Some(task) = self.selected_task(key).filter(|task| tasks.contains(task)) {
-            return Some(task);
-        }
-        if let Some(task) = current.filter(|task| tasks.contains(task)) {
-            return Some(task);
-        }
-        tasks.first().copied()
-    }
-
     /// Resolve the task selected inside one step.
     ///
     /// The step's own task wins, then the run's selected task, then `current`,
@@ -643,51 +625,6 @@ impl ViewState {
             return Some(task);
         }
         tasks.first().copied()
-    }
-
-    /// Resolve one run's selected file against the files that still exist.
-    ///
-    /// The stored file wins while it is in `files`; otherwise the first file
-    /// is used.
-    pub fn resolve_file<I, S>(&self, key: &RunKey, files: I) -> Option<String>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let files: Vec<String> = files
-            .into_iter()
-            .map(|file| file.as_ref().to_owned())
-            .collect();
-        if let Some(file) = self
-            .selected_file(key)
-            .filter(|selected| files.iter().any(|file| file.as_str() == *selected))
-        {
-            return Some(file.to_owned());
-        }
-        files.first().cloned()
-    }
-
-    /// Resolve one run's selected document against the documents that exist.
-    ///
-    /// The stored document wins while it is in `documents`; otherwise the
-    /// first document is used.
-    pub fn resolve_document<I, S>(&self, key: &RunKey, documents: I) -> Option<PathBuf>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<Path>,
-    {
-        let documents: Vec<PathBuf> = documents
-            .into_iter()
-            .map(|document| document.as_ref().to_owned())
-            .collect();
-        if let Some(document) = self.selected_document(key).filter(|selected| {
-            documents
-                .iter()
-                .any(|document| document.as_path() == *selected)
-        }) {
-            return Some(document.to_owned());
-        }
-        documents.first().cloned()
     }
 
     /// Forget one run's selections; the session-global rail and tab choices
@@ -842,22 +779,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_task_falls_back_to_current_then_first() {
-        let run = key("/tmp/repo", "demo");
-        let mut state = ViewState::new();
-        let tasks = [1, 2, 3];
-
-        assert_eq!(state.resolve_task(&run, tasks, Some(2)), Some(2));
-        assert_eq!(state.resolve_task(&run, tasks, Some(9)), Some(1));
-        assert_eq!(state.resolve_task(&run, tasks, None), Some(1));
-
-        state.select_task(&run, 3);
-        assert_eq!(state.resolve_task(&run, tasks, Some(2)), Some(3));
-        assert_eq!(state.resolve_task(&run, [1, 2], Some(2)), Some(2));
-        assert_eq!(state.resolve_task(&run, [] as [u32; 0], Some(2)), None);
-    }
-
-    #[test]
     fn missing_per_step_task_falls_back_through_run_current_and_first() {
         let run = key("/tmp/repo", "demo");
         let mut state = ViewState::new();
@@ -920,38 +841,17 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_and_document_selections_fall_back_to_the_first_available() {
+    fn file_and_document_selections_are_read_back_from_state() {
         let run = key("/tmp/repo", "demo");
         let mut state = ViewState::new();
-        let files = ["src/a.rs", "src/b.rs"];
-        let documents = ["spec.md", "tasks.md"];
 
-        assert_eq!(state.resolve_file(&run, files), Some("src/a.rs".to_owned()));
-        assert_eq!(
-            state.resolve_document(&run, documents),
-            Some(PathBuf::from("spec.md"))
-        );
+        assert_eq!(state.selected_file(&run), None);
+        assert_eq!(state.selected_document(&run), None);
 
         state.select_file(&run, "src/b.rs");
         state.select_document(&run, "tasks.md");
-        assert_eq!(state.resolve_file(&run, files), Some("src/b.rs".to_owned()));
-        assert_eq!(
-            state.resolve_document(&run, documents),
-            Some(PathBuf::from("tasks.md"))
-        );
-
-        // A file or document that left the scan or folder falls back to first.
-        assert_eq!(
-            state.resolve_file(&run, ["src/c.rs"]),
-            Some("src/c.rs".to_owned())
-        );
-        assert_eq!(
-            state.resolve_document(&run, ["run.md"]),
-            Some(PathBuf::from("run.md"))
-        );
-
-        assert_eq!(state.resolve_file(&run, [] as [&str; 0]), None);
-        assert_eq!(state.resolve_document(&run, [] as [&str; 0]), None);
+        assert_eq!(state.selected_file(&run), Some("src/b.rs"));
+        assert_eq!(state.selected_document(&run), Some(Path::new("tasks.md")));
     }
 
     #[test]
@@ -1035,10 +935,11 @@ mod tests {
             state.resolve_step(&b, ["plan", "build"], Some("plan")),
             Some("plan".to_owned())
         );
-        assert_eq!(state.resolve_task(&b, [1, 2, 3], Some(2)), Some(2));
+        assert_eq!(state.selected_task(&b), None);
+        assert_eq!(state.selected_file(&b), None);
         assert_eq!(
-            state.resolve_file(&b, ["src/b.rs"]),
-            Some("src/b.rs".to_owned())
+            state.resolve_step_task(&b, "review", [1, 2, 3], Some(2)),
+            Some(2)
         );
         assert_eq!(state.selected_document(&b), None);
 
@@ -1074,7 +975,7 @@ mod tests {
             state.resolve_step(&a, ["analyze", "review"], Some("review")),
             Some("review".to_owned())
         );
-        assert_eq!(state.resolve_task(&a, [1, 2], Some(2)), Some(2));
+        assert_eq!(state.selected_task(&a), None);
         assert_eq!(state.rail_view(&a), RailView::Steps);
         assert!(!state.group_expanded(&a, "Verify"));
         assert_eq!(state.selected_step(&b), Some("build"));
@@ -1166,8 +1067,8 @@ mod tests {
             Some("analyze".to_owned())
         );
         assert_eq!(
-            state.resolve_document(&run, ["/warp-flow-test/does-not-exist/spec.md"]),
-            Some(PathBuf::from("/warp-flow-test/does-not-exist/spec.md"))
+            state.selected_document(&run),
+            Some(Path::new("/warp-flow-test/does-not-exist/spec.md"))
         );
     }
 }

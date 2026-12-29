@@ -161,11 +161,12 @@ pub fn prepare_with_flow(issue: &Path, flow: Option<&str>) -> Result<Prepared> {
         workflow_path,
     } = resolve_source(issue, &repo.root, flow)?;
     workflow.validate()?;
+    validate_runtime_readiness(&workflow)?;
     // A workflow with nothing switched on would start and immediately succeed
     // without doing anything, which is the worst way to learn every step is off.
     if !workflow.has_enabled_step() {
         return Err(Error::Run(format!(
-            "{} has no enabled step; enable one in Repos › Workflow",
+            "{} has no enabled step; enable one in the flow editor (Repositories › Open flows)",
             workflow_path.display()
         )));
     }
@@ -500,7 +501,7 @@ impl Prepared {
     /// one, into the issue folder.
     ///
     /// A flow belongs to the repository and gathers revisions while runs drive;
-    /// a run reads the copy it started on, so a save in `Repos › Workflow` never
+    /// a run reads the copy it started on, so a save in the flow editor never
     /// changes the graph under a step that is already running. A folder that
     /// already carries a copy keeps it: that is the revision this run was
     /// started on. The policy copy (`<issue>/agents/<agent>.toml`) follows the
@@ -735,28 +736,75 @@ pub(crate) fn preflight_warnings(repo_root: &Path) -> Vec<String> {
     }
 }
 
-/// Reject a harness step whose skill this build does not ship, before any run.
+/// `(step_id, skill_name)` pairs for enabled steps whose declared `skill` this build does not ship.
+///
+/// This is the one canonical skill rule shared by [`prepare_with_flow`] and
+/// `doctor`: an enabled step's declared `skill` must resolve in
+/// `skill::document`. A disabled step is skipped: it will not run, so a skill
+/// this build does not ship is not a reason to refuse the run.
+pub fn missing_skills(workflow: &Workflow) -> Vec<(String, String)> {
+    workflow
+        .enabled_steps()
+        .filter_map(|step| {
+            let name = step.skill.as_deref()?;
+            skill::document(name)
+                .is_none()
+                .then(|| (step.id.clone(), name.to_owned()))
+        })
+        .collect()
+}
+
+/// Reject a step whose declared skill this build does not ship, before any run.
 ///
 /// The prompt carries the skill document itself (ADR-0008), so a name without
 /// one is a misconfigured workflow, not a session's problem: catching it here
 /// names the step a person can fix instead of spending three attempts on a
 /// session that goes looking for the document and runs out of time.
-///
-/// A disabled step is skipped: it will not run, so a skill this build does not
-/// ship is not a reason to refuse the run.
 fn check_skills(workflow: &Workflow) -> Result<()> {
-    for step in workflow.enabled_steps() {
-        let Some(name) = step.skill.as_deref() else {
-            continue;
-        };
-        if skill::document(name).is_none() {
-            return Err(Error::Run(format!(
-                "step `{}` names the skill `{name}`, which this build does not ship; \
-                 it ships: {}",
-                step.id,
-                skill::shipped()
-            )));
-        }
+    let missing = missing_skills(workflow);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let named = missing
+        .iter()
+        .map(|(step_id, name)| format!("step `{step_id}` names the skill `{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::Run(format!(
+        "{named}, which this build does not ship; it ships: {}",
+        skill::shipped()
+    )))
+}
+
+/// The run-readiness rules that are deliberately stricter than
+/// [`Workflow::validate`]: no unfilled `REPLACE:` placeholder on an enabled
+/// gate, no `timeout_secs = 0` on an enabled gate, and no colliding `produces`
+/// paths among enabled steps (`produces-reserved` is already in `validate` and
+/// checked here too for defense in depth).
+///
+/// Kept apart from `Workflow::validate` so the shipped authoring skeleton in
+/// `docs/flow-example/workflow.toml` still passes `validate()`. Both
+/// [`prepare_with_flow`] and `flows::import_flow` call this so `run` and
+/// `import` refuse the same runtime-breaking graphs.
+pub(crate) fn validate_runtime_readiness(workflow: &Workflow) -> Result<()> {
+    workflow.validate_no_placeholders()?;
+    let blocking: Vec<String> = workflow
+        .diagnostics()
+        .into_iter()
+        .filter(|finding| {
+            finding.severity.is_blocking()
+                && matches!(
+                    finding.code,
+                    "produces-collision"
+                        | "gate-timeout-zero"
+                        | "produces-reserved"
+                        | "replace-placeholder"
+                )
+        })
+        .map(|finding| finding.message)
+        .collect();
+    if !blocking.is_empty() {
+        return Err(Error::Workflow(blocking.join("; ")));
     }
     Ok(())
 }
@@ -1731,5 +1779,80 @@ agent = "{agent}"
                 .any(|warning| warning.contains(".scratch/") && warning.contains("not ignored")),
             "a repository without .gitignore yields the early warning: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn missing_skills_reports_only_enabled_steps_with_unshipped_skills() {
+        let workflow = Workflow::parse(
+            "schema = 3\nname = \"skills\"\nrevision = 1\n\n\
+             [[step]]\nid = \"one\"\nkind = \"harness\"\nskill = \"not-shipped-a\"\n\n\
+             [[step]]\nid = \"off\"\nkind = \"harness\"\nskill = \"not-shipped-b\"\nenabled = false\n\n\
+             [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"code\"\n",
+        )
+        .expect("workflow parses");
+        let missing = missing_skills(&workflow);
+        assert_eq!(
+            missing,
+            vec![("one".to_owned(), "not-shipped-a".to_owned())],
+            "one canonical rule over enabled steps"
+        );
+        let error = check_skills(&workflow).expect_err("unshipped skill refused");
+        let text = error.to_string();
+        assert!(text.contains("names the skill `not-shipped-a`"), "{text}");
+        assert!(text.contains("which this build does not ship"), "{text}");
+        assert!(text.contains(&skill::shipped()), "{text}");
+    }
+
+    #[test]
+    fn prepare_refuses_placeholders_zero_timeouts_and_produces_collisions() {
+        let cases = [
+            (
+                "schema = 3\nname = \"p\"\nrevision = 1\n\n[[step]]\nid = \"t\"\n\
+                 kind = \"gate\"\ncommand = \"REPLACE: test command\"\n",
+                "REPLACE:",
+            ),
+            (
+                "schema = 3\nname = \"z\"\nrevision = 1\n\n[[step]]\nid = \"t\"\n\
+                 kind = \"gate\"\ncommand = \"cargo test\"\ntimeout_secs = 0\n",
+                "timeout_secs = 0",
+            ),
+            (
+                "schema = 3\nname = \"c\"\nrevision = 1\n\n[[step]]\nid = \"a\"\n\
+                 kind = \"harness\"\nskill = \"code\"\nproduces = \"./out.md\"\n\n\
+                 [[step]]\nid = \"b\"\nkind = \"harness\"\nskill = \"review\"\nproduces = \"out.md\"\n",
+                "both write",
+            ),
+        ];
+        for (toml, needle) in cases {
+            let dir = TempDir::new();
+            let (_root, issue) = fixture(&dir);
+            let parsed = Workflow::parse(toml).expect("parses");
+            parsed
+                .validate()
+                .expect("Workflow::validate stays minimal (skeleton-compatible)");
+            fs::write(layout::pinned_workflow(&issue), toml).expect("pin");
+            let error = prepare(&issue).expect_err("prepare refuses the defect");
+            assert!(
+                error.to_string().contains(needle),
+                "expected `{needle}` in {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_enabled_step_error_names_the_flow_editor_not_workflow_page() {
+        let dir = TempDir::new();
+        let (_root, issue) = fixture(&dir);
+        fs::write(
+            layout::pinned_workflow(&issue),
+            "schema = 3\nname = \"implement\"\nrevision = 1\n\n[[step]]\n\
+             id = \"code\"\nkind = \"harness\"\nskill = \"code\"\nenabled = false\n",
+        )
+        .expect("pin");
+        let error = prepare(&issue).expect_err("nothing enabled");
+        let text = error.to_string();
+        assert!(text.contains("no enabled step"), "{text}");
+        assert!(text.contains("flow editor"), "{text}");
+        assert!(!text.contains("Repos › Workflow"), "{text}");
     }
 }

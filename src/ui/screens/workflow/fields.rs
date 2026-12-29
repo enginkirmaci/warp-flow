@@ -17,9 +17,9 @@ use warp_flow_core::graph::{
 };
 use warp_flow_core::isolation::{OutsideReason, propose_policy, sync_policy_to_flow};
 use warp_flow_core::repo_map::RepoMapMode;
-use warpui_kit_core::A11y as _;
 use warpui_kit_core::field;
 use warpui_kit_core::settings as kit;
+use warpui_kit_core::{A11y as _, tooltip::tooltip_text};
 
 use crate::store;
 use crate::theme;
@@ -675,6 +675,28 @@ impl WorkflowScreen {
                     .whitespace_normal()
                     .child(format!("The flow's agent policy cannot be used: {problem}")),
             );
+            section = section.child(
+                div()
+                    .text_size(px(theme::font_micro()))
+                    .text_color(theme::text_muted())
+                    .whitespace_normal()
+                    .child(
+                        "Save is paused until the policy is fixed outside the editor or removed. \
+                         Removing isolation deletes the broken policy file and clears the flow's \
+                         agent assignments.",
+                    ),
+            );
+            section = section.child(div().flex().flex_wrap().items_center().gap_x(px(6.)).child(
+                action_link(
+                    "flow-isolation-remove",
+                    "Remove isolation",
+                    Some(
+                        "Delete the broken agent policy for this flow and clear its agent \
+                             assignments.",
+                    ),
+                    cx.listener(|this, _, _, cx| this.remove_isolation(cx)),
+                ),
+            ));
         } else if let Some(info) = &self.isolation {
             let steps = info.policy.steps.join(", ");
             section = section.child(
@@ -1207,20 +1229,30 @@ impl WorkflowScreen {
                 cx.notify();
             }),
         ));
-        if !has_others {
+        let has_dangling = step
+            .named_dependencies()
+            .iter()
+            .any(|dependency| !others.contains(dependency));
+        if !has_others && !has_dangling {
             chips = chips.child(quiet_word("No other steps yet."));
         }
-        for id in others {
+        for id in others.iter() {
             let selected = step
                 .named_dependencies()
                 .iter()
-                .any(|dependency| dependency == &id);
+                .any(|dependency| dependency == id);
             let selector = format!("flow-step-depends-{id}");
             let value = id.clone();
+            let all_above = step.depends_on.is_none();
             chips = chips.child(step_chip(
                 selector,
                 id.clone(),
-                if selected {
+                if all_above {
+                    format!(
+                        "Waits for {id} via All above; press to name dependencies explicitly \
+                         (only {id})"
+                    )
+                } else if selected {
                     format!("Waits for {id}; press to stop waiting for it")
                 } else {
                     format!("Does not wait for {id}; press to wait for it")
@@ -1243,6 +1275,51 @@ impl WorkflowScreen {
                     cx.notify();
                 }),
             ));
+        }
+        // Entries in an explicit `depends_on` list that name no step in this
+        // graph (hand-edited TOML, a step deleted outside the editor) have no
+        // chip above. Draw each one in danger styling with its own chip so the
+        // person can remove just that name instead of resetting all deps.
+        if let Some(named) = step.depends_on.as_deref() {
+            let mut dangling: Vec<&str> = Vec::new();
+            for dependency in named {
+                if !others.contains(dependency) && !dangling.contains(&dependency.as_str()) {
+                    dangling.push(dependency.as_str());
+                }
+            }
+            for id in dangling {
+                let selector = format!("flow-step-depends-{id}");
+                let tooltip = format!("Unknown step {id}; press to remove it from dependencies");
+                let value = id.to_owned();
+                chips = chips.child(
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .a11y_button(tooltip.clone())
+                        .tooltip(tooltip_text(tooltip))
+                        .cursor_pointer()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::DANGER)
+                        .bg(theme::danger_bg())
+                        .text_size(px(theme::font_control()))
+                        .font_family(theme::code_font())
+                        .text_color(theme::DANGER)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let value = value.clone();
+                            this.edit_step(cx, |step| {
+                                if let Some(named) = step.depends_on.as_mut() {
+                                    named.retain(|dep| dep != &value);
+                                }
+                            });
+                            this.refill_fields(window, cx);
+                            cx.notify();
+                        }))
+                        .child(format!("{id} \u{00d7}")),
+                );
+            }
         }
         row.child(chips).into_any_element()
     }

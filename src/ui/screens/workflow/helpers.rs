@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, FontWeight, SharedString, Window, div, px};
 use warp_flow_core::graph::{Edge, Step, StepKind, Trigger, Workflow};
-use warpui_kit_core::controls::{self, BtnKind};
+use warpui_kit_core::controls;
 use warpui_kit_core::shell;
 use warpui_kit_core::{A11y, icon, motion, tooltip::tooltip_text};
 
@@ -521,6 +521,44 @@ pub(super) fn new_graph() -> Workflow {
     }
 }
 
+/// Rename step `index` to `new_id` and carry every graph reference to its old
+/// id along in the same mutation: explicit `depends_on` lists (leaving an
+/// omitted `None` and an empty `Some([])` untouched), loop edges' `to`,
+/// `on_conflict` and `on_gate_failed`. Returns the old id when a rename
+/// happened, or `None` when the index or value needed no change.
+pub(super) fn rename_step_references(
+    graph: &mut Workflow,
+    index: usize,
+    new_id: &str,
+) -> Option<String> {
+    let old_id = graph.steps.get(index)?.id.clone();
+    if old_id == new_id {
+        return None;
+    }
+    graph.steps[index].id = new_id.to_owned();
+    for step in &mut graph.steps {
+        if let Some(deps) = step.depends_on.as_mut() {
+            for dep in deps.iter_mut() {
+                if dep == &old_id {
+                    *dep = new_id.to_owned();
+                }
+            }
+        }
+        for edge in &mut step.edges {
+            if edge.to == old_id {
+                edge.to = new_id.to_owned();
+            }
+        }
+        if step.on_conflict.as_deref() == Some(old_id.as_str()) {
+            step.on_conflict = Some(new_id.to_owned());
+        }
+        if step.on_gate_failed.as_deref() == Some(old_id.as_str()) {
+            step.on_gate_failed = Some(new_id.to_owned());
+        }
+    }
+    Some(old_id)
+}
+
 /// The step's state as a pill: the run's reading of what that step did.
 pub(super) fn state_pill(state: StepState, step: &str) -> AnyElement {
     let (hue, glyph) = match state {
@@ -536,7 +574,7 @@ pub(super) fn state_pill(state: StepState, step: &str) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(5.))
-        .h(px(theme::CHIP_HEIGHT))
+        .h(px(theme::scaled(theme::CHIP_HEIGHT)))
         .px(px(8.))
         .rounded_full()
         .text_size(px(theme::font_meta()))
@@ -690,28 +728,6 @@ pub(super) fn icon_action(
         .into_any_element()
 }
 
-/// The one filled primary: the editor's Save.
-pub(super) fn primary_button(
-    id: &'static str,
-    label: &'static str,
-    enabled: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(SharedString::from(id))
-        .debug_selector(move || id.to_owned())
-        .child(controls::button(
-            format!("{id}-button"),
-            label,
-            BtnKind::Primary(theme::on_accent()),
-            theme::accent(),
-            theme::font_control(),
-            enabled,
-            on_click,
-        ))
-        .into_any_element()
-}
-
 /// The file's clock, as the Revisions card writes it: `19:06`.
 pub(super) fn time_of_day() -> String {
     let stamp = warp_flow_core::run::timestamp(SystemTime::now());
@@ -745,4 +761,57 @@ pub(super) fn save_repaired_workflow(
     let next = graph.next_revision();
     next.write(path)?;
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_step_references_carries_all_links_and_keeps_dependency_modes() {
+        let mut graph = new_graph();
+        let old_id = graph.steps[0].id.clone();
+        graph.steps[1].depends_on = Some(vec![old_id.clone(), "other".to_owned()]);
+        graph.steps[2].depends_on = Some(Vec::new());
+        graph.steps[3].depends_on = None;
+        graph.steps[1].edges = vec![Edge {
+            to: old_id.clone(),
+            when: Trigger::Blocked,
+            max: Some(1),
+            on_exhausted: None,
+        }];
+        graph.steps[4].on_conflict = Some(old_id.clone());
+        graph.steps[4].on_gate_failed = Some(old_id.clone());
+        // An explicit dependency on the step itself (not the target's own list)
+        // must also follow the rename.
+        graph.steps[0].depends_on = Some(vec![old_id.clone()]);
+
+        let renamed = rename_step_references(&mut graph, 0, "plan");
+        assert_eq!(renamed.as_deref(), Some(old_id.as_str()));
+        assert_eq!(graph.steps[0].id, "plan");
+        assert_eq!(
+            graph.steps[0].depends_on,
+            Some(vec!["plan".to_owned()]),
+            "references from the renamed step itself follow the new id"
+        );
+        assert_eq!(
+            graph.steps[1].depends_on,
+            Some(vec!["plan".to_owned(), "other".to_owned()])
+        );
+        assert_eq!(graph.steps[2].depends_on, Some(Vec::new()));
+        assert_eq!(graph.steps[3].depends_on, None, "All above stays omitted");
+        assert_eq!(graph.steps[1].edges[0].to, "plan");
+        assert_eq!(graph.steps[4].on_conflict.as_deref(), Some("plan"));
+        assert_eq!(graph.steps[4].on_gate_failed.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn rename_step_references_is_a_noop_for_same_id_or_missing_index() {
+        let mut graph = new_graph();
+        let before = graph.clone();
+        let id = graph.steps[0].id.clone();
+        assert_eq!(rename_step_references(&mut graph, 0, &id), None);
+        assert_eq!(rename_step_references(&mut graph, 999, "next"), None);
+        assert_eq!(graph, before);
+    }
 }

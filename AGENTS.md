@@ -134,9 +134,31 @@ deadline.
   look at, which is why the engine reads a `no` with no edge as a block and
   never as permission (ADR-0023). An answer that is neither yes nor no blocks
   the same way with a repair naming it; it is never read as approval or as
-  rejection (ADR-0023, D8).
+  rejection (ADR-0023, D8). When an invalid or unrecognized answer blocks a
+  question step, the engine reopens the bound question file to `state: open`
+  (same `nonce`, `answer` removed) while keeping `waiting_question` /
+  `waiting_nonce` binding, so a corrected answer in that same file is consumed
+  on resume rather than ignored in favor of a new `questions/NN.md`.
+- **Flow validation and authoring gates share one rule set**: `Workflow::validate`
+  refuses `produces` targeting `run.md` or `workflow.toml` (and summary writes
+  refuse engine-owned paths at runtime too) and step ids containing `-task-`
+  (which would collide `<step>-task-NN` evidence/session file names).
+  `prepare_with_flow` and `import_flow` also run `validate_runtime_readiness`
+  (`REPLACE:` placeholders, `produces-collision`, `gate-timeout-zero`), and
+  `prepare::missing_skills` is shared by `prepare`, `doctor` (`skill-missing`)
+  and the flow editor's live validation and Save. The flow editor's `save()`
+  also blocks zero enabled steps, unparseable `repo_map`/gate-timeout field
+  drafts (`field_issues`) and a broken on-disk policy (`isolation_problem`,
+  whose inspector offers **Remove isolation**), and refuses `save` while such
+  drafts/policy problems exist. `set_kind` clears `disable_mcp` on non-harness
+  kinds so the hidden switch never strands Save. Rerun from step un-completes
+  the transitive downstream closure (`step_downstream_closure`), and an open
+  task `**PR:**` merge refuses review reset/skip/rerun verbs.
 - **One step is one folder**: two sessions in one checkout would fight over the
-  index, so only `per_task` steps overlap.
+  index, so only `per_task` steps overlap. A run lock's owner line ends with
+  `· issue <canonical-path>`; issue-specific `running:` fields on another
+  issue are not treated as live when a different issue holds the lock.
+  `run.md` with `status: paused` omits `running:` and records `paused_at:`.
 - **A task's branch is recorded, not guessed**: the engine writes it on the
   task file's `**Branch:**` line and every later lookup reads that line.
 - **The scheduler thread is the only writer of the issue folder**; workers do
@@ -195,7 +217,11 @@ and its RAII `McpRestoreGuard` calls `mcp_set` with `enabled: true` on drop on
 every exit path (done, blocked, timeout, `?` error). If `mcp_set` fails — an
 older Warp Agent host that does not publish `mcp_set`, or a harness adapter
 without runtime MCP management such as `dsh` — the step fails closed and no
-session is created. The switch is runtime-only (no config file writes) and
+session is created. An explicit `ok:false` refusal from the door is clean and
+sends no compensating `mcp_set`; uncertain transport/timeout failures run one
+best-effort `mcp_set(true)` rollback before failing closed. `McpRestoreGuard`
+retries passive reconnect on a dead socket without ever calling
+`ensure_started`, and warns on stderr if restore still fails. The switch is runtime-only (no config file writes) and
 workspace-scoped: Warp Agent passes `location[directory]` to OpenCode's
 `/api/experimental/mcp/:server/disconnect|connect`, and Flow's one-checkout-one-
 step rule plus per-task worktrees keep concurrent steps apart. Non-`disable_mcp`

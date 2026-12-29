@@ -24,8 +24,8 @@ use crate::theme;
 use crate::ui::screens::placeholder;
 
 use super::helpers::{
-    action_link, empty_state, icon_action, kind_glyph, kind_word, mono_or_dash, primary_button,
-    quiet_word, state_pill, step_chip, value_word,
+    action_link, empty_state, icon_action, kind_glyph, kind_word, mono_or_dash, quiet_word,
+    state_pill, step_chip, value_word,
 };
 use super::validate;
 use super::{
@@ -99,7 +99,7 @@ impl WorkflowScreen {
             head = head.child(action_link(
                 "flow-workflow-add-end",
                 "At the end",
-                Some("Add a step that waits for the current leaves."),
+                Some("Add a step at the end that waits for every step above it"),
                 cx.listener(|this, _, _, cx| this.add_step(Place::End, cx)),
             ));
         }
@@ -338,6 +338,13 @@ impl WorkflowScreen {
                         }) else {
                             return;
                         };
+                        if this.selected != index {
+                            // The timeout draft input is refilled for the new
+                            // step, so an unparseable timeout draft on the old
+                            // step no longer has a field holding it.
+                            this.field_issues
+                                .retain(|issue| issue.code != super::TIMEOUT_DRAFT_CODE);
+                        }
                         this.selected = index;
                         this.focused_edge = None;
                         this.error = None;
@@ -546,14 +553,23 @@ impl WorkflowScreen {
                 self.can_move(1),
                 cx.listener(|this, _, _, cx| this.move_step(1, cx)),
             ));
-        let save_enabled = self.dirty;
+        let save_enabled = self.can_save() && !self.save_in_flight();
         actions = actions
-            .child(primary_button(
-                "flow-workflow-save",
-                "Save",
-                save_enabled,
-                cx.listener(|this, _, _, cx| this.save(cx)),
-            ))
+            .child(
+                div()
+                    .id(SharedString::from("flow-workflow-save"))
+                    .debug_selector(move || "flow-workflow-save".to_owned())
+                    .child(controls::button(
+                        "flow-workflow-save-button",
+                        "Save",
+                        BtnKind::Primary(theme::on_accent()),
+                        theme::accent(),
+                        theme::font_control(),
+                        save_enabled,
+                        cx.listener(|this, _, _, cx| this.save(cx)),
+                    ))
+                    .into_any_element(),
+            )
             .child(icon_action(
                 "flow-workflow-remove",
                 "Remove the step",
@@ -651,7 +667,7 @@ impl WorkflowScreen {
                         "a save appends a revision; a run keeps the revision it started on",
                     )),
             );
-        if self.dirty {
+        if self.dirty || self.has_field_draft() {
             head = head.child(
                 div()
                     .debug_selector(|| "flow-workflow-dirty".into())
@@ -672,9 +688,15 @@ impl WorkflowScreen {
                  below is unsaved work; Save writes it over the broken file as the next revision."
                     .to_owned()
             } else {
-                "This run has no workflow.toml yet: Save writes the shape below as the first \
-                 revision."
-                    .to_owned()
+                if self.run.is_some() {
+                    "This run has no workflow.toml pin yet: Save writes the shape below as the \
+                     first revision."
+                        .to_owned()
+                } else {
+                    "This flow has no file yet: Save writes the shape below as its first \
+                     revision."
+                        .to_owned()
+                }
             };
             body = body.child(
                 div()
@@ -715,6 +737,34 @@ impl WorkflowScreen {
             )
             .into_any_element(),
         );
+        // `per_task` runs one session per task in its own worktree. Merge is
+        // always per task by schema and summary/cleanup are never per task, so
+        // the switch only appears where toggling it is a real choice.
+        if !matches!(
+            step.kind,
+            StepKind::Summary | StepKind::Cleanup | StepKind::Merge
+        ) {
+            body = body.child(
+                kit::switch_row_with_desc(
+                    "flow-step-per-task",
+                    "Per task",
+                    "flow-step-per-task",
+                    "Runs once per task in its own worktree; off runs once for the run",
+                    step.per_task,
+                    false,
+                    {
+                        let sheet = cx.entity();
+                        move |checked: &bool, _window, cx| {
+                            let checked = *checked;
+                            sheet.update(cx, |this, cx| {
+                                this.edit_step(cx, |step| step.per_task = checked);
+                            });
+                        }
+                    },
+                )
+                .into_any_element(),
+            );
+        }
         let mut rows: Vec<(&'static str, &'static str, Option<Entity<InputState>>)> =
             vec![("Id", "id", fields.as_ref().map(|fields| fields.id.clone()))];
         if step.kind == StepKind::Harness {
@@ -931,7 +981,7 @@ impl WorkflowScreen {
         let unsaved = self.has_unsaved_edits();
         let status = if saving {
             "Saving…"
-        } else if self.dirty {
+        } else if unsaved {
             "Unsaved changes"
         } else {
             "All changes saved"
@@ -988,7 +1038,7 @@ impl WorkflowScreen {
                     .role(gpui::Role::Status)
                     .aria_label(status)
                     .text_size(px(theme::font_sub()))
-                    .text_color(if self.dirty {
+                    .text_color(if unsaved {
                         theme::WARN
                     } else {
                         theme::text_muted()
@@ -1006,12 +1056,21 @@ impl WorkflowScreen {
             .child(div().flex_1())
             .child(undo)
             .child(discard)
-            .child(primary_button(
-                "flow-workflow-page-save",
-                "Save",
-                can_save,
-                cx.listener(|this, _, _, cx| this.save_from_shortcut(cx)),
-            ))
+            .child(
+                div()
+                    .id(SharedString::from("flow-workflow-page-save"))
+                    .debug_selector(move || "flow-workflow-page-save".to_owned())
+                    .child(controls::button(
+                        "flow-workflow-page-save-button",
+                        "Save",
+                        BtnKind::Primary(theme::on_accent()),
+                        theme::accent(),
+                        theme::font_control(),
+                        can_save,
+                        cx.listener(|this, _, _, cx| this.save_from_shortcut(cx)),
+                    ))
+                    .into_any_element(),
+            )
             .into_any_element()
     }
 
@@ -1138,7 +1197,7 @@ impl WorkflowScreen {
             body = body.child(empty_state(
                 "icons/icon-flow.svg",
                 "No steps",
-                "This run has no workflow to read.",
+                "This run has no flow to read.",
             ));
         }
         body = body.child(self.render_read_only_note(missing));
@@ -1613,7 +1672,7 @@ impl WorkflowScreen {
                     .items_start()
                     .gap(px(6.))
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.4))
+                    .line_height(relative(1.45))
                     .text_color(if issue.blocking {
                         theme::DANGER
                     } else {
@@ -1753,7 +1812,7 @@ impl WorkflowScreen {
         let identity = self.flow_identity();
         let title = match identity {
             Some(identity) => format!("Repair flow `{identity}`"),
-            None => "Repair the workflow file".to_owned(),
+            None => "Repair the flow file".to_owned(),
         };
         let mut panel = div()
             .id("flow-workflow-unreadable")

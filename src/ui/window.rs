@@ -45,6 +45,7 @@ use crate::ui::history::History;
 use crate::ui::repo_flows::RepoFlowsEvent;
 use crate::ui::repos_add::{ReposAddEvent, ReposAddPage};
 use crate::ui::run::run_rail;
+use crate::ui::run::run_triage::TriagePendingAction;
 use crate::ui::screens::settings::SettingsGroup;
 use crate::ui::screens::{Screen, ScreenRepo, ScreenRun, Screens};
 use crate::ui::view_state::{RunTab, ViewState};
@@ -248,6 +249,8 @@ enum FlowGuardAction {
     OpenRunTemplate(PathBuf),
     /// Opening a run from a row or card.
     OpenRun(RunKey),
+    /// The palette's **New run** command.
+    NewRun(PathBuf),
     /// Opening the Add repository page over the editor.
     AddRepo,
     /// Closing the window.
@@ -328,6 +331,7 @@ pub(crate) struct ViewSnapshot {
     pub(crate) attention_first: bool,
     pub(crate) query: String,
     pub(crate) list_hidden: bool,
+    pub(crate) list_narrow_override: Option<bool>,
     pub(crate) view_state: ViewState,
     pub(crate) overlay: OverlayId,
     pub(crate) board_scroll: gpui::Point<gpui::Pixels>,
@@ -349,6 +353,7 @@ impl PartialEq for ViewSnapshot {
             && self.attention_first == other.attention_first
             && self.query == other.query
             && self.list_hidden == other.list_hidden
+            && self.list_narrow_override == other.list_narrow_override
             && self.view_state == other.view_state
             && self.overlay == other.overlay
     }
@@ -435,10 +440,17 @@ pub(crate) struct RunScreenState {
     /// The explicit read-only "Explain this failure" action: passive Agent
     /// availability, at most one request, and its result or named error.
     pub explain: crate::ui::run_explain::ExplainState,
-    /// The Run screen's read-only preflight report, cached by the run's own
-    /// visible facts so a frame does not re-run git. It resets with the pane.
-    pub preflight: crate::ui::preflight::PreflightCache,
+    /// Async Run-screen preflight: (in-flight key, last completed `(key, report)`).
+    pub preflight_cache: RunPreflightCacheCell,
 }
+
+type RunPreflightCacheCell = RefCell<(
+    Option<crate::ui::preflight::RunPreflightKey>,
+    Option<(
+        crate::ui::preflight::RunPreflightKey,
+        warp_flow_core::doctor::DoctorReport,
+    )>,
+)>;
 
 impl RunScreenState {
     /// Forget everything the previous run left on screen.
@@ -485,6 +497,15 @@ pub(crate) struct RepoMenuState {
     pub path: PathBuf,
     pub at: gpui::Point<gpui::Pixels>,
     pub remove_armed: bool,
+}
+
+/// One board card's context menu: which run card, where the pointer opened
+/// it, and the roving keyboard cursor over its enabled rows.
+#[derive(Clone, Debug)]
+pub(crate) struct BoardCardMenuState {
+    pub key: RunKey,
+    pub at: gpui::Point<gpui::Pixels>,
+    pub cursor: usize,
 }
 
 pub struct FlowApp {
@@ -597,6 +618,8 @@ pub struct FlowApp {
     /// keyboard while it is.
     pub(crate) shortcuts_open: bool,
     pub(crate) shortcuts_focus: FocusHandle,
+    /// The focus handle the sheet took focus from, restored when it closes.
+    pub(crate) shortcuts_return_focus: Option<FocusHandle>,
     /// Whether the person folded the list pane away (`Ctrl+\`, or the title
     /// bar's toggle). This is the preference: the Runs list also folds away on
     /// its own below [`theme::AUTO_FOLD_WIDTH`] without changing it.
@@ -658,6 +681,9 @@ pub struct FlowApp {
     pub(crate) repo_menu: Option<RepoMenuState>,
     /// The context menu's keyboard owner: Escape closes it.
     pub(crate) repo_menu_focus: FocusHandle,
+    /// The open board card context menu and its keyboard focus owner.
+    pub(crate) board_card_menu: Option<BoardCardMenuState>,
+    pub(crate) board_card_menu_focus: FocusHandle,
     /// Where each repository row was painted, so the Menu key can open the
     /// context menu at its row.
     pub(crate) repo_row_bounds: RowBounds,
@@ -869,6 +895,7 @@ impl FlowApp {
         let board_focus = cx.focus_handle();
         let runs_list_focus = cx.focus_handle();
         let repo_menu_focus = cx.focus_handle();
+        let board_card_menu_focus = cx.focus_handle();
         let repo_sort_focus = cx.focus_handle().tab_stop(true);
         let runs_new_focus = cx.focus_handle().tab_stop(true);
         let run_focus = cx.focus_handle().tab_stop(true);
@@ -1008,6 +1035,7 @@ impl FlowApp {
             text_menu,
             shortcuts_open: false,
             shortcuts_focus,
+            shortcuts_return_focus: None,
             list_hidden: false,
             list_narrow_override: None,
             list_width,
@@ -1029,6 +1057,8 @@ impl FlowApp {
             runs_new_focus,
             repo_menu: None,
             repo_menu_focus,
+            board_card_menu: None,
+            board_card_menu_focus,
             repo_row_bounds: Rc::new(RefCell::new(Vec::new())),
             selected_run: None,
             cursor: None,
@@ -1511,6 +1541,7 @@ impl FlowApp {
             attention_first: self.attention_first,
             query: self.query.clone(),
             list_hidden: self.list_hidden,
+            list_narrow_override: self.list_narrow_override,
             view_state: self.view_state.clone(),
             // The New run page is a route in the detail pane; the Open brief
             // dialog is an overlay on the Run tab. Both carry an identity so
@@ -1781,7 +1812,7 @@ impl FlowApp {
     fn go_back_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Back leaves the run pane like any other navigation: a dirty triage
         // draft asks before the view that owns it is dropped.
-        if self.triage_guard_dirty(cx) {
+        if self.triage_guard_dirty_for(TriagePendingAction::GoBack, cx) {
             return;
         }
         let Some(saved) = self.history.back() else {
@@ -1817,6 +1848,7 @@ impl FlowApp {
         self.attention_first = saved.attention_first;
         self.query = saved.query;
         self.list_hidden = saved.list_hidden;
+        self.list_narrow_override = saved.list_narrow_override;
         self.view_state = saved.view_state;
         self.board_scroll.set_offset(saved.board_scroll);
         self.run_scroll.set_offset(saved.run_scroll);
@@ -1873,6 +1905,29 @@ impl FlowApp {
             }
         } else {
             window.focus(&self.board_focus, cx);
+        }
+    }
+
+    /// Whether the Runs board is what the detail pane is showing. Only the
+    /// board (plus the Repos and Settings wrappers) tracks `board_focus`; the
+    /// open run panes and New run page track `run_focus` or `detail_focus`.
+    fn detail_shows_board(&self) -> bool {
+        self.section != Section::Runs
+            || (self.new_run.is_none()
+                && !(self.run_tab().is_some()
+                    && self
+                        .selected_run
+                        .as_ref()
+                        .is_some_and(|key| self.snapshot.find(key).is_some())))
+    }
+
+    /// Focus the open run's screen surface, or `board_focus` when the board
+    /// (or a non-Runs section detail wrapper) is actually on screen.
+    fn focus_detail_target(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_shows_board() {
+            window.focus(&self.board_focus, cx);
+        } else {
+            self.focus_screen(window, cx);
         }
     }
 
@@ -1938,7 +1993,7 @@ impl FlowApp {
                     return;
                 }
             }
-            window.focus(&self.board_focus, cx);
+            self.focus_detail_target(window, cx);
             return;
         }
         // Leaving the Runs section abandons an open New run page. The page's
@@ -2992,12 +3047,27 @@ impl FlowApp {
                 self.open_run_template_now(repo, window, cx);
             }
             FlowGuardAction::OpenRun(key) => self.open_run_now(key, window, cx),
+            FlowGuardAction::NewRun(repo) => self.open_new_run(repo, window, cx),
             FlowGuardAction::AddRepo => self.open_add_repo_now(window, cx),
             FlowGuardAction::CloseWindow => {
                 window.remove_window();
             }
         }
         cx.notify();
+    }
+
+    /// The New run navigation through the flow editor's unsaved-changes guard.
+    /// The guard's own continuation calls raw `open_new_run` once resolved.
+    pub(crate) fn open_new_run_guarded(
+        &mut self,
+        repo: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.flow_guard_blocks(FlowGuardAction::NewRun(repo.clone()), window, cx) {
+            return;
+        }
+        self.open_new_run(repo, window, cx);
     }
 
     /// Save from the guard dialog; the pending action resumes when it lands.
@@ -3214,6 +3284,7 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let scope_list_focused = self.runs_list_focus.is_focused(window);
         // Selecting a row behind the Add page leaves the page (discarding its
         // form) and lands on the selected repository's flow view. Opening the
         // page already pushed the view it replaced, so no second entry is
@@ -3242,7 +3313,9 @@ impl FlowApp {
         let leaving_flow_screen =
             self.section == Section::Repos && self.screen != Some(Screen::RepoFlows);
         if self.selected_repo == repo && !leaving_flow_screen && !closed_add {
-            window.focus(&self.board_focus, cx);
+            if !scope_list_focused {
+                self.focus_detail_target(window, cx);
+            }
             return;
         }
         if leaving_flow_screen && !closed_add {
@@ -3268,7 +3341,11 @@ impl FlowApp {
                 self.refresh_screens(Some(&mut *window), cx);
             }
         }
-        window.focus(&self.board_focus, cx);
+        // Keep keyboard focus on the scope list when it made the choice; never
+        // park focus on `board_focus` while a run pane is drawn over the board.
+        if !scope_list_focused {
+            self.focus_detail_target(window, cx);
+        }
     }
 
     /// The repository the window has selected, without a frame of its own,
@@ -3549,7 +3626,9 @@ impl FlowApp {
     fn open_run_now(&mut self, key: RunKey, window: &mut Window, cx: &mut Context<Self>) {
         // Switching to another run drops the triage draft of the open one: ask
         // first when it is dirty. Opening the same run is never a draft loss.
-        if self.selected_run.as_ref() != Some(&key) && self.triage_guard_dirty(cx) {
+        if self.selected_run.as_ref() != Some(&key)
+            && self.triage_guard_dirty_for(TriagePendingAction::SwitchRun(key.clone()), cx)
+        {
             return;
         }
         self.status.open = false;
@@ -3587,7 +3666,7 @@ impl FlowApp {
     /// then clear it. A scan that loses the run calls [`FlowApp::clear_detail`]
     /// directly so a scan change never invents a history entry.
     pub(crate) fn close_detail(&mut self, cx: &mut Context<Self>) {
-        if self.triage_guard_dirty(cx) {
+        if self.triage_guard_dirty_for(TriagePendingAction::CloseDetail, cx) {
             return;
         }
         if self.selected_run.is_some() || self.run_tab().is_some() {
@@ -3870,6 +3949,10 @@ impl FlowApp {
 
     /// The scroller's maximum offset, for the reveal probe.
     #[doc(hidden)]
+    pub fn action_error_for_probe(&self) -> Option<&str> {
+        self.run_ui.action_error.as_deref()
+    }
+
     pub fn board_max_offset_for_probe(&self) -> gpui::Point<gpui::Pixels> {
         self.board_scroll.max_offset()
     }
@@ -4052,14 +4135,6 @@ impl FlowApp {
         self.flow_guard.is_some()
     }
 
-    /// Why the guard's last Save failed, if it did, for probes.
-    #[doc(hidden)]
-    pub fn flow_guard_error_for_probe(&self) -> Option<&str> {
-        self.flow_guard
-            .as_ref()
-            .and_then(|guard| guard.error.as_deref())
-    }
-
     /// The confirmation's real rows, for probes.
     #[doc(hidden)]
     pub fn review_modal_content_for_probe(
@@ -4167,12 +4242,6 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn host_for_probe(&self) -> &Arc<Host> {
         &self.host
-    }
-
-    /// Why the last run action could not run, as the run screen shows it.
-    #[doc(hidden)]
-    pub fn run_action_error_for_probe(&self) -> Option<&str> {
-        self.run_ui.action_error.as_deref()
     }
 
     /// The Needs triage band's editable spec, once the raw read has built it.
@@ -4555,6 +4624,9 @@ impl Render for FlowApp {
             .flow_guard
             .is_some()
             .then(|| self.render_flow_guard(window, cx));
+        // The triage dirty-draft confirmation is a root overlay too: it must
+        // cover the whole window rather than scroll inside the triage band.
+        let triage_confirm = self.render_triage_confirm_overlay(window, cx);
         div()
             .size_full()
             .flex()
@@ -4593,6 +4665,83 @@ impl Render for FlowApp {
                 {
                     cx.stop_propagation();
                 }
+            }))
+            // Copy for read-only selections (diff/TextView text or a read-only
+            // LiveEditor): neither surface takes focus, so their own Copy
+            // action never dispatches. An Input context owns its own Copy and
+            // keeps Ctrl/Cmd+C untouched.
+            .on_key_down(
+                |event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut gpui::App| {
+                    let modifiers = event.keystroke.modifiers;
+                    if !event.keystroke.key.eq_ignore_ascii_case("c")
+                        || modifiers.shift
+                        || !(modifiers.control || modifiers.platform)
+                        || window
+                            .context_stack()
+                            .iter()
+                            .any(|context| context.contains("Input"))
+                    {
+                        return;
+                    }
+                    let selected = {
+                        let text = gpui_kit::base::TextSelection::selected_text(window, cx);
+                        (!text.is_empty())
+                            .then_some(text)
+                            .or_else(|| warpui_kit_markdown::read_only_selection_text(cx))
+                    };
+                    if let Some(text) = selected.filter(|text| !text.is_empty()) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        cx.stop_propagation();
+                    }
+                },
+            )
+            // Plain Escape on an open run's tabs (notably Changes and
+            // Documents, whose roots do not close the run themselves) closes
+            // the run through the one history-pushing seam. Bubble phase:
+            // child Esc handlers (run menu, overflow, file rail, brief,
+            // modals, editors) stop propagation before this runs.
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key != "escape"
+                    || modifiers.control
+                    || modifiers.platform
+                    || modifiers.alt
+                    || modifiers.shift
+                {
+                    return;
+                }
+                if this.section != Section::Runs
+                    || this.run_tab().is_none()
+                    || this.screen.is_none()
+                    || this.selected_run.is_none()
+                    || this.new_run.is_some()
+                    || this.add_repo.is_some()
+                    || this.palette.open
+                    || this.palette.confirm.is_some()
+                    || this.shortcuts_open
+                    || this.run_ui.run_menu_open
+                    || this.run_ui.review_modal.is_some()
+                    || this.run_ui.brief.is_some()
+                    || this.run_ui.triage.confirm.is_some()
+                    || this.flow_guard.is_some()
+                    || this.status.open
+                    || this.repo_menu.is_some()
+                    || this.board_card_menu.is_some()
+                    || this.repo_sort_open
+                    || this.about_license_open
+                    || this.triage_editor_focused(window, cx)
+                    || window
+                        .context_stack()
+                        .iter()
+                        .any(|context| context.contains("Input"))
+                {
+                    return;
+                }
+                this.close_detail(cx);
+                if this.selected_run.is_none() {
+                    window.focus(&this.board_focus, cx);
+                }
+                cx.stop_propagation();
             }))
             // A press anywhere but the armed row's Forget affordance leaves
             // that row alone; the affordance stops its own press, so it is the
@@ -4648,7 +4797,10 @@ impl Render for FlowApp {
             .children(brief)
             .children(review_modal)
             .children(flow_guard)
+            .children(triage_confirm)
             .children(self.render_repo_menu(cx))
+            .children(self.render_board_card_menu(cx))
+            .child(gpui_kit::base::TextSelectionLayer)
             .child(self.text_menu.clone())
             .when(self.list_resizing, |root| {
                 root.child(self.render_list_drag_overlay(cx))

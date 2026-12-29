@@ -533,11 +533,18 @@ impl FlowApp {
         cx: &mut Context<Self>,
     ) {
         if self.repo_menu.is_some() {
+            if event.keystroke.key == "escape"
+                || matches!(list_nav::list_key(event), Some(ListKey::Menu))
+            {
+                self.close_repo_menu(window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
         if self.repo_sort_open {
             if event.keystroke.key == "escape" {
                 self.repo_sort_open = false;
+                window.focus(&self.repo_sort_focus, cx);
                 cx.notify();
                 cx.stop_propagation();
             }

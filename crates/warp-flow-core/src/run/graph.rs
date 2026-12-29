@@ -406,17 +406,33 @@ pub(crate) fn step_downstream_closure(workflow: &Workflow, id: &str) -> Vec<Stri
     if !target.enabled {
         return Vec::new();
     }
+    // Same fixed point as `Workflow::downstream_of`: a step is downstream of
+    // `id` when its resolved dependencies touch anything already reached.
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    reached.insert(id.to_owned());
+    loop {
+        let mut added = false;
+        for step in &workflow.steps {
+            if !step.enabled || reached.contains(&step.id) {
+                continue;
+            }
+            if workflow
+                .resolve(step)
+                .iter()
+                .any(|dependency| reached.contains(dependency))
+            {
+                reached.insert(step.id.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
     workflow
         .steps
         .iter()
-        .filter(|step| {
-            step.enabled
-                && (step.id == id
-                    || workflow
-                        .resolve(step)
-                        .iter()
-                        .any(|dependency| dependency == id))
-        })
+        .filter(|step| step.enabled && reached.contains(&step.id))
         .map(|step| step.id.clone())
         .collect()
 }
@@ -896,11 +912,6 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let target = edge.to.clone();
         let budget = edge.budget();
         let rounds = self.edge_rounds(&step.id, edge, task) + 1;
-        // The durable round of the attempt that is taking the edge: the
-        // evidence and session archives number rounds over the whole run, so
-        // two edge rounds are distinct even though the attempt budget stays
-        // whole.
-        let round = self.durable_round(&step.id, task.map(|task| task.number), attempt);
         if rounds > budget {
             if edge.exhausted() == OnExhausted::Continue {
                 if edge_succeeds(edge.when) {
@@ -956,7 +967,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
             // The triggering failure is the record of why the last round did
             // not clear the loop; its repair lands before the budget's.
             if let Some(trigger_failure) = source.failure {
-                self.write_repair_round(step, task, attempt, round, trigger_failure, Some(budget))?;
+                self.write_repair_round(
+                    step,
+                    task,
+                    attempt,
+                    budget.min(rounds),
+                    trigger_failure,
+                    Some(budget),
+                )?;
             }
             // `Retry::Never` is what makes this the step's last attempt: the
             // loop has run its course, whatever the attempt budget still says.
@@ -970,7 +988,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // The round is within budget: the sender's findings repair (when the
         // trigger was a failure) lands before the row that moves the work back.
         if let Some(failure) = source.failure {
-            self.write_repair_round(step, task, attempt, round, failure, Some(budget))?;
+            self.write_repair_round(step, task, attempt, rounds, failure, Some(budget))?;
         }
         // A `sent-back` row records the round the edge took, not a spent
         // attempt: the column is the round's durable identity, so two rounds
@@ -1111,6 +1129,9 @@ impl<H: Harness + Send + 'static> Runner<H> {
         // A tampered pin is refused before any step can be driven; the record
         // and the pin are left untouched for a person (ADR-0031).
         crate::prepare::verify_pin_hashes(&self.issue, &document)?;
+        if self.policy.is_none() {
+            self.load_pinned_policy(&document)?;
+        }
         // A record-commit obligation is retried before anything can be driven
         // or reported closed (ADR-0032). It takes precedence over the closed
         // status a record may already carry: a failed closing commit is not a
@@ -1315,6 +1336,69 @@ impl<H: Harness + Send + 'static> Runner<H> {
             self.edge_floor = self.rows.len();
         }
         self.resumed = true;
+        Ok(())
+    }
+
+    /// Load the pinned agent policy under `<issue>/agents/` into `self.policy`
+    /// when the runner config did not supply one (for example a review action
+    /// resuming with `policy: None`).
+    ///
+    /// Only a `<agent-id>.toml` file whose stem equals its policy's `agent` and
+    /// that validates against this pinned workflow is adopted, so a stray
+    /// `policy.toml` or unrelated TOML is never mistaken for the run's policy.
+    /// `policy_hash` stays the recorded one when present (already verified by
+    /// `verify_pin_hashes`), or is filled from the loaded policy's content hash
+    /// so `write_run` keeps `policy:` and `policy_hash:` consistent.
+    fn load_pinned_policy(&mut self, document: &Document) -> Result<()> {
+        let folder = crate::layout::pinned_agents_dir(&self.issue);
+        let named_agent = document
+            .front
+            .get("policy")
+            .and_then(|value| value.split('@').next())
+            .map(str::trim)
+            .filter(|agent| !agent.is_empty());
+        if let Some(agent) = named_agent {
+            let path = crate::layout::pinned_policy(&self.issue, agent);
+            if path.is_file() {
+                let policy = Policy::read(&path)?;
+                if path.file_stem().and_then(|stem| stem.to_str()) == Some(policy.agent.as_str())
+                    && policy.validate(&self.workflow, &self.workflow.name).is_ok()
+                {
+                    if self.policy_hash.is_none() {
+                        self.policy_hash = Some(policy.content_hash());
+                    }
+                    self.policy = Some(policy);
+                    return Ok(());
+                }
+            }
+        }
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(Error::io(&folder, error)),
+        };
+        let mut found: Vec<Policy> = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|error| Error::io(&folder, error))?.path();
+            if !path.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+                continue;
+            }
+            let Ok(policy) = Policy::read(&path) else {
+                continue;
+            };
+            if path.file_stem().and_then(|stem| stem.to_str()) != Some(policy.agent.as_str()) {
+                continue;
+            }
+            if policy.validate(&self.workflow, &self.workflow.name).is_ok() {
+                found.push(policy);
+            }
+        }
+        if let [policy] = found.as_slice() {
+            if self.policy_hash.is_none() {
+                self.policy_hash = Some(policy.content_hash());
+            }
+            self.policy = Some(policy.clone());
+        }
         Ok(())
     }
 

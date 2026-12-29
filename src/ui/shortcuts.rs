@@ -21,9 +21,10 @@ impl FlowApp {
         }
         self.shortcuts_open = !self.shortcuts_open;
         if self.shortcuts_open {
+            self.shortcuts_return_focus = window.focused(cx);
             window.focus(&self.shortcuts_focus, cx);
         } else {
-            window.focus(&self.board_focus, cx);
+            self.restore_shortcuts_focus(window, cx);
         }
         cx.notify();
     }
@@ -31,8 +32,16 @@ impl FlowApp {
     fn close_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shortcuts_open {
             self.shortcuts_open = false;
-            window.focus(&self.board_focus, cx);
+            self.restore_shortcuts_focus(window, cx);
             cx.notify();
+        }
+    }
+
+    fn restore_shortcuts_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = self.shortcuts_return_focus.take() {
+            window.focus(&focus, cx);
+        } else {
+            self.focus_screen(window, cx);
         }
     }
 

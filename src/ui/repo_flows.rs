@@ -296,6 +296,7 @@ enum FlowDialog {
         agents: Vec<String>,
         remove_policy: bool,
         remove_machine: bool,
+        busy: bool,
         blocked: Option<String>,
         error: Option<String>,
     },
@@ -503,20 +504,6 @@ impl RepoFlowsView {
     #[doc(hidden)]
     pub fn composer_for_probe(&self) -> &Entity<FlowCompose> {
         &self.compose
-    }
-
-    /// Focus one flow card's overflow trigger, for the headless keyboard
-    /// probe of the menu and its Esc-returns-to-trigger behaviour.
-    #[doc(hidden)]
-    pub fn focus_flow_actions_for_probe(
-        &mut self,
-        path: &Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(handle) = self.flow_triggers.get(path).cloned() {
-            window.focus(&handle, cx);
-        }
     }
 
     /// The selected debris item ids while the debris card is ready.
@@ -861,6 +848,9 @@ impl RepoFlowsView {
     }
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.dialog, Some(FlowDialog::Delete { busy: true, .. })) {
+            return;
+        }
         if self.dialog.take().is_some() {
             window.focus(&self.root_focus, cx);
             cx.notify();
@@ -1097,6 +1087,7 @@ impl RepoFlowsView {
             agents,
             remove_policy: false,
             remove_machine: false,
+            busy: false,
             blocked,
             error: None,
         });
@@ -1126,14 +1117,26 @@ impl RepoFlowsView {
     }
 
     fn toggle_delete_policy(&mut self, cx: &mut Context<Self>) {
-        if let Some(FlowDialog::Delete { remove_policy, .. }) = &mut self.dialog {
+        if let Some(FlowDialog::Delete {
+            remove_policy,
+            busy,
+            ..
+        }) = &mut self.dialog
+            && !*busy
+        {
             *remove_policy = !*remove_policy;
             cx.notify();
         }
     }
 
     fn toggle_delete_machine(&mut self, cx: &mut Context<Self>) {
-        if let Some(FlowDialog::Delete { remove_machine, .. }) = &mut self.dialog {
+        if let Some(FlowDialog::Delete {
+            remove_machine,
+            busy,
+            ..
+        }) = &mut self.dialog
+            && !*busy
+        {
             *remove_machine = !*remove_machine;
             cx.notify();
         }
@@ -1271,49 +1274,86 @@ impl RepoFlowsView {
             FlowDialog::Delete {
                 flow,
                 id,
+                pins,
+                blocked,
                 remove_policy,
                 remove_machine,
+                busy,
                 ..
             } => {
-                match flows::delete_flow(
-                    &self.repo_path,
-                    &flow,
-                    DeleteFlowOptions { remove_policy },
-                ) {
-                    Ok(deleted) => {
-                        let mut notice = deleted
-                            .notice
-                            .clone()
-                            .unwrap_or_else(|| format!("Deleted flow `{}`.", deleted.id));
-                        if remove_machine {
-                            for agent in &deleted.agents {
-                                match crate::isolation_install::uninstall_agent(agent) {
-                                    Ok(()) => notice.push_str(&format!(
-                                        " Removed machine definitions for `{agent}`."
-                                    )),
-                                    Err(error) => notice.push_str(&format!(
-                                        " Could not remove machine definitions for `{agent}`: {error}."
-                                    )),
+                if busy || !pins.is_empty() || blocked.is_some() || id.is_empty() {
+                    return;
+                }
+                if let Some(FlowDialog::Delete { busy, error, .. }) = &mut self.dialog {
+                    *busy = true;
+                    *error = None;
+                }
+                let repo_path = self.repo_path.clone();
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            match flows::delete_flow(
+                                &repo_path,
+                                &flow,
+                                DeleteFlowOptions { remove_policy },
+                            ) {
+                                Ok(deleted) => {
+                                    let mut notice = deleted
+                                        .notice
+                                        .clone()
+                                        .unwrap_or_else(|| format!("Deleted flow `{}`.", deleted.id));
+                                    if remove_machine {
+                                        for agent in &deleted.agents {
+                                            match crate::isolation_install::uninstall_agent(agent) {
+                                                Ok(()) => notice.push_str(&format!(
+                                                    " Removed machine definitions for `{agent}`."
+                                                )),
+                                                Err(error) => notice.push_str(&format!(
+                                                    " Could not remove machine definitions for `{agent}`: {error}."
+                                                )),
+                                            }
+                                        }
+                                    }
+                                    Ok((deleted, notice))
                                 }
+                                Err(error) => Err(error.to_string()),
+                            }
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        // Only settle into a dialog that is still this busy
+                        // delete confirmation.
+                        if !matches!(
+                            &view.dialog,
+                            Some(FlowDialog::Delete { busy: true, .. })
+                        ) {
+                            return;
+                        }
+                        match result {
+                            Ok((deleted, notice)) => {
+                                view.dialog = None;
+                                view.lifecycle_notice = Some(notice);
+                                window.focus(&view.root_focus, cx);
+                                cx.emit(RepoFlowsEvent::FlowAdded {
+                                    repo: view.repo_path.clone(),
+                                    id: deleted.id.clone(),
+                                    flow: deleted.source.clone(),
+                                    path: deleted.path.clone(),
+                                });
+                            }
+                            Err(message) => {
+                                if let Some(FlowDialog::Delete { busy, .. }) = &mut view.dialog {
+                                    *busy = false;
+                                }
+                                view.set_dialog_error(message);
                             }
                         }
-                        let _ = id;
-                        self.dialog = None;
-                        self.lifecycle_notice = Some(notice);
-                        window.focus(&self.root_focus, cx);
-                        cx.emit(RepoFlowsEvent::FlowAdded {
-                            repo: self.repo_path.clone(),
-                            id: deleted.id.clone(),
-                            flow: deleted.source.clone(),
-                            path: deleted.path.clone(),
-                        });
                         cx.notify();
-                    }
-                    Err(error) => {
-                        self.set_dialog_error(error.to_string());
-                        cx.notify();
-                    }
-                }
+                    });
+                })
+                .detach();
             }
             FlowDialog::Export { .. } => {}
             FlowDialog::DebrisClean { ids, .. } => {
@@ -2551,6 +2591,7 @@ impl RepoFlowsView {
                 remove_machine,
                 blocked,
                 error,
+                busy,
                 ..
             } => {
                 let title = format!("Delete flow `{id}`");
@@ -2619,7 +2660,7 @@ impl RepoFlowsView {
                 if let Some(error) = error {
                     body = body.child(lifecycle_error(&error));
                 }
-                let enabled = pins.is_empty() && blocked.is_none() && !id.is_empty();
+                let enabled = pins.is_empty() && blocked.is_none() && !id.is_empty() && !busy;
                 let footer = shell::dialog_footer(
                     div()
                         .flex()
@@ -2629,7 +2670,7 @@ impl RepoFlowsView {
                             "flow-repo-delete-cancel",
                             "Cancel",
                             LifecycleButtonKind::Quiet,
-                            true,
+                            !busy,
                             cx,
                             |this, window, cx| this.close_dialog(window, cx),
                         ))
@@ -2966,7 +3007,7 @@ impl RepoFlowsView {
                         row = row.child(
                             div()
                                 .text_size(px(theme::font_micro()))
-                                .line_height(relative(1.35))
+                                .line_height(relative(1.45))
                                 .text_color(theme::text_muted())
                                 .whitespace_normal()
                                 .child(item.reason.clone()),
@@ -3122,7 +3163,7 @@ fn lifecycle_error(message: &str) -> AnyElement {
         .border_color(theme::DANGER)
         .bg(theme::well())
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_color(theme::DANGER)
         .whitespace_normal()
         .child(message.to_owned())
@@ -3139,7 +3180,7 @@ fn lifecycle_status(selector: &'static str, message: &str) -> AnyElement {
         .w_full()
         .min_w_0()
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_color(theme::OK)
         .whitespace_normal()
         .child(message.to_owned())
@@ -3162,7 +3203,7 @@ fn lifecycle_alert(selector: &'static str, message: &str) -> AnyElement {
         .border_color(theme::DANGER)
         .bg(theme::well())
         .text_size(px(theme::font_sub()))
-        .line_height(relative(1.4))
+        .line_height(relative(1.45))
         .text_color(theme::DANGER)
         .whitespace_normal()
         .child(message.to_owned())
@@ -3229,7 +3270,9 @@ fn lifecycle_button(
         .child(label);
     button = match kind {
         LifecycleButtonKind::Primary => button.bg(theme::accent()).text_color(theme::on_accent()),
-        LifecycleButtonKind::Danger => button.bg(theme::DANGER).text_color(theme::on_accent()),
+        LifecycleButtonKind::Danger => button
+            .bg(theme::DANGER)
+            .text_color(warpui_kit_core::palette::ON_DANGER),
         LifecycleButtonKind::Quiet => button
             .border_1()
             .border_color(theme::line_strong())

@@ -28,6 +28,7 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use warp_flow_core::doctor::DoctorReport;
 use warp_flow_core::graph::Workflow;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{A11y as _, FontTokens, controls, field, fonts, icon, shell};
@@ -48,7 +49,7 @@ use crate::theme;
 use crate::ui::plural;
 use crate::ui::run_help::{self, ChecklistState};
 use crate::ui::source_preview::{self, PreviewKind};
-use crate::ui::window::{FlowApp, repo_label};
+use crate::ui::window::{FlowApp, Section, repo_label};
 
 /// The history overlay key while the New run page is the detail route.
 pub(crate) const NEW_RUN_OVERLAY: &str = "new-run";
@@ -299,6 +300,68 @@ fn next_form_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Why a resolved graph cannot be pinned by `prepare` at Start: unfilled
+/// `REPLACE:` gate placeholders, zero enabled steps, an unshipped skill on an
+/// enabled step (the shared `prepare::missing_skills` rule), or a blocking
+/// `validate_runtime_readiness` diagnostic that `Workflow::validate` alone
+/// leaves as a lint. One pure gate shared by Create and the flow UI.
+fn flow_pin_problem(graph: &Workflow) -> Option<String> {
+    if let Err(error) = graph.validate_no_placeholders() {
+        return Some(format!(
+            "The selected flow still has an unfilled REPLACE: gate command ({error}). Edit the \
+             flow and write its own commands"
+        ));
+    }
+    if !graph.has_enabled_step() {
+        return Some(format!(
+            "Flow `{}` has no enabled step; enable at least one step in the flow editor",
+            graph.name
+        ));
+    }
+    let missing = warp_flow_core::prepare::missing_skills(graph);
+    if !missing.is_empty() {
+        let named = missing
+            .iter()
+            .take(3)
+            .map(|(step, skill)| format!("step `{step}` names `{skill}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!(
+            "Flow `{}` uses skills this build does not ship ({named}); set a shipped skill or \
+             disable the step in the flow editor",
+            graph.name
+        ));
+    }
+    let blocking: Vec<String> = graph
+        .diagnostics()
+        .into_iter()
+        .filter(|finding| {
+            finding.severity.is_blocking()
+                && matches!(
+                    finding.code,
+                    "produces-collision" | "produces-reserved" | "gate-timeout-zero"
+                )
+        })
+        .map(|finding| finding.message)
+        .collect();
+    (!blocking.is_empty()).then(|| blocking.join("; "))
+}
+
+/// The checkout branch line on New run. Reads the doctor report's real branch
+/// rather than assuming `main`; never claims `main` before a report exists.
+fn new_run_branch_label(report: Option<&DoctorReport>) -> String {
+    let Some(report) = report else {
+        return "Branch: checking…".to_owned();
+    };
+    if report.detached {
+        return "Branch: detached HEAD".to_owned();
+    }
+    match report.branch.as_deref() {
+        Some(branch) if !branch.is_empty() => format!("Base branch: {branch}"),
+        _ => "Branch: checking…".to_owned(),
+    }
+}
+
 /// The git root whose `README.md` and `docs/**/*.md` the document picker
 /// offers; a repository configured by a subfolder still reads the checkout's
 /// documents, like it writes the checkout's `.scratch/`.
@@ -338,6 +401,8 @@ impl FlowApp {
             form.effort_choice = None;
             form.breakdown_open = false;
             form.error = None;
+            form.preflight = None;
+            form.preflight_key = None;
         }
         self.update_new_run_document_rows();
         self.refresh_new_run_identity(window, cx);
@@ -404,7 +469,14 @@ impl FlowApp {
         if self.new_run.is_some() {
             return;
         }
+        // Snapshot the view being left (Settings, Repos or another detail)
+        // before switching to Runs, so Cancel/Back restore it exactly.
         self.push_history();
+        self.section = Section::Runs;
+        self.screen = None;
+        self.flow_route = None;
+        self.add_repo = None;
+        self.status.open = false;
         let request =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("What should the run do?"));
         // a keystroke changes the derived folder and arms Create
@@ -553,32 +625,30 @@ impl FlowApp {
 
     /// The flow the page would pin if Create ran now.
     ///
-    /// Only a flow the current scan offers as usable resolves: the default
-    /// when one exists, or an explicitly picked flow that is still in the
-    /// options. A repository with no flows, an unreadable flow set, a broken
-    /// default or multiple named flows with no choice resolved `None`, and
-    /// Create stays off: the engine refuses an unpinned Start, so creating one
-    /// would only turn a disabled button into a failed Start.
+    /// Only a flow the current scan offers as usable and that `prepare` would
+    /// pin resolves: the default when one exists, or an explicitly picked flow
+    /// that is still in the options and has placeholders, enabled steps and
+    /// shipped skills sorted out. A repository with no flows, an unreadable
+    /// flow set, a broken default or multiple named flows with no choice
+    /// resolved `None`, and Create stays off: the engine refuses an unpinned
+    /// Start, so creating one would only turn a disabled button into a failed
+    /// Start.
     fn new_run_flow_for_create(&self, form: &NewRunForm) -> Option<String> {
         let choices = self.new_run_flow_choices(&form.repo)?;
         let id = self.effective_new_run_flow(form, &choices)?;
-        self.new_run_flow_graph(&form.repo, &id)?
-            .validate_no_placeholders()
-            .ok()?;
-        Some(id)
+        let graph = self.new_run_flow_graph(&form.repo, &id)?;
+        flow_pin_problem(graph).is_none().then_some(id)
     }
 
     /// Why the resolved flow cannot be pinned yet: an enabled gate still
-    /// carries a `REPLACE:` placeholder, which Save/Add refuse too. `None`
-    /// when no flow resolves or the resolved graph has no placeholders.
-    fn new_run_flow_placeholder_problem(&self, form: &NewRunForm) -> Option<String> {
+    /// carries a `REPLACE:` placeholder, every step is disabled, or an enabled
+    /// step names an unshipped skill — the engine's own Start refusals. `None`
+    /// when no flow resolves or the resolved graph can be pinned.
+    fn new_run_flow_problem(&self, form: &NewRunForm) -> Option<String> {
         let choices = self.new_run_flow_choices(&form.repo)?;
         let id = self.effective_new_run_flow(form, &choices)?;
         let graph = self.new_run_flow_graph(&form.repo, &id)?;
-        graph
-            .validate_no_placeholders()
-            .err()
-            .map(|error| error.to_string())
+        flow_pin_problem(graph)
     }
 
     /// The flow currently shown as picked: the default while following it, or
@@ -910,8 +980,11 @@ impl FlowApp {
         for option in &choices.options {
             let is_default = choices.default.as_deref() == Some(option.id.as_str());
             let picked = selected.as_deref() == Some(option.id.as_str());
-            options =
-                options.child(self.render_new_run_flow_option(option, is_default, picked, cx));
+            let flow_ready = self
+                .new_run_flow_graph(&form.repo, &option.id)
+                .is_some_and(|graph| flow_pin_problem(graph).is_none());
+            options = options
+                .child(self.render_new_run_flow_option(option, is_default, picked, flow_ready, cx));
         }
         section = section.child(options);
         if let Some(note) = choices.note(form.flow_choice.id()) {
@@ -923,16 +996,13 @@ impl FlowApp {
                 theme::text_muted(),
             ));
         }
-        if let Some(problem) = self.new_run_flow_placeholder_problem(form) {
+        if let Some(problem) = self.new_run_flow_problem(form) {
             let repo = form.repo.clone();
+            let problem = problem.trim_end_matches('.');
             section = section
                 .child(flow_message(
-                    "flow-new-run-flow-placeholders",
-                    format!(
-                        "The selected flow still has an unfilled REPLACE: gate command: \
-                         {problem}. Edit the flow and write its own commands; Create run is off \
-                         until then."
-                    ),
+                    "flow-new-run-flow-unready",
+                    format!("{problem}; Create run is off until the flow is fixed."),
                     theme::WARN,
                 ))
                 .child(
@@ -1228,18 +1298,15 @@ impl FlowApp {
             );
         }
         let selected = self.effective_new_run_flow(form, &choices);
-        if let Some(problem) = self.new_run_flow_placeholder_problem(form) {
+        if let Some(problem) = self.new_run_flow_problem(form) {
             let repo = form.repo.clone();
+            let problem = problem.trim_end_matches('.');
             return Some(
                 section
                     .child(
                         body.child(flow_message(
-                            "flow-new-run-flow-placeholders",
-                            format!(
-                                "The selected flow still has an unfilled REPLACE: gate command: \
-                                 {problem}. Edit the flow and write its own commands; Create run \
-                                 is off until then."
-                            ),
+                            "flow-new-run-flow-unready",
+                            format!("{problem}; Create run is off until the flow is fixed."),
                             theme::WARN,
                         ))
                         .child(
@@ -1300,6 +1367,7 @@ impl FlowApp {
         option: &FlowOption,
         is_default: bool,
         picked: bool,
+        flow_ready: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = option.id.clone();
@@ -1315,6 +1383,9 @@ impl FlowApp {
         );
         if is_default {
             meta.push_str(" · default");
+        }
+        if !flow_ready {
+            meta.push_str(" · not ready");
         }
         div()
             .id(SharedString::from(selector))
@@ -1372,7 +1443,11 @@ impl FlowApp {
                 div()
                     .debug_selector(move || meta_debug.clone())
                     .text_size(px(theme::font_micro()))
-                    .text_color(theme::text_muted())
+                    .text_color(if flow_ready {
+                        theme::text_muted()
+                    } else {
+                        theme::WARN
+                    })
                     .child(meta),
             )
             .test_support()
@@ -1942,6 +2017,8 @@ impl FlowApp {
         configured
             && ready(request, &form.path_sources())
             && self.new_run_flow_for_create(form).is_some()
+            && crate::ui::preflight::new_run_create_preflight_blocker(form.preflight.as_ref())
+                .is_none()
     }
 
     /// Leave the New run page for `repo`'s flow view, where the manual
@@ -1973,13 +2050,6 @@ impl FlowApp {
             self.close_new_run(window, cx);
         }
         self.open_default_menu_editor(repo, window, cx);
-    }
-
-    /// Whether the open document picker is up, for the page's Esc precedence.
-    fn new_run_document_picker_open(&self, cx: &gpui::App) -> bool {
-        self.new_run
-            .as_ref()
-            .is_some_and(|form| form.document_picker.read(cx).is_open())
     }
 
     /// Close the open document picker without leaving the page; returns false
@@ -2135,12 +2205,15 @@ impl FlowApp {
 
     /// Refresh the page's read-only preflight when the repository, the
     /// selected flow or the scanned flow set moved. The report is the same
-    /// collected doctor the CLI prints; the cache lives on the form so a
-    /// render never runs git again for an unchanged page.
-    fn refresh_new_run_preflight(&mut self) {
+    /// collected doctor the CLI prints. `doctor` runs git subprocesses, so the
+    /// compute goes to the background executor; render keeps the last
+    /// completed report and never waits on git, and GPUI's test executor drives
+    /// this task to completion under `run_until_parked`.
+    fn refresh_new_run_preflight(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.new_run.as_ref() else {
             return;
         };
+        let form_id = form.id;
         let repo = form.repo.clone();
         let flow = self
             .new_run_flow_choices(&repo)
@@ -2172,18 +2245,38 @@ impl FlowApp {
             .unwrap_or_default();
         let key =
             crate::ui::preflight::new_run_preflight_key(&repo, flow.clone(), dirty, driver, flows);
-        if self
-            .new_run
-            .as_ref()
-            .is_some_and(|form| form.preflight_key.as_ref() == Some(&key))
-        {
+        if form.preflight_key.as_ref() == Some(&key) {
             return;
         }
-        let report = warp_flow_core::doctor::doctor_with_flow(&repo, flow.as_deref());
         if let Some(form) = self.new_run.as_mut() {
-            form.preflight_key = Some(key);
-            form.preflight = Some(report);
+            // Claim this key before spawning so repeated renders do not queue
+            // duplicate doctor runs; a newer key supersedes the result.
+            form.preflight_key = Some(key.clone());
         }
+        let background_repo = key.repo.clone();
+        let background_flow = key.flow.clone();
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move {
+                    warp_flow_core::doctor::doctor_with_flow(
+                        &background_repo,
+                        background_flow.as_deref(),
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(form) = this.new_run.as_mut()
+                    && form.id == form_id
+                    && form.preflight_key.as_ref() == Some(&key)
+                {
+                    form.preflight = Some(report);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The page itself: header with Back to runs, title/subtitle, Cancel and
@@ -2196,7 +2289,7 @@ impl FlowApp {
     ) -> AnyElement {
         self.ensure_new_run_preview(window, cx);
         self.update_new_run_document_rows();
-        self.refresh_new_run_preflight();
+        self.refresh_new_run_preflight(cx);
         let Some(form) = self.new_run.as_ref() else {
             return div().into_any_element();
         };
@@ -2392,10 +2485,7 @@ impl FlowApp {
                         div()
                             .debug_selector(|| "flow-new-run-branch".into())
                             .font_family(theme::code_font())
-                            .child(format!(
-                                "Base branch: {}",
-                                warp_flow_core::diff::BASE_BRANCH
-                            )),
+                            .child(new_run_branch_label(form.preflight.as_ref())),
                     )
                     .when(!repo_configured, |row| {
                         row.child(
@@ -3023,12 +3113,6 @@ impl FlowApp {
             .unwrap_or_default()
     }
 
-    /// Whether the document picker is open, for the headless probe.
-    #[doc(hidden)]
-    pub fn new_run_document_picker_open_for_probe(&self, cx: &gpui::App) -> bool {
-        self.new_run_document_picker_open(cx)
-    }
-
     /// The last inline error, for the headless probe.
     #[doc(hidden)]
     pub fn new_run_error_for_probe(&self) -> Option<String> {
@@ -3503,4 +3587,105 @@ pub(crate) fn button(app: &FlowApp, cx: &mut Context<FlowApp>) -> AnyElement {
                 .child("New run"),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report_with_branch(branch: Option<&str>, detached: bool) -> DoctorReport {
+        DoctorReport {
+            root: PathBuf::from("/tmp/repo"),
+            issue: None,
+            branch: branch.map(str::to_owned),
+            detached,
+            flow: None,
+            flow_revision: None,
+            flow_path: None,
+            findings: Vec::new(),
+        }
+    }
+
+    fn graph_with_step(step: &str) -> Workflow {
+        Workflow::parse(&format!(
+            "schema = 3\nname = \"implement\"\nrevision = 1\n\n[[step]]\n{step}\n"
+        ))
+        .expect("test workflow parses")
+    }
+
+    #[test]
+    fn branch_label_never_claims_main_before_or_beyond_the_report() {
+        assert_eq!(new_run_branch_label(None), "Branch: checking…");
+        assert_eq!(
+            new_run_branch_label(Some(&report_with_branch(Some("main"), false))),
+            "Base branch: main"
+        );
+        assert_eq!(
+            new_run_branch_label(Some(&report_with_branch(Some("develop"), false))),
+            "Base branch: develop"
+        );
+        assert_eq!(
+            new_run_branch_label(Some(&report_with_branch(None, true))),
+            "Branch: detached HEAD"
+        );
+        assert_eq!(
+            new_run_branch_label(Some(&report_with_branch(None, false))),
+            "Branch: checking…"
+        );
+    }
+
+    #[test]
+    fn flow_pin_accepts_a_shipped_enabled_harness_step() {
+        let graph = graph_with_step(
+            "id = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = false\n",
+        );
+        assert_eq!(flow_pin_problem(&graph), None);
+    }
+
+    #[test]
+    fn flow_pin_refuses_zero_enabled_steps() {
+        let graph = graph_with_step(
+            "id = \"code\"\nkind = \"harness\"\nskill = \"code\"\nper_task = false\nenabled = false\n",
+        );
+        let reason = flow_pin_problem(&graph).expect("all-disabled flow refused");
+        assert!(reason.contains("no enabled step"), "{reason}");
+    }
+
+    #[test]
+    fn flow_pin_refuses_unshipped_skills_but_ignores_disabled_ones() {
+        let graph = graph_with_step(
+            "id = \"code\"\nkind = \"harness\"\nskill = \"not-a-shipped-skill\"\nper_task = false\n",
+        );
+        let reason = flow_pin_problem(&graph).expect("missing skill refused");
+        assert!(reason.contains("not-a-shipped-skill"), "{reason}");
+        assert!(reason.contains("`code`"), "{reason}");
+
+        let disabled = graph_with_step(
+            "id = \"code\"\nkind = \"harness\"\nskill = \"not-a-shipped-skill\"\nper_task = false\n\
+             enabled = false\n",
+        );
+        // Zero enabled steps still refuses; a disabled bad skill itself is not
+        // named by `missing_skills` (and a second enabled step keeps it refused).
+        assert!(
+            !flow_pin_problem(&disabled)
+                .unwrap_or_default()
+                .contains("not-a-shipped-skill")
+        );
+        let mixed = Workflow::parse(
+            "schema = 3\nname = \"implement\"\nrevision = 1\n\n\
+             [[step]]\nid = \"analyze\"\nkind = \"harness\"\nskill = \"analyze\"\n\n\
+             [[step]]\nid = \"code\"\nkind = \"harness\"\nskill = \"not-a-shipped-skill\"\n\
+             enabled = false\n",
+        )
+        .expect("mixed workflow parses");
+        assert_eq!(flow_pin_problem(&mixed), None);
+    }
+
+    #[test]
+    fn flow_pin_still_refuses_replace_placeholders() {
+        let graph =
+            graph_with_step("id = \"test\"\nkind = \"gate\"\ncommand = \"REPLACE: cargo test\"\n");
+        let reason = flow_pin_problem(&graph).expect("placeholder refused");
+        assert!(reason.contains("REPLACE:"), "{reason}");
+    }
 }

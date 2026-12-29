@@ -1192,6 +1192,207 @@ fn the_board_layout_uses_minimum_lanes_sticky_repository_column_and_a_scrolling_
 }
 
 #[gpui_kit::gpui::test]
+fn an_unstarted_run_is_deletable_from_its_head_and_card_context_menu(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("unstarted-delete");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    seed_spec(
+        &repo_a,
+        "fresh",
+        "ready-for-agent",
+        "Fresh unstarted run",
+        "Body.",
+    );
+    let issue = repo_a.join(".scratch").join("fresh");
+    assert!(!issue.join("run.md").exists(), "fixture never started");
+
+    let (handle, _page) = open_app(cx, vec![repo_a.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    let card = cx.debug_bounds("flow-card-repo-a-fresh").expect("the card");
+    cx.simulate_click(card.center(), Modifiers::default());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-run-head-delete").is_some()
+            && cx.debug_bounds("flow-run-head-abandon").is_none(),
+        "an unstarted run's head offers Delete directly and no Abandon"
+    );
+    let back = cx.debug_bounds("flow-run-back").expect("the Back button");
+    cx.simulate_click(back.center(), Modifiers::default());
+    settle(cx);
+
+    let card = cx.debug_bounds("flow-card-repo-a-fresh").expect("the card");
+    let at = card.center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::default());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-board-card-menu").is_some()
+            && cx.debug_bounds("flow-card-menu-delete").is_some()
+            && cx.debug_bounds("flow-card-menu-abandon").is_none(),
+        "right-clicking an unstarted card opens its menu with Delete and no Abandon"
+    );
+
+    let delete = cx
+        .debug_bounds("flow-card-menu-delete")
+        .expect("Delete row");
+    cx.simulate_click(delete.center(), Modifiers::default());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-board-card-menu").is_none()
+            && cx.debug_bounds("flow-palette-confirm").is_some()
+            && issue.exists(),
+        "choosing Delete closes the menu and opens the confirmation before deleting"
+    );
+
+    let go = cx
+        .debug_bounds("flow-palette-confirm-go")
+        .expect("confirm button");
+    cx.simulate_click(go.center(), Modifiers::default());
+    settle(cx);
+    assert!(
+        !issue.exists() && cx.debug_bounds("flow-card-repo-a-fresh").is_none(),
+        "confirming removes the unstarted folder and its board card"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn board_card_context_menu_abandon_asks_in_the_modal_before_writing(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("card-abandon-menu");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    seed_spec(&repo_a, "held", "running", "A running record", "Body.");
+    seed_run(&repo_a, "held", "running", &[]);
+    let run_md = repo_a.join(".scratch").join("held").join("run.md");
+
+    let (handle, _page) = open_app(cx, vec![repo_a.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    let card = cx.debug_bounds("flow-card-repo-a-held").expect("the card");
+    let at = card.center();
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, Modifiers::default());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-card-menu-abandon").is_some()
+            && cx.debug_bounds("flow-card-menu-delete").is_none(),
+        "a paused card's context menu offers Abandon and not Delete"
+    );
+
+    let abandon = cx
+        .debug_bounds("flow-card-menu-abandon")
+        .expect("Abandon row");
+    cx.simulate_click(abandon.center(), Modifiers::default());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("flow-board-card-menu").is_none()
+            && cx.debug_bounds("flow-palette-confirm").is_some(),
+        "Abandon from the card menu closes the menu and opens the modal confirmation"
+    );
+
+    let cancel = cx
+        .debug_bounds("flow-palette-confirm-cancel")
+        .expect("Cancel button");
+    cx.simulate_click(cancel.center(), Modifiers::default());
+    settle(cx);
+    assert!(
+        std::fs::read_to_string(run_md)
+            .expect("run.md")
+            .contains("status: running"),
+        "cancelling the confirmation leaves the record untouched"
+    );
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
+fn wheel_overscroll_at_board_ends_keeps_repository_column_pinned(cx: &mut TestAppContext) {
+    let _guard = hold_home();
+    let home = scratch_home("sticky-overscroll");
+    cx.update(gpui_kit::init);
+    cx.update(theme::apply_kit_theme);
+
+    let repo_a = seed_repo(&home, "repo-a");
+    let repo_b = seed_repo(&home, "repo-b");
+    seed_spec(
+        &repo_a,
+        "moving",
+        "ready-for-agent",
+        "A moving run",
+        "Body.",
+    );
+    seed_run(&repo_a, "moving", "running", &[("code", "-", 1, "running")]);
+    seed_spec(&repo_b, "landed", "done", "A landed run", "Body.");
+    seed_run(&repo_b, "landed", "merged", &[("merge", "-", 1, "merged")]);
+
+    let (handle, page) = open_app(cx, vec![repo_a.clone(), repo_b.clone()]);
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.update(|window, _| window.activate_window());
+    settle(cx);
+
+    let repo_before = cx
+        .debug_bounds("flow-board-repo-cell-repo-a")
+        .expect("the repository cell");
+    let corner_before = cx
+        .debug_bounds("flow-board-corner")
+        .expect("the sticky lane-header corner");
+    let scroller = cx
+        .debug_bounds("flow-board-scroll")
+        .expect("the board scroller");
+    let max = page.read_with(cx, |page, _| page.board_max_offset_for_probe());
+    assert!(max.x > px(0.), "the board overflows horizontally: {max:?}");
+
+    // Walk toward the right end with wheel ticks, then keep scrolling past
+    // both ends. After every tick the painted repository cell and the sticky
+    // header corner must sit where they did at rest.
+    cx.simulate_mouse_move(scroller.center(), None, Modifiers::default());
+    for step in 0..18 {
+        let delta_x = if step < 9 { -120. } else { 120. };
+        cx.simulate_event(gpui::ScrollEvent {
+            position: scroller.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(delta_x), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+
+        let (offset, _) = page.read_with(cx, |page, _| page.board_scroll_for_probe());
+        let repo_after = cx
+            .debug_bounds("flow-board-repo-cell-repo-a")
+            .expect("the repository cell after scrolling");
+        let corner_after = cx
+            .debug_bounds("flow-board-corner")
+            .expect("the lane-header corner after scrolling");
+        assert!(
+            offset.x <= px(0.) && offset.x >= -max.x - px(1.),
+            "the painted board offset stays inside its range: offset {offset:?} max {max:?}"
+        );
+        assert!(
+            (repo_after.origin.x - repo_before.origin.x).abs() <= px(1.),
+            "wheel delta {delta_x} must not move the repository cell: before {repo_before:?} after {repo_after:?}"
+        );
+        assert!(
+            (corner_after.origin.x - corner_before.origin.x).abs() <= px(1.),
+            "wheel delta {delta_x} must not move the header corner: before {corner_before:?} after {corner_after:?}"
+        );
+    }
+
+    cleanup(home);
+}
+
+#[gpui_kit::gpui::test]
 fn wide_windows_grow_lanes_and_remove_horizontal_overflow(cx: &mut TestAppContext) {
     let _guard = hold_home();
     let home = scratch_home("wide");

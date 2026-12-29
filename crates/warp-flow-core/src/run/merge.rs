@@ -656,13 +656,19 @@ impl<H: Harness + Send + 'static> Runner<H> {
     }
 
     /// Remove the `merged` row this attempt wrote, when a push failure sends
-    /// the task back to unresolved. A row for an earlier attempt stays.
+    /// the task back to unresolved. A row for an earlier durable round stays.
+    ///
+    /// `record_row` writes `durable_round` (the `attempts/` high-water mark),
+    /// not the window `attempt`, into a merge row's third column. After a Retry
+    /// resets the window attempt to 1 the two diverge, so match on the durable
+    /// round computed before `register_failure` archives another attempt.
     fn remove_merged_row(&mut self, step: &Step, task: &Task, attempt: u32) {
+        let round = self.durable_round(&step.id, Some(task.number), attempt);
         if let Some(index) = self.rows.iter().rposition(|line| {
             LogRow::parse(line).is_some_and(|row| {
                 row.step == step.id
                     && row.task == Some(task.number)
-                    && row.attempt == attempt
+                    && row.attempt == round
                     && row.outcome == "merged"
             })
         }) {

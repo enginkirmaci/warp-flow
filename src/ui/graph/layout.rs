@@ -263,11 +263,6 @@ impl Layout {
         self.nodes.iter().find(|node| node.id == id)
     }
 
-    /// The node's index in the diagram, by step id.
-    pub fn index_of(&self, id: &str) -> Option<usize> {
-        self.nodes.iter().position(|node| node.id == id)
-    }
-
     /// The width the diagram column needs: the picture plus the air the
     /// scroller leaves around it.
     ///

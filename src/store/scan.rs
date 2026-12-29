@@ -608,7 +608,7 @@ fn scan_run(
     // step in flight reads the same as it always did.
     let step = run_doc
         .as_ref()
-        .and_then(|doc| doc.value("running"))
+        .and_then(|doc| doc.value("running").or_else(|| doc.value("paused_at")))
         .map(str::to_owned)
         .or_else(|| rows.last().map(|row| row.step.clone()))
         .unwrap_or_else(|| "—".to_owned());

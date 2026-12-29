@@ -131,18 +131,11 @@ pub(crate) enum DocumentKind {
     Question,
     Session,
     Repair,
-    /// `workflow.toml`, which the default list excludes. Callers that still
-    /// append the workflow row explicitly can label it with this kind.
-    #[allow(
-        dead_code,
-        reason = "the shared reader keeps the workflow kind for callers that include the explicit workflow row; Documents excludes it"
-    )]
-    Workflow,
 }
 
 impl DocumentKind {
-    /// The approved order of the real issue-folder documents. `Workflow` is
-    /// not part of the default document list.
+    /// The approved order of the real issue-folder documents. `workflow.toml`
+    /// is excluded by `kind_of` and is not part of the default list.
     pub(crate) const APPROVED: [Self; 8] = [
         Self::Spec,
         Self::Tasks,
@@ -154,8 +147,7 @@ impl DocumentKind {
         Self::Repair,
     ];
 
-    /// Where the kind sorts in the approved list; the workflow row sorts after
-    /// the real documents when a caller includes one.
+    /// Where the kind sorts in the approved list.
     fn rank(self) -> usize {
         Self::APPROVED
             .iter()
@@ -301,10 +293,6 @@ pub(crate) fn is_markdown(path: &Path) -> bool {
 
 /// Read one file whole. A missing file is `Ok(None)`; any other read failure
 /// is the path and reason, one line.
-#[allow(
-    dead_code,
-    reason = "the shared reader keeps single-file reads for callers that do not need the whole folder listing"
-)]
 pub(crate) fn read_text(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -432,7 +420,6 @@ fn document_for(
         },
         DocumentKind::Session => session_meta(&path, &text),
         DocumentKind::Repair => repair_meta(&path, &text),
-        DocumentKind::Workflow => return None,
     };
     Some(Document {
         path,
@@ -684,14 +671,6 @@ mod tests {
                     || file.relative.starts_with("elsewhere/")),
             "the workflow and attachments are not in the default document list"
         );
-        assert!(
-            !read
-                .files
-                .iter()
-                .any(|file| file.kind == DocumentKind::Workflow),
-            "no workflow kind comes from the reader"
-        );
-
         let spec = read
             .files
             .iter()

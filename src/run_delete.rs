@@ -1,11 +1,12 @@
-//! Deleting an abandoned run for good.
+//! Deleting an abandoned or never-started run for good.
 //!
 //! An abandoned run is a terminal record that still owns everything it wrote:
 //! the issue folder, the task worktrees, and the task branches. Deleting only
 //! the folder would leave worktrees and branches behind for a run that is no
 //! longer on the board, so this module removes the record's own debris first
-//! and the issue folder last. Only an `abandoned` record may be deleted; every
-//! other state keeps its record.
+//! and the issue folder last. A never-started folder (`run.md` absent) has no
+//! engine record yet and may be removed directly. Every other state keeps its
+//! record.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -14,12 +15,13 @@ use std::process::{Command, Output};
 
 use crate::store::{Run, RunState};
 
-/// The durable facts one abandoned run leaves to remove.
+/// The durable facts one deletable run leaves to remove.
 #[derive(Clone, Debug)]
 pub struct RunDelete {
     repo: PathBuf,
     issue: PathBuf,
     id: String,
+    has_run: bool,
     state: RunState,
     tasks: Vec<TaskWork>,
 }
@@ -45,6 +47,7 @@ impl RunDelete {
             repo: run.key.repo.clone(),
             issue: run.dir.clone(),
             id: run.key.id.clone(),
+            has_run: run.has_run,
             state: run.status,
             tasks: run
                 .task_rows
@@ -63,9 +66,6 @@ impl RunDelete {
     /// removed, the record stays so the person can see the error and retry
     /// instead of losing the run's trace while its debris remains.
     pub fn delete(self) -> Result<Deleted, String> {
-        if self.state != RunState::Abandoned {
-            return Err("Only an abandoned run can be deleted.".to_owned());
-        }
         if self.issue.file_name() != Some(OsStr::new(self.id.as_str())) {
             return Err(format!(
                 "Refusing to delete {}: it is not the run folder `{}`.",
@@ -78,6 +78,53 @@ impl RunDelete {
         {
             return Err(format!(
                 "Refusing to delete {}: it is not a plain folder.",
+                self.issue.display()
+            ));
+        }
+
+        // `self.state` came from an earlier scan: re-check at action time
+        // before touching any worktree, branch or folder, so a run resumed by
+        // the CLI or another window is never deleted under a live engine.
+        let repo_root = warp_flow_core::worktree::Repo::open(&self.repo)
+            .ok()
+            .map(|opened| opened.root);
+        if let Some(owner) = warp_flow_core::lock::run_driver(repo_root.as_deref(), &self.issue) {
+            return Err(format!(
+                "Refusing to delete {}: a live run lock is held by {owner}; wait until it stops.",
+                self.issue.display()
+            ));
+        }
+        // Decide from the record on disk at action time, never from the
+        // snapshot's `has_run`/`state` alone: the open screen can reach
+        // `abandoned` a scan before `snapshot` catches up, and an unstarted
+        // folder that gained a `run.md` must pass the abandoned gate.
+        if self.issue.join("run.md").is_file() {
+            let run_doc = warp_flow_core::Document::read(self.issue.join("run.md")).map_err(|error| {
+                format!(
+                    "Refusing to delete {}: could not read run.md to confirm it is still abandoned ({error}).",
+                    self.issue.display()
+                )
+            })?;
+            let fresh_status = run_doc.front.get("status").map(str::trim);
+            if fresh_status != Some("abandoned") {
+                return Err(format!(
+                    "Refusing to delete {}: run.md status is `{}`, not `abandoned`; only an abandoned or never-started run can be deleted.",
+                    self.issue.display(),
+                    fresh_status.unwrap_or("missing")
+                ));
+            }
+        } else if self.has_run
+            || matches!(
+                self.state,
+                RunState::Done
+                    | RunState::Merged
+                    | RunState::Abandoned
+                    | RunState::Wontfix
+                    | RunState::Running
+            )
+        {
+            return Err(format!(
+                "Refusing to delete {}: run.md is missing from a started run record.",
                 self.issue.display()
             ));
         }
@@ -248,12 +295,13 @@ mod tests {
     }
 
     fn git(cwd: &Path, args: &[&str]) -> Output {
-        Command::new("git")
+        let mut command = Command::new("git");
+        command
             .args(args)
             .current_dir(cwd)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .expect("git runs")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        warpui_kit_platform::process::hide_console(&mut command);
+        command.output().expect("git runs")
     }
 
     fn seed_repo(root: &Path) -> PathBuf {
@@ -281,9 +329,42 @@ mod tests {
             repo: repo.to_path_buf(),
             issue: issue.to_path_buf(),
             id: "demo".to_owned(),
+            has_run: state == RunState::Abandoned || state == RunState::Done,
             state,
             tasks,
         }
+    }
+
+    #[test]
+    fn deleting_an_unstarted_folder_removes_it_without_run_md() {
+        let root = scratch("unstarted");
+        let repo = seed_repo(&root);
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::write(issue.join("spec.md"), "---\ntitle: Demo\n---\n").expect("spec.md");
+        fs::write(issue.join("workflow.toml"), "version = 1\n").expect("flow pin");
+
+        let mut unstarted = target(&repo, &issue, RunState::ReadyForAgent, Vec::new());
+        unstarted.has_run = false;
+        unstarted.delete().expect("unstarted folder deletes");
+        assert!(!issue.exists(), "the unstarted issue folder is gone");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_unstarted_delete_refuses_when_run_md_appeared_since_the_scan() {
+        let root = scratch("unstarted-race");
+        let repo = seed_repo(&root);
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::write(issue.join("run.md"), "---\nstatus: running\n---\n").expect("run.md");
+
+        let mut stale = target(&repo, &issue, RunState::ReadyForAgent, Vec::new());
+        stale.has_run = false;
+        let error = stale.delete().expect_err("a started run is not deleted");
+        assert!(error.contains("run.md"), "{error}");
+        assert!(issue.exists(), "the started run's folder stays");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -352,11 +433,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_unstarted_flag_still_deletes_a_record_already_abandoned_on_disk() {
+        let root = scratch("stale-flag");
+        let repo = seed_repo(&root);
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::write(issue.join("run.md"), "---\nstatus: abandoned\n---\n").expect("run.md");
+
+        let mut stale = target(&repo, &issue, RunState::ReadyForAgent, Vec::new());
+        stale.has_run = false;
+        stale
+            .delete()
+            .expect("fresh disk run.md wins over stale has_run");
+        assert!(!issue.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_branch_named_main_is_never_deleted() {
         let root = scratch("main");
         let repo = seed_repo(&root);
         let issue = repo.join(".scratch/demo");
         fs::create_dir_all(&issue).expect("issue folder");
+        fs::write(issue.join("run.md"), "---\nstatus: abandoned\n---\n").expect("run.md");
         let error = target(
             &repo,
             &issue,
@@ -370,6 +469,67 @@ mod tests {
         .expect_err("main is protected");
         assert!(error.contains("protected"));
         assert!(issue.exists(), "the refused run's folder stays");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stale_abandoned_snapshot_is_refused_when_run_md_moved_on() {
+        let root = scratch("stale-status");
+        let repo = seed_repo(&root);
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::write(issue.join("run.md"), "---\nstatus: running\n---\n").expect("run.md");
+
+        let error = target(&repo, &issue, RunState::Abandoned, Vec::new())
+            .delete()
+            .expect_err("a resumed run is not deleted from a stale snapshot");
+        assert!(error.contains("abandoned"), "{error}");
+        assert!(issue.exists(), "the refused run's folder stays");
+
+        fs::remove_file(issue.join("run.md")).expect("remove run.md");
+        let error = target(&repo, &issue, RunState::Abandoned, Vec::new())
+            .delete()
+            .expect_err("a missing run.md is not deleted");
+        assert!(error.contains("run.md"), "{error}");
+        assert!(issue.exists(), "the folder without run.md stays");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_live_run_lock_blocks_deletion_until_released() {
+        use std::io::Write as _;
+
+        let root = scratch("live-lock");
+        let repo = seed_repo(&root);
+        let issue = repo.join(".scratch/demo");
+        fs::create_dir_all(&issue).expect("issue folder");
+        fs::write(issue.join("run.md"), "---\nstatus: abandoned\n---\n").expect("run.md");
+
+        let lock_path = warp_flow_core::lock::lock_path(Some(&repo), &issue);
+        let mut lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&lock_path)
+            .expect("open lock file");
+        lock_file
+            .write_all(b"pid 4242 \xc2\xb7 probe driver\n")
+            .expect("write lock owner");
+        lock_file.sync_all().expect("sync lock file");
+        lock_file.try_lock().expect("hold the run lock");
+
+        let error = target(&repo, &issue, RunState::Abandoned, Vec::new())
+            .delete()
+            .expect_err("a live lock refuses deletion");
+        assert!(error.contains("probe driver"), "{error}");
+        assert!(issue.exists(), "nothing was removed while locked");
+
+        drop(lock_file);
+        target(&repo, &issue, RunState::Abandoned, Vec::new())
+            .delete()
+            .expect("deletion succeeds once the lock is released");
+        assert!(!issue.exists());
         let _ = fs::remove_dir_all(root);
     }
 }

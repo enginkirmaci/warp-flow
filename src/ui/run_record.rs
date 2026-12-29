@@ -2549,7 +2549,7 @@ fn build_record_data(
             DocumentKind::Spec | DocumentKind::Tasks => {
                 step.is_some_and(|step| step.kind == Some(StepKind::Question))
             }
-            DocumentKind::Run | DocumentKind::Workflow => false,
+            DocumentKind::Run => false,
         };
         if include {
             add_artifact_doc(document, &mut artifacts, &mut seen);

@@ -303,6 +303,38 @@ pub fn run_driver(repo: Option<&Path>, issue: &Path) -> Option<String> {
     }
 }
 
+/// The `issue <path>` segment of a lock owner line, when one was recorded.
+///
+/// The segment sits after `since` so positional `pid` / program / `since`
+/// readers (`LockOwner::parse`) keep their exact fields.
+fn owner_issue(owner: &str) -> Option<&str> {
+    owner.split('·').map(str::trim).find_map(|part| {
+        part.strip_prefix("issue ")
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    })
+}
+
+/// The live lock holder only when it drives `issue` (or names no issue).
+///
+/// A driver lock is shared by the whole repository, so without an issue name a
+/// driver of issue B makes issue A's stale `running:` label look live. When the
+/// owner line carries `· issue <path>`, only a match with `issue`'s canonical
+/// path counts. An owner line without the segment (legacy driver or plain
+/// [`RunLock::acquire`]) conservatively still counts for any issue.
+pub(crate) fn live_driver_for(repo: Option<&Path>, issue: &Path) -> Option<String> {
+    let owner = run_driver(repo, issue)?;
+    let Some(recorded) = owner_issue(&owner) else {
+        return Some(owner);
+    };
+    let recorded_path = Path::new(recorded);
+    let recorded_canonical = recorded_path
+        .canonicalize()
+        .unwrap_or_else(|_| recorded_path.to_path_buf());
+    let wanted = issue.canonicalize().unwrap_or_else(|_| issue.to_path_buf());
+    (recorded_canonical == wanted).then_some(owner)
+}
+
 /// An exclusive, process-wide claim on one run.
 ///
 /// Dropping it closes the file, which releases the operating-system lock.
@@ -319,7 +351,22 @@ impl RunLock {
     /// `.scratch/`, or the issue folder); a repository's folder is resolved to
     /// its common git directory so every linked worktree shares one lock. The
     /// folder is created when missing.
+    #[cfg(test)]
     pub(crate) fn acquire(folder: &Path) -> Result<Self> {
+        Self::acquire_inner(folder, None)
+    }
+
+    /// Claim the repository's lock folder and record which `issue` drives it.
+    ///
+    /// The lock itself is still the repository-wide one in
+    /// [`resolve_acquire_folder`]'s folder; the extra `· issue <path>` tail on
+    /// the owner line lets [`live_driver_for`] tell a driver of this issue from
+    /// a driver of another issue in the same repository.
+    pub(crate) fn acquire_for(folder: &Path, issue: &Path) -> Result<Self> {
+        Self::acquire_inner(folder, Some(issue))
+    }
+
+    fn acquire_inner(folder: &Path, issue: Option<&Path>) -> Result<Self> {
         let folder = resolve_acquire_folder(folder);
         let folder = folder.as_path();
         fs::create_dir_all(folder).map_err(|error| Error::io(folder, error))?;
@@ -368,14 +415,19 @@ impl RunLock {
         // owner. A failure to write is not a failure to lock: the message is
         // a convenience, not the claim.
         let _ = file.set_len(0);
-        let _ = writeln!(
-            file,
+        let mut owner = format!(
             "pid {} · {} {} · since {}",
             std::process::id(),
             program_name(),
             VERSION,
             timestamp(SystemTime::now())
         );
+        if let Some(issue) = issue {
+            let canonical = issue.canonicalize().unwrap_or_else(|_| issue.to_path_buf());
+            let display = canonical.to_string_lossy().replace('\n', " ");
+            owner.push_str(&format!(" · issue {display}"));
+        }
+        let _ = writeln!(file, "{owner}");
         let _ = file.flush();
         Ok(Self {
             _file: file,
@@ -672,5 +724,74 @@ mod tests {
             moved.join(".git").join(LOCK_FILE),
             "the repaired worktree's new common directory is used"
         );
+    }
+
+    #[test]
+    fn owner_issue_reads_only_the_trailing_issue_segment() {
+        assert_eq!(
+            owner_issue("pid 4242 · warp-flow-cli 0.1.245 · since 2026-12-27T21:00:00+03:00"),
+            None,
+            "a legacy owner line names no issue"
+        );
+        let owner = "pid 4242 · warp-flow-cli 0.1.245 · since 2026-12-27T21:00:00+03:00 · issue /repo/.scratch/a b";
+        assert_eq!(owner_issue(owner), Some("/repo/.scratch/a b"));
+        let segments: Vec<&str> = owner.split('·').map(str::trim).collect();
+        assert_eq!(segments[0], "pid 4242");
+        assert_eq!(
+            segments[1].split_whitespace().next(),
+            Some("warp-flow-cli"),
+            "LockOwner::parse still reads the program as the second segment"
+        );
+        assert!(segments[2].starts_with("since "));
+    }
+
+    #[test]
+    fn acquire_for_writes_issue_tail_and_live_driver_for_filters_by_issue() {
+        let dir = TempDir::new();
+        let root = repository(&dir);
+        let issue_a = root.join(".scratch/issue-a");
+        let issue_b = root.join(".scratch/issue-b");
+        fs::create_dir_all(&issue_a).expect("issue a folder");
+        fs::create_dir_all(&issue_b).expect("issue b folder");
+
+        let lock = RunLock::acquire_for(&root.join(".git"), &issue_a).expect("issue a lock");
+        let owner = fs::read_to_string(root.join(".git").join(LOCK_FILE)).expect("owner line");
+        assert!(
+            owner.contains(&format!("pid {}", std::process::id())),
+            "{owner}"
+        );
+        assert!(
+            owner.contains(&format!(" {} {} ", program_name(), VERSION)),
+            "{owner}"
+        );
+        assert!(
+            owner.trim_end().ends_with(&format!(
+                " · issue {}",
+                issue_a.canonicalize().expect("canonical issue a").display()
+            )),
+            "the issue segment sits last after `since`: {owner}"
+        );
+
+        // `run_driver` stays repo-wide and returns the raw owner text.
+        assert_eq!(
+            run_driver(Some(&root), &issue_b).as_deref(),
+            Some(owner.trim())
+        );
+        assert!(live_driver_for(Some(&root), &issue_a).is_some());
+        assert!(
+            live_driver_for(Some(&root), &issue_b).is_none(),
+            "issue B does not read issue A's lock as driving issue B"
+        );
+        drop(lock);
+
+        assert!(live_driver_for(Some(&root), &issue_a).is_none());
+        let legacy = RunLock::acquire(&root.join(".git")).expect("legacy lock");
+        let legacy_owner = fs::read_to_string(root.join(".git").join(LOCK_FILE)).expect("owner");
+        assert_eq!(owner_issue(legacy_owner.trim()), None);
+        assert!(
+            live_driver_for(Some(&root), &issue_b).is_some(),
+            "an owner line without an issue segment stays conservative"
+        );
+        drop(legacy);
     }
 }

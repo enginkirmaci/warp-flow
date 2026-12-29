@@ -36,15 +36,17 @@ use warpui_kit_core::pane_nav;
 use warpui_kit_core::tooltip::tooltip_text;
 use warpui_kit_core::{controls, icon, motion};
 
-use crate::store::{Column, RunFilter, RunKey};
+use crate::host::Phase;
+use crate::store::{Column, Run, RunFilter, RunKey, RunState};
 use crate::theme;
+use crate::ui::actions;
 use crate::ui::board_model::{
     Board, BoardCard, BoardRow, EmptyReason, board_lanes, board_lens, scope_name,
 };
 use crate::ui::plural;
 use crate::ui::runs::state_hue;
 use crate::ui::screens::Screen;
-use crate::ui::window::{FlowApp, PAGE, Section, repo_label};
+use crate::ui::window::{BoardCardMenuState, FlowApp, PAGE, Section, repo_label};
 
 /// The narrowest a lane may be.
 pub(crate) const LANE_MIN_WIDTH: f32 = 226.;
@@ -116,8 +118,13 @@ impl FlowApp {
 
         // The sticky repository column is translated against the horizontal
         // scroll offset, so it stays at the board's left edge while the lane
-        // header and cells move under it.
-        let sticky_left = -self.board_scroll.offset().x;
+        // header and cells move under it. Clamp to the laid-out range: wheel
+        // events add to the handle's offset before prepaint clamps it, and an
+        // unclamped render would pin the column to the overshoot instead of
+        // the position the board actually paints at.
+        let offset_x = self.board_scroll.offset().x;
+        let max_offset_x = self.board_scroll.max_offset().x;
+        let sticky_left = -offset_x.clamp(-max_offset_x, px(0.));
         let lane_counts: Vec<(Column, usize)> = lanes
             .iter()
             .map(|column| {
@@ -382,22 +389,32 @@ impl FlowApp {
             format!("Filter the runs: {}", shown),
             shown,
             glyph,
-        )
-        .track_focus(&self.filter_focus)
-        .tab_index(0)
-        .focus_visible(|style| style.bg(theme::raised()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.filter_open = !was_open;
-            cx.notify();
-        }))
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                this.filter_open = !this.filter_open;
+        );
+        // One handle, one tracked element: while the menu is open `filter_focus`
+        // belongs to the menu card; once closed it returns to this trigger.
+        let trigger = if self.filter_open {
+            trigger
+        } else {
+            trigger.track_focus(&self.filter_focus).tab_index(0)
+        };
+        let trigger = trigger
+            .focus_visible(|style| style.bg(theme::raised()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.filter_open = !was_open;
+                window.focus(&this.filter_focus, cx);
                 cx.notify();
-                cx.stop_propagation();
-            }
-        }))
-        .test_support();
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.filter_open = !this.filter_open;
+                    if this.filter_open {
+                        window.focus(&this.filter_focus, cx);
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .test_support();
         div()
             .relative()
             .flex()
@@ -421,72 +438,65 @@ impl FlowApp {
             .aria_label("Filter the runs")
             .min_w(px(theme::scaled(FILTER_MENU_WIDTH)))
             .occlude()
+            .track_focus(&self.filter_focus)
+            .focus_visible(|style| style.border_color(theme::accent()))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let options = filter_options();
+                let current = filter_choice_index(this.attention_first, this.filter);
+                match event.keystroke.key.as_str() {
+                    "down" => {
+                        let next = (current + 1) % options.len();
+                        this.apply_filter_choice(options[next], cx);
+                    }
+                    "up" => {
+                        let next = (current + options.len() - 1) % options.len();
+                        this.apply_filter_choice(options[next], cx);
+                    }
+                    "home" => this.apply_filter_choice(options[0], cx),
+                    "end" => this.apply_filter_choice(options[options.len() - 1], cx),
+                    "enter" | "space" | " " | "escape" => {
+                        this.filter_open = false;
+                        window.focus(&this.filter_focus, cx);
+                        cx.notify();
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.filter_open = false;
                 cx.notify();
             }));
-        menu = menu.child(menu_option(
-            "flow-filter-attention-first",
-            "Attention First",
-            "icons/icon-shield.svg",
-            attention,
-            cx.listener(move |this, _, window, cx| {
-                this.filter_open = false;
-                this.set_attention_first(true, cx);
-                window.focus(&this.filter_focus, cx);
-            }),
-            cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                    this.filter_open = false;
-                    this.set_attention_first(true, cx);
-                    window.focus(&this.filter_focus, cx);
-                    cx.stop_propagation();
-                }
-            }),
-            None,
-        ));
-        menu = menu.child(menu_option(
-            "flow-filter-all",
-            RunFilter::All.label(),
-            RunFilter::All.icon(),
-            !attention && self.filter == RunFilter::All,
-            cx.listener(|this, _, window, cx| {
-                this.filter_open = false;
-                this.set_filter(RunFilter::All, cx);
-                window.focus(&this.filter_focus, cx);
-            }),
-            cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
-                    this.filter_open = false;
-                    this.set_filter(RunFilter::All, cx);
-                    window.focus(&this.filter_focus, cx);
-                    cx.stop_propagation();
-                }
-            }),
-            Some(&self.filter_all_focus),
-        ));
-        for filter in RunFilter::ALL.into_iter().filter(|f| *f != RunFilter::All) {
-            let selected = !attention && self.filter == filter;
+        for choice in filter_options() {
+            let selector = choice.selector();
+            let label = choice.label();
+            let glyph = choice.icon();
+            let selected = choice.is_selected(attention, self.filter);
+            let focus = if choice == FilterChoice::Filter(RunFilter::All) {
+                Some(&self.filter_all_focus)
+            } else {
+                None
+            };
             menu = menu.child(menu_option(
-                &format!("flow-filter-{}", filter.key()),
-                filter.label(),
-                filter.icon(),
+                &selector,
+                &label,
+                glyph,
                 selected,
                 cx.listener(move |this, _, window, cx| {
                     this.filter_open = false;
-                    this.set_filter(filter, cx);
+                    this.apply_filter_choice(choice, cx);
                     window.focus(&this.filter_focus, cx);
                 }),
                 cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                     if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
                         this.filter_open = false;
-                        this.set_filter(filter, cx);
+                        this.apply_filter_choice(choice, cx);
                         window.focus(&this.filter_focus, cx);
                         cx.stop_propagation();
                     }
                 }),
-                None,
+                focus,
             ));
         }
         if self.filter != RunFilter::All {
@@ -512,6 +522,15 @@ impl FlowApp {
             ));
         }
         menu.into_any_element()
+    }
+
+    /// Apply one selectable filter menu entry without closing the menu: the
+    /// open menu's arrows preview filters live and `Enter` / `Esc` close.
+    fn apply_filter_choice(&mut self, choice: FilterChoice, cx: &mut Context<Self>) {
+        match choice {
+            FilterChoice::AttentionFirst => self.set_attention_first(true, cx),
+            FilterChoice::Filter(filter) => self.set_filter(filter, cx),
+        }
     }
 
     /// One repository row: a 160 px sticky repository cell and seven lane
@@ -718,17 +737,24 @@ impl FlowApp {
             Some(age) => format!("{}, {age}", card.meta.text),
             None => card.meta.text.clone(),
         };
+        let driving = self.driving(&key);
+        // Door wait sits in the Running lane but is an amber environment
+        // warning (GLOSSARY), matching the Run head's amber Warning pill.
+        let door_wait = run.waiting_for_door && !driving && !run.status.is_terminal();
+        let state_label = if door_wait {
+            "Warning: waiting for Warp Agent"
+        } else {
+            column.label()
+        };
         let label = format!(
             "Open {}, {}, {}, {meta_text}",
-            run.title,
-            row.repo.name,
-            column.label(),
+            run.title, row.repo.name, state_label,
         );
         let title_selector = format!("flow-card-title-{}-{}", repo_label(&key.repo), key.id);
         let meta_selector = format!("flow-card-meta-{}-{}", repo_label(&key.repo), key.id);
         let is_cursor = focused && cursor.as_ref() == Some(&key);
-        let driving = self.driving(&key);
         let click_key = key.clone();
+        let context_key = key.clone();
         let mut element = div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -753,6 +779,13 @@ impl FlowApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_run(click_key.clone(), window, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_board_card_menu(context_key.clone(), event.position, window, cx);
+                }),
+            )
             .child(
                 div()
                     .id(SharedString::from(format!(
@@ -788,7 +821,11 @@ impl FlowApp {
                     .flex_shrink_0()
                     .size(px(6.))
                     .rounded_full()
-                    .bg(state_hue(column)),
+                    .bg(if door_wait {
+                        theme::WARN
+                    } else {
+                        state_hue(column)
+                    }),
             )
             .child(
                 div()
@@ -874,9 +911,14 @@ impl FlowApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.filter_open && event.keystroke.key == "escape" {
-            self.filter_open = false;
-            window.focus(&self.filter_focus, cx);
+        if self.filter_open {
+            // While the Show menu is open its container owns the keyboard;
+            // never walk the cursor or open a card behind the menu.
+            if event.keystroke.key == "escape" {
+                self.filter_open = false;
+                window.focus(&self.filter_focus, cx);
+                cx.notify();
+            }
             cx.stop_propagation();
             return;
         }
@@ -951,7 +993,16 @@ impl FlowApp {
             return true;
         }
         if key == ListKey::Menu {
-            return false;
+            let at = self
+                .card_bounds
+                .borrow()
+                .iter()
+                .find(|(card, _)| card == &current)
+                .map(|(_, bounds)| (bounds.origin.x, bounds.origin.y + bounds.size.height));
+            if let Some((x, y)) = at {
+                self.open_board_card_menu(current, point(x + px(8.), y - px(8.)), window, cx);
+            }
+            return true;
         }
         let Some(start) = board_position(&model, &current) else {
             return false;
@@ -1425,7 +1476,394 @@ fn off_screen_dot() -> gpui::Div {
         .bg(theme::text())
 }
 
+/// The verbs one board card's right-click (or Menu key) context menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoardCardAction {
+    Open,
+    Abandon,
+    Archive,
+    Delete,
+}
+
+struct BoardCardMenuRow {
+    action: BoardCardAction,
+    selector: &'static str,
+    label: String,
+    glyph: &'static str,
+    destructive: bool,
+    enabled: bool,
+    reason: Option<String>,
+    separator_before: bool,
+}
+
+/// Pure composition of the card context menu from the run's current plan,
+/// so every row shares `actions::Plan` and `actions::delete_flag` with the
+/// run head and palette.
+fn board_card_menu_rows(
+    run: &Run,
+    plan: &actions::Plan,
+    delete: Option<actions::Flag>,
+    phase: Option<Phase>,
+) -> Vec<BoardCardMenuRow> {
+    let moving = run.status == RunState::Running
+        || phase.is_some_and(|phase| {
+            matches!(
+                phase,
+                Phase::Starting | Phase::Running | Phase::Pausing | Phase::Finishing
+            )
+        });
+    let can_archive = run.archived || !moving;
+    let mut rows = vec![BoardCardMenuRow {
+        action: BoardCardAction::Open,
+        selector: "flow-card-menu-open",
+        label: "Open run".to_owned(),
+        glyph: "icons/icon-arrow-right.svg",
+        destructive: false,
+        enabled: true,
+        reason: None,
+        separator_before: false,
+    }];
+    if let Some(abandon) = plan.abandon {
+        rows.push(BoardCardMenuRow {
+            action: BoardCardAction::Abandon,
+            selector: "flow-card-menu-abandon",
+            label: "Abandon run".to_owned(),
+            glyph: "icons/icon-close.svg",
+            destructive: true,
+            enabled: abandon.enabled,
+            reason: abandon.reason.map(str::to_owned),
+            separator_before: true,
+        });
+    }
+    rows.push(BoardCardMenuRow {
+        action: BoardCardAction::Archive,
+        selector: "flow-card-menu-archive",
+        label: if run.archived {
+            "Restore run".to_owned()
+        } else {
+            "Archive run".to_owned()
+        },
+        glyph: "icons/icon-box.svg",
+        destructive: false,
+        enabled: can_archive,
+        reason: (!can_archive).then(|| "Pause the run before archiving.".to_owned()),
+        separator_before: false,
+    });
+    if let Some(delete) = delete {
+        rows.push(BoardCardMenuRow {
+            action: BoardCardAction::Delete,
+            selector: "flow-card-menu-delete",
+            label: "Delete run".to_owned(),
+            glyph: "icons/icon-trash.svg",
+            destructive: true,
+            enabled: delete.enabled,
+            reason: delete.reason.map(str::to_owned),
+            separator_before: true,
+        });
+    }
+    rows
+}
+
+fn normalized_card_menu_cursor(rows: &[BoardCardMenuRow], cursor: usize) -> usize {
+    if rows.get(cursor).is_some_and(|row| row.enabled) {
+        return cursor;
+    }
+    rows.iter().position(|row| row.enabled).unwrap_or(0)
+}
+
+fn step_card_menu_cursor(rows: &[BoardCardMenuRow], cursor: usize, forward: bool) -> usize {
+    if rows.is_empty() || !rows.iter().any(|row| row.enabled) {
+        return 0;
+    }
+    let mut index = normalized_card_menu_cursor(rows, cursor);
+    for _ in 0..rows.len() {
+        index = if forward {
+            (index + 1) % rows.len()
+        } else {
+            (index + rows.len() - 1) % rows.len()
+        };
+        if rows[index].enabled {
+            return index;
+        }
+    }
+    index
+}
+
+impl FlowApp {
+    pub(crate) fn open_board_card_menu(
+        &mut self,
+        key: RunKey,
+        at: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.snapshot.find(&key).is_none() {
+            return;
+        }
+        self.filter_open = false;
+        self.board_card_menu = Some(BoardCardMenuState { key, at, cursor: 0 });
+        window.focus(&self.board_card_menu_focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_board_card_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.board_card_menu.take().is_some() {
+            window.focus(&self.board_focus, cx);
+            cx.notify();
+        }
+    }
+
+    fn board_card_rows_for(&self, key: &RunKey) -> Vec<BoardCardMenuRow> {
+        let Some(run) = self.snapshot.find(key) else {
+            return Vec::new();
+        };
+        let phase = self.host_snapshot.run(&run.dir).map(|host| host.phase);
+        let busy = self.repo_busy_for(run);
+        let plan = actions::plan_with_busy(run, phase, self.run_elsewhere(run), busy.as_ref());
+        let delete = actions::delete_flag(run, phase);
+        board_card_menu_rows(run, &plan, delete, phase)
+    }
+
+    /// The card context menu's overlay: anchored at the pointer (or the
+    /// card's bottom edge for the Menu key), closed by an outside click or
+    /// Escape, with arrow + Enter keyboard operation.
+    pub(crate) fn render_board_card_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.board_card_menu.clone()?;
+        let rows = self.board_card_rows_for(&menu.key);
+        if rows.is_empty() {
+            self.board_card_menu = None;
+            return None;
+        }
+        let active_cursor = normalized_card_menu_cursor(&rows, menu.cursor);
+        let key = menu.key.clone();
+
+        let mut card = controls::popover_card()
+            .id("flow-board-card-menu")
+            .debug_selector(|| "flow-board-card-menu".into())
+            .role(gpui::Role::Menu)
+            .aria_label("Run actions")
+            .min_w(px(theme::scaled(210.)))
+            .occlude()
+            .track_focus(&self.board_card_menu_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_board_card_menu_key(event, window, cx);
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        for (index, row) in rows.iter().enumerate() {
+            if row.separator_before {
+                card = card.child(div().my(px(4.)).h(px(1.)).w_full().bg(theme::hairline()));
+            }
+            let selector = row.selector;
+            let row_key = key.clone();
+            let label = row.label.clone();
+            let enabled = row.enabled;
+            let action = row.action;
+            let ink = if row.destructive && enabled {
+                theme::DANGER
+            } else {
+                theme::text_dim()
+            };
+            let mut item = div()
+                .id(SharedString::from(format!("{selector}-slot")))
+                .rounded(px(6.))
+                .when(index == active_cursor, |el| el.bg(theme::HOVER))
+                .when(!enabled, |el| el.opacity(0.55))
+                .child(controls::menu_row_with_icon(
+                    selector,
+                    label,
+                    row.glyph,
+                    ink,
+                    None,
+                    row.destructive,
+                    theme::font_control(),
+                    cx.listener(move |this, _, window, cx| {
+                        if enabled {
+                            this.activate_board_card_action(row_key.clone(), action, window, cx);
+                        }
+                    }),
+                ));
+            if let Some(reason) = &row.reason {
+                item = item.tooltip(tooltip_text(reason.clone()));
+            }
+            card = card.child(item);
+        }
+
+        let close_click = |this: &mut FlowApp,
+                           _: &gpui::MouseDownEvent,
+                           window: &mut Window,
+                           cx: &mut Context<FlowApp>| {
+            this.close_board_card_menu(window, cx);
+        };
+        let catcher = div()
+            .id("flow-board-card-menu-catcher")
+            .debug_selector(|| "flow-board-card-menu-catcher".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, cx.listener(close_click))
+            .on_mouse_down(MouseButton::Right, cx.listener(close_click))
+            .child(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .position(menu.at)
+                    .offset(point(px(4.), px(4.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            );
+        Some(deferred(catcher).with_priority(1).into_any_element())
+    }
+
+    fn handle_board_card_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.board_card_menu.clone() else {
+            return;
+        };
+        let rows = self.board_card_rows_for(&menu.key);
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.close_board_card_menu(window, cx);
+                cx.stop_propagation();
+            }
+            "down" | "up" if !rows.is_empty() => {
+                let cursor =
+                    step_card_menu_cursor(&rows, menu.cursor, event.keystroke.key == "down");
+                if let Some(state) = self.board_card_menu.as_mut() {
+                    state.cursor = cursor;
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "enter" | "space" | " " if !rows.is_empty() => {
+                let action = rows[normalized_card_menu_cursor(&rows, menu.cursor)].action;
+                self.activate_board_card_action(menu.key, action, window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    /// Run one card menu verb against a fresh read of the snapshot and host
+    /// phase, so a stale open menu can never act on a state that moved on.
+    fn activate_board_card_action(
+        &mut self,
+        key: RunKey,
+        action: BoardCardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            BoardCardAction::Open => {
+                self.close_board_card_menu(window, cx);
+                self.open_run(key, window, cx);
+                return;
+            }
+            BoardCardAction::Abandon | BoardCardAction::Archive | BoardCardAction::Delete => {}
+        }
+        let Some(run) = self.snapshot.find(&key).cloned() else {
+            self.close_board_card_menu(window, cx);
+            return;
+        };
+        let phase = self.host_snapshot.run(&run.dir).map(|host| host.phase);
+        match action {
+            BoardCardAction::Abandon => {
+                let busy = self.repo_busy_for(&run);
+                let plan =
+                    actions::plan_with_busy(&run, phase, self.run_elsewhere(&run), busy.as_ref());
+                if !plan.abandon.is_some_and(|flag| flag.enabled) {
+                    cx.notify();
+                    return;
+                }
+                self.close_board_card_menu(window, cx);
+                self.request_abandon_confirmation(key, run.dir.clone(), window, cx);
+            }
+            BoardCardAction::Archive => {
+                let moving = run.status == RunState::Running
+                    || phase.is_some_and(|phase| {
+                        matches!(
+                            phase,
+                            Phase::Starting | Phase::Running | Phase::Pausing | Phase::Finishing
+                        )
+                    });
+                if !(run.archived || !moving) {
+                    cx.notify();
+                    return;
+                }
+                self.close_board_card_menu(window, cx);
+                self.archive_run(run.dir.clone(), !run.archived, cx);
+            }
+            BoardCardAction::Delete => {
+                if !actions::delete_flag(&run, phase).is_some_and(|flag| flag.enabled) {
+                    cx.notify();
+                    return;
+                }
+                self.close_board_card_menu(window, cx);
+                self.request_delete_confirmation(key, window, cx);
+            }
+            BoardCardAction::Open => unreachable!("handled above"),
+        }
+    }
+}
+
 // ---- the filter menu --------------------------------------------------------
+
+/// One selectable row of the filter menu, in menu order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterChoice {
+    AttentionFirst,
+    Filter(RunFilter),
+}
+
+impl FilterChoice {
+    fn selector(self) -> String {
+        match self {
+            Self::AttentionFirst => "flow-filter-attention-first".to_owned(),
+            Self::Filter(filter) => format!("flow-filter-{}", filter.key()),
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::AttentionFirst => "Attention First".to_owned(),
+            Self::Filter(filter) => filter.label().to_owned(),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::AttentionFirst => "icons/icon-shield.svg",
+            Self::Filter(filter) => filter.icon(),
+        }
+    }
+
+    fn is_selected(self, attention: bool, filter: RunFilter) -> bool {
+        match self {
+            Self::AttentionFirst => attention,
+            Self::Filter(value) => !attention && filter == value,
+        }
+    }
+}
+
+/// The selectable filter rows in render order. Both the renderer and the
+/// menu's keyboard handler read this one list so their order cannot drift.
+fn filter_options() -> Vec<FilterChoice> {
+    std::iter::once(FilterChoice::AttentionFirst)
+        .chain(RunFilter::ALL.map(FilterChoice::Filter))
+        .collect()
+}
+
+/// The menu row index matching the window's current lens/filter.
+fn filter_choice_index(attention: bool, filter: RunFilter) -> usize {
+    filter_options()
+        .iter()
+        .position(|choice| choice.is_selected(attention, filter))
+        .unwrap_or(1)
+}
 
 /// A menu trigger over the board header: an outlined control at the shell's
 /// control height, with its glyph, word and chevron. A press stops at the
@@ -1487,7 +1925,6 @@ pub(crate) fn menu_option(
         .role(gpui::Role::MenuItem)
         .aria_label(label.clone())
         .cursor_pointer()
-        .tab_index(0)
         .flex()
         .items_center()
         .gap(px(10.))
@@ -1538,6 +1975,93 @@ pub(crate) fn menu_option(
 mod tests {
     use super::*;
 
+    #[test]
+    fn card_menu_offers_abandon_for_live_runs_and_delete_only_where_deletable() {
+        let make = |status: RunState, has_run: bool| Run {
+            key: RunKey {
+                repo: PathBuf::from("/tmp/repo"),
+                id: "demo".to_owned(),
+            },
+            dir: PathBuf::from("/tmp/repo/.scratch/demo"),
+            has_run,
+            title: "Demo".into(),
+            status,
+            column: status.column(false),
+            held_result: false,
+            waiting_for_door: false,
+            step: String::new(),
+            workflow: String::new(),
+            attempts: 0,
+            attempt_budget: None,
+            tasks_total: 0,
+            tasks_done: 0,
+            task_rows: Vec::new(),
+            task_levels: Vec::new(),
+            question: None,
+            open_questions: Vec::new(),
+            rows: Vec::new(),
+            stop_reason: None,
+            graph: None,
+            workflow_path: None,
+            workflow_note: None,
+            steps: Vec::new(),
+            spec: String::new(),
+            result_summary: None,
+            tasks: String::new(),
+            sessions: Vec::new(),
+            repairs: Vec::new(),
+            evidence: Vec::new(),
+            note: None,
+            started: None,
+            archived: false,
+            updated: None,
+            scan_stamp: 0,
+        };
+
+        let live = make(RunState::Running, true);
+        let live_plan = actions::plan(&live, Some(Phase::Running));
+        let rows = board_card_menu_rows(&live, &live_plan, None, Some(Phase::Running));
+        assert!(
+            rows.iter()
+                .any(|row| row.action == BoardCardAction::Abandon && row.enabled)
+        );
+        assert!(rows.iter().all(|row| row.action != BoardCardAction::Delete));
+
+        let unstarted = make(RunState::ReadyForAgent, false);
+        let unstarted_plan = actions::plan(&unstarted, None);
+        let rows = board_card_menu_rows(
+            &unstarted,
+            &unstarted_plan,
+            actions::delete_flag(&unstarted, None),
+            None,
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.action != BoardCardAction::Abandon)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.action == BoardCardAction::Delete && row.enabled)
+        );
+
+        let abandoned = make(RunState::Abandoned, true);
+        let abandoned_plan = actions::plan(&abandoned, None);
+        let rows = board_card_menu_rows(
+            &abandoned,
+            &abandoned_plan,
+            actions::delete_flag(&abandoned, None),
+            None,
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.action != BoardCardAction::Abandon)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.action == BoardCardAction::Delete && row.enabled)
+        );
+    }
+
     fn key(repo: &str, id: &str) -> RunKey {
         RunKey {
             repo: PathBuf::from(repo),
@@ -1581,5 +2105,32 @@ mod tests {
         let second = running_line_id(&key("/tmp/repo-a", "other"));
         assert_ne!(first, second);
         assert!(first.starts_with("flow-card-running-line-"), "{first}");
+    }
+
+    #[test]
+    fn filter_options_match_rendered_selectors_and_selected_index() {
+        let options = filter_options();
+        let selectors: Vec<String> = options.iter().map(|choice| choice.selector()).collect();
+        assert_eq!(
+            selectors,
+            vec![
+                "flow-filter-attention-first",
+                "flow-filter-all",
+                "flow-filter-need",
+                "flow-filter-running",
+                "flow-filter-landed",
+                "flow-filter-archived",
+            ]
+        );
+        for choice in &options {
+            let (attention, filter) = match choice {
+                FilterChoice::AttentionFirst => (true, RunFilter::All),
+                FilterChoice::Filter(filter) => (false, *filter),
+            };
+            assert!(choice.is_selected(attention, filter));
+            let index = filter_choice_index(attention, filter);
+            assert_eq!(options[index], *choice);
+        }
+        assert_eq!(filter_choice_index(true, RunFilter::Running), 0);
     }
 }

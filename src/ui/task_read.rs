@@ -185,13 +185,114 @@ pub(crate) fn patch_section(patch: &str, path: &str) -> Option<String> {
             if inside {
                 break;
             }
-            inside = line.contains(&format!(" b/{path}")) || line.contains(&format!(" a/{path}"));
+            inside = parse_diff_git_paths(line)
+                .is_some_and(|(old_path, new_path)| new_path == path || old_path == path);
         }
         if inside {
             section.push_str(line);
         }
     }
     (!section.is_empty()).then_some(section)
+}
+
+/// Both repository-relative paths (`a/` and `b/` prefixes stripped) from one
+/// `diff --git ` header line, with optional double quotes and C-style escapes.
+fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
+    let rest = line
+        .strip_prefix("diff --git ")?
+        .trim_end_matches(['\r', '\n']);
+    if rest.starts_with('"') {
+        let (a_raw, a_used) = parse_quoted_token(rest)?;
+        let after_a = rest[a_used..].trim_start_matches([' ', '\t']);
+        return Some((
+            a_raw.strip_prefix("a/")?.to_owned(),
+            parse_trailing_b_path(after_a)?,
+        ));
+    }
+    // Unquoted first token: split on the last ` b/` separator so spaces in a
+    // path do not split it early, falling back to the first space for a
+    // mixed header where only the second path is quoted.
+    let (a_raw, b_part) = match rest.rfind(" b/") {
+        Some(sep) => (&rest[..sep], &rest[sep + 1..]),
+        None => rest.split_once(' ')?,
+    };
+    Some((
+        a_raw.strip_prefix("a/")?.to_owned(),
+        parse_trailing_b_path(b_part)?,
+    ))
+}
+
+/// The `b/...` path at the end of a `diff --git ` header: quoted, or the whole
+/// remaining text (an unquoted `b/` path may itself contain spaces).
+fn parse_trailing_b_path(b_part: &str) -> Option<String> {
+    if b_part.starts_with('"') {
+        let (raw, used) = parse_quoted_token(b_part)?;
+        if !b_part[used..].trim().is_empty() {
+            return None;
+        }
+        raw.strip_prefix("b/").map(str::to_owned)
+    } else {
+        b_part.strip_prefix("b/").map(str::to_owned)
+    }
+}
+
+/// A double-quoted token at the start of `input`, unescaping `\"`, `\\` and
+/// git's octal byte escapes (`\ooo`, which encode UTF-8 bytes).
+fn parse_quoted_token(input: &str) -> Option<(String, usize)> {
+    if !input.starts_with('"') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((String::from_utf8(out).ok()?, i + 1)),
+            b'\\' => {
+                i += 1;
+                match bytes.get(i).copied()? {
+                    b'"' => {
+                        out.push(b'"');
+                        i += 1;
+                    }
+                    b'\\' => {
+                        out.push(b'\\');
+                        i += 1;
+                    }
+                    b'n' => {
+                        out.push(b'\n');
+                        i += 1;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        i += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        i += 1;
+                    }
+                    first @ b'0'..=b'7' => {
+                        let mut value = u32::from(first - b'0');
+                        i += 1;
+                        for _ in 0..2 {
+                            let Some(next @ b'0'..=b'7') = bytes.get(i).copied() else {
+                                break;
+                            };
+                            value = value * 8 + u32::from(next - b'0');
+                            i += 1;
+                        }
+                        out.push(u8::try_from(value).ok()?);
+                    }
+                    _ => return None,
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Parse one file's unified patch into numbered lines, so a conflict block can
@@ -1962,5 +2063,81 @@ max = 2
             crate::ui::changes_model::default_attempt_step(&read.attempt_steps).as_deref(),
             Some("code")
         );
+    }
+
+    #[test]
+    fn patch_section_matches_exact_paths_across_quoting_styles() {
+        let patch = concat!(
+            "diff --git a/src/foo b/src/foo\n",
+            "--- a/src/foo\n",
+            "+++ b/src/foo\n",
+            "@@ -1 +1 @@\n",
+            "-old foo\n",
+            "+new foo\n",
+            "diff --git a/src/foo.txt b/src/foo.txt\n",
+            "--- a/src/foo.txt\n",
+            "+++ b/src/foo.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old txt\n",
+            "+new txt\n",
+            "diff --git a/src/türkçe.rs b/src/türkçe.rs\n",
+            "--- a/src/türkçe.rs\n",
+            "+++ b/src/türkçe.rs\n",
+            "@@ -0,0 +1 @@\n",
+            "+pub fn turkce() {}\n",
+            "diff --git \"a/src/my file.rs\" \"b/src/my file.rs\"\n",
+            "--- \"a/src/my file.rs\"\n",
+            "+++ \"b/src/my file.rs\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+pub fn spaced() {}\n",
+            "diff --git \"a/src/a\\\"b\\\\c.rs\" \"b/src/a\\\"b\\\\c.rs\"\n",
+            "--- \"a/src/a\\\"b\\\\c.rs\"\n",
+            "+++ \"b/src/a\\\"b\\\\c.rs\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+pub fn quoted() {}\n",
+            "diff --git a/src/old.rs b/src/new.rs\n",
+            "similarity index 100%\n",
+            "rename from src/old.rs\n",
+            "rename to src/new.rs\n",
+        );
+
+        let foo = patch_section(patch, "src/foo").expect("foo section");
+        assert!(foo.contains("+new foo"), "{foo}");
+        assert!(!foo.contains("+new txt"), "{foo}");
+
+        let foo_txt = patch_section(patch, "src/foo.txt").expect("foo.txt section");
+        assert!(foo_txt.contains("+new txt"), "{foo_txt}");
+        assert!(patch_section(patch, "src/fo").is_none());
+        assert!(patch_section(patch, "src/foo.tx").is_none());
+
+        let turkce = patch_section(patch, "src/türkçe.rs").expect("non-ASCII section");
+        assert!(turkce.contains("+pub fn turkce() {}"), "{turkce}");
+
+        let spaced = patch_section(patch, "src/my file.rs").expect("quoted spaced section");
+        assert!(spaced.contains("+pub fn spaced() {}"), "{spaced}");
+        assert!(patch_section(patch, "src/my file").is_none());
+
+        let escaped = patch_section(patch, "src/a\"b\\c.rs").expect("escaped quote section");
+        assert!(escaped.contains("+pub fn quoted() {}"), "{escaped}");
+
+        let renamed = patch_section(patch, "src/new.rs").expect("rename target section");
+        assert!(renamed.contains("rename to src/new.rs"), "{renamed}");
+        assert!(patch_section(patch, "src/new").is_none());
+        assert!(patch_section(patch, "src/old.rs").is_some());
+    }
+
+    #[test]
+    fn patch_section_handles_unquoted_spaces_and_octal_escapes() {
+        let patch = concat!(
+            "diff --git a/src/plain name.rs b/src/plain name.rs\n",
+            "+plain\n",
+            "diff --git \"a/src/t\\303\\274rk\\303\\247e.rs\" \"b/src/t\\303\\274rk\\303\\247e.rs\"\n",
+            "+octal\n",
+        );
+        let plain = patch_section(patch, "src/plain name.rs").expect("unquoted spaced path");
+        assert!(plain.contains("+plain"), "{plain}");
+        assert!(!plain.contains("+octal"), "{plain}");
+        let octal = patch_section(patch, "src/türkçe.rs").expect("octal quoted path");
+        assert!(octal.contains("+octal"), "{octal}");
     }
 }

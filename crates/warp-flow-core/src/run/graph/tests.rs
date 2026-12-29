@@ -2984,3 +2984,263 @@ depends_on = ["b"]
     );
     assert!(replay.step_windows[0].steps.contains("c"));
 }
+
+#[test]
+fn step_downstream_closure_is_transitive_and_replay_window_reopens_c() {
+    let base_workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "a"
+kind = "gate"
+command = "true"
+
+[[step]]
+id = "b"
+kind = "gate"
+command = "true"
+depends_on = ["a"]
+
+[[step]]
+id = "c"
+kind = "gate"
+command = "true"
+depends_on = ["b"]
+"#,
+    );
+    assert_eq!(
+        step_downstream_closure(&base_workflow, "a"),
+        vec!["a", "b", "c"]
+    );
+    assert_eq!(step_downstream_closure(&base_workflow, "b"), vec!["b", "c"]);
+    assert_eq!(step_downstream_closure(&base_workflow, "c"), vec!["c"]);
+    assert!(step_downstream_closure(&base_workflow, "missing").is_empty());
+
+    // Disabled steps are skipped yet transparent to their dependents.
+    let disabled_mid = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "a"
+kind = "gate"
+command = "true"
+
+[[step]]
+id = "off"
+kind = "gate"
+command = "true"
+enabled = false
+depends_on = ["a"]
+
+[[step]]
+id = "end"
+kind = "gate"
+command = "true"
+depends_on = ["off"]
+"#,
+    );
+    assert_eq!(
+        step_downstream_closure(&disabled_mid, "a"),
+        vec!["a", "end"]
+    );
+    assert!(step_downstream_closure(&disabled_mid, "off").is_empty());
+
+    // A rerun window opened at step `a` un-completes `c` in replay and hides
+    // `c`'s pre-window attempts — not just `a` and its direct child `b`.
+    let document = Document::parse(
+        "---\nissue: demo\nworkflow: implement\nrevision: 1\nstatus: blocked\n\
+         step_windows: a@3\n---\n\n# Run: implement\n\n## Log\n\n\
+         | Step | Task | Attempt | Outcome | At |\n| --- | --- | --- | --- | --- |\n\
+         | a | - | 1 | done | x |\n\
+         | b | - | 1 | done | x |\n\
+         | c | - | 1 | done | x |\n\
+         | summary | - | 1 | failed | x |\n",
+    )
+    .expect("document parses");
+    let replay = replay_run(&base_workflow, &document, 0);
+    assert!(!replay.done.contains("a"));
+    assert!(!replay.done.contains("b"));
+    assert!(!replay.done.contains("c"), "transitive C is reopened");
+    let expected_window: std::collections::BTreeSet<String> =
+        ["a", "b", "c"].into_iter().map(str::to_owned).collect();
+    assert_eq!(replay.step_windows[0].steps, expected_window);
+    assert_eq!(
+        replay.attempts.get(&("c".to_owned(), None)).copied(),
+        None,
+        "C's pre-window attempt is outside the new window"
+    );
+}
+
+#[test]
+fn edge_repair_round_uses_edge_round_not_archive_high_water() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "test"
+kind = "gate"
+command = "false"
+depends_on = ["code"]
+edges = [{ to = "code", when = "gate_failed", max = 2 }]
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.max_attempts = 5;
+    config.workdir = dir.path().to_path_buf();
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    let step = runner.workflow.step("test").cloned().expect("step");
+    let edge = step.edges.first().cloned().expect("edge");
+
+    // Prior archives push the durable round to 4 while the edge budget is 2.
+    fs::create_dir_all(issue.join("attempts")).expect("attempts dir");
+    for round in 1..=4 {
+        fs::write(issue.join(format!("attempts/test-a{round}.md")), "old").expect("archive");
+    }
+    let failure = Failure {
+        outcome: FailureOutcome::Failed,
+        summary: "gate exited 1".to_owned(),
+        detail: None,
+    };
+    let source = || EdgeSource {
+        failure: Some(&failure),
+        answer: None,
+    };
+
+    assert!(matches!(
+        runner
+            .take_edge(&step, &edge, None, 1, source())
+            .expect("edge 1"),
+        EdgeOutcome::Looped
+    ));
+    assert!(matches!(
+        runner
+            .take_edge(&step, &edge, None, 1, source())
+            .expect("edge 2"),
+        EdgeOutcome::Looped
+    ));
+    assert!(matches!(
+        runner
+            .take_edge(&step, &edge, None, 1, source())
+            .expect("edge 3 spent"),
+        EdgeOutcome::Stopped(RunStatus::Blocked)
+    ));
+
+    for (file, expected_round) in [("repairs/01.md", "1"), ("repairs/02.md", "2")] {
+        let repair = Document::read(issue.join(file)).expect("edge repair reads");
+        assert_eq!(repair.front.get("round"), Some(expected_round), "{file}");
+        assert_eq!(repair.front.get("round_of"), Some("2"), "{file}");
+        assert_eq!(repair.front.get("attempt"), Some("1"), "{file}");
+        assert!(
+            repair
+                .body
+                .contains(&format!("(round {expected_round} of 2, attempt 1 of 5)")),
+            "{file}: {}",
+            repair.body
+        );
+    }
+    // The exhaustion findings repair also keeps round <= round_of.
+    let exhaustion_trigger = Document::read(issue.join("repairs/03.md")).expect("trigger repair");
+    assert_eq!(exhaustion_trigger.front.get("round_of"), Some("2"));
+    assert_eq!(exhaustion_trigger.front.get("round"), Some("2"));
+
+    // Budget counting still counts the two `sent-back` rows, whose third
+    // column remains the edge round.
+    assert_eq!(runner.edge_rounds("test", &edge, None), 2);
+    assert!(
+        run_md(&issue)
+            .body
+            .contains("| test | - | 1 | sent-back:code:gate_failed |")
+    );
+}
+
+#[test]
+fn resume_without_policy_in_config_restores_pinned_policy_and_hashes() {
+    const AGENT: &str = "warp-flow-demo-flow-7f3a01";
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let flow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 2
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+agent = "warp-flow-demo-flow-7f3a01"
+"#,
+    );
+    let mut policy = crate::isolation::Policy::base("implement", AGENT, vec!["code".to_owned()]);
+    policy.revision = 2;
+    let policy_pin = crate::layout::pinned_policy(&issue, AGENT);
+    fs::create_dir_all(policy_pin.parent().expect("parent")).expect("agents dir");
+    fs::write(&policy_pin, policy.to_toml().expect("policy toml")).expect("write policy pin");
+    flow.write(crate::layout::pinned_workflow(&issue))
+        .expect("write workflow pin");
+    // A decoy non-`<agent>.toml` file under `agents/` must never be mistaken
+    // for the pinned policy.
+    let decoy = crate::isolation::Policy::base(
+        "implement",
+        "warp-flow-other-agent-111111",
+        vec!["code".to_owned()],
+    );
+    fs::write(
+        crate::layout::pinned_agents_dir(&issue).join("policy.toml"),
+        decoy.to_toml().expect("decoy toml"),
+    )
+    .expect("write decoy");
+
+    let mut config = RunnerConfig::new(&issue, flow.clone(), FakeHarness::new());
+    config.policy = Some(policy.clone());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("first runner");
+    runner.status = RunStatus::Blocked;
+    runner.write_run().expect("write run.md");
+    drop(runner);
+
+    let before = run_md(&issue);
+    let expected_policy = format!("{AGENT}@2");
+    let expected_hash = policy.content_hash();
+    assert_eq!(before.front.get("policy"), Some(expected_policy.as_str()));
+    assert_eq!(
+        before.front.get("policy_hash"),
+        Some(expected_hash.as_str())
+    );
+
+    for _ in 0..2 {
+        let mut resume_config = RunnerConfig::new(&issue, flow.clone(), FakeHarness::new());
+        resume_config.policy = None;
+        resume_config.log = Box::new(MemoryLog::new());
+        let resumed = Runner::resume(resume_config).expect("resume with policy None");
+        assert_eq!(
+            resumed.policy.as_ref().map(|p| p.agent.as_str()),
+            Some(AGENT),
+            "load_run restores the pinned policy"
+        );
+        resumed.write_run().expect("rewrite run.md");
+        drop(resumed);
+
+        let after = run_md(&issue);
+        assert_eq!(after.front.get("policy"), Some(expected_policy.as_str()));
+        assert_eq!(after.front.get("policy_hash"), Some(expected_hash.as_str()));
+        crate::prepare::verify_pin_hashes(&issue, &after).expect("pin hashes still verify");
+    }
+}

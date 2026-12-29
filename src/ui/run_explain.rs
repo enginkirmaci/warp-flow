@@ -173,57 +173,38 @@ impl FlowApp {
     }
 
     /// The run menu's explanation row. Closed, driving and waiting runs do not
-    /// get a dead row; an eligible run with no evidence or no Agent gets a
-    /// dimmed row with its reason.
+    /// get a dead row; an eligible run whose trigger state is Err (no Agent,
+    /// no evidence or a request already in flight) gets a dimmed row with its
+    /// reason. The enabled row is drawn directly by the caller's menu builder.
     pub(crate) fn render_explain_menu_row(
         &self,
         run: &Run,
         host: Option<&RunSnapshot>,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         explain::state_eligible(run, host).ok()?;
         let state = self.explain_trigger_state(run, host);
-        let enabled = state.is_ok();
-        let reason = state.err().unwrap_or("");
+        let reason = state
+            .err()
+            .unwrap_or("Explanation is not available for this run right now.");
         let pending = self.run_ui.explain.pending.is_some();
         let label = if pending {
             "Explaining…"
         } else {
             "Explain this failure"
         };
-        let key = run.key.clone();
-        let row = if enabled {
-            controls::menu_row_with_icon(
-                "flow-run-explain-menu-row",
-                label,
-                "icons/icon-send.svg",
-                theme::text_dim(),
-                None,
-                false,
-                theme::font_control(),
-                cx.listener(move |this, _, window, cx| {
-                    this.close_run_menu(cx);
-                    this.start_explain(&key, window, cx);
-                }),
-            )
-        } else {
-            // The kit helper hardcodes `enabled = true` (pointer, hover and no
-            // disabled announcement). A disabled explanation row is a local
-            // read-only row with the same look but no pointer, hover or click,
-            // and its accessibility label/description state why it is off.
-            disabled_explain_menu_row(label, reason)
-        };
+        // The kit helper hardcodes `enabled = true` (pointer, hover and no
+        // disabled announcement). A disabled explanation row is a local
+        // read-only row with the same look but no pointer, hover or click,
+        // and its accessibility label/description state why it is off.
+        let row = disabled_explain_menu_row(label, reason);
         let mut wrapper = div()
             .id("flow-run-explain-menu-slot")
             .debug_selector(|| "flow-run-explain-menu".into())
+            .opacity(0.55)
             .child(row);
-        if enabled {
-            wrapper = wrapper.cursor_pointer();
-        } else {
-            wrapper = wrapper.opacity(0.55);
-            if !reason.is_empty() {
-                wrapper = wrapper.tooltip(tooltip_text(reason.to_owned()));
-            }
+        if !reason.is_empty() {
+            wrapper = wrapper.tooltip(tooltip_text(reason.to_owned()));
         }
         Some(wrapper.into_any_element())
     }

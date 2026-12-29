@@ -217,8 +217,8 @@ pub fn workflow_findings_with(
                  without doing anything",
                 workflow.name
             ),
-            "enable at least one step in Repos › Workflow (or set `enabled = true` in the flow \
-             file)",
+            "enable at least one step in the flow editor, Repositories › Open flows (or set \
+             `enabled = true` in the flow file)",
         ));
     }
     check_skills(workflow, &mut findings);
@@ -1008,34 +1008,20 @@ fn cache_fix(cache: &Path) -> String {
 
 /// Report enabled harness steps whose skill this build does not ship.
 fn check_skills(workflow: &Workflow, findings: &mut Vec<Diagnostic>) {
-    for step in workflow.enabled_steps() {
-        if step.kind != StepKind::Harness {
-            continue;
-        }
-        let Some(name) = step
-            .skill
-            .as_deref()
-            .filter(|skill| !skill.trim().is_empty())
-        else {
-            continue;
-        };
-        if skill::document(name).is_none() {
-            findings.push(Diagnostic::error(
-                "skill-missing",
-                step.id.clone(),
-                format!(
-                    "step `{}` names the skill `{name}`, which this build does not ship; it ships: \
-                     {}",
-                    step.id,
-                    skill::shipped()
-                ),
-                format!(
-                    "set `skill` on step `{}` to a shipped skill ({}) or disable the step",
-                    step.id,
-                    skill::shipped()
-                ),
-            ));
-        }
+    for (step_id, name) in crate::prepare::missing_skills(workflow) {
+        findings.push(Diagnostic::error(
+            "skill-missing",
+            step_id.clone(),
+            format!(
+                "step `{step_id}` names the skill `{name}`, which this build does not ship; it ships: \
+                 {}",
+                skill::shipped()
+            ),
+            format!(
+                "set `skill` on step `{step_id}` to a shipped skill ({}) or disable the step",
+                skill::shipped()
+            ),
+        ));
     }
 }
 

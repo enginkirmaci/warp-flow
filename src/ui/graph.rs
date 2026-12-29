@@ -178,13 +178,5 @@ fn to_point(origin: (f32, f32), local: (f32, f32)) -> Point<Pixels> {
     point(px(origin.0 + local.0), px(origin.1 + local.1))
 }
 
-/// The element's bounds in diagram coordinates, for hit-testing a click.
-///
-/// The caller lays its node `div`s over the canvas with these; a helper keeps
-/// the two from drifting apart.
-pub fn node_style(node: &Node) -> (Pixels, Pixels) {
-    (px(node.x), px(node.y))
-}
-
 #[cfg(test)]
 mod tests;

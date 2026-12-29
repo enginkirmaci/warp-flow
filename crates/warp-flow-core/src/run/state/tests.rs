@@ -1925,3 +1925,127 @@ kind = "question"
         "human wait is not counted as active duration"
     );
 }
+
+#[test]
+fn live_run_holder_is_issue_aware_for_runner_locks_and_conservative_for_legacy() {
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let repo = Repo::open(&root).expect("repo opens");
+    let graph = workflow(
+        r#"
+schema = 3
+name = "plain"
+revision = 1
+
+[[step]]
+id = "work"
+kind = "harness"
+skill = "code"
+"#,
+    );
+
+    let make_issue = |name: &str| {
+        let path = root.join(".scratch").join(name);
+        fs::create_dir_all(path.join("issues")).expect("issue folder");
+        fs::write(
+            crate::layout::pinned_workflow(&path),
+            r#"
+schema = 3
+name = "plain"
+revision = 1
+
+[[step]]
+id = "work"
+kind = "harness"
+skill = "code"
+"#,
+        )
+        .expect("pinned workflow");
+        path
+    };
+    let issue_a = make_issue("issue-a");
+    let issue_b = make_issue("issue-b");
+
+    let mut config = RunnerConfig::new(&issue_a, graph, FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    config.require_clean = false;
+    let runner = Runner::new(config).expect("runner for issue A builds");
+    assert!(
+        live_run_holder(&issue_a),
+        "issue A's driver lock counts as live for issue A"
+    );
+    assert!(
+        !live_run_holder(&issue_b),
+        "issue A's driver lock does not make issue B's stale running: live"
+    );
+    drop(runner);
+    assert!(!live_run_holder(&issue_a));
+
+    // Legacy plain acquire has no issue segment and stays conservative.
+    let legacy = crate::lock::RunLock::acquire(&root.join(".git")).expect("legacy lock");
+    assert!(live_run_holder(&issue_a) && live_run_holder(&issue_b));
+    drop(legacy);
+}
+
+#[test]
+fn require_clean_false_still_enforces_main_checkout() {
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let repo = Repo::open(&root).expect("repo opens");
+    let issue = root.join(".scratch/demo");
+    fs::create_dir_all(issue.join("issues")).expect("issue folder");
+    let graph = workflow(
+        r#"
+schema = 3
+name = "plain"
+revision = 1
+
+[[step]]
+id = "work"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    fs::write(
+        crate::layout::pinned_workflow(&issue),
+        r#"
+schema = 3
+name = "plain"
+revision = 1
+
+[[step]]
+id = "work"
+kind = "harness"
+skill = "code"
+"#,
+    )
+    .expect("pinned workflow");
+    fs::write(root.join("uncommitted.txt"), "user work\n").expect("dirty file");
+
+    let mut clean_config = RunnerConfig::new(&issue, graph.clone(), FakeHarness::new());
+    clean_config.workdir = root.clone();
+    clean_config.repo = Some(repo.clone());
+    clean_config.require_clean = true;
+    assert!(
+        Runner::new(clean_config).is_err(),
+        "require_clean = true still refuses a dirty tree outside .scratch"
+    );
+
+    let mut action_config = RunnerConfig::new(&issue, graph.clone(), FakeHarness::new());
+    action_config.workdir = root.clone();
+    action_config.repo = Some(repo);
+    action_config.require_clean = false;
+    let runner = Runner::new(action_config).expect("require_clean = false allows dirty tree");
+    drop(runner);
+
+    run_git(&root, &["checkout", "--quiet", "-b", "not-main"]);
+    let mut branch_config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+    branch_config.workdir = root.clone();
+    branch_config.repo = Repo::open(&root).ok();
+    branch_config.require_clean = false;
+    let error = Runner::new(branch_config)
+        .err()
+        .expect("main checkout rule still enforced when require_clean is false");
+    assert!(error.to_string().contains("main"), "{error}");
+}

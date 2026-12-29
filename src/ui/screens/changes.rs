@@ -35,16 +35,18 @@ use gpui::{
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::ElementExt as _;
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use warp_flow_core::artifact::Status;
 use warp_flow_core::diff::{BASE_BRANCH, FileChange, FileStatus, TaskDiff};
 use warpui_kit_core::controls;
 use warpui_kit_core::list_nav::{self, ListKey};
 use warpui_kit_core::tooltip::tooltip_text;
-use warpui_kit_core::{A11y as _, icon, motion, palette, shell};
+use warpui_kit_core::{A11y as _, icon, motion, palette, shell, text_menu};
 use warpui_kit_diff::{DiffMode, DiffOptions, DiffScrollHandles, render_diff_with_scroll};
 
 use crate::host::{ApproveHeldResultEligibility, Host, ReviewEligibility};
-use crate::store::{TaskProgress, TaskRow};
+use crate::store::{RunState, TaskProgress, TaskRow};
 use crate::theme;
 use crate::ui::changes_model::{
     self, AttemptCompare, AttemptSide, AttemptStep, BarAction, EmptyState, Finding, ReviewAction,
@@ -66,8 +68,10 @@ const RAIL_GROUP_HEIGHT: f32 = 34.;
 const PATH_BAR_HEIGHT: f32 = 44.;
 const CONFLICT_BAR_HEIGHT: f32 = 44.;
 
-/// The Unified|Split and Wrap controls in the path bar.
-const TOGGLE_HEIGHT: f32 = 26.;
+/// The `Unified | Split` segment trough in the path bar (kit 34/28 standard).
+const TOGGLE_HEIGHT: f32 = 34.;
+/// One segment's height inside the 34-high trough (kit segment metric).
+const SEGMENT_HEIGHT: f32 = 28.;
 
 /// One task-rail card and the rail's own padding.
 const TASK_CARD_WIDTH: f32 = 272.;
@@ -96,6 +100,46 @@ struct RailRow {
     binary: bool,
 }
 
+/// The facts a task diff/eligibility read depends on. A host or scan poll
+/// whose update changes none of these keeps the loaded diff on screen instead
+/// of re-reading the branch and flashing a spinner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChangesLoadKey {
+    run_dir: PathBuf,
+    task: u32,
+    scan_stamp: u64,
+    driving: bool,
+    status: RunState,
+    held_result: bool,
+    branch: Option<String>,
+    task_status: Option<Status>,
+    open_questions: Vec<PathBuf>,
+}
+
+fn changes_load_key(run: &ScreenRun, task: u32) -> ChangesLoadKey {
+    let row = run.run.task_rows.iter().find(|row| row.number == task);
+    ChangesLoadKey {
+        run_dir: run.run.dir.clone(),
+        task,
+        scan_stamp: run.run.scan_stamp,
+        driving: run.driving,
+        status: run.run.status,
+        held_result: run.run.held_result,
+        branch: row.and_then(|row| row.branch.clone()),
+        task_status: row.map(|row| row.status),
+        open_questions: run
+            .run
+            .open_questions
+            .iter()
+            .map(|question| question.path.clone())
+            .collect(),
+    }
+}
+
+fn changes_need_reload(last: Option<&ChangesLoadKey>, next: &ChangesLoadKey) -> bool {
+    last != Some(next)
+}
+
 /// The Changes desk: the task rail, one task's file list and its diff.
 pub struct ChangesScreen {
     /// The run this screen shows; `None` until the window opens it.
@@ -117,6 +161,9 @@ pub struct ChangesScreen {
     loading: bool,
     /// Stamped on every load, so a slow answer for an older task is dropped.
     generation: ReadGeneration,
+    /// The load key the most recent `load` was started for; compared against
+    /// the current run/task key on `show_with_selection`.
+    last_load_key: Option<ChangesLoadKey>,
     /// Loaded task stats for the rail cards. A task missing here shows `—`.
     stats: BTreeMap<u32, TaskStats>,
     /// The recorded branches and worktrees the loaded task diffs carry, for
@@ -205,6 +252,7 @@ impl ChangesScreen {
             error: None,
             loading: false,
             generation: ReadGeneration::default(),
+            last_load_key: None,
             stats: BTreeMap::new(),
             branches: BTreeMap::new(),
             eligibility: None,
@@ -318,11 +366,18 @@ impl ChangesScreen {
             self.select_default_file();
         }
 
-        if self.cursor.is_some() {
+        if let Some(number) = self.cursor {
             self.start_summary_loads(cx);
-            self.load(cx);
+            let next_key = self.run.as_ref().map(|run| changes_load_key(run, number));
+            if next_key
+                .as_ref()
+                .is_some_and(|key| changes_need_reload(self.last_load_key.as_ref(), key))
+            {
+                self.load(cx);
+            }
         } else {
             self.loading = false;
+            self.last_load_key = None;
             self.diff = None;
             self.error = None;
             self.conflicts.clear();
@@ -357,11 +412,6 @@ impl ChangesScreen {
         self.empty_state()
     }
 
-    /// The review bar's pure reading, for probes.
-    pub fn review_bar_for_probe(&self) -> ReviewBar {
-        self.review_bar()
-    }
-
     /// The review delta banner's real reading, for probes.
     pub fn review_delta_for_probe(&self) -> Option<&ReviewDelta> {
         self.delta.as_ref()
@@ -376,11 +426,6 @@ impl ChangesScreen {
     pub fn attempt_compare_for_probe(&self, step: Option<&str>) -> Option<&AttemptCompare> {
         let step = step.or(self.attempt_step.as_deref())?;
         self.attempts.get(step)
-    }
-
-    /// The attempt-comparison step selector's options, for probes.
-    pub fn attempt_steps_for_probe(&self) -> &[AttemptStep] {
-        &self.attempt_steps
     }
 
     /// The step attempt comparison is currently showing, for probes.
@@ -475,7 +520,6 @@ impl ChangesScreen {
                 helper: "No run is open.".to_owned(),
                 actions: Vec::new(),
                 overflow: Vec::new(),
-                facts: Vec::new(),
             };
         };
         let eligibility = self
@@ -528,6 +572,7 @@ impl ChangesScreen {
     fn clear_panel(&mut self) {
         self.diff = None;
         self.error = None;
+        self.last_load_key = None;
         self.eligibility = None;
         self.eligibility_task = None;
         self.overflow_open = false;
@@ -592,16 +637,20 @@ impl ChangesScreen {
         let token = self.generation.begin();
         let (Some(run), Some(number)) = (self.run.clone(), self.cursor) else {
             self.loading = false;
+            self.last_load_key = None;
             self.diff = None;
             self.error = None;
             cx.notify();
             return;
         };
+        self.last_load_key = Some(changes_load_key(&run, number));
         let repo = run.repo.clone();
         let issue = run.run.dir.clone();
         let store_run = Arc::clone(&run.run);
         let host = Arc::clone(&self.host);
-        self.loading = true;
+        // A background refresh over an already-shown diff never raises the
+        // full-pane loading state; the old diff stays painted without a spinner.
+        self.loading = self.diff.is_none();
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
@@ -661,11 +710,14 @@ impl ChangesScreen {
                         this.note_selected_file(cx);
                     }
                     Err(error) => {
-                        this.error = Some(error);
-                        this.diff = None;
-                        this.conflicts.clear();
-                        this.conflict_note = None;
-                        this.selected_file = None;
+                        // A failed background refresh over a visible diff
+                        // keeps that diff rather than blanking it.
+                        if this.diff.is_none() {
+                            this.error = Some(error);
+                            this.conflicts.clear();
+                            this.conflict_note = None;
+                            this.selected_file = None;
+                        }
                     }
                 }
                 cx.notify();
@@ -1200,7 +1252,7 @@ impl ChangesScreen {
                 div()
                     .min_w_0()
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.4))
+                    .line_height(relative(1.45))
                     .text_color(if reading {
                         theme::text_muted()
                     } else {
@@ -1751,8 +1803,10 @@ impl ChangesScreen {
             );
             let selected = cursor == index;
             let accessible = match &action.reason {
-                Some(reason) if !enabled => {
-                    format!("{}, unavailable: {reason}", action.action.label())
+                Some(_) if !enabled => {
+                    // The reason is painted once below the label; do not
+                    // repeat the paragraph in tooltip, name and description.
+                    format!("{}, unavailable", action.action.label())
                 }
                 _ => action.action.label().to_owned(),
             };
@@ -1772,12 +1826,9 @@ impl ChangesScreen {
             if let Some(reason) = &action.reason
                 && !enabled
             {
-                item = item.aria_description(reason.clone());
-            }
-            if let Some(reason) = &action.reason {
                 let reason_text = reason.clone();
                 let reason_selector = format!("{selector}-reason");
-                item = item.tooltip(tooltip_text(reason.clone())).child(
+                item = item.child(
                     div()
                         .id(SharedString::from(reason_selector.clone()))
                         .debug_selector(move || reason_selector.clone())
@@ -2035,7 +2086,7 @@ impl ChangesScreen {
                     .min_w(px(0.))
                     .line_clamp(2)
                     .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.35))
+                    .line_height(relative(1.45))
                     .text_color(theme::text_muted())
                     .child(if note.is_empty() {
                         format!("{} (no note text)", finding.origin.file())
@@ -2214,7 +2265,7 @@ impl ChangesScreen {
             );
         }
         title_row = title_row.child(self.render_copy_branch(cx));
-        if self.loading && self.diff.is_some() {
+        if self.loading && self.diff.is_none() {
             title_row = title_row.child(spinner_line(
                 "flow-diff-head-spinner",
                 "Loading the task's branch…",
@@ -2495,19 +2546,19 @@ impl ChangesScreen {
             .into_any_element()
     }
 
-    /// The 26-high `Unified | Split` segment.
+    /// The 34-high `Unified | Split` segment trough.
     fn render_mode_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
         let split = self.mode == DiffMode::Split;
         div()
             .id("flow-diff-mode")
             .debug_selector(|| "flow-diff-mode".into())
             .flex_shrink_0()
-            .h(px(TOGGLE_HEIGHT))
-            .p(px(2.))
+            .h(px(shell::scaled(TOGGLE_HEIGHT)))
+            .p(px(3.))
             .flex()
             .items_center()
             .gap(px(2.))
-            .rounded(px(6.))
+            .rounded(px(8.))
             .bg(theme::well())
             .child(self.mode_segment(
                 "Unified",
@@ -2533,18 +2584,18 @@ impl ChangesScreen {
             .id(selector)
             .debug_selector(move || selector.to_owned())
             .a11y_toggle(label, selected)
+            .tab_index(0)
             .cursor_pointer()
             .flex()
             .items_center()
-            .h(px(TOGGLE_HEIGHT - 4.))
+            .h(px(SEGMENT_HEIGHT))
             .px(px(8.))
-            .rounded(px(4.))
-            .text_size(px(theme::font_control()))
+            .rounded(px(6.))
+            .text_size(px(theme::font_row_meta()))
+            .font_weight(FontWeight::MEDIUM)
+            .focus_visible(|style| style.bg(theme::raised()).text_color(theme::text()))
             .when(selected, |segment| {
-                segment
-                    .bg(theme::raised())
-                    .text_color(theme::text())
-                    .font_weight(FontWeight::SEMIBOLD)
+                segment.bg(theme::raised()).text_color(theme::text())
             })
             .when(!selected, |segment| {
                 segment
@@ -2552,31 +2603,55 @@ impl ChangesScreen {
                     .hover(|style| style.text_color(theme::text()))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.mode != mode {
-                    this.mode = mode;
-                    this.diff_scroll = DiffScrollHandles::default();
-                    cx.notify();
+                this.set_mode(mode, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let target = match event.keystroke.key.as_str() {
+                    "enter" | "space" | " " => Some(mode),
+                    "left" => Some(DiffMode::Unified),
+                    "right" => Some(DiffMode::Split),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    this.set_mode(target, cx);
+                    cx.stop_propagation();
                 }
             }))
             .child(label)
             .into_any_element()
     }
 
-    /// The 26-high `Wrap` / `Wrap on` toggle, its pressed state announced.
+    fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.diff_scroll = DiffScrollHandles::default();
+            cx.notify();
+        }
+    }
+
+    fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        self.wrap = !self.wrap;
+        cx.notify();
+    }
+
+    /// The 28-high `Wrap` / `Wrap on` toggle, its pressed state announced.
     fn render_wrap_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
         let wrap = self.wrap;
         div()
             .id("flow-diff-wrap")
             .debug_selector(|| "flow-diff-wrap".into())
             .a11y_toggle("Wrap long diff lines", wrap)
+            .tab_index(0)
             .flex_shrink_0()
             .cursor_pointer()
             .flex()
             .items_center()
-            .h(px(TOGGLE_HEIGHT))
+            .h(px(SEGMENT_HEIGHT))
             .px(px(8.))
             .rounded(px(6.))
-            .text_size(px(theme::font_control()))
+            .text_size(px(theme::font_row_meta()))
+            .font_weight(FontWeight::MEDIUM)
+            .focus_visible(|style| style.bg(theme::raised()).text_color(theme::text()))
             .when(wrap, |button| {
                 button.bg(theme::raised()).text_color(theme::text())
             })
@@ -2587,8 +2662,13 @@ impl ChangesScreen {
             })
             .child(if wrap { "Wrap on" } else { "Wrap" })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.wrap = !this.wrap;
-                cx.notify();
+                this.toggle_wrap(cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                    this.toggle_wrap(cx);
+                    cx.stop_propagation();
+                }
             }))
             .into_any_element()
     }
@@ -2681,13 +2761,17 @@ impl ChangesScreen {
             (Some(section), _) => section.as_str(),
             (None, _) => diff.patch.as_str(),
         };
-        div()
-            .id("flow-diff-patch-scroll")
-            .debug_selector(|| "flow-diff-patch".into())
+        // `text_menu::attach` sizes its wrapper to content, which would
+        // collapse the kit's scroller; use Station's `attach_filling` shape
+        // (`ui/diff_controls.rs`): a flex-1 column carrying the menu directly.
+        let menu_surface = div()
+            .id("flow-diff-menu")
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_hidden()
+            .flex()
+            .flex_col()
             .child(render_diff_with_scroll(
                 text,
                 selected.as_deref(),
@@ -2700,7 +2784,30 @@ impl ChangesScreen {
                 theme::font_mono_meta(),
                 window,
                 cx,
-            ))
+            ));
+        let menu_surface = if let Some(focus) = text_menu::focus(cx) {
+            menu_surface
+                .context_menu(text_menu::menu(focus, Some("Ctrl C".into())))
+                .into_any_element()
+        } else {
+            menu_surface.into_any_element()
+        };
+        // Pinned horizontal bars live outside the kit's vertical viewport.
+        // Split columns share one content width and mirror their offsets in
+        // the kit, so their two bars stay in lockstep (`effective_mode` after
+        // render reflects any kit fallback to unified).
+        let bars = (!self.wrap).then(|| diff_scrollbars(&self.diff_scroll));
+        div()
+            .id("flow-diff-patch-scroll")
+            .debug_selector(|| "flow-diff-patch".into())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(menu_surface)
+            .children(bars)
             .into_any_element()
     }
 
@@ -3213,7 +3320,7 @@ fn attempt_column(title: &'static str, selector: &'static str, side: &AttemptSid
             div()
                 .min_w(px(0.))
                 .text_size(px(theme::font_mono_meta()))
-                .line_height(relative(1.35))
+                .line_height(relative(1.45))
                 .text_color(if side.record().is_some() {
                     theme::text_dim()
                 } else {
@@ -3349,4 +3456,105 @@ fn spinner_line(id: &'static str, message: &str) -> AnyElement {
                 .child(message.to_owned()),
         )
         .into_any_element()
+}
+
+/// Pinned horizontal scrollbar footer under the diff body, outside the kit's
+/// vertical viewport (Station's `ui/diff_controls::scrollbars` pattern).
+/// `Scrollbar` uses `viewport_from_layout` so the bar's own track width is the
+/// viewport width; split draws left and right bars separated by a hairline.
+fn diff_scrollbars(handles: &DiffScrollHandles) -> AnyElement {
+    let split = handles.effective_mode() == DiffMode::Split;
+    let bar = |handle: &ScrollHandle, id: &str| {
+        let selector = id.to_owned();
+        let element_id: SharedString = id.into();
+        div()
+            .debug_selector(move || selector.clone())
+            .flex_1()
+            .min_w_0()
+            .relative()
+            .child(
+                Scrollbar::horizontal(handle)
+                    .id(element_id)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            )
+    };
+    let mut footer = div()
+        .id("flow-diff-scrollbars")
+        .debug_selector(|| "flow-diff-scrollbars".into())
+        .flex_shrink_0()
+        .w_full()
+        .h(px(16.))
+        .px_1()
+        .flex()
+        .flex_row()
+        .bg(theme::well())
+        .border_t_1()
+        .border_color(theme::hairline());
+    footer = if split {
+        footer
+            .child(bar(&handles.left, "flow-diff-scrollbar-left"))
+            .child(div().flex_shrink_0().w(px(1.)).bg(theme::hairline()))
+            .child(bar(&handles.right, "flow-diff-scrollbar-right"))
+    } else {
+        footer.child(bar(&handles.unified, "flow-diff-scrollbar-unified"))
+    };
+    footer.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(task: u32) -> ChangesLoadKey {
+        ChangesLoadKey {
+            run_dir: PathBuf::from("/tmp/repo/.scratch/demo"),
+            task,
+            scan_stamp: 7,
+            driving: false,
+            status: RunState::Blocked,
+            held_result: false,
+            branch: Some("agent/01-demo".to_owned()),
+            task_status: Some(Status::ReadyForAgent),
+            open_questions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unchanged_load_key_skips_reload_and_poll_stamps_reload() {
+        let original = key(1);
+        assert!(changes_need_reload(None, &original));
+        assert!(
+            !changes_need_reload(Some(&original), &original.clone()),
+            "same task, scan stamp and status must not reload on host poll"
+        );
+
+        let mut next = key(1);
+        next.task = 2;
+        assert!(
+            changes_need_reload(Some(&original), &next),
+            "task switch reloads"
+        );
+
+        for changed in [
+            ChangesLoadKey {
+                scan_stamp: 8,
+                ..key(1)
+            },
+            ChangesLoadKey {
+                status: RunState::Running,
+                ..key(1)
+            },
+            ChangesLoadKey {
+                driving: true,
+                ..key(1)
+            },
+            ChangesLoadKey {
+                branch: Some("agent/01-renamed".to_owned()),
+                ..key(1)
+            },
+        ] {
+            assert!(changes_need_reload(Some(&original), &changed));
+        }
+    }
 }

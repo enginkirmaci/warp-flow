@@ -337,7 +337,7 @@ impl RunFilter {
             Self::Need => column.is_attention(),
             Self::Running => column == Column::Running,
             Self::Landed => column == Column::Merged,
-            // The archive lens has every lane open; `board_active` decides
+            // The archive lens has every lane open; `board_lens` decides
             // membership from the run's marker, not from its column.
             Self::Archived => true,
         }
@@ -832,7 +832,11 @@ pub fn parse_stamp(stamp: &str) -> Option<SystemTime> {
     let year: i64 = date.next()?.parse().ok()?;
     let month: i64 = date.next()?.parse().ok()?;
     let day: i64 = date.next()?.parse().ok()?;
-    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if date.next().is_some()
+        || !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
         return None;
     }
     let mut clock = rest.split(':');
@@ -846,7 +850,9 @@ pub fn parse_stamp(stamp: &str) -> Option<SystemTime> {
     {
         return None;
     }
-    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    let seconds = days_from_civil(year, month, day)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
     u64::try_from(seconds)
         .ok()
         .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds))
@@ -862,6 +868,35 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let doy = (153 * month_prime + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+
+    #[test]
+    fn a_normal_utc_stamp_keeps_its_instant() {
+        assert_eq!(parse_stamp("1970-01-01T00:00:00Z"), Some(UNIX_EPOCH));
+        assert_eq!(
+            parse_stamp("2026-12-28T12:34:56Z"),
+            Some(UNIX_EPOCH + Duration::from_secs(1_798_461_296))
+        );
+        assert_eq!(
+            parse_stamp("2026-12-28T12:34:56"),
+            parse_stamp("2026-12-28T12:34:56Z")
+        );
+        assert_eq!(parse_stamp("1969-12-31T23:59:59Z"), None);
+    }
+
+    #[test]
+    fn an_out_of_range_or_huge_year_returns_none_without_panicking() {
+        assert_eq!(parse_stamp("300000000000-05-01T00:00:00Z"), None);
+        assert_eq!(parse_stamp("99999999999999999999-05-01T00:00:00Z"), None);
+        assert_eq!(parse_stamp("0000-05-01T00:00:00Z"), None);
+        assert_eq!(parse_stamp("-5-05-01T00:00:00Z"), None);
+        assert_eq!(parse_stamp("10000-05-01T00:00:00Z"), None);
+        assert!(parse_stamp("9999-12-31T23:59:59Z").is_some());
+    }
 }
 
 /// A timestamp as a row shows it: `now`, `3m`, `2h`, `5d`.

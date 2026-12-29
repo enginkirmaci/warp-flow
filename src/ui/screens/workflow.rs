@@ -30,12 +30,12 @@ use gpui::{
 };
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use warp_flow_core::author::DraftCancel;
-use warp_flow_core::flows::{FlowRef, FlowSet, flow_path, validate_id};
+use warp_flow_core::flows::{FlowRef, FlowSet, flow_path, flow_policies, validate_id};
 use warp_flow_core::graph::{Step, StepKind, Workflow};
 use warp_flow_core::isolation::chat::{self, ChatReply, ChatRequest};
 use warp_flow_core::isolation::{
-    Policy, PolicyDelta, assign_flow_agent, policy_delta, propose_policy, remove_policy_and_flow,
-    save_policy_and_flow, sync_policy_to_flow,
+    Policy, PolicyDelta, assign_flow_agent, clear_flow_agent, is_valid_agent_id, policy_delta,
+    propose_policy, remove_policy_and_flow, save_policy_and_flow, sync_policy_to_flow,
 };
 use warp_flow_core::layout;
 use warp_flow_core::repo_map::RepoMapMode;
@@ -57,9 +57,13 @@ mod diff;
 
 use diff::{WorkflowDiff, diff_workflows};
 use helpers::{
-    log_step_meta, new_graph, save_repaired_workflow, sibling_index, step_meta, time_of_day,
+    log_step_meta, new_graph, rename_step_references, save_repaired_workflow, sibling_index,
+    step_meta, time_of_day,
 };
 use validate::Issue;
+
+/// Stable code for a gate timeout draft whose text is not a positive number.
+const TIMEOUT_DRAFT_CODE: &str = "gate-timeout-draft";
 
 /// Where a new step goes, which decides what it waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +72,7 @@ enum Place {
     Front,
     /// After the selection: it waits for that step.
     After,
-    /// After everything: it waits for the current leaves.
+    /// After everything: it waits for every step above it.
     End,
 }
 
@@ -777,6 +781,14 @@ impl WorkflowScreen {
                 None => self.loaded.is_none(),
             };
             if unchanged {
+                // Policy files and machine `state.json` can change without the
+                // flow TOML changing (Settings uninstall, external edit). Both
+                // reads are local file reads only — no host, network or child
+                // process — so refresh the isolation card on the poll tick.
+                if !self.saving_in_place() {
+                    self.reload_isolation();
+                    cx.notify();
+                }
                 return;
             }
         }
@@ -1256,12 +1268,92 @@ impl WorkflowScreen {
             return;
         };
         edit(step);
-        self.dirty = true;
+        self.refresh_dirty();
         self.focused_edge = None;
         self.notice = None;
         self.save_warning = None;
         self.status = None;
         self.error = None;
+        cx.notify();
+    }
+
+    /// Rename step `old_id` to `new_id` and carry every graph reference to it
+    /// along in one undoable graph mutation. Dependency modes (`None` for All
+    /// above, `Some([])` for root) stay as written.
+    fn rename_step(&mut self, old_id: &str, new_id: &str, cx: &mut Context<Self>) {
+        if old_id == new_id {
+            return;
+        }
+        let Some(index) = self
+            .graph
+            .as_ref()
+            .and_then(|graph| graph.steps.iter().position(|step| step.id == old_id))
+        else {
+            return;
+        };
+        self.record_undo();
+        self.isolation_sync = None;
+        if let Some(graph) = self.graph.as_mut() {
+            rename_step_references(graph, index, new_id);
+        }
+        self.refresh_dirty();
+        self.focused_edge = None;
+        self.notice = None;
+        self.save_warning = None;
+        self.status = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Set the selected gate's `timeout_secs` from its text input. An invalid
+    /// draft keeps the graph's previous timeout and records a blocking field
+    /// finding instead of silently dropping back to the 900 s default.
+    fn set_step_timeout(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(step_id) = self.step().map(|step| step.id.clone()) else {
+            return;
+        };
+        let parsed: Option<Option<u64>> = if text.is_empty() {
+            Some(None)
+        } else {
+            text.parse::<u64>().ok().filter(|secs| *secs > 0).map(Some)
+        };
+        let Some(new_timeout) = parsed else {
+            let issue = Issue {
+                step: Some(step_id),
+                field: Some("timeout_secs"),
+                code: TIMEOUT_DRAFT_CODE,
+                blocking: true,
+                message: format!("timeout_secs `{text}` is not a positive number of seconds"),
+                hint: "enter a positive number of seconds, or leave empty for the default 900"
+                    .to_owned(),
+            };
+            self.field_issues
+                .retain(|existing| existing.code != TIMEOUT_DRAFT_CODE);
+            self.field_issues.push(issue);
+            self.notice = None;
+            self.error = None;
+            cx.notify();
+            return;
+        };
+        self.field_issues
+            .retain(|existing| existing.code != TIMEOUT_DRAFT_CODE);
+        let current = self.step().and_then(|step| step.timeout_secs);
+        if current != new_timeout {
+            self.record_undo();
+            if let Some(step) = self
+                .graph
+                .as_mut()
+                .and_then(|graph| graph.steps.get_mut(self.selected))
+            {
+                step.timeout_secs = new_timeout;
+            }
+            self.isolation_sync = None;
+            self.notice = None;
+            self.save_warning = None;
+            self.status = None;
+            self.error = None;
+        }
+        self.refresh_dirty();
         cx.notify();
     }
 
@@ -1461,21 +1553,28 @@ impl WorkflowScreen {
                 }
                 let text = input.read(cx).value().to_string();
                 let text = text.trim().to_owned();
-                this.edit_step(cx, |step| match which {
-                    Field::Id => step.id = text,
-                    Field::Skill => step.skill = (!text.is_empty()).then_some(text),
-                    Field::Command => step.command = (!text.is_empty()).then_some(text),
-                    Field::CommandWindows => {
-                        step.command_windows = (!text.is_empty()).then_some(text)
+                match which {
+                    Field::Id => {
+                        if let Some(old_id) = this.step().map(|step| step.id.clone()) {
+                            this.rename_step(&old_id, &text, cx);
+                        }
                     }
-                    Field::Cwd => step.cwd = (!text.is_empty()).then_some(text),
-                    Field::Timeout => {
-                        step.timeout_secs = text.parse::<u64>().ok().filter(|secs| *secs > 0)
-                    }
-                    Field::Produces => step.produces = (!text.is_empty()).then_some(text),
-                    Field::OnConflict => step.on_conflict = (!text.is_empty()).then_some(text),
-                    Field::OnGateFailed => step.on_gate_failed = (!text.is_empty()).then_some(text),
-                });
+                    Field::Timeout => this.set_step_timeout(&text, cx),
+                    _ => this.edit_step(cx, |step| match which {
+                        Field::Skill => step.skill = (!text.is_empty()).then_some(text),
+                        Field::Command => step.command = (!text.is_empty()).then_some(text),
+                        Field::CommandWindows => {
+                            step.command_windows = (!text.is_empty()).then_some(text)
+                        }
+                        Field::Cwd => step.cwd = (!text.is_empty()).then_some(text),
+                        Field::Produces => step.produces = (!text.is_empty()).then_some(text),
+                        Field::OnConflict => step.on_conflict = (!text.is_empty()).then_some(text),
+                        Field::OnGateFailed => {
+                            step.on_gate_failed = (!text.is_empty()).then_some(text)
+                        }
+                        Field::Id | Field::Timeout => {}
+                    }),
+                }
             })
             .detach();
         }
@@ -1604,6 +1703,7 @@ impl WorkflowScreen {
                 step.agent = None;
                 step.model = None;
                 step.effort = None;
+                step.disable_mcp = false;
             }
             if matches!(
                 kind,
@@ -1668,6 +1768,10 @@ impl WorkflowScreen {
                 }
             }
         });
+        if kind != StepKind::Gate {
+            self.field_issues
+                .retain(|issue| issue.code != TIMEOUT_DRAFT_CODE);
+        }
     }
 
     /// Add a step at the front, after the selection, or at the end.
@@ -1854,13 +1958,22 @@ impl WorkflowScreen {
             .is_some_and(|graph| sibling_index(graph, self.selected, delta).is_some())
     }
 
+    /// Whether a draft input holds invalid text the graph cannot carry yet.
+    fn has_field_draft(&self) -> bool {
+        !self.field_issues.is_empty()
+    }
+
     /// Whether the editor holds work a navigation would lose: a real edit
-    /// against the loaded file, or a changed fresh-repository default menu.
+    /// against the loaded file, an unparseable field draft, or a changed
+    /// fresh-repository default menu.
     pub(crate) fn has_unsaved_edits(&self) -> bool {
         if let Some(repair) = &self.repair {
             return repair.edited();
         }
         if self.broken_repair.is_some() {
+            return true;
+        }
+        if self.has_field_draft() {
             return true;
         }
         if !self.dirty {
@@ -1884,7 +1997,9 @@ impl WorkflowScreen {
         }
         self.graph.is_some()
             && !self.read_only
+            && self.isolation_problem.is_none()
             && (self.dirty
+                || self.has_field_draft()
                 || (self.loaded.is_none()
                     && self.repo.is_some()
                     && self.repair.is_none()
@@ -2016,6 +2131,7 @@ impl WorkflowScreen {
         self.fields = None;
         self.graph_fields = None;
         self.field_issues.clear();
+        self.refresh_dirty();
         self.focused_edge = None;
         self.diff_revision = None;
         self.error = None;
@@ -2058,6 +2174,7 @@ impl WorkflowScreen {
         let (Some(mut graph), Some(path)) = (self.graph.clone(), self.path()) else {
             return;
         };
+        let base_before = graph.clone();
         // One save per path at a time: a second press while the first write
         // is in flight is ignored, so the editor cannot race itself.
         if self.saving.contains(&path) {
@@ -2065,6 +2182,15 @@ impl WorkflowScreen {
         }
         self.notice = None;
         self.save_warning = None;
+        if self.isolation_problem.is_some() {
+            self.error = Some(
+                "Fix or remove the broken agent isolation policy before saving the flow; saving \
+                 alone would advance the flow revision while leaving a mismatched policy."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         let root = self.repo_root.clone().or_else(|| self.repo.clone());
         let repair_original = self
             .broken_repair
@@ -2115,17 +2241,9 @@ impl WorkflowScreen {
             && first_save
         {
             assign_flow_agent(&mut graph, policy);
-            // Keep the working copy in step with the agent fields the save
-            // writes, so the user's next edit is based on what landed.
-            if let Some(current) = self.graph.as_mut()
-                && current.steps.len() == graph.steps.len()
-            {
-                for (want, got) in current.steps.iter_mut().zip(graph.steps.iter()) {
-                    if want.id == got.id {
-                        want.agent = got.agent.clone();
-                    }
-                }
-            }
+            // The agent fields live in `graph` (the working_graph handed to the
+            // write closure). `self.graph` is only replaced in `finish_save`
+            // once the write lands and the working copy was left unchanged.
         }
         // Every blocking finding, not merely the first refusal the engine
         // stops at: the same collection the inspector shows live is the error
@@ -2135,7 +2253,12 @@ impl WorkflowScreen {
             .as_ref()
             .or_else(|| self.isolation.as_ref().map(|info| &info.policy));
         let resolved = first_save || sync_active;
-        let findings = validate::issues_with_policy(&graph, active_policy, resolved);
+        let mut findings = validate::issues_with_policy(&graph, active_policy, resolved);
+        for issue in self.extra_graph_findings(&graph) {
+            if !findings.contains(&issue) {
+                findings.push(issue);
+            }
+        }
         let blocking = validate::blockers(&findings);
         let authoritative = graph
             .validate()
@@ -2158,7 +2281,7 @@ impl WorkflowScreen {
         self.status = None;
         self.isolation_notice = None;
         self.isolation_error = None;
-        let saved_from = graph.clone();
+        let saved_from = base_before;
         let saved_path = path.clone();
         let flow = self.flow.clone();
         cx.spawn(async move |this, cx| {
@@ -2220,7 +2343,9 @@ impl WorkflowScreen {
                 }
                 let was_repair = self.broken_repair.take().is_some();
                 self.diff_revision = None;
-                self.field_issues.clear();
+                // Draft field issues that exist now were typed while the write
+                // ran (save refuses to start with any present), so never wipe
+                // them out from under their input on success.
                 // A run reads the graph it pinned when it started, so a save
                 // reaches the runs started after it and never the one already
                 // driving. The second sentence is the other fact a person
@@ -2247,10 +2372,8 @@ impl WorkflowScreen {
                 self.loaded = Some(saved.clone());
                 if self.graph.as_ref() == Some(saved_from) {
                     self.graph = Some(saved);
-                    self.dirty = false;
-                } else {
-                    self.refresh_dirty();
                 }
+                self.refresh_dirty();
                 self.error = None;
                 self.reload_isolation();
                 cx.notify();
@@ -2271,7 +2394,7 @@ impl WorkflowScreen {
     fn add_isolation(&mut self, cx: &mut Context<Self>) {
         self.isolation_error = None;
         self.isolation_notice = None;
-        let Some(mut graph) = self.graph.clone() else {
+        let Some(graph) = self.graph.clone() else {
             return;
         };
         let Some(path) = self.path() else {
@@ -2280,7 +2403,7 @@ impl WorkflowScreen {
         if self.saving.contains(&path) {
             return;
         }
-        if self.dirty {
+        if self.dirty || self.has_field_draft() {
             self.isolation_error = Some("Save your changes before adding isolation.".to_owned());
             cx.notify();
             return;
@@ -2297,35 +2420,38 @@ impl WorkflowScreen {
             cx.notify();
             return;
         };
-        assign_flow_agent(&mut graph, &policy);
-        self.error = graph.validate().err().map(|error| error.to_string());
-        if let Err(error) = policy.validate(&graph, &graph.name) {
+        let base_before = graph.clone();
+        let mut working_graph = graph;
+        assign_flow_agent(&mut working_graph, &policy);
+        self.error = working_graph
+            .validate()
+            .err()
+            .map(|error| error.to_string());
+        if let Err(error) = policy.validate(&working_graph, &working_graph.name) {
             self.error = Some(format!("the flow and its agent policy disagree: {error}"));
         }
         if self.error.is_some() {
             cx.notify();
             return;
         }
-        // The working graph carries the agent fields the save writes, so a
-        // later edit and the isolation actions are based on what landed.
-        self.graph = Some(graph.clone());
-        self.dirty = false;
+        // Write the agent-assigned `working_graph` without mutating the
+        // editor's graph or dirty flag up front; `finish_save` adopts `saved`
+        // only when the working copy was not edited while saving.
         self.saving.insert(path.clone());
         self.status = None;
         self.error = None;
-        let saved_from = graph.clone();
         let saved_path = path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let saved = save_policy_and_flow(&root, &flow, &graph, &policy)?;
+                    let saved = save_policy_and_flow(&root, &flow, &working_graph, &policy)?;
                     let outcome = isolation_install::install(&saved.policy, &root);
                     Ok((saved.workflow, outcome.warning))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.finish_save(&saved_path, &saved_from, result, cx);
+                this.finish_save(&saved_path, &base_before, result, cx);
             });
         })
         .detach();
@@ -2342,6 +2468,7 @@ impl WorkflowScreen {
         let Some(root) = self.repo_root.clone().or_else(|| self.repo.clone()) else {
             return;
         };
+        let flow_path = self.path();
         self.isolation_notice = Some("Installing the flow's agent…".to_owned());
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -2349,15 +2476,21 @@ impl WorkflowScreen {
                 .spawn(async move { isolation_install::install(&info.policy, &root) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.isolation_notice = match (outcome.installed, outcome.warning) {
-                    (true, Some(warning)) => Some(warning),
-                    (true, None) => {
-                        Some("The flow's agent is installed on this machine.".to_owned())
-                    }
-                    (false, Some(warning)) => Some(warning),
-                    (false, None) => Some("The flow's agent could not be installed.".to_owned()),
-                };
                 this.reload_isolation();
+                // Only report on the flow this install was started from: the
+                // person may have opened another flow while it ran.
+                if flow_path.is_some() && this.path().as_ref() == flow_path.as_ref() {
+                    this.isolation_notice = match (outcome.installed, outcome.warning) {
+                        (true, Some(warning)) => Some(warning),
+                        (true, None) => {
+                            Some("The flow's agent is installed on this machine.".to_owned())
+                        }
+                        (false, Some(warning)) => Some(warning),
+                        (false, None) => {
+                            Some("The flow's agent could not be installed.".to_owned())
+                        }
+                    };
+                }
                 cx.notify();
             });
         })
@@ -2393,12 +2526,15 @@ impl WorkflowScreen {
     fn remove_isolation(&mut self, cx: &mut Context<Self>) {
         self.isolation_error = None;
         self.isolation_notice = None;
-        if self.dirty {
+        if self.dirty || self.has_field_draft() {
             self.isolation_error = Some("Save your changes before removing isolation.".to_owned());
             cx.notify();
             return;
         }
         let Some(info) = self.isolation.clone() else {
+            if self.isolation_problem.is_some() {
+                self.remove_broken_isolation(cx);
+            }
             return;
         };
         let Some(graph) = self.graph.clone() else {
@@ -2475,6 +2611,175 @@ impl WorkflowScreen {
         .detach();
         cx.notify();
     }
+
+    /// Remove a broken agent policy whose discovery entry has no usable
+    /// `Policy` in hand. Resolves the policy files from disk via
+    /// `flow_policies` (every `entry.policy_problem` policy parses and names
+    /// this flow), deletes them first, clears their agent from the flow, and
+    /// restores the policy files if the flow write fails. Machine definitions
+    /// are removed best effort afterwards.
+    fn remove_broken_isolation(&mut self, cx: &mut Context<Self>) {
+        let Some(graph) = self.graph.clone() else {
+            return;
+        };
+        let Some(path) = self.path() else {
+            return;
+        };
+        if self.saving.contains(&path) {
+            return;
+        }
+        let (Some(root), Some(flow)) = (
+            self.repo_root.clone().or_else(|| self.repo.clone()),
+            self.flow.clone(),
+        ) else {
+            return;
+        };
+        let flow_id = match &flow {
+            FlowRef::Legacy => self
+                .loaded
+                .as_ref()
+                .map(|loaded| loaded.name.clone())
+                .unwrap_or_else(|| graph.name.clone()),
+            FlowRef::Named(id) => id.clone(),
+        };
+        let candidates = match flow_policies(&root, &flow_id) {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                self.isolation_error =
+                    Some(format!("Could not read the flow's agent policies: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        if candidates.is_empty() {
+            self.reload_isolation();
+            self.isolation_notice = Some(
+                "The broken agent policy is no longer on disk; isolation status was refreshed."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.saving.insert(path.clone());
+        self.isolation_error = None;
+        self.isolation_notice = None;
+        self.error = None;
+        let saved_path = path.clone();
+        let base_before = self.graph.clone();
+        cx.spawn(async move |this, cx| {
+            let result: Result<(Workflow, Option<String>), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut backups: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+                    for (policy_path, _) in &candidates {
+                        let bytes = std::fs::read(policy_path).map_err(|error| {
+                            format!("could not read {}: {error}", policy_path.display())
+                        })?;
+                        backups.push((policy_path.clone(), bytes));
+                    }
+                    for (policy_path, _) in &backups {
+                        if let Err(error) = std::fs::remove_file(policy_path) {
+                            for (path, bytes) in &backups {
+                                if !path.exists() {
+                                    let _ = std::fs::write(path, bytes);
+                                }
+                            }
+                            return Err(format!(
+                                "could not remove {}: {error}",
+                                policy_path.display()
+                            ));
+                        }
+                    }
+                    let mut next = graph.clone();
+                    for (_, policy) in &candidates {
+                        clear_flow_agent(&mut next, &policy.agent);
+                    }
+                    let saved = match next.save(&path) {
+                        Ok(saved) => saved,
+                        Err(error) => {
+                            for (policy_path, bytes) in &backups {
+                                let _ = std::fs::write(policy_path, bytes);
+                            }
+                            return Err(format!(
+                                "the agent policy was restored because the flow could not be \
+                                 saved: {error}"
+                            ));
+                        }
+                    };
+                    let mut warnings: Vec<String> = Vec::new();
+                    let mut uninstalled: Vec<&str> = Vec::new();
+                    for (_, policy) in &candidates {
+                        let agent = policy.agent.as_str();
+                        if is_valid_agent_id(agent) && !uninstalled.contains(&agent) {
+                            uninstalled.push(agent);
+                            if let Err(error) = isolation_install::uninstall_agent(agent) {
+                                warnings.push(error);
+                            }
+                        }
+                    }
+                    let warning = if warnings.is_empty() {
+                        None
+                    } else {
+                        Some(warnings.join("; "))
+                    };
+                    Ok((saved, warning))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving.remove(&saved_path);
+                if this.path().as_ref() != Some(&saved_path.to_path_buf()) {
+                    return;
+                }
+                match result {
+                    Ok((removed, warning)) => {
+                        let appended = this
+                            .revisions
+                            .last()
+                            .is_none_or(|last| last.number != removed.revision);
+                        if appended {
+                            this.revisions.push(Revision {
+                                number: removed.revision,
+                                steps: removed.steps.len(),
+                                who: "you",
+                                at: time_of_day(),
+                                graph: removed.clone(),
+                            });
+                        }
+                        this.status = Some(if appended {
+                            format!(
+                                "Broken agent isolation removed — revision {}. The flow now runs \
+                                 as the harness's default agent.",
+                                removed.revision
+                            )
+                        } else {
+                            "Broken agent isolation removed. The flow now runs as the harness's \
+                             default agent."
+                                .to_owned()
+                        });
+                        this.loaded = Some(removed.clone());
+                        if this.graph.as_ref() == base_before.as_ref() {
+                            this.graph = Some(removed);
+                        }
+                        this.refresh_dirty();
+                        this.error = None;
+                        this.isolation_notice = warning;
+                        this.isolation_error = None;
+                        this.isolation_sync = None;
+                        this.reload_isolation();
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.isolation_error = Some(error);
+                        this.reload_isolation();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Open the **Edit with Agent** isolation chat panel for this flow.
     fn open_isolation_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.isolation_chat_panel.is_some()
@@ -2551,7 +2856,7 @@ impl WorkflowScreen {
             cx.notify();
             return;
         }
-        if self.dirty {
+        if self.dirty || self.has_field_draft() {
             if let Some(panel) = self.isolation_chat_panel.as_mut() {
                 panel.error =
                     Some("Save your changes before editing isolation with the agent.".to_owned());
@@ -2709,7 +3014,7 @@ impl WorkflowScreen {
         else {
             return;
         };
-        if self.dirty {
+        if self.dirty || self.has_field_draft() {
             if let Some(panel) = self.isolation_chat_panel.as_mut() {
                 panel.error =
                     Some("Save your changes before applying an isolation proposal.".to_owned());
@@ -2752,14 +3057,14 @@ impl WorkflowScreen {
             cx.notify();
             return;
         }
-        self.graph = Some(adjusted.clone());
-        self.dirty = false;
         self.saving.insert(path.clone());
         self.status = None;
         self.error = None;
         self.isolation_notice = None;
         self.isolation_error = None;
-        let saved_from = adjusted.clone();
+        // Keep `self.graph` untouched until the write succeeds; `finish_save`
+        // adopts the saved graph only if `self.graph` still matches `graph`.
+        let saved_from = graph.clone();
         let saved_path = path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -2784,8 +3089,9 @@ impl WorkflowScreen {
     ///
     /// The engine's collected diagnostics own the rules; the flow's committed
     /// policy is checked beside them because it lives in another file. Draft
-    /// input the graph cannot hold yet (an unparseable repo-map number) is
-    /// appended so Save never silently falls back to the unset default.
+    /// input the graph cannot hold yet, a graph with no enabled step and skills
+    /// this build does not ship are appended so Save never silently falls back
+    /// to the unset default or disagrees with Start's preflight.
     fn validation_issues(&self) -> Vec<Issue> {
         let Some(graph) = &self.graph else {
             return self.field_issues.clone();
@@ -2802,13 +3108,50 @@ impl WorkflowScreen {
             Some(info) => validate::issues_with_policy(graph, Some(&info.policy), false),
             None => validate::issues(graph, None),
         };
-        for issue in &self.field_issues {
-            if !issues.contains(issue) {
-                issues.push(issue.clone());
+        for issue in self.extra_graph_findings(graph) {
+            if !issues.contains(&issue) {
+                issues.push(issue);
             }
         }
         issues.sort_by_key(|issue| !issue.blocking);
         issues
+    }
+
+    /// Findings beyond `validate::issues_with_policy`: invalid draft text held
+    /// in inputs, a non-empty graph with every step disabled, and enabled
+    /// steps naming a skill this build does not ship. Shared by
+    /// `validation_issues()` and `save()` so panel and Save cannot drift.
+    fn extra_graph_findings(&self, graph: &Workflow) -> Vec<Issue> {
+        let mut extra = self.field_issues.clone();
+        if !graph.steps.is_empty() && !graph.has_enabled_step() {
+            extra.push(Issue {
+                step: None,
+                field: Some("steps"),
+                code: "no-enabled-step",
+                blocking: false,
+                message: "Flow has no enabled step; enable at least one step before starting a run"
+                    .to_owned(),
+                hint: "switch on at least one step before Start run or Create run (saving the draft is allowed)"
+                    .to_owned(),
+            });
+        }
+        for (step_id, skill_name) in warp_flow_core::prepare::missing_skills(graph) {
+            extra.push(Issue {
+                step: Some(step_id.clone()),
+                field: Some("skill"),
+                code: "skill-missing",
+                blocking: true,
+                message: format!(
+                    "step `{step_id}` names the skill `{skill_name}`, which this build does not \
+                     ship"
+                ),
+                hint: format!(
+                    "choose a skill shipped by this build ({}) or clear the Skill field",
+                    warp_flow_core::skill::shipped()
+                ),
+            });
+        }
+        extra
     }
 
     /// The flow-scoped editor opened from a run's **Template** hand-off: keep
@@ -3226,7 +3569,7 @@ impl WorkflowScreen {
         if let Some(graph) = self.graph.as_mut() {
             graph.env = env;
         }
-        self.dirty = true;
+        self.refresh_dirty();
         self.notice = None;
         self.save_warning = None;
         self.status = None;
@@ -3306,7 +3649,7 @@ impl WorkflowScreen {
                 RepoMapField::Command => graph.repo_map.command = value,
             }
         }
-        self.dirty = true;
+        self.refresh_dirty();
         self.notice = None;
         self.save_warning = None;
         self.status = None;
@@ -3345,14 +3688,10 @@ impl WorkflowScreen {
                 hint: "enter a positive whole number, or leave the field empty for the default"
                     .to_owned(),
             };
-            if !self
-                .field_issues
-                .iter()
-                .any(|existing| existing.code == code)
-            {
-                self.field_issues.push(issue);
-            }
+            self.field_issues.retain(|existing| existing.code != code);
+            self.field_issues.push(issue);
             self.error = None;
+            self.notice = None;
             cx.notify();
             return;
         }
@@ -3367,6 +3706,10 @@ impl WorkflowScreen {
             RepoMapNumber::Timeout => graph.repo_map.timeout_secs == new_value,
         });
         if already_same {
+            self.refresh_dirty();
+            if !self.has_field_draft() {
+                self.error = None;
+            }
             cx.notify();
             return;
         }
@@ -3380,7 +3723,7 @@ impl WorkflowScreen {
                 RepoMapNumber::Timeout => graph.repo_map.timeout_secs = new_value,
             }
         }
-        self.dirty = true;
+        self.refresh_dirty();
         self.notice = None;
         self.save_warning = None;
         self.status = None;
@@ -3401,7 +3744,7 @@ impl WorkflowScreen {
         if let Some(graph) = self.graph.as_mut() {
             graph.repo_map.enabled = value;
         }
-        self.dirty = true;
+        self.refresh_dirty();
         self.notice = None;
         self.save_warning = None;
         self.status = None;
@@ -3422,7 +3765,7 @@ impl WorkflowScreen {
         if let Some(graph) = self.graph.as_mut() {
             graph.repo_map.mode = value;
         }
-        self.dirty = true;
+        self.refresh_dirty();
         self.notice = None;
         self.save_warning = None;
         self.status = None;
@@ -3635,6 +3978,10 @@ impl WorkflowScreen {
     /// Select a step by index, as clicking its row does.
     #[doc(hidden)]
     pub fn select_for_probe(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.selected != index {
+            self.field_issues
+                .retain(|issue| issue.code != TIMEOUT_DRAFT_CODE);
+        }
         self.selected = index;
         self.fields = None;
         self.focused_edge = None;
@@ -3659,23 +4006,11 @@ impl WorkflowScreen {
             .collect()
     }
 
-    /// The step the editor is showing, for a probe that walks the list.
-    #[doc(hidden)]
-    pub fn selected_for_probe(&self) -> usize {
-        self.selected
-    }
-
     /// One row's meta line, in the list's declaration order, for a probe that
     /// checks what a row says without selecting it.
     #[doc(hidden)]
     pub fn meta_for_probe(&self, index: usize) -> Option<String> {
         self.facts().get(index).map(|facts| facts.meta.clone())
-    }
-
-    /// Whether this reading is the run's read-only tab.
-    #[doc(hidden)]
-    pub fn read_only_for_probe(&self) -> bool {
-        self.read_only
     }
 
     /// Which catalog list is open, by its selector base, for a probe that
@@ -3727,12 +4062,6 @@ impl WorkflowScreen {
         self.isolation_sync_active()
     }
 
-    /// Press **Update policy to match flow** without clicking.
-    #[doc(hidden)]
-    pub fn sync_isolation_policy_for_probe(&mut self, cx: &mut Context<Self>) {
-        self.sync_isolation_policy(cx);
-    }
-
     /// Replace the isolation chat turn with a probe fake.
     #[doc(hidden)]
     pub fn set_isolation_chat_for_probe(&mut self, chat: IsolationChat) {
@@ -3781,12 +4110,6 @@ impl WorkflowScreen {
         self.flow_identity()
     }
 
-    /// Whether a navigation would lose unsaved edits, for guard probes.
-    #[doc(hidden)]
-    pub fn has_unsaved_edits_for_probe(&self) -> bool {
-        self.has_unsaved_edits()
-    }
-
     /// The last save's clean-tree warning, for probes that check it names the
     /// blocked live runs.
     #[doc(hidden)]
@@ -3810,18 +4133,6 @@ impl WorkflowScreen {
     #[doc(hidden)]
     pub fn set_live_runs_for_probe(&mut self, runs: Vec<String>, cx: &mut Context<Self>) {
         self.set_live_runs(runs, cx);
-    }
-
-    /// Discard unsaved edits, as the page's Discard and the guard do.
-    #[doc(hidden)]
-    pub fn discard_for_probe(&mut self, cx: &mut Context<Self>) {
-        self.discard_changes(cx);
-    }
-
-    /// Save from the page-level action or `Ctrl+S`.
-    #[doc(hidden)]
-    pub fn save_shortcut_for_probe(&mut self, cx: &mut Context<Self>) {
-        self.save_from_shortcut(cx);
     }
 
     /// Live findings as `(step, field, blocking, message, hint)`.
@@ -3866,36 +4177,6 @@ impl WorkflowScreen {
         Some((diff.execution, diff.metadata))
     }
 
-    /// Toggle the revision diff panel for revision `number`.
-    #[doc(hidden)]
-    pub fn select_revision_diff_for_probe(&mut self, number: u32, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .revisions
-            .iter()
-            .position(|revision| revision.number == number)
-        {
-            self.toggle_revision_diff(index, cx);
-        }
-    }
-
-    /// Restore revision `number` into the working copy as unsaved changes.
-    #[doc(hidden)]
-    pub fn restore_revision_for_probe(&mut self, number: u32, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .revisions
-            .iter()
-            .position(|revision| revision.number == number)
-        {
-            self.restore_revision(index, cx);
-        }
-    }
-
-    /// Undo the last in-memory edit.
-    #[doc(hidden)]
-    pub fn undo_for_probe(&mut self, cx: &mut Context<Self>) {
-        self.undo(cx);
-    }
-
     /// How many edits the Undo stack holds.
     #[doc(hidden)]
     pub fn undo_depth_for_probe(&self) -> usize {
@@ -3934,22 +4215,10 @@ impl WorkflowScreen {
         cx.notify();
     }
 
-    /// Press **Parse & continue** without clicking.
-    #[doc(hidden)]
-    pub fn parse_repair_for_probe(&mut self, cx: &mut Context<Self>) {
-        self.parse_repair(cx);
-    }
-
     /// Whether the editor holds a parsed repair waiting for Save.
     #[doc(hidden)]
     pub fn broken_repair_for_probe(&self) -> bool {
         self.broken_repair.is_some()
-    }
-
-    /// Toggle focus on the selected step's edge `index`.
-    #[doc(hidden)]
-    pub fn toggle_edge_focus_for_probe(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.toggle_edge_focus(index, cx);
     }
 
     /// The declared graph links with their focus state: `(from, to, trigger,

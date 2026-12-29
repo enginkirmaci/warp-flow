@@ -1433,6 +1433,7 @@ fn restart_from_code_resets_only_the_selected_tasks_edge_window() {
     let observer = after.clone();
     let mut runner = world.resumed_runner(after, 1);
     assert_eq!(runner.run().expect("resumed run"), RunStatus::Blocked);
+    drop(runner);
     assert!(
         !observer.calls().iter().any(|call| call.task == Some(2)),
         "task 02 did not rerun: {:?}",
@@ -1750,8 +1751,13 @@ fn restore_last_good_discards_committed_and_uncommitted_changes_and_pauses_at_co
     assert_eq!(run.front.get("status"), Some("paused"));
     assert_eq!(
         run.front.get("running"),
+        None,
+        "a paused record carries no live running label"
+    );
+    assert_eq!(
+        run.front.get("paused_at"),
         Some("code@01"),
-        "the paused position names the task's code step"
+        "paused resume position is recorded separately from running:"
     );
     assert_eq!(
         run.front.get("task_attempt_windows"),
@@ -2089,7 +2095,8 @@ fn restore_records_before_destroy_child() {
 
     let run = world.run_md();
     assert_eq!(run.front.get("status"), Some("paused"));
-    assert_eq!(run.front.get("running"), Some("code@01"));
+    assert_eq!(run.front.get("running"), None);
+    assert_eq!(run.front.get("paused_at"), Some("code@01"));
     assert!(
         run.body
             .contains("**Record:** restore of task 01 requested: resetting the branch"),
@@ -2580,6 +2587,7 @@ fn a_model_verdict_and_a_person_share_the_same_edge_budget() {
     );
     let mut runner = world.runner(harness, 1);
     assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    drop(runner);
 
     let run = world.run_md();
     assert!(
@@ -3135,8 +3143,8 @@ fn a_no_on_an_unrelated_question_is_not_a_held_result() {
             .expect("question parses")
             .front
             .get("state"),
-        Some("answered"),
-        "the unrelated rejection is not consumed as a held result"
+        Some("open"),
+        "the unrelated rejection reopens the question rather than consuming it as a held result"
     );
 }
 

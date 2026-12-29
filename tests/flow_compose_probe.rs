@@ -998,14 +998,16 @@ fn selected_label(handle: WindowHandle<Host>, cx: &mut VisualTestContext) -> Opt
 fn preview_selected(handle: WindowHandle<Host>, cx: &mut VisualTestContext) -> Option<String> {
     handle
         .read_with(cx, |host, cx| {
-            host.compose.read(cx).preview_selected_step(cx)
+            host.compose.read(cx).preview_selected_step_for_probe(cx)
         })
         .expect("the host window is open")
 }
 
 fn preview_open(handle: WindowHandle<Host>, cx: &mut VisualTestContext) -> bool {
     handle
-        .read_with(cx, |host, cx| host.compose.read(cx).preview_open())
+        .read_with(cx, |host, cx| {
+            host.compose.read(cx).preview_open_for_probe()
+        })
         .expect("the host window is open")
 }
 
@@ -1077,21 +1079,6 @@ fn offer(handle: WindowHandle<Host>, cx: &mut VisualTestContext, flow: Option<&s
             let name = host.compose.read(cx).repo_name().to_owned();
             host.compose.update(cx, |compose, cx| {
                 compose.offer_suggested_prompt(&name, flow.as_deref());
-                cx.notify();
-            });
-        })
-        .expect("the host window is open");
-    settle(cx);
-}
-
-/// Offer one exact text as the suggestion chip, the way the composer renders
-/// whatever its repository view handed it.
-fn offer_text(handle: WindowHandle<Host>, cx: &mut VisualTestContext, text: &str) {
-    let text = text.to_owned();
-    handle
-        .update(cx, |host, _window, cx| {
-            host.compose.update(cx, |compose, cx| {
-                compose.offer_suggestion_text(text);
                 cx.notify();
             });
         })
@@ -1394,7 +1381,9 @@ fn the_picker_groups_every_repo_and_views_a_flow_in_the_shared_preview(cx: &mut 
     assert!(preview_open(handle, &mut cx));
     assert_eq!(
         handle
-            .read_with(&cx, |host, cx| host.compose.read(cx).preview_label())
+            .read_with(&cx, |host, cx| {
+                host.compose.read(cx).preview_label_for_probe()
+            })
             .expect("the host window is open"),
         Some("beta / delivery".to_owned())
     );
@@ -2741,8 +2730,7 @@ fn the_card_says_generate_asks_warp_agent_for_a_draft_and_writes_nothing(cx: &mu
 fn the_suggestion_can_be_dismissed_without_touching_the_prompt(cx: &mut TestAppContext) {
     let scenario = scenario();
     let (handle, mut cx) = open_host(cx, &scenario.snapshot, &scenario.beta);
-    let suggestion = suggested_prompt("beta", Some("delivery"));
-    offer_text(handle, &mut cx, &suggestion);
+    offer(handle, &mut cx, Some("delivery"));
     assert_selector(&mut cx, "flow-compose-suggestion");
     assert_eq!(prompt_text(handle, &mut cx), "");
 

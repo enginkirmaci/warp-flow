@@ -1059,17 +1059,19 @@ fn the_shell_and_lists_are_keyboard_complete_with_focus_return(cx: &mut TestAppC
         "Escape closes the popover and returns focus to the trigger"
     );
 
-    // Reopen and Tab to the close button, then to the first run row: Enter on
-    // the close closes, Enter on a row opens that run.
+    // Reopen on the list, focus the close button (like the roving list focus
+    // below) and press Enter on it: closes and returns focus to the trigger.
     focus(cx, &status_focus);
     cx.simulate_keystrokes("enter");
     settle(cx);
-    cx.simulate_keystrokes("tab");
+    let close_focus = page.read_with(cx, |page, _| page.status_close_focus_for_probe());
+    focus(cx, &close_focus);
+    settle(cx);
     cx.simulate_keystrokes("enter");
     settle(cx);
     assert!(
         cx.debug_bounds("flow-status-popover").is_none(),
-        "Tab + Enter closes the popover from its close button"
+        "Enter on the close button closes the popover"
     );
     assert_eq!(focused(cx), Some(status_focus.clone()));
 

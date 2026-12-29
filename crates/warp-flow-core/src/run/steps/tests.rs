@@ -1675,3 +1675,337 @@ fn run_rows(issue: &Path) -> Vec<String> {
         .map(|cells| format!("{} {} {} {}", cells[1], cells[2], cells[3], cells[4]))
         .collect()
 }
+
+#[test]
+fn inline_harness_transport_error_keeps_session_record() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "fix"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    #[derive(Clone)]
+    struct SessionThenErrorHarness;
+    impl Harness for SessionThenErrorHarness {
+        fn run(&mut self, request: &StepRequest) -> Result<StepOutcome> {
+            *request
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(SessionRecord {
+                harness: "fake".to_owned(),
+                session: "ses-after-error".to_owned(),
+                status: "blocked".to_owned(),
+                text: "session state before the stream dropped".to_owned(),
+                agent: None,
+            });
+            Err(Error::Harness(
+                "the stream closed after the session ran".to_owned(),
+            ))
+        }
+    }
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), SessionThenErrorHarness);
+    config.workdir = dir.path().to_path_buf();
+    config.max_attempts = 1;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    let step = workflow.step("fix").cloned().expect("step");
+
+    let outcome = runner.run_step(&step, None).expect("inline run_step");
+    assert!(matches!(outcome, StepRun::Blocked));
+
+    let session = Document::read(issue.join("sessions/fix.md")).expect("session record written");
+    assert_eq!(session.front.get("session"), Some("ses-after-error"));
+    assert!(issue.join("attempts/fix-a1-session.md").is_file());
+    for path in ["steps/fix.md", "attempts/fix-a1.md"] {
+        let evidence = crate::evidence::StepEvidence::read(&issue.join(path))
+            .unwrap_or_else(|e| panic!("{path} reads: {e}"));
+        assert_eq!(evidence.outcome, "blocked", "{path}");
+        assert_eq!(
+            evidence.session.as_deref(),
+            Some("ses-after-error"),
+            "{path} carries the session id"
+        );
+    }
+}
+
+#[test]
+fn inline_session_blocked_fires_blocked_edge_within_budget_only() {
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+
+[[step]]
+id = "resolve"
+kind = "harness"
+skill = "code"
+depends_on = ["code"]
+edges = [{ to = "code", when = "blocked", max = 1 }]
+"#,
+    );
+    #[derive(Clone)]
+    struct BlockedSessionHarness;
+    impl Harness for BlockedSessionHarness {
+        fn run(&mut self, _request: &StepRequest) -> Result<StepOutcome> {
+            Ok(StepOutcome::Blocked {
+                reason: "the resolver could not resolve".to_owned(),
+            })
+        }
+    }
+
+    let dir = TempDir::new();
+    let issue_dir = issue(&dir);
+    let mut config = RunnerConfig::new(&issue_dir, workflow.clone(), BlockedSessionHarness);
+    config.max_attempts = 3;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    let step = workflow.step("resolve").cloned().expect("step");
+
+    // Round 1 is within the edge budget: the blocked edge fires and the work
+    // goes back to `code` rather than being swallowed as an ordinary failure.
+    let first = runner.run_step(&step, None).expect("first inline run");
+    assert!(matches!(first, StepRun::Looped), "blocked edge looped");
+    let rows = run_rows(&issue_dir);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.contains("sent-back:code:blocked"))
+            .count(),
+        1,
+        "{rows:?}"
+    );
+
+    // Round 2 exceeds the edge's budget (`max = 1`): the edge never fires
+    // again and the budget exhaustion stops the run.
+    let second = runner.run_step(&step, None).expect("second inline run");
+    assert!(
+        matches!(
+            second,
+            StepRun::Stopped(RunStatus::Blocked) | StepRun::Blocked
+        ),
+        "budget exhaustion stops the run"
+    );
+    assert_eq!(runner.status(), RunStatus::Blocked);
+    let rows = run_rows(&issue_dir);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.contains("sent-back:code:blocked"))
+            .count(),
+        1,
+        "the spent edge never fires a second round: {rows:?}"
+    );
+
+    // A transport/spawn `Err` inline is `Attempt::Failed`, not session
+    // `Blocked`, and never takes the `blocked` edge.
+    let dir2 = TempDir::new();
+    let issue2 = issue(&dir2);
+    let mut config = RunnerConfig::new(&issue2, workflow, FailingHarness);
+    config.max_attempts = 2;
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    let step2 = runner.workflow.step("resolve").cloned().expect("step");
+    let outcome = runner.run_step(&step2, None).expect("transport fail run");
+    assert!(matches!(outcome, StepRun::Blocked));
+    assert!(
+        !run_md(&issue2).body.contains("sent-back"),
+        "transport error never fires blocked edge:\n{}",
+        run_md(&issue2).body
+    );
+}
+
+#[test]
+fn summary_write_guard_refuses_run_pin_and_policy_targets() {
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "report"
+kind = "summary"
+"#,
+    );
+    for produces in [
+        "workflow.toml",
+        "run.md",
+        "./sub/../workflow.toml",
+        "agents/warp-flow-demo-implement-abcdef.toml",
+    ] {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let pin = issue.join("workflow.toml");
+        fs::write(&pin, "SENTINEL PIN BYTES\n").expect("sentinel pin");
+        let agents_dir = issue.join("agents");
+        fs::create_dir_all(&agents_dir).expect("agents dir");
+        let policy_file = agents_dir.join("warp-flow-demo-implement-abcdef.toml");
+        fs::write(&policy_file, "SENTINEL POLICY\n").expect("sentinel policy");
+        let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+        config.log = Box::new(MemoryLog::new());
+        let mut runner = Runner::new(config).expect("runner");
+        for candidate in runner.workflow.steps.iter_mut() {
+            if candidate.kind == StepKind::Summary {
+                candidate.produces = Some(produces.to_owned());
+            }
+        }
+        let outcome = runner.run().expect("summary run completes driving");
+        assert_eq!(
+            outcome,
+            RunStatus::Blocked,
+            "{produces}: reserved target blocks instead of overwriting"
+        );
+        assert_eq!(
+            fs::read_to_string(&pin).expect("pin readable"),
+            "SENTINEL PIN BYTES\n",
+            "{produces}: pin never overwritten"
+        );
+        assert_eq!(
+            fs::read_to_string(&policy_file).expect("policy readable"),
+            "SENTINEL POLICY\n",
+            "{produces}: pinned policy never overwritten"
+        );
+        // `run.md` is still the engine's own parseable record with its log table.
+        let record = run_md(&issue);
+        assert_eq!(record.front.get("status"), Some("blocked"));
+
+        assert!(
+            runner.refresh_summary().is_err(),
+            "{produces}: refresh_summary also refuses the reserved target"
+        );
+        assert_eq!(
+            fs::read_to_string(&pin).expect("pin readable"),
+            "SENTINEL PIN BYTES\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&policy_file).expect("policy readable"),
+            "SENTINEL POLICY\n"
+        );
+    }
+}
+
+#[test]
+fn late_done_report_after_non_ancestor_edge_never_completes_span_in_any_order() {
+    use std::collections::BTreeMap;
+
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "target"
+kind = "harness"
+skill = "code"
+depends_on = []
+
+[[step]]
+id = "b"
+kind = "harness"
+skill = "code"
+depends_on = ["target"]
+
+[[step]]
+id = "a"
+kind = "harness"
+skill = "code"
+depends_on = []
+produces = "verdict-a.md"
+edges = [{ to = "target", when = "verdict_changes", max = 2 }]
+"#,
+    );
+
+    for a_first in [true, false] {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+        config.log = Box::new(MemoryLog::new());
+        let mut runner = Runner::new(config).expect("runner");
+
+        let target_step = runner
+            .workflow
+            .step("target")
+            .cloned()
+            .expect("target step");
+        runner.mark_done(&target_step, None);
+        runner
+            .record_row(&target_step, None, 1, "done")
+            .expect("target done row");
+
+        fs::write(
+            issue.join("verdict-a.md"),
+            "---\nverdict: changes\n---\n\n# Review A\n",
+        )
+        .expect("verdict artifact");
+        let batch_floor = runner.rows.len();
+        let make_report = |id: &str| StepReport {
+            step: id.to_owned(),
+            task: None,
+            attempt: 1,
+            failure_outcome: FailureOutcome::Blocked,
+            result: Ok(StepOutcome::Done {
+                wrote: Vec::new(),
+                text: "done".to_owned(),
+            }),
+            session: None,
+            questions_before: Some(BTreeMap::new()),
+            artifact_before: None,
+            evidence: AttemptEvidence::default(),
+        };
+        let report_a = make_report("a");
+        let report_b = make_report("b");
+        if a_first {
+            runner
+                .apply_report(report_a, batch_floor)
+                .expect("apply a report");
+            runner
+                .apply_report(report_b, batch_floor)
+                .expect("apply b late report");
+        } else {
+            runner
+                .apply_report(report_b, batch_floor)
+                .expect("apply b report");
+            runner
+                .apply_report(report_a, batch_floor)
+                .expect("apply a report after b");
+        }
+
+        assert!(
+            !runner.done.contains("b") && !runner.done.contains("target"),
+            "a_first={a_first}: B was un-completed by A's edge and must stay un-completed"
+        );
+        let document = run_md(&issue);
+        let replay = replay_run(&runner.workflow, &document, 0);
+        assert_eq!(
+            replay.done, runner.done,
+            "a_first={a_first}: replay and memory must agree on done set"
+        );
+        assert!(!replay.done.contains("b") && !replay.done.contains("target"));
+
+        // A fresh dispatch of `b` AFTER the send-back is a new job and does
+        // satisfy the span normally.
+        let next_batch_floor = runner.rows.len();
+        runner
+            .apply_report(make_report("b"), next_batch_floor)
+            .expect("apply fresh b report");
+        assert!(runner.done.contains("b"));
+        let replay = replay_run(&runner.workflow, &run_md(&issue), 0);
+        assert!(
+            replay.done.contains("b"),
+            "a later re-run of B completes again"
+        );
+    }
+}

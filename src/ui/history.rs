@@ -56,11 +56,6 @@ impl<T: Clone + PartialEq> History<T> {
         self.views.pop_back()
     }
 
-    /// Alias of [`History::back`]: pop the newest stored view.
-    pub fn pop(&mut self) -> Option<T> {
-        self.back()
-    }
-
     /// Whether Back is disabled because there is nothing to return to.
     pub fn is_empty(&self) -> bool {
         self.views.is_empty()
@@ -105,7 +100,6 @@ mod tests {
         assert!(history.is_empty());
         assert_eq!(history.len(), 0);
         assert!(history.back().is_none());
-        assert!(history.pop().is_none());
         assert!(History::<Snapshot>::default().is_empty());
     }
 
@@ -119,7 +113,7 @@ mod tests {
         assert_eq!(history.len(), 3);
         assert!(!history.is_empty());
         assert_eq!(history.back().map(|view| view.view), Some("changes"));
-        assert_eq!(history.pop().map(|view| view.view), Some("run"));
+        assert_eq!(history.back().map(|view| view.view), Some("run"));
         assert_eq!(history.len(), 1);
         assert_eq!(history.back().map(|view| view.view), Some("board"));
         assert!(history.is_empty());

@@ -49,11 +49,12 @@
 //!
 //! [ADR-0012]: https://github.com/enginkirmaci/warp-suite/blob/main/docs/adr/0012-warp-flow-publishes-a-door-of-its-own.md
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -91,6 +92,18 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// what the desktop holds. A connection past it is answered, not dropped, so
 /// the caller can say what happened.
 pub const MAX_CONNECTIONS: usize = 64;
+
+/// How many queued push frames one subscriber's writer may lag behind by.
+/// A subscriber whose writer falls this far behind is dropped rather than
+/// letting the shared watch loop queue frames without bound; request answers
+/// from the connection's own handler still block only that connection's
+/// handler thread on the same bounded channel.
+const PUSH_QUEUE_CAPACITY: usize = 64;
+
+/// How long one socket write may block a connection's writer thread before
+/// it errors and closes that connection. A stuck peer cannot pin a writer
+/// thread (and its descriptors) forever.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long an accepted connection has to send its auth line. A peer that
 /// connects and never speaks owns a thread and a writer for as long as the
@@ -172,7 +185,7 @@ struct Subscriber {
     /// The connection that owns this subscription, so EOF can remove it.
     id: u64,
     issue: Option<PathBuf>,
-    lines: Sender<String>,
+    lines: SyncSender<String>,
 }
 
 /// The bound door. Held by the window and closed on quit.
@@ -190,6 +203,11 @@ struct Inner {
     board: SharedBoard,
     running: AtomicBool,
     subscribers: Mutex<Vec<Subscriber>>,
+    /// Live connection sockets by connection id, kept so [`Door::close`] can
+    /// shut down idle (non-subscribed) connections and wake their handlers'
+    /// blocking reads immediately. Each connection removes its own entry
+    /// when its handler exits.
+    sockets: Mutex<HashMap<u64, TcpStream>>,
     /// One handle per served connection, the writer thread's handle included.
     /// It is the live count the accept loop checks against
     /// [`MAX_CONNECTIONS`] and the list [`Door::close`] joins, so it is pruned
@@ -267,6 +285,7 @@ impl Door {
             board,
             running: AtomicBool::new(true),
             subscribers: Mutex::new(Vec::new()),
+            sockets: Mutex::new(HashMap::new()),
             connections: Mutex::new(Vec::new()),
             next_connection: AtomicU64::new(1),
             accept: Mutex::new(None),
@@ -333,6 +352,15 @@ impl Door {
         // Dropping the senders closes each writer's channel; the writer drains
         // what is queued, sends EOF and leaves.
         lock(&inner.subscribers).clear();
+        // Shut down every live socket (including idle, non-subscribed ones) so
+        // no handler stays parked in `read_frame` and no post-close request
+        // can be served on a socket `inner` would otherwise keep alive.
+        {
+            let mut sockets = lock(&inner.sockets);
+            for (_, socket) in sockets.drain() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         if let Some(handle) = lock(&inner.accept).take() {
             join_within(handle, deadline);
@@ -549,32 +577,75 @@ fn sleep_until_stopped(inner: &Inner, duration: Duration) -> bool {
 /// Fan one frame out to the subscribers it concerns. `None` means a global
 /// frame (the board notification) and goes to every subscriber; `Some(issue)`
 /// is a run change and skips subscriptions filtered to another issue. A
-/// subscriber whose channel is closed has left and is dropped.
+/// subscriber whose channel is closed or whose push queue is full has stopped
+/// keeping up and is dropped (and its socket shut down), so the shared watch
+/// loop never blocks on one slow client.
 fn fan_out(inner: &Inner, issue: Option<&Path>, frame: &str) {
-    let mut subscribers = lock(&inner.subscribers);
-    subscribers.retain(|subscriber| {
-        let wanted = issue.is_none_or(|issue| {
-            subscriber
-                .issue
-                .as_deref()
-                .is_none_or(|filter| filter == issue)
+    let mut dropped = Vec::new();
+    {
+        let mut subscribers = lock(&inner.subscribers);
+        subscribers.retain(|subscriber| {
+            let wanted = issue.is_none_or(|issue| {
+                subscriber
+                    .issue
+                    .as_deref()
+                    .is_none_or(|filter| filter == issue)
+            });
+            if !wanted {
+                return true;
+            }
+            match subscriber.lines.try_send(frame.to_owned()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                    dropped.push(subscriber.id);
+                    false
+                }
+            }
         });
-        if !wanted {
-            return true;
+    }
+    for id in dropped {
+        if let Some(socket) = lock(&inner.sockets).remove(&id) {
+            let _ = socket.shutdown(Shutdown::Both);
         }
-        subscriber.lines.send(frame.to_owned()).is_ok()
-    });
+    }
+}
+
+/// Removes a connection's entry from [`Inner::sockets`] when its handler exits
+/// by any path (early return, EOF or unwind).
+struct SocketRegistration {
+    inner: Arc<Inner>,
+    id: u64,
+}
+
+impl Drop for SocketRegistration {
+    fn drop(&mut self) {
+        lock(&self.inner.sockets).remove(&self.id);
+    }
 }
 
 /// One connection: an auth line, then one request at a time until the client
 /// leaves (or, after `subscribe`, until the connection closes).
 fn handle_connection(inner: Arc<Inner>, id: u64, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    let Ok(socket) = stream.try_clone() else {
+        release(&inner, id);
+        return;
+    };
+    if !inner.running.load(Ordering::SeqCst) {
+        release(&inner, id);
+        let _ = socket.shutdown(Shutdown::Both);
+        return;
+    }
+    lock(&inner.sockets).insert(id, socket);
+    let _socket_registration = SocketRegistration {
+        inner: Arc::clone(&inner),
+        id,
+    };
     let Ok(write_half) = stream.try_clone() else {
         release(&inner, id);
         return;
     };
-    let (lines, incoming) = mpsc::channel::<String>();
+    let (lines, incoming) = mpsc::sync_channel::<String>(PUSH_QUEUE_CAPACITY);
     let writer = thread::Builder::new()
         .name("warp-flow-door-writer".to_owned())
         .spawn(move || write_loop(write_half, incoming));
@@ -688,6 +759,10 @@ fn handle_connection(inner: Arc<Inner>, id: u64, stream: TcpStream) {
 /// The writer half of one connection: frames from the channel, one JSON
 /// document per line, then EOF.
 fn write_loop(mut stream: TcpStream, incoming: mpsc::Receiver<String>) {
+    if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
     for line in incoming {
         if stream.write_all(line.as_bytes()).is_err()
             || stream.write_all(b"\n").is_err()
@@ -793,6 +868,12 @@ fn handle_request(inner: &Inner, line: &str) -> Reply {
     let Some(id) = request.get("id").and_then(Value::as_u64) else {
         return Reply::Answer(kit::answer_frame(0, Err("missing id".to_owned())));
     };
+    if !inner.running.load(Ordering::SeqCst) {
+        return Reply::Answer(kit::answer_frame(
+            id,
+            Err("warp-flow's door is closed".to_owned()),
+        ));
+    }
     let command = request.get("cmd").and_then(Value::as_str).unwrap_or("");
     if command == cmd::SUBSCRIBE {
         return match issue_filter(&request) {
@@ -824,6 +905,9 @@ fn issue_filter(request: &Value) -> Result<Option<PathBuf>, String> {
 /// with the same `id`; the host's own sentence is carried through unchanged for
 /// a refused pause, resume, abandon or answer.
 fn serve(inner: &Inner, command: &str, request: &Value) -> Result<Value, String> {
+    if !inner.running.load(Ordering::SeqCst) {
+        return Err("warp-flow's door is closed".to_owned());
+    }
     match command {
         cmd::PING => Ok(json!({
             "app": "warp-flow",
@@ -969,6 +1053,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    fn bare_inner(running: bool) -> Arc<Inner> {
+        Arc::new(Inner {
+            dir: scratch_dir("bare"),
+            port: 0,
+            token: "test-token".to_owned(),
+            host: Arc::new(Host::new()),
+            board: SharedBoard::new(),
+            running: AtomicBool::new(running),
+            subscribers: Mutex::new(Vec::new()),
+            sockets: Mutex::new(HashMap::new()),
+            connections: Mutex::new(Vec::new()),
+            next_connection: AtomicU64::new(1),
+            accept: Mutex::new(None),
+            watch: Mutex::new(None),
+        })
+    }
+
+    #[test]
+    fn close_shuts_idle_connections_and_refuses_post_close_verbs() {
+        use std::io::Read;
+
+        let publish = scratch_dir("close-idle-publish");
+        let host = Arc::new(Host::new());
+        let server = Door::start_in(publish.clone(), host, SharedBoard::new()).expect("door binds");
+        let mut client = TcpStream::connect(("127.0.0.1", server.port())).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        client
+            .write_all(format!("{{\"auth\":\"{}\"}}\n", server.token()).as_bytes())
+            .expect("send auth");
+        let mut reader = BufReader::new(client.try_clone().expect("clone client"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("welcome line");
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).expect("welcome json"),
+            json!({"ok": true})
+        );
+        // Idle and authenticated, but NOT subscribed.
+        let opened = Instant::now();
+        server.close();
+        assert!(
+            opened.elapsed() < Duration::from_secs(2),
+            "close did not wake an idle connection promptly"
+        );
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected EOF after close, got {other:?}"),
+        }
+        assert!(
+            lock(&server.inner.sockets).is_empty(),
+            "sockets drained on close"
+        );
+
+        let Reply::Answer(answer) = handle_request(&server.inner, "{\"id\":7,\"cmd\":\"ping\"}")
+        else {
+            panic!("expected an answer, not a subscription");
+        };
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert!(
+            serve(&server.inner, cmd::RESUME, &json!({"issue": "/tmp"})).is_err(),
+            "drive verbs refuse after close before touching the host"
+        );
+        server.unpublish();
+        let _ = std::fs::remove_dir_all(publish);
+    }
+
+    #[test]
+    fn a_full_push_queue_drops_only_the_slow_subscriber() {
+        let inner = bare_inner(true);
+        let (slow_tx, _slow_rx) = mpsc::sync_channel::<String>(2);
+        slow_tx.send("one".to_owned()).expect("fill 1");
+        slow_tx.send("two".to_owned()).expect("fill 2");
+        let (fast_tx, fast_rx) = mpsc::sync_channel::<String>(4);
+        lock(&inner.subscribers).push(Subscriber {
+            id: 1,
+            issue: None,
+            lines: slow_tx,
+        });
+        lock(&inner.subscribers).push(Subscriber {
+            id: 2,
+            issue: Some(PathBuf::from("/issue/a")),
+            lines: fast_tx,
+        });
+
+        fan_out(&inner, Some(Path::new("/issue/a")), "{\"push\":\"run\"}");
+        let subscribers = lock(&inner.subscribers);
+        assert_eq!(subscribers.len(), 1, "full queue subscriber dropped");
+        assert_eq!(subscribers[0].id, 2);
+        drop(subscribers);
+        assert_eq!(fast_rx.recv().ok().as_deref(), Some("{\"push\":\"run\"}"));
+
+        // A request after close is refused with its own id in handle_request.
+        inner.running.store(false, Ordering::SeqCst);
+        let Reply::Answer(answer) = handle_request(&inner, "{\"id\":42,\"cmd\":\"ping\"}") else {
+            panic!("expected an answer");
+        };
+        assert_eq!(answer["id"], 42);
+        assert_eq!(answer["ok"], false);
     }
 
     #[test]

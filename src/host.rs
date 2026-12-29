@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -419,6 +420,7 @@ impl HostSnapshot {
 pub struct Host {
     factory: Arc<DriverFactory>,
     runs: Mutex<BTreeMap<PathBuf, Arc<RunSlot>>>,
+    shutting_down: AtomicBool,
 }
 
 impl Default for Host {
@@ -448,6 +450,7 @@ impl Host {
         Self {
             factory: Arc::new(factory),
             runs: Mutex::new(BTreeMap::new()),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -499,9 +502,10 @@ impl Host {
 
     /// Ask a driven run to pause at its next step boundary.
     ///
-    /// The request is a value the worker reads; it writes no file and stops no
-    /// session mid-step. A request that arrives when the run waits on a
-    /// question is recorded as the pause it is instead of being lost.
+    /// The request is a value the worker reads; it stops no session mid-step.
+    /// A request that arrives when the run waits on a question (no worker is
+    /// running) is written to `run.md` as `status: paused` instead of being
+    /// left as a control signal a later Resume would clear.
     pub fn pause(&self, issue: &Path) -> std::result::Result<(), String> {
         let issue = canonical_issue(issue);
         let runs = lock(&self.runs);
@@ -540,6 +544,8 @@ impl Host {
             // run this window never drove — a paused record opened after a
             // restart — takes the same path: the engine writes the status and
             // runs no step before it reads the signal.
+            // `begin` also pre-checks an external `run_driver` lock before it
+            // resets any slot, so an abandon never races a live CLI driver.
             // The abandon is recorded, never a retry: resuming to write the
             // status must not open the attempt window a person did not open.
             _ => self.begin(
@@ -568,14 +574,29 @@ impl Host {
         question: &Path,
         text: &str,
     ) -> std::result::Result<AnswerOutcome, String> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Warp Flow is shutting down; answers are no longer accepted.".to_owned());
+        }
         let issue = canonical_issue(issue);
         let question = resolve_question(&issue, question)?;
-        answer_question(&question, text)?;
         let waiting = {
             let runs = lock(&self.runs);
             runs.get(&issue)
                 .is_some_and(|slot| slot.shared.phase() == Phase::Waiting)
         };
+        if !waiting {
+            let repo = warp_flow_core::worktree::Repo::open(&issue)
+                .ok()
+                .map(|repo| repo.root);
+            if let Some(owner) = warp_flow_core::lock::run_driver(repo.as_deref(), &issue) {
+                return Err(format!(
+                    "Another warp-flow process is already driving `{id}` ({owner}); refusing to \
+                     write an answer while it holds the run lock.",
+                    id = issue_id(&issue)
+                ));
+            }
+        }
+        answer_question(&question, text)?;
         if !waiting {
             return Ok(AnswerOutcome::Recorded);
         }
@@ -873,44 +894,61 @@ impl Host {
     /// Dispatch one typed review verb on a host worker under the repository
     /// lock.
     ///
-    /// The runs lock is held from the busy check to the slot install, so no
-    /// other host verb can start a second worker while the action is applied.
-    /// The worker reports the engine's decision before it drives, which lets
-    /// validation/refusal results be returned while the continuation stays
-    /// asynchronous.
+    /// The runs lock is held across the busy check and thread spawn, then
+    /// dropped while the worker prepares and applies the action so a slow
+    /// action never locks out snapshots or other verbs. It is re-locked only
+    /// to install the worker handle. The worker reports the engine's decision
+    /// before it drives, which lets validation/refusal results be returned
+    /// while the continuation stays asynchronous.
     fn review_action(
         &self,
         issue: &Path,
         action: ReviewAction,
     ) -> std::result::Result<ReviewActionApplied, ReviewActionError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(ReviewActionError::Refused {
+                reason: "Warp Flow is shutting down; review actions are no longer accepted."
+                    .to_owned(),
+            });
+        }
         let issue = canonical_issue(issue);
         let id = issue_id(&issue);
-        let mut runs = lock(&self.runs);
-        if let Some(reason) = driving_refusal(&runs, &issue) {
-            return Err(ReviewActionError::Driving { reason });
-        }
-        let repo_root = enclosing_repo(&issue);
-        let shared = match runs.get(&issue) {
-            Some(slot) => Arc::clone(&slot.shared),
-            None => Arc::new(RunState::new(&issue, &repo_root, &id)),
+        let (shared, handle, receiver) = {
+            let runs = lock(&self.runs);
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err(ReviewActionError::Refused {
+                    reason: "Warp Flow is shutting down; review actions are no longer accepted."
+                        .to_owned(),
+                });
+            }
+            if let Some(reason) = driving_refusal(&runs, &issue) {
+                return Err(ReviewActionError::Driving { reason });
+            }
+            let repo_root = enclosing_repo(&issue);
+            let shared = match runs.get(&issue) {
+                Some(slot) => Arc::clone(&slot.shared),
+                None => Arc::new(RunState::new(&issue, &repo_root, &id)),
+            };
+            let (sender, receiver) = mpsc::channel();
+            let factory = Arc::clone(&self.factory);
+            let worker = Arc::clone(&shared);
+            let name = format!("warp-flow-review-{}", worker.id());
+            let worker_issue = issue.clone();
+            let handle = thread::Builder::new()
+                .name(name)
+                .spawn(move || review_worker(worker_issue, action, worker, factory, sender))
+                .map_err(|error| {
+                    ReviewActionError::Engine(format!(
+                        "could not start a review worker for `{id}`: {error}"
+                    ))
+                })?;
+            (shared, handle, receiver)
         };
-        let (sender, receiver) = mpsc::channel();
-        let factory = Arc::clone(&self.factory);
-        let worker = Arc::clone(&shared);
-        let name = format!("warp-flow-review-{}", worker.id());
-        let worker_issue = issue.clone();
-        let handle = thread::Builder::new()
-            .name(name)
-            .spawn(move || review_worker(worker_issue, action, worker, factory, sender))
-            .map_err(|error| {
-                ReviewActionError::Engine(format!(
-                    "could not start a review worker for `{id}`: {error}"
-                ))
-            })?;
 
-        let report = receiver.recv();
+        let report = receiver.recv_timeout(Duration::from_secs(120));
         match report {
             Ok(ReviewWorkerReport::Applied(applied)) => {
+                let mut runs = lock(&self.runs);
                 install_worker(&mut runs, issue, Arc::clone(&shared), Some(handle));
                 Ok(applied)
             }
@@ -920,10 +958,24 @@ impl Host {
             }
             Ok(ReviewWorkerReport::Failed(message)) => {
                 let _ = handle.join();
-                install_worker(&mut runs, issue, shared, None);
+                {
+                    let mut runs = lock(&self.runs);
+                    install_worker(&mut runs, issue, shared, None);
+                }
                 Err(ReviewActionError::Engine(message))
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Keep the handle in the slot so shutdown and the slot count
+                // still know about a worker that is merely slow; never block
+                // the caller on joining it.
+                let mut runs = lock(&self.runs);
+                install_worker(&mut runs, issue, Arc::clone(&shared), Some(handle));
+                drop(runs);
+                Err(ReviewActionError::Engine(format!(
+                    "the review worker for `{id}` did not report within 120 seconds"
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = handle.join();
                 Err(ReviewActionError::Engine(format!(
                     "the review worker for `{id}` stopped before reporting its action"
@@ -966,6 +1018,7 @@ impl Host {
     /// handle is released, because a blocking engine has no cancellation point
     /// the host can reach.
     pub fn shutdown_within(&self, budget: Duration) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let slots: Vec<Arc<RunSlot>> = lock(&self.runs).values().cloned().collect();
         for slot in &slots {
             if slot.shared.phase().is_driving() {
@@ -1000,6 +1053,9 @@ impl Host {
         flow: Option<&str>,
         initial: Option<Signal>,
     ) -> std::result::Result<(), String> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Warp Flow is shutting down; no new run can start.".to_owned());
+        }
         let issue = canonical_issue(issue);
         let id = issue_id(&issue);
         // The checks that decide whether a run may start at all are cheap
@@ -1017,9 +1073,24 @@ impl Host {
                 "`{id}` has no run record to resume; start it instead."
             ));
         }
+        // A live external driver (the CLI or another window) holds the run
+        // lock; refuse before resetting a slot or spawning a worker that
+        // would only fail on `RunLock::acquire` after returning Ok here.
+        let repo = warp_flow_core::worktree::Repo::open(&issue)
+            .ok()
+            .map(|repo| repo.root);
+        if let Some(owner) = warp_flow_core::lock::run_driver(repo.as_deref(), &issue) {
+            return Err(format!(
+                "Another warp-flow process is already driving `{id}` ({owner})."
+            ));
+        }
         let mut runs = lock(&self.runs);
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("Warp Flow is shutting down; no new run can start.".to_owned());
+        }
         if let Some(active) = runs.values().find(|slot| {
-            slot.shared.phase().is_driving()
+            let phase = slot.shared.phase();
+            (phase.is_driving() || phase == Phase::Finishing)
                 && (slot.shared.repo() == repo_root || slot.shared.issue.starts_with(&repo_root))
         }) {
             let driving = active.shared.id();
@@ -1062,60 +1133,65 @@ impl Host {
         let handle = thread::Builder::new()
             .name(name)
             .spawn(move || {
-                // Preparation is the worker's first job: it reads the issue
-                // and its workflow and pins the graph the run will use. The
-                // dirty-tree rule is not repeated here on purpose — the engine
-                // owns it in `Runner::build`, so a driver that forgets it
-                // cannot start a run the merge queue would refuse later. Every
-                // refusal is the run's error and a failed phase, which the
-                // window already draws.
-                let prepared = match prepare_with_flow(&context_issue, selection.as_deref()) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // Preparation is the worker's first job: it reads the issue
+                    // and its workflow and pins the graph the run will use. The
+                    // dirty-tree rule is not repeated here on purpose — the engine
+                    // owns it in `Runner::build`, so a driver that forgets it
+                    // cannot start a run the merge queue would refuse later. Every
+                    // refusal is the run's error and a failed phase, which the
+                    // window already draws.
+                    let prepared = match prepare_with_flow(&context_issue, selection.as_deref()) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            fail_run(&worker, error.to_string());
+                            return;
+                        }
+                    };
+                    if let Err(error) = prepared.pin_workflow() {
                         fail_run(&worker, error.to_string());
                         return;
                     }
-                };
-                if let Err(error) = prepared.pin_workflow() {
-                    fail_run(&worker, error.to_string());
-                    return;
+                    worker.set_repo(&prepared.repo.root);
+                    worker.set_title(&prepared.title);
+                    let context = DriverContext {
+                        issue: prepared.issue.clone(),
+                        prepared: Arc::new(prepared),
+                        mode,
+                        control: worker.control.clone(),
+                        log: worker.log.clone(),
+                    };
+                    let outcome = match factory(context) {
+                        Ok(mut driver) => {
+                            // The factory is what connects to the door, so the run
+                            // is still `starting` until the engine is built.
+                            worker.set_phase(Phase::Running);
+                            driver.run()
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match outcome {
+                        Ok(status @ RunStatus::Running) => {
+                            worker.set_status(Some(status));
+                            worker.set_error(Some(
+                                "the engine returned while the run was still running".to_owned(),
+                            ));
+                            worker.set_phase(Phase::Failed);
+                        }
+                        Ok(status) => {
+                            worker.set_status(Some(status));
+                            worker.set_phase(Phase::from_status(status));
+                        }
+                        Err(error) => {
+                            worker.set_error(Some(error.to_string()));
+                            worker.set_phase(Phase::Failed);
+                        }
+                    }
+                    worker.finish();
+                }));
+                if let Err(payload) = run {
+                    record_worker_panic(&worker, payload);
                 }
-                worker.set_repo(&prepared.repo.root);
-                worker.set_title(&prepared.title);
-                let context = DriverContext {
-                    issue: prepared.issue.clone(),
-                    prepared: Arc::new(prepared),
-                    mode,
-                    control: worker.control.clone(),
-                    log: worker.log.clone(),
-                };
-                let outcome = match factory(context) {
-                    Ok(mut driver) => {
-                        // The factory is what connects to the door, so the run
-                        // is still `starting` until the engine is built.
-                        worker.set_phase(Phase::Running);
-                        driver.run()
-                    }
-                    Err(error) => Err(error),
-                };
-                match outcome {
-                    Ok(status @ RunStatus::Running) => {
-                        worker.set_status(Some(status));
-                        worker.set_error(Some(
-                            "the engine returned while the run was still running".to_owned(),
-                        ));
-                        worker.set_phase(Phase::Failed);
-                    }
-                    Ok(status) => {
-                        worker.set_status(Some(status));
-                        worker.set_phase(Phase::from_status(status));
-                    }
-                    Err(error) => {
-                        worker.set_error(Some(error.to_string()));
-                        worker.set_phase(Phase::Failed);
-                    }
-                }
-                worker.finish();
             })
             .map_err(|error| format!("could not start a worker for `{id}`: {error}"))?;
 
@@ -1256,7 +1332,8 @@ enum ReviewWorkerReport {
 
 /// The host worker behind a review action: prepare the run, apply the verb
 /// through the engine, report the decision, then drive the continuation when
-/// the action says work should continue.
+/// the action says work should continue. A panic never leaves the run
+/// `Starting`/`Running` or drops the report sender without a reply.
 fn review_worker(
     issue: PathBuf,
     action: ReviewAction,
@@ -1264,11 +1341,31 @@ fn review_worker(
     factory: Arc<DriverFactory>,
     report: mpsc::Sender<ReviewWorkerReport>,
 ) {
-    let prepared = match prepare(&issue) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        review_worker_run(&issue, &action, &worker, &factory, &report);
+    }));
+    if let Err(payload) = outcome {
+        let message = format!("review worker panicked: {}", panic_message(payload));
+        worker.set_error(Some(message.clone()));
+        worker.set_phase(Phase::Failed);
+        worker.finish();
+        let _ = report.send(ReviewWorkerReport::Failed(message));
+    }
+}
+
+fn review_worker_run(
+    issue: &Path,
+    action: &ReviewAction,
+    worker: &Arc<RunState>,
+    factory: &Arc<DriverFactory>,
+    report: &mpsc::Sender<ReviewWorkerReport>,
+) {
+    let previous_phase = worker.phase();
+    let prepared = match prepare(issue) {
         Ok(prepared) => prepared,
         Err(error) => {
             let message = error.to_string();
-            fail_run(&worker, message.clone());
+            fail_run(worker, message.clone());
             let _ = report.send(ReviewWorkerReport::Failed(message));
             return;
         }
@@ -1277,7 +1374,10 @@ fn review_worker(
         Ok(decision) => decision,
         Err(error) => {
             let message = error.to_string();
-            fail_run(&worker, message.clone());
+            // A failed precondition or lock/eligibility error leaves `run.md`
+            // untouched; keep the in-memory run in its pre-action non-driving
+            // phase too rather than publishing a failed drive that never ran.
+            worker.set_phase(non_driving_phase(&worker.issue, previous_phase));
             let _ = report.send(ReviewWorkerReport::Failed(message));
             return;
         }
@@ -1341,6 +1441,54 @@ fn review_worker(
         }
     }
     worker.finish();
+}
+
+/// Restore a non-driving phase when a precondition failed before any engine
+/// drive started. A fresh `RunState` starts as `Starting` (`is_driving`), so
+/// read `run.md` for its real phase instead of leaving it `Starting`.
+fn non_driving_phase(issue: &Path, fallback: Phase) -> Phase {
+    if !fallback.is_driving() {
+        return fallback;
+    }
+    let status = Document::read(issue.join("run.md"))
+        .ok()
+        .and_then(|document| {
+            document
+                .front
+                .get("status")
+                .map(str::trim)
+                .map(str::to_owned)
+        });
+    match status.as_deref() {
+        Some("paused") => Phase::Paused,
+        Some("waiting") => Phase::Waiting,
+        Some("blocked") => Phase::Blocked,
+        Some("abandoned") | Some("wontfix") => Phase::Abandoned,
+        Some("done") | Some("merged") => Phase::Done,
+        _ => Phase::Failed,
+    }
+}
+
+/// A readable message from a caught panic payload.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
+
+/// Record an unwinding run worker so `phase` never stays `Starting`/`Running`.
+fn record_worker_panic(worker: &RunState, payload: Box<dyn std::any::Any + Send>) {
+    fail_run(
+        worker,
+        format!(
+            "the run worker stopped unexpectedly: {}",
+            panic_message(payload)
+        ),
+    );
 }
 
 /// The sentence refusing a review action while another worker drives the
@@ -1504,10 +1652,32 @@ pub fn resolve_question(issue: &Path, question: &Path) -> std::result::Result<Pa
     Ok(resolved)
 }
 
-/// Write an answer into a question file: `answer:` set, `state: answered`,
-/// through core's atomic document write. Nothing else is touched.
+/// Write an answer into an open question file: `answer:` set, `state:
+/// answered`, through core's atomic document write.
+///
+/// A question whose `state` is present and is not `open` (`answered`,
+/// `consumed`, …) is refused without touching the file: rewriting a consumed
+/// gate answer would break the engine's once-only contract. A file with no
+/// `state` key at all is accepted for legacy hand-written question files.
+/// Answers are capped at [`warp_flow_core::graph::MAX_TEXT_ANSWER_CHARS`]
+/// characters so no caller writes text the engine would then refuse.
 pub fn answer_question(question: &Path, answer: &str) -> std::result::Result<(), String> {
+    let max_chars = warp_flow_core::graph::MAX_TEXT_ANSWER_CHARS;
+    if answer.chars().count() > max_chars {
+        return Err(format!(
+            "Answer is too long ({} characters; at most {max_chars} are allowed).",
+            answer.chars().count()
+        ));
+    }
     let mut document = Document::read(question).map_err(|error| error.to_string())?;
+    if let Some(state) = document.front.get("state")
+        && state.trim() != "open"
+    {
+        return Err(format!(
+            "This question is not open (state: `{}`); its recorded answer cannot be overwritten.",
+            state.trim()
+        ));
+    }
     document.front.set("answer", answer);
     document.front.set("state", "answered");
     document
@@ -1617,11 +1787,30 @@ impl RunState {
             // Already on its way: pressing pause twice is not an error.
             Phase::Pausing | Phase::Paused => Ok(()),
             Phase::Waiting => {
-                // No worker is reading the control value, so record the pause
-                // where a person can see it; the request stays pending, which
-                // is what keeps it from being lost.
-                self.control.request(Signal::Pause);
+                // No worker is running to read a control signal: write
+                // `status: paused` into `run.md` so the durable record and the
+                // board's 2 s scan agree with the host's `Paused` phase. Keep
+                // the control value clear — a pending Pause here used to be
+                // either wiped by Resume's `restart()` or, if re-applied,
+                // pause the resumed run again at its first boundary instead of
+                // letting Resume continue it.
+                let path = self.issue.join("run.md");
+                let mut document = Document::read(&path).map_err(|error| {
+                    format!("could not read run.md to record the pause: {error}")
+                })?;
+                if is_closed_record(&document) {
+                    return Err(
+                        "This run's record is already closed; there is nothing to pause."
+                            .to_owned(),
+                    );
+                }
+                document.front.set("status", "paused");
+                document
+                    .write_atomic(&path)
+                    .map_err(|error| format!("could not write the pause to run.md: {error}"))?;
+                self.control.clear();
                 *phase = Phase::Paused;
+                self.set_status(Some(RunStatus::Paused));
                 Ok(())
             }
             Phase::Finishing | Phase::Done | Phase::Blocked | Phase::Abandoned | Phase::Failed => {
@@ -1928,5 +2117,107 @@ mod tests {
         ] {
             assert!(!phase.is_driving(), "{phase}");
         }
+    }
+
+    #[test]
+    fn answer_question_refuses_non_open_and_overlong_answers() {
+        let dir = std::env::temp_dir().join(format!(
+            "warp-flow-host-answer-state-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let question = dir.join("01.md");
+
+        for state in ["consumed", "answered"] {
+            let original = format!("---\nstate: {state}\nanswer: no\n---\n\n# Gate\n");
+            std::fs::write(&question, &original).expect("question");
+            let error = answer_question(&question, "yes").expect_err("non-open refused");
+            assert!(error.contains(state), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(&question).expect("read back"),
+                original,
+                "a refused answer never rewrites the file"
+            );
+        }
+
+        std::fs::write(&question, "---\nkind: approve\n---\n\n# Legacy\n")
+            .expect("legacy question");
+        answer_question(&question, "yes").expect("a file without state is legacy-open");
+        assert_eq!(
+            Document::read(&question).expect("parse").front.get("state"),
+            Some("answered")
+        );
+
+        std::fs::write(&question, "---\nkind: text\nstate: open\n---\n\n# Text\n")
+            .expect("open question");
+        let over = "é".repeat(warp_flow_core::graph::MAX_TEXT_ANSWER_CHARS + 1);
+        let error = answer_question(&question, &over).expect_err("overlong refused");
+        assert!(error.contains("4000"), "{error}");
+        assert_eq!(
+            Document::read(&question).expect("parse").front.get("state"),
+            Some("open")
+        );
+        let exact = "é".repeat(warp_flow_core::graph::MAX_TEXT_ANSWER_CHARS);
+        answer_question(&question, &exact).expect("exact char limit accepted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pausing_a_waiting_run_records_paused_without_a_stale_control_signal() {
+        let dir = std::env::temp_dir().join(format!(
+            "warp-flow-host-waiting-pause-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        std::fs::write(dir.join("run.md"), "---\nstatus: waiting\n---\n\n# Run\n").expect("run.md");
+        let state = RunState::new(&dir, &dir, "title");
+        state.set_phase(Phase::Waiting);
+
+        state.request_pause().expect("pause a waiting run");
+        assert_eq!(state.phase(), Phase::Paused);
+        assert_eq!(state.control.pending(), Signal::Continue);
+        assert_eq!(
+            Document::read(dir.join("run.md"))
+                .expect("parse")
+                .front
+                .get("status"),
+            Some("paused")
+        );
+
+        // A later Resume calls `restart` and continues to its end rather than
+        // consuming a leftover Pause at the first boundary.
+        state.restart();
+        assert_eq!(state.phase(), Phase::Starting);
+        assert_eq!(state.control.pending(), Signal::Continue);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_caught_worker_panic_leaves_failed_phase_and_finished_time() {
+        let dir = std::env::temp_dir().join(format!("warp-flow-host-panic-{}", std::process::id()));
+        let worker = RunState::new(&dir, &dir, "title");
+        worker.set_phase(Phase::Running);
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> () {
+            panic!("factory exploded");
+        }));
+        if let Err(payload) = outcome {
+            record_worker_panic(&worker, payload);
+        }
+        assert_eq!(worker.phase(), Phase::Failed);
+        assert!(!worker.phase().is_driving());
+        assert!(lock(&worker.finished).is_some());
+        assert!(
+            lock(&worker.error)
+                .as_deref()
+                .is_some_and(|error| error.contains("factory exploded"))
+        );
+
+        assert_eq!(panic_message(Box::new("borrowed".to_owned())), "borrowed");
+        assert_eq!(panic_message(Box::new(42usize)), "unknown panic");
     }
 }

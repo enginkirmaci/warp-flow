@@ -2617,7 +2617,7 @@ fn the_running_focus_names_the_current_step_task_and_graph_next(cx: &mut TestApp
     );
     let current = cx.update(|window, _| window.find_by_label("Current step: code task 02"));
     assert_eq!(current.role(), Some(Role::Status));
-    let next = cx.update(|window, _| window.find_by_label("Next step: test"));
+    let next = cx.update(|window, _| window.find_by_label("Next step test"));
     assert_eq!(next.role(), Some(Role::Status));
 
     let labels = labels(cx);
@@ -2736,8 +2736,12 @@ fn a_run_another_process_drives_keeps_its_motion_and_offers_no_resume(cx: &mut T
         "the menu offers no Resume over a driven run"
     );
     assert!(
-        cx.debug_bounds("flow-run-abandon").is_none(),
-        "the menu offers no Abandon over a process this window cannot stop"
+        cx.debug_bounds("flow-run-abandon").is_some(),
+        "the menu keeps Abandon visible over a process this window cannot stop"
+    );
+    assert!(
+        cx.debug_bounds("flow-run-abandon-slot").is_some(),
+        "Abandon over an external process is parked in its disabled slot"
     );
     assert!(
         cx.debug_bounds("flow-run-pause").is_none(),

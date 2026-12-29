@@ -162,7 +162,12 @@ pub(crate) enum Attempt {
     /// The session wrote a question and stopped: the run waits on a person,
     /// and the step is not done (ADR-0025).
     Waiting(PathBuf),
-    /// The session could not finish.
+    /// The session itself reported it could not finish (`StepOutcome::Blocked`):
+    /// a `when = "blocked"` edge may fire (ADR-0023).
+    Blocked(Failure),
+    /// The attempt failed at the transport/spawn boundary, or its question
+    /// file could not be read or bound: retried while the budget lasts, and
+    /// never fires a `blocked` edge.
     Failed(Failure),
     /// The warp-agent door was unavailable before a session was created: the
     /// step waits for the door instead of spending an attempt (ADR-0011).
@@ -747,6 +752,10 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 .join(", "),
         );
         self.write_run()?;
+        // Row boundary at which this batch went into flight: `sent-back` rows
+        // appended at or after this index were written after these jobs were
+        // dispatched (see `superseding_edge_sender`).
+        let batch_row_floor = self.rows.len();
         // Record each job as a running attempt before its worker starts: the
         // canonical `steps/` file carries the real start time, and the worker's
         // progress slot adds the session id and last known state while the
@@ -969,7 +978,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         // joined before the error can leave this function.
                         continue;
                     }
-                    match self.apply_report(report) {
+                    match self.apply_report(report, batch_row_floor) {
                         Ok(Some(status)) => {
                             // A blocking report outranks a wait: a run that
                             // cannot advance is not waiting on a person beside
@@ -1119,7 +1128,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
     /// A step that declares a rework edge is judged by its artifact before its
     /// report is applied (ADR-0016): `done` alone does not mean the work is
     /// ready, because the session may have sent it back to an earlier step.
-    pub(crate) fn apply_report(&mut self, report: StepReport) -> Result<Option<RunStatus>> {
+    /// `batch_floor` is `self.rows.len()` when the batch this report belongs to
+    /// was dispatched; rows from that index on are reports of this same batch.
+    pub(crate) fn apply_report(
+        &mut self,
+        report: StepReport,
+        batch_floor: usize,
+    ) -> Result<Option<RunStatus>> {
         let Some(step) = self.workflow.step(&report.step).cloned() else {
             return Ok(None);
         };
@@ -1235,7 +1250,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
                             ),
                             detail: None,
                         };
-                        return self.block_report(&step, task.as_ref(), report.attempt, failure);
+                        return self.register_ask_failure(
+                            &step,
+                            task.as_ref(),
+                            report.task,
+                            report.attempt,
+                            history,
+                            &failure,
+                            &report.evidence,
+                        );
                     }
                     self.record_row(&step, task.as_ref(), report.attempt, "waiting")?;
                     self.write_evidence(
@@ -1268,7 +1291,15 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         ),
                         detail: None,
                     };
-                    return self.block_report(&step, task.as_ref(), report.attempt, failure);
+                    return self.register_ask_failure(
+                        &step,
+                        task.as_ref(),
+                        report.task,
+                        report.attempt,
+                        history,
+                        &failure,
+                        &report.evidence,
+                    );
                 }
             }
         }
@@ -1357,6 +1388,34 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 EdgeOutcome::Stopped(status) => return Ok(Some(status)),
             }
         }
+        // A job that started before an edge of this same batch sent its span
+        // back must not re-satisfy that span with a late `done` report, whatever
+        // order the batch's reports landed in. Its result is still written for
+        // audit under a non-success `stale` outcome, which replay also refuses
+        // to count as completing the step.
+        if failure.is_none()
+            && let Some(sender) = self.superseding_edge_sender(&step, report.task, batch_floor)
+        {
+            self.attempts
+                .insert((step.id.clone(), report.task), report.attempt);
+            self.write_evidence(
+                &step,
+                report.task,
+                report.attempt,
+                history,
+                "stale",
+                &report.evidence,
+            );
+            self.record_row(&step, task.as_ref(), report.attempt, "stale")?;
+            let line = format!(
+                "{} attempt {}: finished after `{sender}` sent the work back; result kept \
+                 for audit, step is not done",
+                step_label(&step, task.as_ref()),
+                report.attempt
+            );
+            self.log_line(&line);
+            return Ok(None);
+        }
         let key = (step.id.clone(), report.task);
         self.attempts.insert(key, report.attempt);
         match failure {
@@ -1435,6 +1494,88 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.write_run()?;
         self.log_line("run blocked");
         Ok(Some(RunStatus::Blocked))
+    }
+
+    /// Register a dispatched ask read/bind failure like any other failed
+    /// attempt: retry while the step's attempt budget lasts, block when it is
+    /// spent, and leave no `done` evidence or stale `running:` behind.
+    fn register_ask_failure(
+        &mut self,
+        step: &Step,
+        task: Option<&Task>,
+        task_number: Option<u32>,
+        attempt: u32,
+        history: u32,
+        failure: &Failure,
+        evidence: &AttemptEvidence,
+    ) -> Result<Option<RunStatus>> {
+        self.clear_running(&step.id, task_number);
+        self.write_evidence(
+            step,
+            task_number,
+            attempt,
+            history,
+            failure.outcome.as_str(),
+            evidence,
+        );
+        self.attempts
+            .insert((step.id.clone(), task_number), attempt);
+        if self.register_failure(step, task, attempt, failure, Retry::WhileBudget)? {
+            self.status = RunStatus::Blocked;
+            self.write_run()?;
+            self.log_line("run blocked");
+            return Ok(Some(RunStatus::Blocked));
+        }
+        Ok(None)
+    }
+
+    /// Find a `sent-back` row written since `batch_floor` (this batch) whose
+    /// un-completed span cleared `step` for `task`, matching the exact scope
+    /// `take_edge` and `replay_run_with_trust` apply.
+    fn superseding_edge_sender(
+        &self,
+        step: &Step,
+        task: Option<u32>,
+        batch_floor: usize,
+    ) -> Option<String> {
+        for line in self.rows.iter().skip(batch_floor) {
+            let Some(row) = LogRow::parse(line) else {
+                continue;
+            };
+            let Some(target) = row
+                .outcome
+                .strip_prefix("sent-back:")
+                .and_then(|key| key.split(':').next())
+            else {
+                continue;
+            };
+            let Some(sender_step) = self.workflow.step(&row.step) else {
+                continue;
+            };
+            let span_task = if sender_step.per_task {
+                let Some(number) = row.task else {
+                    continue;
+                };
+                Some(number)
+            } else if row.task.is_none() {
+                None
+            } else {
+                continue;
+            };
+            let span = self.workflow.edge_span(&row.step, target);
+            if !span.iter().any(|id| id == &step.id) {
+                continue;
+            }
+            let removed = if step.per_task {
+                span_task.map_or(true, |number| Some(number) == task)
+            } else {
+                true
+            };
+            if removed {
+                return Some(row.step);
+            }
+        }
+        None
     }
 
     /// Run one step's attempts, writing rows and repairs, until it passes.
@@ -1620,6 +1761,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                     summary,
                                     detail: Some(detail),
                                 };
+                                self.reopen_question_for_answer(&path)?;
                                 self.register_failure(step, task, 1, &failure, Retry::Never)?;
                                 return Ok(StepRun::Blocked);
                             }
@@ -1738,9 +1880,14 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                  `answer_no` edge saying where the rejected work goes",
                                 step.id
                             ),
-                            "Add an `edges = [{ to = \"<step>\", when = \"answer_no\" }]` \
-                             entry to the question step, then resume the run."
-                                .to_owned(),
+                            format!(
+                                "The pinned flow is fixed for this run — editing its `edges` \
+                                 here cannot apply (`pin_hash` refuses a changed pin). Answer \
+                                 `yes` into `{}` and resume the run to approve, or abandon \
+                                 this run and start a new run with an `answer_no` edge on `{}`.",
+                                path.display(),
+                                step.id
+                            ),
                         ),
                         (Some(AnswerWord::Other), Some(answer)) => (
                             format!(
@@ -1748,16 +1895,21 @@ impl<H: Harness + Send + 'static> Runner<H> {
                                  nor no",
                                 step.id
                             ),
-                            "Answer with `yes` or `no`; an approval question does not let an \
-                             unrecognised word stand in for permission."
-                                .to_owned(),
+                            format!(
+                                "Answer with `yes` or `no` in `{}`; an approval question does \
+                                 not let an unrecognised word stand in for permission.",
+                                path.display()
+                            ),
                         ),
                         _ => (
                             format!(
                                 "question `{}` is marked answered but carries no `answer:` value",
                                 step.id
                             ),
-                            format!("Write the answer into `{}`.", path.display()),
+                            format!(
+                                "Write the answer into `{}` and resume the run.",
+                                path.display()
+                            ),
                         ),
                     };
                     let failure = Failure {
@@ -1765,6 +1917,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                         summary,
                         detail: Some(detail),
                     };
+                    self.reopen_question_for_answer(&path)?;
                     self.register_failure(step, task, 1, &failure, Retry::Never)?;
                     return Ok(StepRun::Blocked);
                 }
@@ -1773,12 +1926,26 @@ impl<H: Harness + Send + 'static> Runner<H> {
                 // waits on the file it already has.
                 if let Some(path) = self.open_question(step, task)? {
                     // Only a question this run asked is open: a file another
-                    // attempt left behind is not a wait this run entered.
-                    if self
+                    // attempt left behind is not a wait this run entered. The
+                    // `waiting_question` binding with a live `waiting_nonce`
+                    // also proves the open file is this run's ask after an
+                    // invalid answer blocked it and reopened the file.
+                    let row_is_waiting = self
                         .newest_row(&step.id, task.map(|task| task.number))
-                        .is_some_and(|row| row.outcome == "waiting")
-                    {
+                        .is_some_and(|row| row.outcome == "waiting");
+                    if row_is_waiting {
                         let line = format!("{label}: still waiting on {}", path.display());
+                        self.log_line(&line);
+                        return Ok(StepRun::Waiting(path));
+                    }
+                    let has_nonce = self
+                        .waiting_nonce
+                        .as_deref()
+                        .is_some_and(|nonce| !nonce.trim().is_empty());
+                    if has_nonce && self.binding_applies_to(step, task) {
+                        self.record_row(step, task, 1, "waiting")?;
+                        self.note = Some(format!("waiting on {}", path.display()));
+                        let line = format!("{label}: still waiting on reopened {}", path.display());
                         self.log_line(&line);
                         return Ok(StepRun::Waiting(path));
                     }
@@ -1876,6 +2043,44 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     }
                     attempt = attempt.saturating_add(1);
                 }
+                Attempt::Blocked(failure) => {
+                    // A session that reported `StepOutcome::Blocked` is the
+                    // event a `when = "blocked"` edge names (transport/spawn
+                    // errors arrive as `Attempt::Failed` and never get here).
+                    // Same `take_edge` mapping as `apply_report`, mirroring
+                    // `verdict_step` for the inline loop's return shape.
+                    if let Some(edge) = step.edges.iter().find(|edge| edge.when == Trigger::Blocked)
+                    {
+                        match self.take_edge(
+                            step,
+                            edge,
+                            task,
+                            attempt,
+                            EdgeSource {
+                                failure: Some(&failure),
+                                answer: None,
+                            },
+                        )? {
+                            EdgeOutcome::Looped => return Ok(StepRun::Looped),
+                            EdgeOutcome::Stopped(status) => {
+                                return Ok(StepRun::Stopped(status));
+                            }
+                            EdgeOutcome::Failed { blocked } => {
+                                if blocked {
+                                    return Ok(StepRun::Blocked);
+                                }
+                                attempt = attempt.saturating_add(1);
+                                continue;
+                            }
+                            EdgeOutcome::Succeeded => {}
+                        }
+                    }
+                    self.attempts.insert(key.clone(), attempt);
+                    if self.register_failure(step, task, attempt, &failure, Retry::WhileBudget)? {
+                        return Ok(StepRun::Blocked);
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
                 Attempt::Unavailable(error) => {
                     // The door was unavailable before a session existed: the
                     // step waits, and neither its attempt budget nor its
@@ -1912,8 +2117,8 @@ impl<H: Harness + Send + 'static> Runner<H> {
         let started = timestamp(SystemTime::now());
         let clock = Instant::now();
         let produces = step.produces.as_deref().unwrap_or("summary.md");
-        let path = self.issue.join(produces);
         let result = (|| -> Result<()> {
+            let path = summary_target_path(&self.issue, produces)?;
             let text = crate::summary::render(&self.issue, &self.workflow, self.repo.as_ref())?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
@@ -1979,7 +2184,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
             return Ok(());
         };
         let produces = step.produces.as_deref().unwrap_or("summary.md");
-        let path = self.issue.join(produces);
+        let path = summary_target_path(&self.issue, produces)?;
         if !path.is_file() {
             return Ok(());
         }
@@ -2117,6 +2322,44 @@ impl<H: Harness + Send + 'static> Runner<H> {
             }
         };
         let task_number = task.map(|task| task.number);
+        if waiting {
+            // An in-progress wait is not a finished attempt: write only the
+            // canonical `steps/` evidence (like a running job's evidence) so
+            // `attempts/` holds one archive per logical answer attempt and the
+            // answer's durable round matches `run.md`'s row and summary.
+            let round = self.next_history_attempt(&step.id, task_number);
+            let record = crate::evidence::StepEvidence {
+                step: step.id.clone(),
+                task: task_number,
+                kind: super::session::step_kind_word(step.kind).to_owned(),
+                attempt: 1,
+                round: Some(round),
+                outcome: outcome.to_owned(),
+                started: evidence.started.clone(),
+                finished: evidence.finished.clone(),
+                duration_ms: evidence.duration_ms,
+                waited_ms: evidence.waited_ms,
+                command: evidence.command.clone(),
+                exit_code: evidence.exit_code,
+                session: evidence.session.clone(),
+                agent: evidence.agent.clone(),
+                agent_requested: evidence.agent_requested.clone(),
+                agent_fallback: evidence.agent_fallback.clone(),
+                commit: evidence.commit.clone(),
+                output: evidence.output.clone(),
+                full_log: None,
+                output_truncated: false,
+                progress_status: None,
+                progress_at: None,
+            };
+            if let Err(error) = record.write_running(&self.issue) {
+                self.log_line(&format!(
+                    "step evidence for `{}` could not be written: {error}",
+                    step.id
+                ));
+            }
+            return;
+        }
         let history = self.next_history_attempt(&step.id, task_number);
         self.write_evidence(step, task_number, 1, history, outcome, &evidence);
     }
@@ -2190,6 +2433,13 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     summary: error.to_string(),
                     detail: None,
                 };
+                let record = session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(record) = &record {
+                    self.write_session(step, task_number, attempt, history, record);
+                }
                 self.write_inline_evidence(
                     step,
                     task_number,
@@ -2198,7 +2448,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     failure.outcome.as_str(),
                     &clock,
                     &mut evidence,
-                    None,
+                    record.as_ref(),
                 );
                 return Ok(Attempt::Failed(failure));
             }
@@ -2302,7 +2552,7 @@ impl<H: Harness + Send + 'static> Runner<H> {
                     &mut evidence,
                     record.as_ref(),
                 );
-                Ok(Attempt::Failed(failure))
+                Ok(Attempt::Blocked(failure))
             }
         }
     }
@@ -2817,6 +3067,66 @@ pub(crate) fn agents_limit_exceeded(workdir: &Path) -> Option<String> {
             path.display()
         )
     })
+}
+
+/// Resolve a summary step's `produces` target and refuse to write over the
+/// run's own engine records (`run.md`, `workflow.toml`) or pinned agent policy
+/// under `agents/`, even when graph validation let the name through (A5).
+fn summary_target_path(issue: &Path, produces: &str) -> Result<PathBuf> {
+    let target = Path::new(produces);
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        issue.join(target)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let is_reserved_file = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("run.md") || name.eq_ignore_ascii_case("workflow.toml")
+            })
+    };
+    let agents_dir = crate::layout::pinned_agents_dir(issue);
+    let mut refused = is_reserved_file(&normalized) || normalized.starts_with(&agents_dir);
+    if !refused {
+        // A symlinked parent or an existing target may point back into the
+        // engine's records or the pinned policy folder by another spelling.
+        if let Ok(canon) = normalized.canonicalize() {
+            let canon_agents = agents_dir
+                .canonicalize()
+                .unwrap_or_else(|_| agents_dir.clone());
+            refused = is_reserved_file(&canon) || canon.starts_with(&canon_agents);
+        } else if let Some(parent) = normalized.parent()
+            && let Ok(canon_parent) = parent.canonicalize()
+        {
+            let canon_agents = agents_dir
+                .canonicalize()
+                .unwrap_or_else(|_| agents_dir.clone());
+            let file_name = normalized
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new(""));
+            let canon_target = canon_parent.join(file_name);
+            refused = is_reserved_file(&canon_target) || canon_target.starts_with(&canon_agents);
+        }
+    }
+    if refused {
+        return Err(Error::Run(format!(
+            "summary `produces` path `{}` resolves to a reserved engine record or pinned agent \
+             policy; refusing to overwrite it",
+            normalized.display()
+        )));
+    }
+    Ok(normalized)
 }
 
 /// A short, single-line excerpt of an answer for a repair's summary. The full

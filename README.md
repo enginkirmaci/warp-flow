@@ -584,12 +584,17 @@ a task with a recorded PR); a `CLOSED` unmerged PR blocks with a repair naming
 it. Push or `gh` failures block naming the command and its stderr and retry
 without pushing twice or creating another PR. `mode = "pr"` with `push = true`
 is refused by validation; passive paths never run `gh` or git network, and
-cleanup never deletes the remote branch.
+cleanup never deletes the remote branch. While a task has an open `**PR:**`
+merge, review reset/skip/rerun verbs refuse rather than rewinding a branch
+whose PR is still open; on resume, a task branch whose local tip moved since
+the recorded PR head is pushed again before `gh pr view` re-checks the PR.
 
 The run lock lives in the repository's git common directory, so the main
 checkout and every linked worktree share one lock and two engines cannot drive
 the same repository at once; the lock's owner line names the pid, the invoked
 program and when it took the lock, and a dead process's lock reads as free.
+Run locks taken by the engine also record the canonical issue path on that
+owner line so a stale `running:` row on another issue is never read as live.
 Gate commands and the engine's timed git commands run in their own process
 group: on timeout the engine terminates the whole group (then kills it after a
 short grace) and keeps the gate's captured output bounded while the command

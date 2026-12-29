@@ -6,14 +6,6 @@
 //! repository path; filter and query only narrow cards, never the store's
 //! global counts or the Runs list's unfiltered totals.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the board view renders from this model in Task 11; its unit tests exercise it until then"
-    )
-)]
-
 use std::path::{Path, PathBuf};
 
 use crate::store::{Column, RepoView, Run, RunFilter, Snapshot, age_words};
@@ -29,10 +21,6 @@ pub(crate) struct BoardCard<'a> {
 /// honest state word when the record names no step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CardMeta {
-    /// The current step, absent when the record names none.
-    pub step: Option<String>,
-    /// The current task, when the step names one.
-    pub task: Option<u32>,
     /// The one-line text for the card.
     pub text: String,
 }
@@ -116,36 +104,6 @@ impl EmptyReason {
     }
 }
 
-/// Compute the board from a scan, the selected repository scope, a filter and
-/// a query.
-///
-/// Rows keep the snapshot's repository order and exist only when a repository
-/// has at least one visible card. Cells follow [`Column::ALL`]; cards keep
-/// their snapshot order inside a cell. The empty reason names the first stage
-/// that leaves nothing: a scope the snapshot does not hold, then no runs in
-/// scope, then the filter, then the query.
-pub(crate) fn board<'a>(
-    snapshot: &'a Snapshot,
-    scope: Option<&Path>,
-    filter: RunFilter,
-    query: &str,
-) -> Board<'a> {
-    board_active(snapshot, scope, filter, query, &[])
-}
-
-/// [`board`] for the live window: when the scope is All Repos, archived
-/// repositories contribute no rows. A scope that names an archived repository
-/// still shows it, so choosing it from the Archive chip opens its runs.
-pub(crate) fn board_active<'a>(
-    snapshot: &'a Snapshot,
-    scope: Option<&Path>,
-    filter: RunFilter,
-    query: &str,
-    archived: &[PathBuf],
-) -> Board<'a> {
-    board_lens(snapshot, scope, filter, false, query, archived)
-}
-
 /// The two lanes the Attention First board shows: the states that need a
 /// person, in workflow order. The default lens narrows the board to these so
 /// the first paint at a laptop width spends its width on the runs waiting for
@@ -163,10 +121,19 @@ pub(crate) fn board_lanes(attention_first: bool) -> &'static [Column] {
     }
 }
 
-/// [`board_active`] with the Attention First lens as view state. `attention_first`
-/// narrows the cards to Waiting + Blocked and the renderer to those two lanes;
-/// `filter` is the ordinary filter from the same menu. The window keeps the two
-/// mutually exclusive, so `attention_first` wins when both are set.
+/// Compute the board from a scan, scope, filter, Attention First lens, query
+/// and archived repository paths.
+///
+/// Rows keep the snapshot's repository order and exist only when a repository
+/// has at least one visible card. When the scope is All Repos, archived
+/// repositories contribute no rows; an explicit repository scope still shows
+/// an archived repository. Cells follow [`Column::ALL`]; cards keep their
+/// snapshot order inside a cell. `attention_first` narrows the cards to
+/// Waiting + Blocked and the renderer to those two lanes; `filter` is the
+/// ordinary filter from the same menu. The window keeps the two mutually
+/// exclusive, so `attention_first` wins when both are set. The empty reason
+/// names the first stage that leaves nothing: a scope the snapshot does not
+/// hold, no runs in scope, no attention runs, the filter, or the query.
 pub(crate) fn board_lens<'a>(
     snapshot: &'a Snapshot,
     scope: Option<&Path>,
@@ -304,16 +271,6 @@ pub(crate) fn scope_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// The board's rows alone, for a caller that does not need the header model.
-pub(crate) fn board_rows<'a>(
-    snapshot: &'a Snapshot,
-    scope: Option<&Path>,
-    filter: RunFilter,
-    query: &str,
-) -> Vec<BoardRow<'a>> {
-    board(snapshot, scope, filter, query).rows
-}
-
 /// Count runs per lane in summary order, omitting zero lanes. The board uses
 /// it for its header; list summaries call it with the unfiltered scope so
 /// every surface counts through one helper.
@@ -341,8 +298,6 @@ pub(crate) fn card_meta(run: &Run) -> CardMeta {
     let step = step.trim();
     if step.is_empty() || step == "—" {
         return CardMeta {
-            step: None,
-            task: None,
             text: run.status.label().to_owned(),
         };
     }
@@ -350,11 +305,7 @@ pub(crate) fn card_meta(run: &Run) -> CardMeta {
         Some(number) => format!("{step} · task {number:02}"),
         None => step.to_owned(),
     };
-    CardMeta {
-        step: Some(step.to_owned()),
-        task,
-        text,
-    }
+    CardMeta { text }
 }
 
 /// Whether `run`, filed under the repository named `repo_name`, matches the
@@ -507,7 +458,7 @@ mod tests {
             run(&path, "merged", "Landed run", RunState::Merged, ""),
         ];
         let snap = snapshot(vec![repo("alpha", runs)]);
-        let model = board(&snap, None, RunFilter::All, "");
+        let model = board_lens(&snap, None, RunFilter::All, false, "", &[]);
         assert_eq!(model.rows.len(), 1);
         assert_eq!(model.visible, 7);
         assert_eq!(model.empty, None);
@@ -579,7 +530,7 @@ mod tests {
             ),
         ]);
 
-        let all = board(&snap, None, RunFilter::All, "");
+        let all = board_lens(&snap, None, RunFilter::All, false, "", &[]);
         assert_eq!(
             all.rows
                 .iter()
@@ -587,7 +538,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["alpha", "gamma", "beta"]
         );
-        let needs = board_rows(&snap, None, RunFilter::Need, "");
+        let needs = board_lens(&snap, None, RunFilter::Need, false, "", &[]).rows;
         assert_eq!(
             needs
                 .iter()
@@ -595,7 +546,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["alpha"]
         );
-        let running = board(&snap, None, RunFilter::Running, "");
+        let running = board_lens(&snap, None, RunFilter::Running, false, "", &[]);
         assert_eq!(
             running
                 .rows
@@ -604,7 +555,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["beta"]
         );
-        let landed = board(&snap, None, RunFilter::Landed, "");
+        let landed = board_lens(&snap, None, RunFilter::Landed, false, "", &[]);
         assert_eq!(
             landed
                 .rows
@@ -613,7 +564,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["gamma"]
         );
-        let searched = board(&snap, None, RunFilter::All, "beta");
+        let searched = board_lens(&snap, None, RunFilter::All, false, "beta", &[]);
         assert_eq!(
             searched
                 .rows
@@ -622,7 +573,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["beta"]
         );
-        let scoped = board(&snap, Some(alpha.as_path()), RunFilter::All, "");
+        let scoped = board_lens(&snap, Some(alpha.as_path()), RunFilter::All, false, "", &[]);
         assert_eq!(scoped.rows.len(), 1);
         assert_eq!(scoped.rows[0].repo.path, alpha);
     }
@@ -642,16 +593,30 @@ mod tests {
             ),
         ]);
 
-        let scoped = board(&snap, Some(app.as_path()), RunFilter::All, "");
+        let scoped = board_lens(&snap, Some(app.as_path()), RunFilter::All, false, "", &[]);
         assert_eq!(scoped.rows.len(), 1);
         assert_eq!(scoped.rows[0].repo.path, app);
         assert_eq!(scoped.visible, 1);
 
-        let sibling = board(&snap, Some(app_two.as_path()), RunFilter::All, "");
+        let sibling = board_lens(
+            &snap,
+            Some(app_two.as_path()),
+            RunFilter::All,
+            false,
+            "",
+            &[],
+        );
         assert_eq!(sibling.rows.len(), 1);
         assert_eq!(sibling.rows[0].repo.path, app_two);
 
-        let prefix = board(&snap, Some(Path::new("/repos/ap")), RunFilter::All, "");
+        let prefix = board_lens(
+            &snap,
+            Some(Path::new("/repos/ap")),
+            RunFilter::All,
+            false,
+            "",
+            &[],
+        );
         assert!(prefix.rows.is_empty());
         assert_eq!(prefix.visible, 0);
         assert_eq!(
@@ -661,11 +626,13 @@ mod tests {
             })
         );
 
-        let missing = board(
+        let missing = board_lens(
             &snap,
             Some(Path::new("/elsewhere/app")),
             RunFilter::Need,
+            false,
             "run",
+            &[],
         );
         assert!(missing.rows.is_empty());
         assert_eq!(
@@ -697,12 +664,12 @@ mod tests {
             ],
         )]);
 
-        let model = board(&snap, None, RunFilter::All, "");
+        let model = board_lens(&snap, None, RunFilter::All, false, "", &[]);
         let row = &model.rows[0];
         assert_eq!(cell_ids(row, Column::Waiting), vec!["r2", "r1", "r3"]);
         assert_eq!(cell_ids(row, Column::Running), vec!["r4"]);
 
-        let searched = board(&snap, None, RunFilter::All, "p");
+        let searched = board_lens(&snap, None, RunFilter::All, false, "p", &[]);
         let row = &searched.rows[0];
         assert_eq!(
             cell_ids(row, Column::Waiting),
@@ -729,13 +696,13 @@ mod tests {
         landed.updated = Some(landed_at);
         let snap = snapshot(vec![repo("alpha", vec![waiting, running, landed])]);
 
-        let all = board(&snap, None, RunFilter::All, "");
+        let all = board_lens(&snap, None, RunFilter::All, false, "", &[]);
         let row = &all.rows[0];
         assert_eq!(row.matching, 3);
         assert_eq!(row.total, None);
         assert_eq!(row.latest_age, age_words(Some(running_at)));
 
-        let needs = board(&snap, None, RunFilter::Need, "");
+        let needs = board_lens(&snap, None, RunFilter::Need, false, "", &[]);
         let row = &needs.rows[0];
         assert_eq!(row.matching, 1);
         assert_eq!(row.total, Some(3));
@@ -745,13 +712,13 @@ mod tests {
             "the repository's latest age ignores the narrowing, like the Runs list row"
         );
 
-        let searched = board(&snap, None, RunFilter::All, "land");
+        let searched = board_lens(&snap, None, RunFilter::All, false, "land", &[]);
         let row = &searched.rows[0];
         assert_eq!(row.matching, 1);
         assert_eq!(row.total, Some(3));
         assert_eq!(row.latest_age, age_words(Some(running_at)));
 
-        let matched_all = board(&snap, None, RunFilter::All, "alpha");
+        let matched_all = board_lens(&snap, None, RunFilter::All, false, "alpha", &[]);
         assert_eq!(matched_all.rows[0].matching, 3);
         assert_eq!(
             matched_all.rows[0].total,
@@ -767,7 +734,7 @@ mod tests {
             "alpha",
             vec![run(&path, "a1", "No stamp", RunState::Running, "code")],
         )]);
-        let model = board(&snap, None, RunFilter::All, "");
+        let model = board_lens(&snap, None, RunFilter::All, false, "", &[]);
         assert_eq!(model.rows[0].latest_age, None);
     }
 
@@ -794,7 +761,7 @@ mod tests {
             ),
         ]);
 
-        let all = board(&snap, None, RunFilter::All, "");
+        let all = board_lens(&snap, None, RunFilter::All, false, "", &[]);
         assert_eq!(all.visible, 8);
         assert_eq!(
             all.summary,
@@ -808,14 +775,14 @@ mod tests {
             "summary order, non-zero lanes only: ready and triage are omitted"
         );
 
-        let needs = board(&snap, None, RunFilter::Need, "");
+        let needs = board_lens(&snap, None, RunFilter::Need, false, "", &[]);
         assert_eq!(needs.visible, 3, "paused is not a needs-you lane");
         assert_eq!(
             needs.summary,
             vec![(Column::Waiting, 2), (Column::Blocked, 1)]
         );
 
-        let landed = board(&snap, None, RunFilter::All, "landed");
+        let landed = board_lens(&snap, None, RunFilter::All, false, "landed", &[]);
         assert_eq!(landed.visible, 2);
         assert_eq!(landed.summary, vec![(Column::Merged, 2)]);
 
@@ -839,7 +806,14 @@ mod tests {
             repo("empty", vec![]),
         ]);
 
-        let no_runs = board(&snap, Some(empty.as_path()), RunFilter::Landed, "zzz");
+        let no_runs = board_lens(
+            &snap,
+            Some(empty.as_path()),
+            RunFilter::Landed,
+            false,
+            "zzz",
+            &[],
+        );
         assert!(no_runs.rows.is_empty());
         assert_eq!(no_runs.visible, 0);
         assert_eq!(no_runs.empty, Some(EmptyReason::NoRuns));
@@ -848,27 +822,34 @@ mod tests {
             "No runs yet. A new run starts in Triage."
         );
 
-        let filtered = board(&snap, Some(primary.as_path()), RunFilter::Landed, "waiting");
+        let filtered = board_lens(
+            &snap,
+            Some(primary.as_path()),
+            RunFilter::Landed,
+            false,
+            "waiting",
+            &[],
+        );
         assert_eq!(filtered.empty, Some(EmptyReason::Filter));
         assert_eq!(EmptyReason::Filter.message(), "No runs match this filter.");
 
-        let filtered_all = board(&snap, None, RunFilter::Landed, "");
+        let filtered_all = board_lens(&snap, None, RunFilter::Landed, false, "", &[]);
         assert_eq!(filtered_all.empty, Some(EmptyReason::Filter));
 
-        let searched = board(&snap, None, RunFilter::All, "zzz");
+        let searched = board_lens(&snap, None, RunFilter::All, false, "zzz", &[]);
         assert_eq!(searched.empty, Some(EmptyReason::Search));
         assert_eq!(EmptyReason::Search.message(), "No run matches this search.");
 
-        let searched_narrowed = board(&snap, None, RunFilter::Running, "wait");
+        let searched_narrowed = board_lens(&snap, None, RunFilter::Running, false, "wait", &[]);
         assert_eq!(searched_narrowed.empty, Some(EmptyReason::Search));
 
-        let blank = board(&snap, None, RunFilter::All, "   ");
+        let blank = board_lens(&snap, None, RunFilter::All, false, "   ", &[]);
         assert_eq!(blank.empty, None);
         assert_eq!(blank.visible, 2);
 
         let empty_snapshot = snapshot(vec![repo("empty", vec![])]);
         assert_eq!(
-            board(&empty_snapshot, None, RunFilter::All, "").empty,
+            board_lens(&empty_snapshot, None, RunFilter::All, false, "", &[]).empty,
             Some(EmptyReason::NoRuns)
         );
     }
@@ -903,7 +884,7 @@ mod tests {
             vec![checkout, waiting, blocked, landed],
         )]);
         let hits = |query: &str| -> Vec<String> {
-            board(&snap, None, RunFilter::All, query)
+            board_lens(&snap, None, RunFilter::All, false, query, &[])
                 .rows
                 .iter()
                 .flat_map(|row| row.cells.iter().flatten())
@@ -955,8 +936,6 @@ mod tests {
             "code@02, review@01",
         );
         let meta = card_meta(&in_flight);
-        assert_eq!(meta.step.as_deref(), Some("code"));
-        assert_eq!(meta.task, Some(2));
         assert_eq!(meta.text, "code · task 02");
 
         let mut logged = run(&path, "logged", "Logged", RunState::Blocked, "");
@@ -977,20 +956,14 @@ mod tests {
             },
         ];
         let meta = card_meta(&logged);
-        assert_eq!(meta.step.as_deref(), Some("review"));
-        assert_eq!(meta.task, Some(3));
         assert_eq!(meta.text, "review · task 03");
 
         let bare = run(&path, "bare", "Bare", RunState::Running, "analyze");
         let meta = card_meta(&bare);
-        assert_eq!(meta.step.as_deref(), Some("analyze"));
-        assert_eq!(meta.task, None);
         assert_eq!(meta.text, "analyze");
 
         let paused = run(&path, "paused", "Paused", RunState::Paused, "—");
         let meta = card_meta(&paused);
-        assert_eq!(meta.step, None);
-        assert_eq!(meta.task, None);
         assert_eq!(meta.text, "paused");
 
         let merged = run(&path, "merged", "Merged", RunState::Merged, "");
@@ -1001,7 +974,7 @@ mod tests {
         assert_eq!(card_meta(&abandoned).text, "abandoned");
 
         let snap = snapshot(vec![repo("alpha", vec![in_flight])]);
-        let model = board(&snap, None, RunFilter::All, "");
+        let model = board_lens(&snap, None, RunFilter::All, false, "", &[]);
         let card = &model.rows[0].cell(Column::Running)[0];
         assert_eq!(card.meta, card_meta(card.run));
         assert_eq!(
@@ -1045,7 +1018,14 @@ mod tests {
             repo("beta", vec![b_wait, b_run]),
         ]);
 
-        let combined = board(&snap, Some(alpha.as_path()), RunFilter::Need, "checkout");
+        let combined = board_lens(
+            &snap,
+            Some(alpha.as_path()),
+            RunFilter::Need,
+            false,
+            "checkout",
+            &[],
+        );
         assert_eq!(combined.rows.len(), 1);
         let row = &combined.rows[0];
         assert_eq!(row.repo.name, "alpha");
@@ -1059,12 +1039,12 @@ mod tests {
         assert_eq!(combined.summary, vec![(Column::Waiting, 1)]);
         assert_eq!(combined.empty, None);
 
-        let across = board(&snap, None, RunFilter::Need, "checkout");
+        let across = board_lens(&snap, None, RunFilter::Need, false, "checkout", &[]);
         assert_eq!(across.rows.len(), 1);
         assert_eq!(across.rows[0].repo.name, "alpha");
         assert_eq!(across.visible, 1);
 
-        let running = board(&snap, None, RunFilter::Running, "checkout");
+        let running = board_lens(&snap, None, RunFilter::Running, false, "checkout", &[]);
         assert_eq!(running.rows.len(), 1);
         let row = &running.rows[0];
         assert_eq!(row.repo.name, "beta");
@@ -1074,7 +1054,7 @@ mod tests {
         assert_eq!(running.visible, 1);
         assert_eq!(running.summary, vec![(Column::Running, 1)]);
 
-        let searched = board(&snap, None, RunFilter::All, "checkout");
+        let searched = board_lens(&snap, None, RunFilter::All, false, "checkout", &[]);
         assert_eq!(
             searched
                 .rows
@@ -1093,7 +1073,7 @@ mod tests {
             "every narrowed row carries its repository total"
         );
 
-        let scoped = board(&snap, Some(beta.as_path()), RunFilter::All, "");
+        let scoped = board_lens(&snap, Some(beta.as_path()), RunFilter::All, false, "", &[]);
         assert_eq!(scoped.rows[0].matching, 2);
         assert_eq!(scoped.rows[0].total, None);
         assert_eq!(scoped.visible, 2);
@@ -1102,7 +1082,14 @@ mod tests {
             vec![(Column::Waiting, 1), (Column::Running, 1)]
         );
 
-        let contradictory = board(&snap, Some(beta.as_path()), RunFilter::Need, "checkout");
+        let contradictory = board_lens(
+            &snap,
+            Some(beta.as_path()),
+            RunFilter::Need,
+            false,
+            "checkout",
+            &[],
+        );
         assert_eq!(
             contradictory.empty,
             Some(EmptyReason::Search),
@@ -1126,13 +1113,20 @@ mod tests {
         ]);
         let archived = [beta.clone()];
 
-        let all = board_active(&snap, None, RunFilter::All, "", &archived);
+        let all = board_lens(&snap, None, RunFilter::All, false, "", &archived);
         assert_eq!(all.rows.len(), 1);
         assert_eq!(all_ids(&all), vec!["a"]);
         assert_eq!(all.visible, 1);
         assert_eq!(all.summary, vec![(Column::Running, 1)]);
 
-        let scoped = board_active(&snap, Some(beta.as_path()), RunFilter::All, "", &archived);
+        let scoped = board_lens(
+            &snap,
+            Some(beta.as_path()),
+            RunFilter::All,
+            false,
+            "",
+            &archived,
+        );
         assert_eq!(all_ids(&scoped), vec!["b"]);
         assert_eq!(scoped.visible, 1);
         assert_eq!(scoped.summary, vec![(Column::Waiting, 1)]);
@@ -1146,12 +1140,12 @@ mod tests {
         let active = run(&alpha, "new", "New run", RunState::Running, "");
         let snap = snapshot(vec![repo("alpha", vec![active, archived])]);
 
-        let all = board(&snap, None, RunFilter::All, "");
+        let all = board_lens(&snap, None, RunFilter::All, false, "", &[]);
         assert_eq!(all.visible, 1, "All leaves the archived run out");
         assert_eq!(all_ids(&all), vec!["new"]);
         assert_eq!(all.summary, vec![(Column::Running, 1)]);
 
-        let archived_lens = board(&snap, None, RunFilter::Archived, "");
+        let archived_lens = board_lens(&snap, None, RunFilter::Archived, false, "", &[]);
         assert_eq!(archived_lens.visible, 1);
         assert_eq!(all_ids(&archived_lens), vec!["old"]);
         assert_eq!(archived_lens.summary, vec![(Column::Merged, 1)]);
@@ -1181,7 +1175,7 @@ mod tests {
             vec![run(&alpha, "new", "New run", RunState::Running, "")],
         )]);
         assert_eq!(
-            board(&no_archive, None, RunFilter::Archived, "").empty,
+            board_lens(&no_archive, None, RunFilter::Archived, false, "", &[]).empty,
             Some(EmptyReason::NoArchived)
         );
 
@@ -1192,8 +1186,61 @@ mod tests {
         )]);
         only_archived.repos[0].runs[0].archived = true;
         assert_eq!(
-            board(&only_archived, None, RunFilter::All, "").empty,
+            board_lens(&only_archived, None, RunFilter::All, false, "", &[]).empty,
             Some(EmptyReason::NoActiveRuns)
+        );
+    }
+
+    #[test]
+    fn attention_first_lens_narrows_cards_lanes_and_empty_reason() {
+        let alpha = repo_path("alpha");
+        let mut archived_wait = run(&alpha, "aw", "Archived wait", RunState::Waiting, "");
+        archived_wait.archived = true;
+        let snap = snapshot(vec![repo(
+            "alpha",
+            vec![
+                run(&alpha, "r1", "Ready", RunState::ReadyForAgent, ""),
+                run(&alpha, "run1", "Running", RunState::Running, ""),
+                run(&alpha, "w1", "Waiting", RunState::Waiting, ""),
+                run(&alpha, "b1", "Blocked", RunState::Blocked, ""),
+                archived_wait,
+            ],
+        )]);
+
+        let lens = board_lens(&snap, None, RunFilter::All, true, "", &[]);
+        assert_eq!(lens.visible, 2);
+        assert_eq!(all_ids(&lens), vec!["w1", "b1"]);
+        assert_eq!(
+            lens.summary,
+            vec![(Column::Waiting, 1), (Column::Blocked, 1)]
+        );
+        assert_eq!(lens.empty, None);
+        let row = &lens.rows[0];
+        for column in Column::ALL {
+            let expected: &[&str] = match column {
+                Column::Waiting => &["w1"],
+                Column::Blocked => &["b1"],
+                _ => &[],
+            };
+            assert_eq!(cell_ids(row, column), expected.to_vec());
+        }
+
+        let overriding = board_lens(&snap, None, RunFilter::Running, true, "", &[]);
+        assert_eq!(
+            overriding.visible, 2,
+            "attention_first wins over an ordinary non-attention filter"
+        );
+        assert_eq!(all_ids(&overriding), vec!["w1", "b1"]);
+
+        let no_attention = snapshot(vec![repo(
+            "alpha",
+            vec![run(&alpha, "r1", "Running", RunState::Running, "")],
+        )]);
+        let empty = board_lens(&no_attention, None, RunFilter::All, true, "", &[]);
+        assert_eq!(empty.empty, Some(EmptyReason::NoAttention));
+        assert_eq!(
+            empty.empty.map(|reason| reason.message()),
+            Some("Nothing needs you right now.".to_owned())
         );
     }
 }

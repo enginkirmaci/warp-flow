@@ -792,7 +792,7 @@ fn step_reading_formats_every_kind_and_the_dependency_states() {
     // A question step with a non-default exhaustion policy.
     assert_eq!(
         section_keys("approve-plan"),
-        vec!["step", "dependencies", "edges"]
+        vec!["step", "question", "dependencies", "edges"]
     );
     assert_eq!(value("approve-plan", "kind"), "question");
     assert_eq!(

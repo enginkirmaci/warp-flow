@@ -568,6 +568,19 @@ fn merge_refusal(view: &RunView, action: &str) -> Option<String> {
             "a merge is in flight (`{label}`); wait for it to finish before {action}."
         ));
     }
+    if let Some((task, pr)) = view
+        .tasks
+        .tasks()
+        .iter()
+        .find_map(|task| task.pr.as_ref().map(|pr| (task, pr)))
+    {
+        return Some(format!(
+            "task {:02} has an open PR merge (PR #{}, {}); a PR merge is open, which means a merge \
+             has already started — review actions that reset code are refused until the PR merge \
+             is settled. Start a new run for more work.",
+            task.number, pr.number, pr.url
+        ));
+    }
     if let Some(task) = view
         .tasks
         .tasks()
@@ -759,9 +772,19 @@ fn skip_task_plan(view: &RunView, task: u32) -> Result<SkipTaskEligibility> {
         }
         return Ok(SkipTaskEligibility::Refused {
             reason: format!(
-                "a live driver holds the run lock for `{}`; wait for it to stop before skipping \
+                "a live driver holds the run lock for this repository (driving `{}` or another \
+                 issue sharing the repository lock); wait for it to stop before skipping \
                  task {task:02}.",
                 issue_id(&view.issue)
+            ),
+        });
+    }
+    if let Some(pr) = task_record.pr.as_ref() {
+        return Ok(SkipTaskEligibility::Refused {
+            reason: format!(
+                "task {task:02} has an open PR merge (PR #{}, {}); a task cannot be skipped while \
+                 a PR merge is open for it — wait for the PR merge to be settled first.",
+                pr.number, pr.url
             ),
         });
     }
@@ -782,6 +805,10 @@ fn skip_task_plan(view: &RunView, task: u32) -> Result<SkipTaskEligibility> {
 }
 
 /// The merge state that refuses a Rerun from step, if one is recorded.
+///
+/// `running:` is read through [`in_flight_merge`], which trusts it only while a
+/// live driver holds this issue's lock (`view.running_live`), so a crashed
+/// run's stale `running:` never refuses a rerun on its own.
 fn rerun_merge_refusal(view: &RunView) -> Option<String> {
     if let Some(label) = in_flight_merge(view) {
         return Some(format!(
@@ -800,28 +827,17 @@ fn rerun_merge_refusal(view: &RunView) -> Option<String> {
                 .to_owned(),
         );
     }
-    if let Some(running) = view.document.front.get("running") {
-        for entry in running.split(',') {
-            let label = entry.trim();
-            if label.is_empty() {
-                continue;
-            }
-            let step_id = label.split('@').next().unwrap_or(label);
-            let merge_turn = view.workflow.step(step_id).is_some_and(|step| {
-                step.kind == StepKind::Merge
-                    || view.workflow.steps.iter().any(|merge| {
-                        merge.kind == StepKind::Merge
-                            && (merge.on_conflict.as_deref() == Some(step_id)
-                                || merge.on_gate_failed.as_deref() == Some(step_id))
-                    })
-            });
-            if merge_turn {
-                return Some(format!(
-                    "the run record names an unfinished merge (`{label}`); resume the run to \
-                     settle it before rerunning a step."
-                ));
-            }
-        }
+    if let Some((task, pr)) = view
+        .tasks
+        .tasks()
+        .iter()
+        .find_map(|task| task.pr.as_ref().map(|pr| (task, pr)))
+    {
+        return Some(format!(
+            "task {:02} has an open PR merge (PR #{}); resume the run to settle the open PR merge \
+             before rerunning a step.",
+            task.number, pr.number
+        ));
     }
     None
 }
@@ -854,8 +870,8 @@ fn rerun_from_step_plan(view: &RunView, step: &str) -> Result<RerunFromStepEligi
     if view.running_live {
         return Ok(RerunFromStepEligibility::Refused {
             reason: format!(
-                "`{}` is being driven (a live driver holds the run lock); wait for it to stop \
-                 before rerunning a step.",
+                "a live driver holds the run lock for this repository (so `{}` is being driven \
+                 or shares its repository lock); wait for it to stop before rerunning a step.",
                 issue_id(&view.issue)
             ),
         });
@@ -984,11 +1000,15 @@ fn approve_held_result_plan(view: &RunView) -> Result<ApproveHeldResultEligibili
 /// per-task review step with a declared `verdict_changes` edge, its real
 /// per-task artifact and a round left in the edge's budget.
 fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligibility> {
-    if let Some(status) = view.document.front.get("status")
-        && is_closed_status(status.trim())
-    {
+    if is_closed_record(&view.document) {
+        let status = view
+            .document
+            .front
+            .get("status")
+            .map(str::trim)
+            .unwrap_or("closed");
         return Ok(RequestChangesEligibility::Refused {
-            reason: closed_record(&view.issue, status.trim()),
+            reason: closed_record(&view.issue, status),
         });
     }
     if view.tasks.task(task).is_none() {
@@ -1009,6 +1029,14 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
     }
     if let Some(reason) = merge_refusal(view, "requesting changes") {
         return Ok(RequestChangesEligibility::Refused { reason });
+    }
+    if view.running_live {
+        return Ok(RequestChangesEligibility::Refused {
+            reason: format!(
+                "a live driver holds the run lock for this repository; wait for it to stop \
+                 before requesting changes for task {task:02}."
+            ),
+        });
     }
 
     let candidates: Vec<&Step> = view
@@ -1142,11 +1170,15 @@ fn request_changes_plan(view: &RunView, task: u32) -> Result<RequestChangesEligi
 /// per-task code step in the pinned graph, and code work already started for
 /// that task (a recorded, valid branch or a code row). Nothing is mutated.
 fn restart_from_code_plan(view: &RunView, task: u32) -> Result<RestartFromCodeEligibility> {
-    if let Some(status) = view.document.front.get("status")
-        && is_closed_status(status.trim())
-    {
+    if is_closed_record(&view.document) {
+        let status = view
+            .document
+            .front
+            .get("status")
+            .map(str::trim)
+            .unwrap_or("closed");
         return Ok(RestartFromCodeEligibility::Refused {
-            reason: closed_record(&view.issue, status.trim()),
+            reason: closed_record(&view.issue, status),
         });
     }
     if let Some(path) = open_question(view)? {
@@ -1159,6 +1191,14 @@ fn restart_from_code_plan(view: &RunView, task: u32) -> Result<RestartFromCodeEl
     }
     if let Some(reason) = merge_refusal(view, "restarting from code") {
         return Ok(RestartFromCodeEligibility::Refused { reason });
+    }
+    if view.running_live {
+        return Ok(RestartFromCodeEligibility::Refused {
+            reason: format!(
+                "a live driver holds the run lock for this repository; wait for it to stop \
+                 before restarting task {task:02} from code."
+            ),
+        });
     }
     let Some(task_record) = view.tasks.task(task) else {
         return Ok(RestartFromCodeEligibility::Refused {
@@ -1229,11 +1269,15 @@ fn restart_from_code_plan(view: &RunView, task: u32) -> Result<RestartFromCodeEl
 /// recorded branch is the only branch considered; nothing is guessed from the
 /// task's title and nothing is mutated.
 fn restore_last_good_plan(view: &RunView, task: u32) -> Result<RestoreLastGoodEligibility> {
-    if let Some(status) = view.document.front.get("status")
-        && is_closed_status(status.trim())
-    {
+    if is_closed_record(&view.document) {
+        let status = view
+            .document
+            .front
+            .get("status")
+            .map(str::trim)
+            .unwrap_or("closed");
         return Ok(RestoreLastGoodEligibility::Refused {
-            reason: closed_record(&view.issue, status.trim()),
+            reason: closed_record(&view.issue, status),
         });
     }
     if let Some(path) = open_question(view)? {
@@ -1246,6 +1290,14 @@ fn restore_last_good_plan(view: &RunView, task: u32) -> Result<RestoreLastGoodEl
     }
     if let Some(reason) = merge_refusal(view, "restoring the last good state") {
         return Ok(RestoreLastGoodEligibility::Refused { reason });
+    }
+    if view.running_live {
+        return Ok(RestoreLastGoodEligibility::Refused {
+            reason: format!(
+                "a live driver holds the run lock for this repository; wait for it to stop \
+                 before restoring task {task:02}'s last good state."
+            ),
+        });
     }
     let Some(task_record) = view.tasks.task(task) else {
         return Ok(RestoreLastGoodEligibility::Refused {
@@ -1454,7 +1506,15 @@ pub fn request_changes(issue: &Path, task: u32, note: &str) -> Result<RequestCha
     // Reuse the scheduler's own record writers and edge helpers under the
     // engine's run lock. The runner never dispatches a session here: the
     // action only needs its loaded state and its `take_edge`.
-    let mut runner = action_runner(issue, workflow)?;
+    let mut runner = match action_runner(issue, workflow) {
+        Ok(runner) => runner,
+        Err(error) => {
+            if let Some(reason) = lock_contention_reason(&error) {
+                return Ok(RequestChangesOutcome::Refused { reason });
+            }
+            return Err(error);
+        }
+    };
 
     // Re-read under the lock: the state that will be mutated is the state the
     // record holds now, not the state the pre-check saw.
@@ -1500,7 +1560,28 @@ fn action_runner(issue: &Path, workflow: Workflow) -> Result<Runner<NoopHarness>
         .map_or_else(|| issue.to_path_buf(), |repo| repo.root.clone());
     config.repo = repo;
     config.log = Box::new(NullLog);
+    // A review action writes only `.scratch/` records, so a person's uncommitted
+    // changes outside `.scratch/` must not fail a plan-eligible action at build.
+    // `require_main_checkout` still runs unconditionally in `Runner::build`, and
+    // `config.policy` stays `None` (`load_run` loads the pinned policy itself).
+    config.require_clean = false;
     Runner::resume_with_factory(config)
+}
+
+/// The `Refused` reason when `action_runner` lost the lock to a racing driver.
+///
+/// A driver starting between the plan pre-check and lock acquisition is a
+/// lock-contention refusal, not an engine failure: mapping it here keeps the
+/// caller from turning contention into a failed run.
+fn lock_contention_reason(error: &Error) -> Option<String> {
+    if let Error::Run(message) = error
+        && message.contains("another warp-flow process is already driving this run")
+    {
+        return Some(format!(
+            "a live driver holds the run lock for this repository ({message}); wait for it to stop and try again."
+        ));
+    }
+    None
 }
 
 /// Reopen one task's code lane with a fresh, durable attempt window.
@@ -1530,7 +1611,15 @@ pub fn restart_from_code(issue: &Path, task: u32) -> Result<RestartFromCodeOutco
     }
     let running_live = view.running_live;
     let workflow = view.workflow.clone();
-    let mut runner = action_runner(issue, workflow)?;
+    let mut runner = match action_runner(issue, workflow) {
+        Ok(runner) => runner,
+        Err(error) => {
+            if let Some(reason) = lock_contention_reason(&error) {
+                return Ok(RestartFromCodeOutcome::Refused { reason });
+            }
+            return Err(error);
+        }
+    };
 
     // Re-read under the lock: the state that will be mutated is the state the
     // record holds now, not the state the pre-check saw.
@@ -1593,7 +1682,15 @@ pub fn restore_last_good(issue: &Path, task: u32) -> Result<RestoreLastGoodOutco
     }
     let running_live = view.running_live;
     let workflow = view.workflow.clone();
-    let mut runner = action_runner(issue, workflow)?;
+    let mut runner = match action_runner(issue, workflow) {
+        Ok(runner) => runner,
+        Err(error) => {
+            if let Some(reason) = lock_contention_reason(&error) {
+                return Ok(RestoreLastGoodOutcome::Refused { reason });
+            }
+            return Err(error);
+        }
+    };
 
     // Re-read under the lock: the state that will be mutated is the state the
     // record holds now, not the state the pre-check saw.
@@ -1662,7 +1759,15 @@ pub fn approve_held_result(issue: &Path) -> Result<ApproveHeldResultOutcome> {
     }
     let running_live = view.running_live;
     let workflow = view.workflow.clone();
-    let mut runner = action_runner(issue, workflow)?;
+    let mut runner = match action_runner(issue, workflow) {
+        Ok(runner) => runner,
+        Err(error) => {
+            if let Some(reason) = lock_contention_reason(&error) {
+                return Ok(ApproveHeldResultOutcome::Refused { reason });
+            }
+            return Err(error);
+        }
+    };
 
     // Re-read under the lock: the held state that will be approved is the
     // state the record holds now, not the state the pre-check saw.
@@ -1713,7 +1818,15 @@ pub fn skip_task(issue: &Path, task: u32, reason: &str) -> Result<SkipTaskOutcom
     }
     let running_live = view.running_live;
     let workflow = view.workflow.clone();
-    let mut runner = action_runner(issue, workflow)?;
+    let mut runner = match action_runner(issue, workflow) {
+        Ok(runner) => runner,
+        Err(error) => {
+            if let Some(reason) = lock_contention_reason(&error) {
+                return Ok(SkipTaskOutcome::Refused { reason });
+            }
+            return Err(error);
+        }
+    };
 
     // Re-read under the lock: the state mutated is the state the record holds
     // now, not the state the pre-check saw.
@@ -1757,7 +1870,15 @@ pub fn rerun_from_step(issue: &Path, step: &str) -> Result<RerunFromStepOutcome>
     }
     let running_live = view.running_live;
     let workflow = view.workflow.clone();
-    let mut runner = action_runner(issue, workflow)?;
+    let mut runner = match action_runner(issue, workflow) {
+        Ok(runner) => runner,
+        Err(error) => {
+            if let Some(reason) = lock_contention_reason(&error) {
+                return Ok(RerunFromStepOutcome::Refused { reason });
+            }
+            return Err(error);
+        }
+    };
 
     let Some(view) = load_view_with_liveness(issue, "rerunning a step", Some(running_live))? else {
         return Ok(RerunFromStepOutcome::Refused {
@@ -2329,6 +2450,350 @@ kind = "cleanup"
             cleanup_started(&live_cleanup),
             Some(("cleanup".to_owned(), "running".to_owned())),
             "a live cleanup holder has still started cleanup"
+        );
+    }
+
+    const PR_WORKFLOW: &str = r#"
+schema = 3
+name = "review-pr"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+
+[[step]]
+id = "review"
+kind = "harness"
+skill = "review"
+produces = "review.md"
+per_task = true
+depends_on = ["code"]
+edges = [{ to = "code", when = "verdict_changes", max = 2 }]
+
+[[step]]
+id = "merge"
+kind = "merge"
+per_task = true
+depends_on = ["review"]
+"#;
+
+    fn task_md(extra: &str) -> String {
+        format!(
+            "# 01: First task\n\n\
+             **What to build:** a thing.\n\
+             **Blocked by:** None\n\
+             **Status:** ready-for-agent\n\
+             **Category:** feature\n\
+             {extra}\n\
+             - [ ] done\n"
+        )
+    }
+
+    /// A loaded synthetic run view with task 01 on disk; returns the `TempDir`
+    /// so the fixture folder outlives the view.
+    fn file_view(
+        task_extra: &str,
+        status: &str,
+        front_extra: &str,
+        running_live: bool,
+    ) -> (TempDir, RunView) {
+        let dir = TempDir::new();
+        let issue = dir.path().join("demo");
+        fs::create_dir_all(issue.join("issues")).expect("issue folder");
+        fs::write(issue.join("issues/01-first.md"), task_md(task_extra)).expect("task file");
+        let workflow = Workflow::parse(PR_WORKFLOW).expect("workflow parses");
+        workflow.validate().expect("workflow validates");
+        fs::write(layout::pinned_workflow(&issue), PR_WORKFLOW).expect("pinned workflow");
+        let text = format!(
+            "---\nissue: demo\nworkflow: review-pr\nrevision: 1\nstatus: {status}\n\
+             {front_extra}---\n\n# Run: review-pr\n"
+        );
+        fs::write(issue.join("run.md"), &text).expect("run.md written");
+        let document = Document::parse(&text).expect("run.md parses");
+        let tasks = Issue::open(&issue).expect("issue opens");
+        (
+            dir,
+            RunView {
+                issue,
+                workflow,
+                tasks,
+                document,
+                replay: RunReplay {
+                    rows: Vec::new(),
+                    done: BTreeSet::new(),
+                    completed: std::collections::BTreeMap::new(),
+                    attempts: std::collections::BTreeMap::new(),
+                    record: Vec::new(),
+                    task_windows: std::collections::BTreeMap::new(),
+                    step_windows: Vec::new(),
+                },
+                edge_floor: 0,
+                running_live,
+            },
+        )
+    }
+
+    fn complete_review_for_task_1(view: &mut RunView) {
+        let review = view.workflow.step("review").expect("review step");
+        view.replay
+            .completed
+            .entry("review".to_owned())
+            .or_default()
+            .insert(1);
+        let artifact = artifact_name_for(review, Some(1)).expect("review artifact name");
+        let path = view.issue.join(&artifact);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("artifact parent");
+        }
+        fs::write(path, "---\nverdict: ready\n---\n\nLooks good.\n").expect("review artifact");
+    }
+
+    #[test]
+    fn an_open_pr_refuses_review_resets_skip_and_rerun_without_being_landed() {
+        let pr_line = format!(
+            "**PR:** #5 https://github.com/o/r/pull/5 head {}",
+            "1".repeat(40)
+        );
+        let (_dir, view) = file_view(&pr_line, "blocked", "", false);
+        let task_record = view.tasks.task(1).expect("task 1");
+        assert!(task_record.pr.is_some(), "PR line parsed");
+
+        let refusal = merge_refusal(&view, "requesting changes").expect("merge refusal");
+        assert!(
+            refusal.contains("PR #5") && refusal.contains("PR merge"),
+            "{refusal}"
+        );
+
+        match request_changes_plan(&view, 1).expect("request plan") {
+            RequestChangesEligibility::Refused { reason } => {
+                assert!(
+                    reason.contains("PR #5") && reason.contains("open"),
+                    "{reason}"
+                );
+            }
+            other => panic!("open PR must refuse request_changes: {other:?}"),
+        }
+        match restart_from_code_plan(&view, 1).expect("restart plan") {
+            RestartFromCodeEligibility::Refused { reason } => {
+                assert!(
+                    reason.contains("PR #5") && reason.contains("open"),
+                    "{reason}"
+                );
+            }
+            other => panic!("open PR must refuse restart_from_code: {other:?}"),
+        }
+        match restore_last_good_plan(&view, 1).expect("restore plan") {
+            RestoreLastGoodEligibility::Refused { reason } => {
+                assert!(
+                    reason.contains("PR #5") && reason.contains("open"),
+                    "{reason}"
+                );
+            }
+            other => panic!("open PR must refuse restore_last_good: {other:?}"),
+        }
+        assert!(
+            task_landed(&view, task_record).is_none(),
+            "an open PR is not reported as landed"
+        );
+        match skip_task_plan(&view, 1).expect("skip plan") {
+            SkipTaskEligibility::Refused { reason } => {
+                assert!(
+                    reason.contains("PR #5") && reason.contains("cannot be skipped"),
+                    "{reason}"
+                );
+            }
+            other => panic!("open PR must refuse skip_task: {other:?}"),
+        }
+        let rerun_reason = rerun_merge_refusal(&view).expect("rerun refusal");
+        assert!(rerun_reason.contains("PR #5"), "{rerun_reason}");
+
+        // Public apply entry points also refuse without touching the task file.
+        match request_changes(&view.issue, 1, "Please redo").expect("request action") {
+            RequestChangesOutcome::Refused { reason } => {
+                assert!(reason.contains("PR #5"), "{reason}")
+            }
+            other => panic!("expected refusal: {other:?}"),
+        }
+        match skip_task(&view.issue, 1, "park").expect("skip action") {
+            SkipTaskOutcome::Refused { reason } => assert!(reason.contains("PR #5"), "{reason}"),
+            other => panic!("expected refusal: {other:?}"),
+        }
+        assert_eq!(
+            Issue::open(&view.issue)
+                .expect("reopen")
+                .task(1)
+                .map(|t| t.status.as_str()),
+            Some("ready-for-agent")
+        );
+    }
+
+    #[test]
+    fn closed_record_semantics_and_live_driver_refusals_match_across_plans() {
+        // Closed status still owing its closing commit is not closed per ADR-0032.
+        let (_dir, mut closing_view) = file_view("", "done", "pending_commit: done\n", false);
+        complete_review_for_task_1(&mut closing_view);
+        assert!(
+            matches!(
+                request_changes_plan(&closing_view, 1).expect("plan"),
+                RequestChangesEligibility::Eligible { .. }
+            ),
+            "pending_commit: done is refused by closed-record checks, not is_closed_status"
+        );
+
+        // Without pending_commit the record is closed for all four plans.
+        let (_dir, closed_view) = file_view("", "done", "", false);
+        assert!(matches!(
+            request_changes_plan(&closed_view, 1).expect("plan"),
+            RequestChangesEligibility::Refused { .. }
+        ));
+        assert!(matches!(
+            restart_from_code_plan(&closed_view, 1).expect("plan"),
+            RestartFromCodeEligibility::Refused { .. }
+        ));
+        assert!(matches!(
+            restore_last_good_plan(&closed_view, 1).expect("plan"),
+            RestoreLastGoodEligibility::Refused { .. }
+        ));
+
+        // Positive control: with no live driver, review completion is Eligible.
+        let (_dir, mut live_view) = file_view("", "blocked", "", false);
+        complete_review_for_task_1(&mut live_view);
+        assert!(matches!(
+            request_changes_plan(&live_view, 1).expect("plan"),
+            RequestChangesEligibility::Eligible { .. }
+        ));
+        // A live driver holding the repository lock refuses at plan level.
+        live_view.running_live = true;
+        match request_changes_plan(&live_view, 1).expect("plan") {
+            RequestChangesEligibility::Refused { reason } => {
+                assert!(
+                    reason.contains("live driver holds the run lock"),
+                    "{reason}"
+                );
+            }
+            other => panic!("live driver must refuse request_changes: {other:?}"),
+        }
+        match restart_from_code_plan(&live_view, 1).expect("plan") {
+            RestartFromCodeEligibility::Refused { reason } => {
+                assert!(
+                    reason.contains("live driver holds the run lock"),
+                    "{reason}"
+                );
+            }
+            other => panic!("live driver must refuse restart_from_code: {other:?}"),
+        }
+        match restore_last_good_plan(&live_view, 1).expect("plan") {
+            RestoreLastGoodEligibility::Refused { reason } => {
+                assert!(
+                    reason.contains("live driver holds the run lock"),
+                    "{reason}"
+                );
+            }
+            other => panic!("live driver must refuse restore_last_good: {other:?}"),
+        }
+        assert!(matches!(
+            skip_task_plan(&live_view, 1).expect("plan"),
+            SkipTaskEligibility::Refused { .. }
+        ));
+        assert!(matches!(
+            rerun_from_step_plan(&live_view, "code").expect("plan"),
+            RerunFromStepEligibility::Refused { .. }
+        ));
+
+        // Held `RunLock` on disk also produces `Refused` from public apply,
+        // never an `Err` escaping into the host's fail_run.
+        let lock = crate::lock::RunLock::acquire(&live_view.issue).expect("hold run lock");
+        assert!(crate::run::state::live_run_holder(&live_view.issue));
+        assert!(matches!(
+            request_changes(&live_view.issue, 1, "note").expect("apply"),
+            RequestChangesOutcome::Refused { .. }
+        ));
+        assert!(matches!(
+            restart_from_code(&live_view.issue, 1).expect("apply"),
+            RestartFromCodeOutcome::Refused { .. }
+        ));
+        assert!(matches!(
+            restore_last_good(&live_view.issue, 1).expect("apply"),
+            RestoreLastGoodOutcome::Refused { .. }
+        ));
+        drop(lock);
+    }
+
+    #[test]
+    fn rerun_merge_refusal_ignores_stale_running_without_a_live_holder() {
+        let stale = view("merge@01", false);
+        assert_eq!(rerun_merge_refusal(&stale), None);
+        assert!(
+            !matches!(
+                rerun_from_step_plan(&stale, "merge").expect("rerun plan"),
+                RerunFromStepEligibility::Refused { ref reason } if reason.contains("merge")
+            ),
+            "stale running: merge@01 with no live lock holder must not refuse rerun"
+        );
+
+        let live = view("merge@01", true);
+        let reason = rerun_merge_refusal(&live).expect("live merge refuses rerun");
+        assert!(reason.contains("merge@01"), "{reason}");
+    }
+
+    fn git_cmd(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn action_runner_ignores_user_dirt_outside_scratch_but_keeps_main_checkout() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        git_cmd(root, &["init", "--initial-branch=main", "--quiet"]);
+        git_cmd(root, &["config", "user.email", "engine@example.com"]);
+        git_cmd(root, &["config", "user.name", "Engine Probe"]);
+        git_cmd(root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("readme.md"), "base\n").expect("readme");
+
+        let issue = root.join(".scratch/demo");
+        fs::create_dir_all(issue.join("issues")).expect("issue folder");
+        fs::write(issue.join("issues/01-first.md"), task_md("")).expect("task");
+        fs::write(layout::pinned_workflow(&issue), PR_WORKFLOW).expect("workflow");
+        fs::write(
+            issue.join("run.md"),
+            "---\nissue: demo\nworkflow: review-pr\nrevision: 1\nstatus: blocked\n---\n\n# Run\n",
+        )
+        .expect("run.md");
+        git_cmd(root, &["add", "-A"]);
+        git_cmd(root, &["commit", "--quiet", "-m", "fixture"]);
+
+        fs::write(root.join("user-uncommitted.txt"), "person's work\n").expect("dirty file");
+        let workflow = Workflow::parse(PR_WORKFLOW).expect("workflow parses");
+        let runner = action_runner(&issue, workflow.clone())
+            .expect("review action runner succeeds on dirty user tree outside .scratch");
+        // A second action runner contending for the live lock gets a lock
+        // error that maps to a Refused reason rather than an engine failure.
+        let contention = action_runner(&issue, workflow.clone())
+            .err()
+            .expect("second action_runner cannot take the held lock");
+        assert!(
+            lock_contention_reason(&contention).is_some(),
+            "{contention}"
+        );
+        drop(runner);
+
+        git_cmd(root, &["checkout", "--quiet", "-b", "not-main"]);
+        assert!(
+            action_runner(&issue, workflow).is_err(),
+            "require_main_checkout still refuses a non-main checkout for review actions"
         );
     }
 }

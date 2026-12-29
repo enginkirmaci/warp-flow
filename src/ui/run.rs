@@ -13,7 +13,7 @@ pub(crate) mod run_rail;
 #[path = "run_record.rs"]
 mod run_record;
 #[path = "run_triage.rs"]
-mod run_triage;
+pub(crate) mod run_triage;
 
 pub(crate) use crate::ui::copy::count_word;
 pub(crate) use run_question::BriefState;
@@ -21,6 +21,7 @@ pub(crate) use run_record::RecordState;
 pub(crate) use run_triage::TriageEdit;
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use gpui::prelude::*;
@@ -38,7 +39,7 @@ use warpui_kit_core::{A11y, icon, motion, shell};
 use crate::explain;
 use crate::host::{AnswerOutcome, Phase, RunSnapshot};
 use crate::store::{
-    self, LogGroup, Question, Run, RunRow, RunState, StepState, StepView, outcome_state,
+    self, LogGroup, Question, Run, RunKey, RunRow, RunState, StepState, StepView, outcome_state,
 };
 use crate::theme;
 use crate::ui::actions::{self, Primary};
@@ -66,17 +67,19 @@ impl FlowApp {
     /// the one confirmation opens first and keeps the pane until the person
     /// chooses.
     pub(crate) fn close_run_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.triage_guard_dirty(cx) {
+        if self.triage_guard_dirty_for(run_triage::TriagePendingAction::CloseScreen, cx) {
             return;
         }
-        self.screen = None;
-        self.selected_run = None;
-        self.run_ui.reset();
-        self.answer_field
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.answer_area
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        window.focus(&self.board_focus, cx);
+        // Delegate to the shared close seam so Escape and Back both push
+        // history, clear the detail and persist `last_view`.
+        self.close_detail(cx);
+        if self.screen.is_none() && self.selected_run.is_none() {
+            self.answer_field
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.answer_area
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            window.focus(&self.board_focus, cx);
+        }
         cx.notify();
     }
 
@@ -602,7 +605,7 @@ impl FlowApp {
         } else if let Some(focus) = self.render_state_focus(run, host.as_ref(), cx) {
             column = column.child(focus);
         }
-        if let Some(band) = self.render_run_preflight(run, phase) {
+        if let Some(band) = self.render_run_preflight(run, phase, cx) {
             column = column.child(band);
         }
         if let Some(budget) = run.attempt_budget {
@@ -778,14 +781,18 @@ impl FlowApp {
         (window_width - rail - list).max(1.)
     }
 
-    /// The read-only preflight report for the open run, cached in the run
-    /// screen's state by the run's own visible facts so a frame does not run
-    /// git again. It is the same collected diagnosis the CLI's `doctor` prints.
+    /// The read-only preflight report for the open run, computed on the
+    /// background executor because `doctor` shells out to git. Render never
+    /// blocks on it: a matching completed report is returned from cache, and
+    /// while a moved key is still computing `None` keeps any stale band off
+    /// screen. The completion only lands when its key is still the in-flight
+    /// one (a run switch resets `run_ui` and drops it).
     fn run_preflight(
         &self,
         run: &Run,
         phase: Option<Phase>,
-    ) -> warp_flow_core::doctor::DoctorReport {
+        cx: &mut Context<Self>,
+    ) -> Option<warp_flow_core::doctor::DoctorReport> {
         let repo = self.snapshot.repo(&run.key.repo);
         let key = crate::ui::preflight::run_preflight_key(
             run,
@@ -793,28 +800,64 @@ impl FlowApp {
             repo.is_some_and(|view| view.dirty),
             repo.and_then(|view| view.driver.clone()),
         );
-        self.run_ui.preflight.report(key, || {
-            let mut report = warp_flow_core::doctor::doctor(&run.dir);
-            if let Some(fallback) =
-                warp_flow_core::isolation::pre_session_fallback_for_issue(&run.dir)
+        {
+            let cache = self.run_ui.preflight_cache.borrow();
+            if let Some((cached_key, report)) = &cache.1
+                && cached_key == &key
             {
-                let steps = fallback.steps.join(", ");
-                report.findings.push(warp_flow_core::Diagnostic::warning(
-                    "agent-fallback",
-                    steps.clone(),
-                    format!("step(s) {steps}: {}", fallback.reason),
-                    fallback.fix,
-                ));
+                return Some(report.clone());
             }
-            report
+            if cache.0.as_ref() == Some(&key) {
+                // Already computing this exact key; avoid duplicate git runs.
+                return None;
+            }
+        }
+        self.run_ui.preflight_cache.borrow_mut().0 = Some(key.clone());
+        cx.spawn(async move |this, cx| {
+            let issue = key.issue.clone();
+            let report = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut report = warp_flow_core::doctor::doctor(&issue);
+                    if let Some(fallback) =
+                        warp_flow_core::isolation::pre_session_fallback_for_issue(&issue)
+                    {
+                        let steps = fallback.steps.join(", ");
+                        report.findings.push(warp_flow_core::Diagnostic::warning(
+                            "agent-fallback",
+                            steps.clone(),
+                            format!("step(s) {steps}: {}", fallback.reason),
+                            fallback.fix,
+                        ));
+                    }
+                    report
+                })
+                .await;
+            let _ = this.update(cx, move |this, cx| {
+                let mut cache = this.run_ui.preflight_cache.borrow_mut();
+                if cache.0.as_ref() != Some(&key) {
+                    return;
+                }
+                cache.0 = None;
+                cache.1 = Some((key, report));
+                drop(cache);
+                cx.notify();
+            });
         })
+        .detach();
+        None
     }
 
     /// The preflight band above the state focus, shown only when the run's
     /// state offers Start, Resume or Retry: the verbs a preflight can help a
     /// person decide about. A running, waiting, held or finished run has no
     /// such verb, so it draws no band.
-    fn render_run_preflight(&self, run: &Run, phase: Option<Phase>) -> Option<AnyElement> {
+    fn render_run_preflight(
+        &self,
+        run: &Run,
+        phase: Option<Phase>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let busy = self.repo_busy_for(run);
         let plan = actions::plan_with_busy(run, phase, self.run_elsewhere(run), busy.as_ref());
         if !matches!(
@@ -823,7 +866,7 @@ impl FlowApp {
         ) {
             return None;
         }
-        let report = self.run_preflight(run, phase);
+        let report = self.run_preflight(run, phase, cx)?;
         let band =
             crate::ui::preflight::render_band(&report, "flow-run-preflight", "Preflight", &[])?;
         Some(
@@ -1119,7 +1162,7 @@ impl FlowApp {
             && !current_step.is_empty()
             && let Some(next) = run_rail::next_step(run)
         {
-            let label = format!("Next step: {}", next.id);
+            let label = format!("Next step {}", next.id);
             band = band.child(
                 div()
                     .id("flow-run-focus-next")
@@ -1838,7 +1881,6 @@ impl FlowApp {
             );
         } else {
             let key = run.key.clone();
-            let issue = run.dir.clone();
             let busy_reason = busy.clone();
             let approve_enabled = busy_reason.is_none();
             card = card.child(div().mt(px(10.)).flex().items_center().gap(px(8.)).child(
@@ -1854,10 +1896,9 @@ impl FlowApp {
                             return;
                         }
                         // The engine's own verdict names the result gate and
-                        // reports an in-flight worker; the confirm dispatch is
-                        // still the authority.
-                        let held = this.host.held_result_eligibility(&issue).ok();
-                        this.open_held_result_modal(key.clone(), held, window, cx);
+                        // reports an in-flight worker; it is read off the UI
+                        // thread and confirm stays the authority.
+                        this.request_held_result_modal(key.clone(), window, cx);
                     }),
                 ),
             ));
@@ -1882,15 +1923,112 @@ impl FlowApp {
     /// The run head's overflow: one trigger and the menu beneath it. The menu
     /// carries the same action plan the state focus uses, so a finished run or
     /// a held result can never offer a verb the engine would refuse.
+    /// Open the shared modal confirmation for Abandon, disarming any armed
+    /// two-step row left over from the overflow menu.
+    pub(crate) fn request_abandon_confirmation(
+        &mut self,
+        key: RunKey,
+        issue: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_ui.abandon_confirm = None;
+        self.open_palette_confirm(
+            crate::ui::palette::PaletteConfirm::Abandon { key, issue },
+            window,
+            cx,
+        );
+    }
+
+    /// Open the shared modal confirmation for Delete.
+    pub(crate) fn request_delete_confirmation(
+        &mut self,
+        key: RunKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_ui.delete_confirm = None;
+        self.open_palette_confirm(
+            crate::ui::palette::PaletteConfirm::Delete { key },
+            window,
+            cx,
+        );
+    }
+
+    /// Visible secondary verbs beside the run head's ⋯ trigger: Pause and
+    /// Abandon while a run is live (except on a question card, which owns
+    /// Abandon itself), and Delete for Abandoned or never-started records.
+    fn render_run_head_buttons(
+        &self,
+        run: &Run,
+        plan: &actions::Plan,
+        phase: Option<Phase>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut buttons = Vec::new();
+        if let Some(pause) = plan.pause {
+            let enabled = pause.enabled;
+            let reason = pause.reason;
+            let issue = run.dir.clone();
+            buttons.push(action_button(
+                "flow-run-head-pause",
+                "Pause",
+                false,
+                Some("icons/icon-pause.svg"),
+                enabled,
+                reason,
+                cx.listener(move |this, _, _, cx| {
+                    if enabled {
+                        this.pause_run(issue.clone(), cx);
+                    }
+                }),
+            ));
+        }
+        if let Some(abandon) = actions::head_abandon(run, plan) {
+            let enabled = abandon.enabled;
+            let reason = abandon.reason;
+            let key = run.key.clone();
+            let issue = run.dir.clone();
+            buttons.push(action_button(
+                "flow-run-head-abandon",
+                "Abandon",
+                false,
+                Some("icons/icon-close.svg"),
+                enabled,
+                reason,
+                cx.listener(move |this, _, window, cx| {
+                    if enabled {
+                        this.request_abandon_confirmation(key.clone(), issue.clone(), window, cx);
+                    }
+                }),
+            ));
+        }
+        if let Some(delete) = actions::delete_flag(run, phase) {
+            let enabled = delete.enabled;
+            let reason = delete.reason;
+            let key = run.key.clone();
+            buttons.push(action_button(
+                "flow-run-head-delete",
+                "Delete",
+                false,
+                Some("icons/icon-trash.svg"),
+                enabled,
+                reason,
+                cx.listener(move |this, _, window, cx| {
+                    if enabled {
+                        this.request_delete_confirmation(key.clone(), window, cx);
+                    }
+                }),
+            ));
+        }
+        buttons
+    }
+
     pub(crate) fn render_run_actions(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
         let host_run = self.host_snapshot.run(&run.dir);
         let busy = self.repo_busy_for(run);
-        let plan = actions::plan_with_busy(
-            run,
-            host_run.map(|host_run| host_run.phase),
-            self.run_elsewhere(run),
-            busy.as_ref(),
-        );
+        let phase = host_run.map(|host_run| host_run.phase);
+        let plan = actions::plan_with_busy(run, phase, self.run_elsewhere(run), busy.as_ref());
         let open = self.run_ui.run_menu_open;
         let anchor = std::rc::Rc::clone(&self.run_ui.run_menu_anchor);
         let trigger_focus = self.run_ui.record.menu_trigger.clone();
@@ -1900,6 +2038,8 @@ impl FlowApp {
             .flex_shrink_0()
             .flex()
             .items_center()
+            .gap(px(8.))
+            .children(self.render_run_head_buttons(run, &plan, phase, cx))
             .child(
                 div()
                     .id("flow-run-overflow")
@@ -1910,12 +2050,8 @@ impl FlowApp {
                     .test_support()
                     .cursor_pointer()
                     .tab_index(0)
-                    .when(trigger_focus.is_some(), |trigger| {
-                        trigger.track_focus(
-                            trigger_focus
-                                .as_ref()
-                                .expect("the trigger focus stop exists"),
-                        )
+                    .when_some(trigger_focus.as_ref(), |trigger, focus| {
+                        trigger.track_focus(focus)
                     })
                     .focus_visible(|style| style.bg(theme::raised()))
                     .flex()
@@ -2188,7 +2324,6 @@ impl FlowApp {
         // the same command so the overflow never offers Resume instead.
         if run.is_held() {
             let key = run.key.clone();
-            let issue = run.dir.clone();
             let enabled = plan.repo_busy.is_none();
             let slot = slot_for(enabled);
             let row = run_menu_row(
@@ -2202,8 +2337,7 @@ impl FlowApp {
                 cx,
                 move |this, window, cx| {
                     this.close_run_menu_to(window, cx);
-                    let held = this.host.held_result_eligibility(&issue).ok();
-                    this.open_held_result_modal(key.clone(), held, window, cx);
+                    this.request_held_result_modal(key.clone(), window, cx);
                 },
             );
             if let Some(reason) = &plan.repo_busy {
@@ -2331,19 +2465,16 @@ impl FlowApp {
                 .into_any_element()
         });
 
-        // An abandoned run is the one terminal record a person may delete:
+        // An abandoned record or a never-started folder is deletable:
         // the run and the debris it left (worktrees and task branches) go
         // together, so the action is armed once and then confirmed.
-        if run.status == RunState::Abandoned {
+        let host_phase = host.map(|host| host.phase);
+        if let Some(delete) = actions::delete_flag(run, host_phase) {
             let armed = self.run_ui.delete_confirm.as_ref() == Some(&run.key);
             let key = run.key.clone();
-            let stopping = host.is_some_and(|host| {
-                matches!(
-                    host.phase,
-                    Phase::Starting | Phase::Running | Phase::Pausing | Phase::Finishing
-                )
-            });
-            let slot = slot_for(!stopping);
+            let enabled = delete.enabled;
+            let reason = delete.reason;
+            let slot = slot_for(enabled);
             let row = run_menu_row(
                 "flow-run-delete",
                 if armed {
@@ -2354,10 +2485,13 @@ impl FlowApp {
                 "icons/icon-trash.svg",
                 theme::DANGER,
                 true,
-                !stopping,
+                enabled,
                 slot,
                 cx,
                 move |this, window, cx| {
+                    if !enabled {
+                        return;
+                    }
                     if this.run_ui.delete_confirm.as_ref() == Some(&key) {
                         this.close_run_menu_to(window, cx);
                         this.delete_run(key.clone(), cx);
@@ -2369,15 +2503,17 @@ impl FlowApp {
             );
             menu = menu
                 .child(div().my(px(4.)).h(px(1.)).w_full().bg(theme::hairline()))
-                .child(if stopping {
+                .child(if enabled {
+                    row
+                } else {
                     div()
                         .id("flow-run-delete-slot")
                         .opacity(0.55)
-                        .tooltip(tooltip_text("The run is still stopping."))
+                        .tooltip(tooltip_text(
+                            reason.unwrap_or("The run cannot be deleted now."),
+                        ))
                         .child(row)
                         .into_any_element()
-                } else {
-                    row
                 });
             if armed {
                 menu = menu.child(
@@ -2387,7 +2523,11 @@ impl FlowApp {
                         .max_w(px(theme::scaled(230.)))
                         .text_size(px(theme::font_micro()))
                         .text_color(theme::text_muted())
-                        .child("Removes the issue folder, its worktrees and branches."),
+                        .child(if run.has_run {
+                            "Removes the issue folder, its worktrees and branches."
+                        } else {
+                            "Removes the unstarted issue folder and its files."
+                        }),
                 );
             }
         }
@@ -2428,6 +2568,7 @@ impl FlowApp {
                 } else {
                     div()
                         .id("flow-run-abandon-slot")
+                        .debug_selector(|| "flow-run-abandon-slot".into())
                         .opacity(0.55)
                         .tooltip(tooltip_text(
                             abandon.reason.unwrap_or("The run cannot be abandoned now."),
@@ -2694,6 +2835,7 @@ fn mono_sentence(lead: &str, mono: &str, tail: &str) -> AnyElement {
 }
 
 /// A quiet chip-like button: no fill until armed, and then the danger wash.
+/// Keyboard Enter/Space activates it on the tab stop its caller chooses.
 fn ghost_button(
     selector: String,
     label: &str,
@@ -2702,6 +2844,8 @@ fn ghost_button(
     tab_index: isize,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let on_click: ClickCallback = Rc::new(on_click);
+    let key_click = Rc::clone(&on_click);
     let color = if danger {
         theme::DANGER
     } else {
@@ -2732,7 +2876,14 @@ fn ghost_button(
         .focus_visible(move |style| style.border_color(theme::accent()).bg(theme::raised()))
         .hover(move |style| style.bg(theme::raised()))
         .a11y_button(label.to_owned())
-        .on_click(on_click)
+        .on_click(move |event, window, cx| on_click(event, window, cx))
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if crate::ui::review_modal::is_activation_key(event.keystroke.key.as_str()) {
+                window.prevent_default();
+                cx.stop_propagation();
+                key_click(&gpui::ClickEvent::default(), window, cx);
+            }
+        })
         .test_support();
     if let Some(path) = icon_path {
         button = button.child(icon(path, px(theme::icon_tiny()), color));
@@ -2740,15 +2891,25 @@ fn ghost_button(
     button.child(label.to_owned()).into_any_element()
 }
 
+type ClickCallback = Rc<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
+
+/// Put a kit button (which draws its own box and has no tab stop of its own)
+/// inside a single keyboard tab stop that runs its click action on Enter or
+/// Space. The kit button keeps the inner `id`; the wrapper adds no second box
+/// and stops key propagation so background shortcuts never also fire.
 /// The one filled primary of a surface: accent fill, on-accent ink, with the
-/// design's leading icon. A disabled primary stays at 45 % and keeps its word.
-fn primary_button(
+/// design's leading icon. Keyboard Enter/Space activates once (prevent_default
+/// suppresses GPUI's KeyUp click synthesis). Disabled stays at 45 % and keeps
+/// its word and ignores pointer and keyboard activation.
+pub(crate) fn run_primary_action_button(
     id: String,
     label: &str,
     icon_path: Option<&str>,
     enabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let on_click: ClickCallback = Rc::new(on_click);
+    let key_click = Rc::clone(&on_click);
     let mut button = div()
         .id(SharedString::from(id))
         .flex_shrink_0()
@@ -2775,13 +2936,22 @@ fn primary_button(
         .when(enabled, |button| button.hover(|style| style.opacity(0.9)))
         .when(!enabled, |button| button.opacity(0.45))
         .a11y_button(label.to_owned())
-        .on_click(on_click)
+        .on_click(move |event, window, cx| on_click(event, window, cx))
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if enabled && crate::ui::review_modal::is_activation_key(event.keystroke.key.as_str()) {
+                window.prevent_default();
+                cx.stop_propagation();
+                key_click(&gpui::ClickEvent::default(), window, cx);
+            }
+        })
         .test_support();
     if let Some(path) = icon_path {
         button = button.child(icon(path, px(theme::icon_tiny()), theme::on_accent()));
     }
     button.child(label.to_owned()).into_any_element()
 }
+
+pub(crate) use run_primary_action_button as primary_button;
 
 /// A shared head action: a primary or a quiet chip under its own debug
 /// selector, with the reason a disabled button is disabled in its tooltip.
@@ -2803,7 +2973,7 @@ fn action_button(
         wrapper = wrapper.tooltip(tooltip_text(reason.to_owned()));
     }
     let button = if primary {
-        primary_button(format!("{id}-button"), label, icon_path, enabled, on_click)
+        run_primary_action_button(format!("{id}-button"), label, icon_path, enabled, on_click)
     } else {
         controls::button(
             format!("{id}-button"),

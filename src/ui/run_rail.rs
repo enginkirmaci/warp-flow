@@ -8,11 +8,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, FontWeight, MouseButton, Role, SharedString, Window, div, px, relative,
+    AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, Role, SharedString, Window, div,
+    px, relative,
 };
 use gpui_kit::TestSupportExt as _;
 use warp_flow_core::graph::{Step, StepKind, Workflow};
@@ -36,6 +38,14 @@ pub(crate) const MINI_RAIL_WIDTH: f32 = 56.;
 /// The hover group one step row forms for its task-lane disclosure: the
 /// chevron is drawn only while the row is hovered (or focused).
 const RAIL_STEP_GROUP: &str = "rail-step";
+
+/// One shared action behind a control's click and its Enter/Space key press,
+/// so both paths run the identical logic once.
+type RailAction = dyn Fn(&mut FlowApp, &mut Window, &mut Context<FlowApp>);
+
+fn is_activate_key(event: &KeyDownEvent) -> bool {
+    matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
+}
 
 /// Whether a per-task step's lane rows start open: as soon as at least one of
 /// its tasks has work recorded while at least one task is still unfinished
@@ -390,8 +400,11 @@ fn rail_icon_button(
     selector: &'static str,
     icon_path: &'static str,
     label: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    cx: &mut Context<FlowApp>,
+    on_activate: impl Fn(&mut FlowApp, &mut Window, &mut Context<FlowApp>) + 'static,
 ) -> AnyElement {
+    let on_activate: Rc<RailAction> = Rc::new(on_activate);
+    let click_activate = Rc::clone(&on_activate);
     div()
         .id(selector)
         .debug_selector(move || selector.into())
@@ -406,7 +419,15 @@ fn rail_icon_button(
         .size(px(theme::scaled(26.)))
         .rounded(px(6.))
         .hover(|style| style.bg(theme::raised()))
-        .on_click(on_click)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            click_activate(this, window, cx);
+        }))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            if is_activate_key(event) {
+                on_activate(this, window, cx);
+                cx.stop_propagation();
+            }
+        }))
         .child(icon(
             icon_path,
             px(theme::icon_small()),
@@ -1342,10 +1363,11 @@ impl FlowApp {
             "flow-rail-collapse",
             "icons/icon-panel-left.svg",
             "Collapse the Steps rail",
-            cx.listener(|this, _, _, cx| {
+            cx,
+            |this, _, cx| {
                 this.view_state.set_rail_collapsed(true);
                 cx.notify();
-            }),
+            },
         );
 
         let timeline_mode = self.view_state.timeline_mode(&run.key);
@@ -1384,22 +1406,24 @@ impl FlowApp {
                     "flow-rail-mode-timeline",
                     "icons/icon-clock.svg",
                     "Show timeline",
-                    cx.listener(move |this, _, _, cx| {
+                    cx,
+                    move |this, _, cx| {
                         this.view_state
                             .set_rail_view(&timeline_key, RailView::Timeline);
                         cx.notify();
-                    }),
+                    },
                 );
                 let graph_key = key;
                 let graph = rail_icon_button(
                     "flow-rail-mode-workflow",
                     "icons/icon-chart.svg",
                     "Show flow",
-                    cx.listener(move |this, _, _, cx| {
+                    cx,
+                    move |this, _, cx| {
                         this.view_state
                             .set_rail_view(&graph_key, RailView::Workflow);
                         cx.notify();
-                    }),
+                    },
                 );
                 header = header
                     .child(
@@ -1478,21 +1502,23 @@ impl FlowApp {
                     "flow-rail-mode-timeline",
                     "icons/icon-clock.svg",
                     "Show timeline",
-                    cx.listener(move |this, _, _, cx| {
+                    cx,
+                    move |this, _, cx| {
                         this.view_state
                             .set_rail_view(&timeline_key, RailView::Timeline);
                         cx.notify();
-                    }),
+                    },
                 );
                 let steps_key = key;
                 let steps = rail_icon_button(
                     "flow-rail-mode-steps",
                     "icons/icon-list.svg",
                     "Back to steps",
-                    cx.listener(move |this, _, _, cx| {
+                    cx,
+                    move |this, _, cx| {
                         this.view_state.set_rail_view(&steps_key, RailView::Steps);
                         cx.notify();
-                    }),
+                    },
                 );
                 header = header
                     .child(
@@ -1535,20 +1561,22 @@ impl FlowApp {
                     "flow-rail-mode-workflow",
                     "icons/icon-chart.svg",
                     "Show flow",
-                    cx.listener(move |this, _, _, cx| {
+                    cx,
+                    move |this, _, cx| {
                         this.view_state.set_rail_view(&flow_key, RailView::Workflow);
                         cx.notify();
-                    }),
+                    },
                 );
                 let steps_key = key;
                 let steps = rail_icon_button(
                     "flow-rail-mode-steps",
                     "icons/icon-list.svg",
                     "Back to steps",
-                    cx.listener(move |this, _, _, cx| {
+                    cx,
+                    move |this, _, cx| {
                         this.view_state.set_rail_view(&steps_key, RailView::Steps);
                         cx.notify();
-                    }),
+                    },
                 );
                 header = header
                     .child(
@@ -1605,6 +1633,11 @@ impl FlowApp {
                 let expanded = self.view_state.group_expanded(&run.key, &group_name);
                 let toggle_name = group_name.clone();
                 let key = run.key.clone();
+                let toggle: Rc<RailAction> = Rc::new(move |this, _, cx| {
+                    this.view_state.toggle_group(&key, toggle_name.clone());
+                    cx.notify();
+                });
+                let click_toggle = Rc::clone(&toggle);
                 let header = div()
                     .id(SharedString::from(selector.clone()))
                     .debug_selector(move || selector.clone())
@@ -1622,9 +1655,14 @@ impl FlowApp {
                     .pr(px(theme::scaled(16.)))
                     .py(px(theme::scaled(4.)))
                     .hover(|style| style.bg(theme::surface()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.view_state.toggle_group(&key, toggle_name.clone());
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        click_toggle(this, window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if is_activate_key(event) {
+                            toggle(this, window, cx);
+                            cx.stop_propagation();
+                        }
                     }))
                     .child(icon(
                         if expanded {
@@ -1737,6 +1775,11 @@ impl FlowApp {
                     let key = run.key.clone();
                     let active = option == mode;
                     let selector = format!("flow-timeline-mode-{}", option.key());
+                    let select_mode: Rc<RailAction> = Rc::new(move |this, _, cx| {
+                        this.view_state.set_timeline_mode(&key, option);
+                        cx.notify();
+                    });
+                    let click_mode = Rc::clone(&select_mode);
                     modes = modes.child(
                         div()
                             .id(SharedString::from(selector.clone()))
@@ -1762,10 +1805,17 @@ impl FlowApp {
                             })
                             .when(active, |chip| chip.bg(theme::raised()))
                             .hover(|style| style.bg(theme::surface()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.view_state.set_timeline_mode(&key, option);
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                click_mode(this, window, cx);
                             }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, window, cx| {
+                                    if is_activate_key(event) {
+                                        select_mode(this, window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .child(option.label()),
                     );
                 }
@@ -1852,6 +1902,10 @@ impl FlowApp {
         let step_id = event.step.clone();
         let task = event.task;
         let clock = event.clock.clone();
+        let select_step: Rc<RailAction> = Rc::new(move |this, window, cx| {
+            this.select_rail_step(step_id.clone(), task, window, cx);
+        });
+        let click_step = Rc::clone(&select_step);
         let title_line = format!("{}{}", event.step, timeline_task_suffix(event.task));
         let word = event.word;
         let detail = event.detail.clone();
@@ -1878,7 +1932,13 @@ impl FlowApp {
             })
             .hover(|style| style.bg(theme::surface()))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_rail_step(step_id.clone(), task, window, cx);
+                click_step(this, window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if is_activate_key(event) {
+                    select_step(this, window, cx);
+                    cx.stop_propagation();
+                }
             }));
         row = row.child(
             div()
@@ -1962,13 +2022,17 @@ impl FlowApp {
                 .test_support()
                 .truncate()
                 .text_size(px(theme::font_micro()))
-                .line_height(relative(1.4))
+                .line_height(relative(1.45))
                 .text_color(theme::text_muted())
                 .child(detail_text),
         );
         row = row.child(body);
         if let Some(artifact) = &event.artifact {
-            let path = artifact.clone();
+            let open_path = artifact.clone();
+            let open_artifact: Rc<RailAction> = Rc::new(move |this, window, cx| {
+                this.open_artifact(open_path.clone(), window, cx);
+            });
+            let click_open = Rc::clone(&open_artifact);
             let name = artifact
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -1993,8 +2057,14 @@ impl FlowApp {
                     .tooltip(tooltip_text(format!("Open {name} in Documents")))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        click_open(this, window, cx);
                         cx.stop_propagation();
-                        this.open_artifact(path.clone(), window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if is_activate_key(event) {
+                            open_artifact(this, window, cx);
+                            cx.stop_propagation();
+                        }
                     }))
                     .child("Open"),
             );
@@ -2032,6 +2102,10 @@ impl FlowApp {
         let step_id = row.step.clone();
         let task = row.task;
         let color = state_color(row.state);
+        let select_step: Rc<RailAction> = Rc::new(move |this, window, cx| {
+            this.select_rail_step(step_id.clone(), task, window, cx);
+        });
+        let click_step = Rc::clone(&select_step);
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -2055,7 +2129,13 @@ impl FlowApp {
             })
             .hover(|style| style.bg(theme::surface()))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_rail_step(step_id.clone(), task, window, cx);
+                click_step(this, window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if is_activate_key(event) {
+                    select_step(this, window, cx);
+                    cx.stop_propagation();
+                }
             }))
             .child(icon(state_icon(row.state), px(theme::icon_small()), color))
             .child(
@@ -2107,6 +2187,10 @@ impl FlowApp {
             let step_id = step.clone();
             let task = row.task;
             let is_selected = selected == Some(step.as_str());
+            let select_step: Rc<RailAction> = Rc::new(move |this, window, cx| {
+                this.select_rail_step(step_id.clone(), task, window, cx);
+            });
+            let click_step = Rc::clone(&select_step);
             div()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector(move || selector.clone())
@@ -2122,11 +2206,17 @@ impl FlowApp {
                 .hover(|style| style.bg(theme::surface()))
                 .font_family(theme::code_font())
                 .text_size(px(theme::font_micro()))
-                .line_height(relative(1.5))
+                .line_height(relative(1.45))
                 .text_color(theme::text_dim())
                 .child(line)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_rail_step(step_id.clone(), task, window, cx);
+                    click_step(this, window, cx);
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    if is_activate_key(event) {
+                        select_step(this, window, cx);
+                        cx.stop_propagation();
+                    }
                 }))
                 .into_any_element()
         } else {
@@ -2139,7 +2229,7 @@ impl FlowApp {
                 .py(px(theme::scaled(3.)))
                 .font_family(theme::code_font())
                 .text_size(px(theme::font_micro()))
-                .line_height(relative(1.5))
+                .line_height(relative(1.45))
                 .text_color(theme::text_muted())
                 .child(line)
                 .into_any_element()
@@ -2149,7 +2239,11 @@ impl FlowApp {
     /// The Workflow header's Template action: the repository's existing
     /// Workflow editor in Repos, with the view being left pushed for Back.
     fn render_rail_template(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
-        let repo = run.key.repo.clone();
+        let open_repo = run.key.repo.clone();
+        let open_template: Rc<RailAction> = Rc::new(move |this, window, cx| {
+            this.open_run_template(open_repo.clone(), window, cx);
+        });
+        let click_template = Rc::clone(&open_template);
         div()
             .id("flow-rail-template")
             .debug_selector(|| "flow-rail-template".into())
@@ -2170,7 +2264,13 @@ impl FlowApp {
             .hover(|style| style.bg(theme::raised()))
             .tooltip(tooltip_text("Open this repository's flow editor in Repos."))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_run_template(repo.clone(), window, cx);
+                click_template(this, window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if is_activate_key(event) {
+                    open_template(this, window, cx);
+                    cx.stop_propagation();
+                }
             }))
             .child(icon(
                 "icons/icon-external.svg",
@@ -2323,7 +2423,11 @@ impl FlowApp {
         let outcome_selector = format!("flow-rail-outcome-{}", step.id);
         let duration_selector = format!("flow-rail-duration-{}", step.id);
         let attention_selector = format!("flow-rail-attention-{}", step.id);
-        let id_for_click = step.id.clone();
+        let id_for_key = step.id.clone();
+        let select_step: Rc<RailAction> = Rc::new(move |this, window, cx| {
+            this.select_rail_step(id_for_key.clone(), None, window, cx);
+        });
+        let click_step = Rc::clone(&select_step);
 
         let mut detail = div()
             .flex()
@@ -2441,12 +2545,18 @@ impl FlowApp {
             })
             .hover(|style| style.bg(theme::surface()))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_rail_step(id_for_click.clone(), None, window, cx);
+                click_step(this, window, cx);
             }));
         if has_lanes {
             let toggle_selector = format!("flow-rail-step-toggle-{}", step.id);
             let toggle_run = run.key.clone();
             let toggle_step = step.id.clone();
+            let toggle_lanes: Rc<RailAction> = Rc::new(move |this, _, cx| {
+                this.view_state
+                    .toggle_step_lanes(&toggle_run, &toggle_step, lanes_open);
+                cx.notify();
+            });
+            let click_lanes = Rc::clone(&toggle_lanes);
             let toggle = div()
                 .id(SharedString::from(toggle_selector.clone()))
                 .debug_selector(move || toggle_selector.clone())
@@ -2474,11 +2584,15 @@ impl FlowApp {
                 .rounded(px(4.))
                 .hover(|style| style.bg(theme::raised()))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    click_lanes(this, window, cx);
                     cx.stop_propagation();
-                    this.view_state
-                        .toggle_step_lanes(&toggle_run, &toggle_step, lanes_open);
-                    cx.notify();
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    if is_activate_key(event) {
+                        toggle_lanes(this, window, cx);
+                        cx.stop_propagation();
+                    }
                 }))
                 .child(icon(
                     if lanes_open {
@@ -2492,6 +2606,12 @@ impl FlowApp {
             row = row.child(toggle);
         }
         row = row
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if is_activate_key(event) {
+                    select_step(this, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(if spin {
                 // The state glyph is the spinner: motion is what says the
                 // step is working, so the row never repeats the word beside
@@ -2545,6 +2665,10 @@ impl FlowApp {
         let title = lane.title.clone();
         let step_id = step.id.clone();
         let _ = window;
+        let select_lane: Rc<RailAction> = Rc::new(move |this, window, cx| {
+            this.select_rail_step(step_id.clone(), Some(number), window, cx);
+        });
+        let click_lane = Rc::clone(&select_lane);
         div()
             .id(SharedString::from(lane_selector.clone()))
             .debug_selector(move || lane_selector.clone())
@@ -2570,7 +2694,13 @@ impl FlowApp {
             .when(is_selected, |row| row.bg(theme::surface()))
             .hover(|style| style.bg(theme::surface()))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_rail_step(step_id.clone(), Some(number), window, cx);
+                click_lane(this, window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if is_activate_key(event) {
+                    select_lane(this, window, cx);
+                    cx.stop_propagation();
+                }
             }))
             .child(icon(state_icon(lane.state), px(theme::icon_tiny()), color))
             .child(
@@ -2645,6 +2775,13 @@ impl FlowApp {
                         this.view_state.set_rail_collapsed(false);
                         cx.notify();
                     }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if is_activate_key(event) {
+                            this.view_state.set_rail_collapsed(false);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(icon(
                         "icons/icon-panel-left-on.svg",
                         px(theme::scaled(16.)),
@@ -2679,7 +2816,11 @@ impl FlowApp {
                 let selector = format!("flow-rail-mini-step-{}", step.id);
                 let is_selected = selected == Some(step.id.as_str());
                 let color = state_color(step.state);
-                let id_for_click = step.id.clone();
+                let id_for_key = step.id.clone();
+                let select_step: Rc<RailAction> = Rc::new(move |this, window, cx| {
+                    this.select_rail_step(id_for_key.clone(), None, window, cx);
+                });
+                let click_step = Rc::clone(&select_step);
                 group_div = group_div.child(
                     div()
                         .id(SharedString::from(selector.clone()))
@@ -2703,7 +2844,13 @@ impl FlowApp {
                         })
                         .hover(|style| style.bg(theme::surface()))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_rail_step(id_for_click.clone(), None, window, cx);
+                            click_step(this, window, cx);
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            if is_activate_key(event) {
+                                select_step(this, window, cx);
+                                cx.stop_propagation();
+                            }
                         }))
                         .child(
                             if step.state == StepState::Running

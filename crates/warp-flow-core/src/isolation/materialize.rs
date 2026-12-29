@@ -1215,15 +1215,20 @@ pub fn apply(
             plan.agent
         )));
     }
-    if let Err(error) = apply_inner(plan, env, runner) {
+    if let Err(failure) = apply_inner(plan, env, runner) {
         state.schema = STATE_SCHEMA;
         state.agent = plan.agent.clone();
         state.flow = plan.flow.clone();
         state.repo = Some(plan.repo.display().to_string());
         state.policy = Some(stamp_policy(&plan.policy));
-        state.last_error = Some(error.to_string());
+        state.last_error = Some(failure.error.to_string());
+        if failure.rollback_failed {
+            // Files on disk may belong to neither policy, so the previous
+            // materialization record must no longer claim they are current.
+            state.materialized = None;
+        }
         let _ = save_state(env, &state);
-        return Err(error);
+        return Err(failure.error);
     }
     state.schema = STATE_SCHEMA;
     state.agent = plan.agent.clone();
@@ -1249,49 +1254,237 @@ pub fn apply(
     Ok(state)
 }
 
-fn apply_inner(plan: &InstallPlan, env: &MachineEnv, runner: &mut dyn CommandRunner) -> Result<()> {
-    if let Some(skills) = &plan.skills {
-        install_skill_root(skills)?;
-    }
-    if let Some(opencode) = &plan.opencode {
-        if let Ok(existing) = fs::read_to_string(&opencode.path)
-            && !is_our_opencode_file(&plan.agent, &existing)
-        {
-            return Err(Error::Flow(format!(
-                "the OpenCode agent file at {} is not a warp-flow agent file; refusing to \
-                 overwrite it",
-                opencode.path.display()
-            )));
+struct ApplyFailure {
+    error: Error,
+    /// Whether restoring the pre-apply files or skill root failed, meaning
+    /// disk no longer reliably matches `state.materialized`.
+    rollback_failed: bool,
+}
+
+struct FileBackup {
+    path: PathBuf,
+    previous: Option<String>,
+}
+
+impl FileBackup {
+    fn capture(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Self {
+                path: path.to_path_buf(),
+                previous: Some(text),
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                path: path.to_path_buf(),
+                previous: None,
+            }),
+            Err(error) => Err(Error::io(path, error)),
         }
-        let copy = agent_dir(env, &plan.agent)
-            .join("opencode")
-            .join(format!("{}.md", plan.agent));
-        crate::artifact::write_atomic(&copy, &opencode.contents)?;
-        crate::artifact::write_atomic(&opencode.path, &opencode.contents)?;
     }
+
+    fn restore(&self) -> Result<()> {
+        match &self.previous {
+            Some(text) => crate::artifact::write_atomic(&self.path, text),
+            None => match fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(Error::io(&self.path, error)),
+            },
+        }
+    }
+}
+
+/// Holds the pre-apply skill root aside by rename so a failed apply can put
+/// the exact previous links (or absence of the root) back without copying.
+struct SkillRootBackup {
+    target: PathBuf,
+    staging: PathBuf,
+    had_previous: bool,
+}
+
+impl SkillRootBackup {
+    fn stage(dir: &Path) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+        let name = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "skills".to_owned());
+        let staging = parent.join(format!(
+            ".{name}.backup.{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let had_previous = match fs::symlink_metadata(dir) {
+            Ok(_) => {
+                fs::rename(dir, &staging).map_err(|error| Error::io(dir, error))?;
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(Error::io(dir, error)),
+        };
+        Ok(Self {
+            target: dir.to_path_buf(),
+            staging,
+            had_previous,
+        })
+    }
+
+    fn restore(&self) -> Result<()> {
+        remove_entry(&self.target)?;
+        if self.had_previous {
+            fs::rename(&self.staging, &self.target)
+                .map_err(|error| Error::io(&self.target, error))?;
+        }
+        Ok(())
+    }
+
+    fn discard(&self) {
+        if self.had_previous {
+            let _ = fs::remove_dir_all(&self.staging);
+        }
+    }
+}
+
+fn remove_entry(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                fs::remove_dir_all(path).map_err(|error| Error::io(path, error))
+            } else {
+                fs::remove_file(path).map_err(|error| Error::io(path, error))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::io(path, error)),
+    }
+}
+
+fn apply_inner(
+    plan: &InstallPlan,
+    env: &MachineEnv,
+    runner: &mut dyn CommandRunner,
+) -> std::result::Result<(), ApplyFailure> {
+    let clean = |error| ApplyFailure {
+        error,
+        rollback_failed: false,
+    };
+    let opencode_copy = plan.opencode.as_ref().map(|_| {
+        agent_dir(env, &plan.agent)
+            .join("opencode")
+            .join(format!("{}.md", plan.agent))
+    });
+
+    // Refuse a foreign OpenCode file and validate the manifest edit before
+    // moving or writing anything, so pre-validation failures write nothing.
+    if let Some(opencode) = &plan.opencode
+        && let Ok(existing) = fs::read_to_string(&opencode.path)
+        && !is_our_opencode_file(&plan.agent, &existing)
+    {
+        return Err(clean(Error::Flow(format!(
+            "the OpenCode agent file at {} is not a warp-flow agent file; refusing to \
+             overwrite it",
+            opencode.path.display()
+        ))));
+    }
+
+    // Re-read the shared manifest under the lock: a plan computed before
+    // another agent's install must not write its stale copy over a newer
+    // manifest. The additive edit keeps every other bundle and dependency.
+    let mut manifest_edit = None;
     if let Some(dsh) = &plan.dsh {
-        crate::artifact::write_atomic(&dsh.bundle_dir.join("package.json"), &dsh.package_json)?;
-        crate::artifact::write_atomic(&dsh.bundle_dir.join("cordis.patch.yml"), &dsh.patch)?;
-        // Re-read the shared manifest under the lock: a plan computed before
-        // another agent's install must not write its stale copy over a newer
-        // manifest. The additive edit keeps every other bundle and dependency.
         let current = match fs::read_to_string(&dsh.manifest) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 dsh.manifest_before.clone()
             }
-            Err(error) => return Err(Error::io(&dsh.manifest, error)),
+            Err(error) => return Err(clean(Error::io(&dsh.manifest, error))),
         };
         let after = edit_dsh_manifest(&current, &dsh.package, &dsh.bundle_dir)
-            .map_err(|reason| Error::Flow(format!("{}: {reason}", dsh.manifest.display())))?;
-        crate::artifact::write_atomic(&dsh.backup, &current)?;
-        crate::artifact::write_atomic(&dsh.manifest, &after)?;
-        if let Err(error) = runner.run(&dsh.install) {
-            let _ = crate::artifact::write_atomic(&dsh.manifest, &current);
-            return Err(error);
+            .map_err(|reason| Error::Flow(format!("{}: {reason}", dsh.manifest.display())))
+            .map_err(&clean)?;
+        manifest_edit = Some((current, after));
+    }
+
+    let mut file_backups = Vec::new();
+    if let (Some(opencode), Some(copy)) = (&plan.opencode, &opencode_copy) {
+        file_backups.push(FileBackup::capture(&opencode.path).map_err(&clean)?);
+        file_backups.push(FileBackup::capture(copy).map_err(&clean)?);
+    }
+    if let Some(dsh) = &plan.dsh {
+        file_backups
+            .push(FileBackup::capture(&dsh.bundle_dir.join("package.json")).map_err(&clean)?);
+        file_backups
+            .push(FileBackup::capture(&dsh.bundle_dir.join("cordis.patch.yml")).map_err(&clean)?);
+        file_backups.push(FileBackup::capture(&dsh.backup).map_err(&clean)?);
+        file_backups.push(FileBackup::capture(&dsh.manifest).map_err(&clean)?);
+    }
+
+    let skill_backup = plan
+        .skills
+        .as_ref()
+        .map(|skills| SkillRootBackup::stage(&skills.dir))
+        .transpose()
+        .map_err(&clean)?;
+
+    let result = (|| -> Result<()> {
+        if let (Some(opencode), Some(copy)) = (&plan.opencode, &opencode_copy) {
+            crate::artifact::write_atomic(copy, &opencode.contents)?;
+            crate::artifact::write_atomic(&opencode.path, &opencode.contents)?;
+        }
+        if let Some(dsh) = &plan.dsh {
+            crate::artifact::write_atomic(&dsh.bundle_dir.join("package.json"), &dsh.package_json)?;
+            crate::artifact::write_atomic(&dsh.bundle_dir.join("cordis.patch.yml"), &dsh.patch)?;
+        }
+        if let Some(skills) = &plan.skills {
+            install_skill_root(skills)?;
+        }
+        if let (Some(dsh), Some((current, after))) = (&plan.dsh, &manifest_edit) {
+            crate::artifact::write_atomic(&dsh.backup, current)?;
+            crate::artifact::write_atomic(&dsh.manifest, after)?;
+            runner.run(&dsh.install)?;
+        }
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            if let Some(backup) = &skill_backup {
+                backup.discard();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let mut rollback_errors = Vec::new();
+            if let Some(backup) = &skill_backup
+                && let Err(restore_error) = backup.restore()
+            {
+                rollback_errors.push(format!(
+                    "skill root {}: {restore_error}",
+                    backup.target.display()
+                ));
+            }
+            for backup in file_backups.iter().rev() {
+                if let Err(restore_error) = backup.restore() {
+                    rollback_errors.push(format!("{}: {restore_error}", backup.path.display()));
+                }
+            }
+            if rollback_errors.is_empty() {
+                Err(clean(error))
+            } else {
+                Err(ApplyFailure {
+                    error: Error::Flow(format!(
+                        "{error}; restoring the previous files also failed: {}",
+                        rollback_errors.join("; ")
+                    )),
+                    rollback_failed: true,
+                })
+            }
         }
     }
-    Ok(())
 }
 
 fn install_skill_root(plan: &SkillRootPlan) -> Result<()> {
@@ -2512,5 +2705,186 @@ mod tests {
             .expect("a stale lock file is not a held lock");
         assert!(state.approved_at.is_some());
         assert!(is_current(&env, &policy));
+    }
+
+    fn skill_root_names(env: &MachineEnv) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(skill_root(env, AGENT))
+            .expect("skill root")
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_failed_upgrade_restores_rev1_files_skills_and_materialization() {
+        let dir = TempDir::new();
+        let (env, repo) = machine(&dir);
+        for skill in ["alpha", "beta"] {
+            let folder = repo.join(".agents/skills").join(skill);
+            fs::create_dir_all(&folder).expect("skill folder");
+            fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {skill}\ndescription: test\n---\n# {skill}\n"),
+            )
+            .expect("skill file");
+        }
+
+        let mut rev1 = policy("example");
+        rev1.skills = vec!["alpha".to_owned()];
+        rev1.capabilities.web = false;
+        let plan1 = plan(&rev1, &repo, &env).expect("rev1 plan");
+        install(&plan1, &env, &repo);
+        assert!(is_current(&env, &rev1));
+
+        let opencode_path = opencode_agent_path(&env, AGENT);
+        let mirror_path = agent_dir(&env, AGENT)
+            .join("opencode")
+            .join(format!("{AGENT}.md"));
+        let bundle = dsh_bundle_dir(&env, AGENT);
+        let read = |path: &Path| fs::read_to_string(path).expect("read file");
+        let before = (
+            read(&opencode_path),
+            read(&mirror_path),
+            read(&bundle.join("package.json")),
+            read(&bundle.join("cordis.patch.yml")),
+            read(&dsh_profile_manifest(&env)),
+            read(&plan1.dsh.as_ref().expect("dsh plan").backup),
+        );
+        let skills_before = skill_root_names(&env);
+        assert_eq!(skills_before, vec!["alpha".to_owned()]);
+
+        let mut rev2 = rev1.clone();
+        rev2.revision = 4;
+        rev2.skills = vec!["beta".to_owned()];
+        rev2.capabilities.web = true;
+        let plan2 = plan(&rev2, &repo, &env).expect("rev2 plan");
+        assert_ne!(
+            plan2.opencode.as_ref().expect("opencode plan").contents,
+            before.0,
+            "rev2 changes the OpenCode definition"
+        );
+        assert_ne!(
+            plan2.dsh.as_ref().expect("dsh plan").patch,
+            before.3,
+            "rev2 changes the DSH preset patch"
+        );
+
+        let mut failing = RecordingRunner {
+            fail: true,
+            ..RecordingRunner::default()
+        };
+        let error = apply(&plan2, &env, &mut failing).expect_err("the upgrade install fails");
+        assert!(error.to_string().contains("install"), "{error}");
+        assert_eq!(failing.commands.len(), 1, "no second install was run");
+
+        assert_eq!(read(&opencode_path), before.0, "OpenCode file rolled back");
+        assert_eq!(read(&mirror_path), before.1, "OpenCode mirror rolled back");
+        assert_eq!(
+            read(&bundle.join("package.json")),
+            before.2,
+            "bundle package.json rolled back"
+        );
+        assert_eq!(
+            read(&bundle.join("cordis.patch.yml")),
+            before.3,
+            "bundle cordis.patch.yml rolled back"
+        );
+        assert_eq!(
+            read(&dsh_profile_manifest(&env)),
+            before.4,
+            "profile manifest rolled back"
+        );
+        assert_eq!(
+            read(&plan2.dsh.as_ref().expect("dsh plan").backup),
+            before.5,
+            "manifest backup rolled back"
+        );
+        assert_eq!(
+            skill_root_names(&env),
+            skills_before,
+            "skill root rolled back"
+        );
+        let leftovers: Vec<String> = fs::read_dir(agent_dir(&env, AGENT))
+            .expect("agent dir")
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging backup left: {leftovers:?}"
+        );
+
+        assert!(is_current(&env, &rev1), "rev1 is still the current install");
+        assert!(!is_current(&env, &rev2), "failed rev2 is not current");
+        let state = load_state(&env, AGENT)
+            .expect("state")
+            .expect("a state record");
+        assert_eq!(
+            state.materialized.map(|m| m.policy_hash),
+            Some(rev1.content_hash())
+        );
+        assert!(state.last_error.is_some());
+    }
+
+    #[test]
+    fn a_foreign_opencode_file_refusal_writes_nothing_including_skill_root() {
+        let dir = TempDir::new();
+        let (env, repo) = machine(&dir);
+        for skill in ["alpha", "beta"] {
+            let folder = repo.join(".agents/skills").join(skill);
+            fs::create_dir_all(&folder).expect("skill folder");
+            fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {skill}\ndescription: test\n---\n# {skill}\n"),
+            )
+            .expect("skill file");
+        }
+
+        let mut rev1 = policy("example");
+        rev1.skills = vec!["alpha".to_owned()];
+        let plan1 = plan(&rev1, &repo, &env).expect("rev1 plan");
+        install(&plan1, &env, &repo);
+
+        let mut rev2 = rev1.clone();
+        rev2.revision = 4;
+        rev2.skills = vec!["beta".to_owned()];
+        let plan2 = plan(&rev2, &repo, &env).expect("rev2 plan");
+
+        // A foreign file appears after planning, so `apply_inner` is the one
+        // that must refuse it before touching the skill root or any file.
+        let opencode_path = opencode_agent_path(&env, AGENT);
+        fs::write(&opencode_path, "someone else's agent").expect("foreign file");
+        let manifest_before = fs::read_to_string(dsh_profile_manifest(&env)).expect("manifest");
+        let patch_path = dsh_bundle_dir(&env, AGENT).join("cordis.patch.yml");
+        let patch_before = fs::read_to_string(&patch_path).expect("patch");
+
+        let mut runner = RecordingRunner::default();
+        let error = apply(&plan2, &env, &mut runner).expect_err("foreign file refused");
+        assert!(
+            error.to_string().contains("not a warp-flow agent file"),
+            "{error}"
+        );
+        assert!(runner.commands.is_empty(), "the install command never ran");
+        assert_eq!(
+            fs::read_to_string(&opencode_path).expect("foreign file"),
+            "someone else's agent"
+        );
+        assert_eq!(
+            skill_root_names(&env),
+            vec!["alpha".to_owned()],
+            "rev1 skill root untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(dsh_profile_manifest(&env)).expect("manifest"),
+            manifest_before
+        );
+        assert_eq!(
+            fs::read_to_string(&patch_path).expect("patch"),
+            patch_before
+        );
+        assert!(is_current(&env, &rev1), "state still matches rev1");
     }
 }

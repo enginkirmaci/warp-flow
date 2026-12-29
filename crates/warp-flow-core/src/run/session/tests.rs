@@ -1432,16 +1432,14 @@ fn an_invalid_typed_answer_blocks_with_a_repair_and_never_completes() {
         let question = Document::read(issue.join("questions/01.md")).expect("question parses");
         assert_eq!(
             question.front.get("state"),
-            Some("answered"),
-            "{}: an invalid answer is never consumed",
+            Some("open"),
+            "{}: a refused answer is reopened for correction, never consumed",
             case.name
         );
-        assert!(
-            !question
-                .front
-                .get("state")
-                .is_some_and(|state| state == "consumed"),
-            "{}",
+        assert_eq!(
+            question.front.get("answer"),
+            None,
+            "{}: the invalid answer is removed so the correction is explicit",
             case.name
         );
         let record = run_md(&issue);
@@ -1470,4 +1468,531 @@ fn an_invalid_typed_answer_blocks_with_a_repair_and_never_completes() {
             case.name
         );
     }
+}
+
+#[test]
+fn a_corrected_answer_after_invalid_block_is_read_on_continue_and_retry() {
+    let reasons = [ResumeReason::Continue, ResumeReason::Retry];
+    for block_reason in reasons {
+        for fix_reason in reasons {
+            let dir = TempDir::new();
+            let issue = issue(&dir);
+            let workflow = workflow(
+                r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "pick"
+kind = "question"
+ask = "select"
+options = ["A", "B"]
+
+[[step]]
+id = "after"
+kind = "gate"
+command = "true"
+depends_on = ["pick"]
+"#,
+            );
+            let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+            config.log = Box::new(MemoryLog::new());
+            let mut runner = Runner::new(config).expect("runner");
+            assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+            drop(runner);
+
+            let path = issue.join("questions/01.md");
+            let original = Document::read(&path).expect("question parses");
+            let nonce = original.front.get("nonce").expect("nonce").to_owned();
+
+            let mut question = original;
+            question.front.set("answer", "C");
+            question.front.set("state", "answered");
+            question
+                .write_atomic(&path)
+                .expect("invalid answer written");
+
+            let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+            config.log = Box::new(MemoryLog::new());
+            config.resume = block_reason;
+            let mut blocked = Runner::resume(config).expect("resume blocked");
+            assert_eq!(
+                blocked.run().expect("invalid answer blocks"),
+                RunStatus::Blocked
+            );
+            drop(blocked);
+
+            let reopened = Document::read(&path).expect("reopened question parses");
+            assert_eq!(reopened.front.get("state"), Some("open"));
+            assert_eq!(reopened.front.get("nonce"), Some(nonce.as_str()));
+            assert_eq!(reopened.front.get("answer"), None);
+            let record = run_md(&issue);
+            assert_eq!(
+                record.front.get("waiting_question"),
+                Some("questions/01.md"),
+                "binding survives the block"
+            );
+            assert_eq!(record.front.get("waiting_nonce"), Some(nonce.as_str()));
+            assert!(!issue.join("questions/02.md").exists());
+            let summary = crate::summary::render(&issue, &workflow, None).expect("summary renders");
+            let question_line = summary
+                .lines()
+                .find(|line| line.contains("questions/01.md"))
+                .expect("summary lists question 01");
+            assert!(
+                question_line.contains("| open |"),
+                "summary must not report a rejected answer as answered: {question_line}"
+            );
+
+            // Correct the very file the repair named and resume.
+            let mut question = Document::read(&path).expect("question parses");
+            question.front.set("answer", "B");
+            question.front.set("state", "answered");
+            question
+                .write_atomic(&path)
+                .expect("corrected answer written");
+
+            let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+            config.log = Box::new(MemoryLog::new());
+            config.resume = fix_reason;
+            let mut fixed = Runner::resume(config).expect("resume fixed");
+            assert_eq!(
+                fixed.run().expect("corrected run"),
+                RunStatus::Done,
+                "{block_reason:?} / {fix_reason:?}"
+            );
+            drop(fixed);
+
+            let consumed = Document::read(&path).expect("question parses");
+            assert_eq!(consumed.front.get("state"), Some("consumed"));
+            assert_eq!(consumed.front.get("answer"), Some("B"));
+            let record = run_md(&issue);
+            assert!(
+                record.body.contains("| pick | - | 1 | done |"),
+                "{}",
+                record.body
+            );
+            assert!(
+                record.body.contains("| after | - | 1 | passed |"),
+                "{}",
+                record.body
+            );
+            assert_eq!(record.front.get("waiting_question"), None);
+            assert_eq!(record.front.get("waiting_nonce"), None);
+            assert!(!issue.join("questions/02.md").exists());
+            let evidence = crate::evidence::StepEvidence::read(&issue.join("steps/pick.md"))
+                .expect("question evidence");
+            assert_eq!(evidence.outcome, "done");
+            assert_eq!(evidence.attempt, 1);
+        }
+    }
+}
+
+#[test]
+fn resuming_reopened_question_without_correction_waits_on_the_same_file() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+    drop(runner);
+
+    let path = issue.join("questions/01.md");
+    let mut question = Document::read(&path).expect("question parses");
+    question.front.set("answer", "maybe");
+    question.front.set("state", "answered");
+    question.write_atomic(&path).expect("answer written");
+
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut blocked = Runner::resume(config).expect("resume");
+    assert_eq!(blocked.run().expect("blocked run"), RunStatus::Blocked);
+    drop(blocked);
+
+    // Resume once before touching the file: still the same open question.
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut still_waiting = Runner::resume(config).expect("resume");
+    assert_eq!(still_waiting.run().expect("run"), RunStatus::Waiting);
+    drop(still_waiting);
+    assert!(!issue.join("questions/02.md").exists());
+    assert_eq!(
+        run_md(&issue).front.get("waiting_question"),
+        Some("questions/01.md")
+    );
+
+    let mut question = Document::read(&path).expect("question parses");
+    question.front.set("answer", "yes");
+    question.front.set("state", "answered");
+    question.write_atomic(&path).expect("yes written");
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("run"), RunStatus::Done);
+    assert_eq!(
+        Document::read(&path).expect("question").front.get("state"),
+        Some("consumed")
+    );
+    assert!(!issue.join("questions/02.md").exists());
+}
+
+#[test]
+fn an_edgeless_no_reopens_the_question_and_names_the_fixed_pin() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("first run"), RunStatus::Waiting);
+    drop(runner);
+
+    let path = issue.join("questions/01.md");
+    let mut question = Document::read(&path).expect("question parses");
+    question.front.set("answer", "no");
+    question.front.set("state", "answered");
+    question.write_atomic(&path).expect("no written");
+
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("run"), RunStatus::Blocked);
+    drop(resumed);
+
+    let repair = fs::read_to_string(issue.join("repairs/01.md")).expect("repair");
+    assert!(repair.contains("answer_no"), "{repair}");
+    assert!(
+        repair.contains("The pinned flow is fixed for this run"),
+        "{repair}"
+    );
+    assert!(!repair.contains("Add an `edges"), "{repair}");
+    assert_eq!(
+        Document::read(&path).expect("question").front.get("state"),
+        Some("open"),
+        "edgeless rejection is not consumed and is open for a corrected answer"
+    );
+
+    let mut question = Document::read(&path).expect("question parses");
+    question.front.set("answer", "yes");
+    question.front.set("state", "answered");
+    question.write_atomic(&path).expect("yes written");
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("run"), RunStatus::Done);
+    assert!(!issue.join("questions/02.md").exists());
+}
+
+#[test]
+fn paused_write_run_omits_running_and_keeps_resume_position() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+    let mut runner = Runner::new(RunnerConfig::new(&issue, workflow, FakeHarness::new()))
+        .expect("runner builds");
+    runner.current_step = Some("code@01".to_owned());
+    runner.status = RunStatus::Running;
+    runner.write_run().expect("running write");
+    assert_eq!(run_md(&issue).front.get("running"), Some("code@01"));
+
+    runner.status = RunStatus::Paused;
+    runner.write_run().expect("paused write");
+    let document = run_md(&issue);
+    assert_eq!(document.front.get("status"), Some("paused"));
+    assert_eq!(document.front.get("running"), None);
+    assert_eq!(runner.current_step.as_deref(), Some("code@01"));
+}
+
+#[test]
+fn adopt_question_validates_before_mutating_and_matches_task_numerically() {
+    let dir = TempDir::new();
+    let issue_dir = issue(&dir);
+    fs::write(
+        issue_dir.join("issues/01-first.md"),
+        task_text(1, "First task", "ready-for-agent"),
+    )
+    .expect("task file");
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+per_task = true
+"#,
+    );
+    let mut runner =
+        Runner::new(RunnerConfig::new(&issue_dir, workflow, FakeHarness::new())).expect("runner");
+    let step = runner.workflow.step("code").cloned().expect("step");
+    let task = Issue::open(&issue_dir)
+        .expect("issue")
+        .task(1)
+        .cloned()
+        .expect("task 01");
+    fs::create_dir_all(issue_dir.join("questions")).expect("questions dir");
+
+    let unpadded = issue_dir.join("questions/ask-code-task-01.md");
+    fs::write(
+        &unpadded,
+        "---\nkind: question\nasked_by: code\nstate: open\ntask: 1\nnonce: planted\n---\n\n# Q\n",
+    )
+    .expect("ask written");
+    runner
+        .adopt_question(&step, Some(&task), &unpadded)
+        .expect("unpadded numeric task 1 matches task 01");
+    let adopted = Document::read(&unpadded).expect("adopted parses");
+    let nonce = adopted.front.get("nonce").expect("nonce set").to_owned();
+    assert_ne!(nonce, "planted");
+    assert_eq!(runner.waiting_nonce.as_deref(), Some(nonce.as_str()));
+
+    let cases = [
+        (
+            "wrong number",
+            "---\nkind: question\nasked_by: code\nstate: open\ntask: 2\n---\n\n# Q\n",
+        ),
+        (
+            "non-numeric task",
+            "---\nkind: question\nasked_by: code\nstate: open\ntask: one\n---\n\n# Q\n",
+        ),
+        (
+            "wrong asked_by",
+            "---\nkind: question\nasked_by: other\nstate: open\ntask: 1\n---\n\n# Q\n",
+        ),
+    ];
+    for (label, contents) in cases {
+        let path = issue_dir.join(format!("questions/case-{label}.md"));
+        fs::write(&path, contents).expect("case file written");
+        let before = fs::read(&path).expect("read before");
+        assert!(
+            runner.adopt_question(&step, Some(&task), &path).is_err(),
+            "{label}: must be refused"
+        );
+        assert_eq!(
+            fs::read(&path).expect("read after"),
+            before,
+            "{label}: failed adoption left file untouched"
+        );
+    }
+    assert_eq!(runner.waiting_nonce.as_deref(), Some(nonce.as_str()));
+}
+
+#[test]
+fn dispatched_malformed_ask_retries_within_budget_and_updates_evidence() {
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "code"
+kind = "harness"
+skill = "code"
+"#,
+    );
+
+    // Recovery: malformed ask on attempt 1, a valid ask on attempt 2.
+    {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let mut harness = FakeHarness::new();
+        harness.script(
+            "code",
+            writes(
+                &issue,
+                "questions/ask-code.md",
+                "---\nkind: approve\nasked_by: code\nstate: open\n---\n\n# Q\n".to_owned(),
+            ),
+        );
+        harness.script(
+            "code",
+            writes(
+                &issue,
+                "questions/ask-code.md",
+                "---\nkind: question\nasked_by: code\nstate: open\n---\n\n# Valid ask\n".to_owned(),
+            ),
+        );
+        let mut config = RunnerConfig::new(&issue, workflow.clone(), harness);
+        config.max_attempts = 2;
+        config.log = Box::new(MemoryLog::new());
+        let mut runner = Runner::new(config).expect("runner");
+        assert_eq!(
+            runner.run().expect("run recovers"),
+            RunStatus::Waiting,
+            "a malformed ask within budget is retried like inline and can recover"
+        );
+        assert_eq!(runner.harness().calls().len(), 2);
+        let first = crate::evidence::StepEvidence::read(&issue.join("attempts/code-a1.md"))
+            .expect("attempt 1 evidence");
+        assert_eq!(first.outcome, "blocked", "attempt 1 was never a done");
+        let record = run_md(&issue);
+        assert!(
+            record.body.contains("| code | - | 1 | blocked |"),
+            "{}",
+            record.body
+        );
+        assert!(!record.body.contains("| code | - | 1 | done |"));
+        assert!(
+            record.body.contains("| code | - | 2 | waiting |"),
+            "{}",
+            record.body
+        );
+        assert_eq!(record.front.get("running"), None);
+        assert_eq!(
+            record.front.get("waiting_question"),
+            Some("questions/ask-code.md")
+        );
+    }
+
+    // Budget exhaustion: two malformed asks block only after the second.
+    {
+        let dir = TempDir::new();
+        let issue = issue(&dir);
+        let mut harness = FakeHarness::new();
+        harness.script(
+            "code",
+            writes(
+                &issue,
+                "questions/ask-code.md",
+                "---\nkind: approve\nasked_by: code\nstate: open\n---\n\n# First\n".to_owned(),
+            ),
+        );
+        harness.script(
+            "code",
+            writes(
+                &issue,
+                "questions/ask-code.md",
+                "---\nkind: approve\nasked_by: code\nstate: open\n---\n\n# Second rewrite\n"
+                    .to_owned(),
+            ),
+        );
+        let mut config = RunnerConfig::new(&issue, workflow, harness);
+        config.max_attempts = 2;
+        config.log = Box::new(MemoryLog::new());
+        let mut runner = Runner::new(config).expect("runner");
+        assert_eq!(runner.run().expect("run blocks"), RunStatus::Blocked);
+        assert_eq!(runner.harness().calls().len(), 2);
+        for round in [1, 2] {
+            let evidence = crate::evidence::StepEvidence::read(
+                &issue.join(format!("attempts/code-a{round}.md")),
+            )
+            .expect("attempt evidence exists");
+            assert_eq!(
+                evidence.outcome, "blocked",
+                "round {round} left no done evidence"
+            );
+            let repair = fs::read_to_string(issue.join(format!("repairs/{round:02}.md")))
+                .expect("repair written for attempt");
+            assert!(repair.contains("ask-code.md"), "{repair}");
+        }
+        let canonical = crate::evidence::StepEvidence::read(&issue.join("steps/code.md"))
+            .expect("canonical evidence");
+        assert_eq!(canonical.outcome, "blocked");
+        let record = run_md(&issue);
+        assert!(!record.body.contains("| done |"), "{}", record.body);
+        assert_eq!(record.front.get("running"), None);
+    }
+}
+
+#[test]
+fn question_waiting_is_canonical_only_and_answer_archives_a1_once() {
+    let dir = TempDir::new();
+    let issue = issue(&dir);
+    let workflow = workflow(
+        r#"
+schema = 3
+name = "implement"
+revision = 1
+
+[[step]]
+id = "approve-plan"
+kind = "question"
+"#,
+    );
+    let mut config = RunnerConfig::new(&issue, workflow.clone(), FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Waiting);
+    drop(runner);
+
+    let waiting = crate::evidence::StepEvidence::read(&issue.join("steps/approve-plan.md"))
+        .expect("canonical waiting evidence");
+    assert_eq!(waiting.outcome, "waiting");
+    assert_eq!(waiting.attempt, 1);
+    assert_eq!(waiting.round, Some(1));
+    assert!(
+        !issue.join("attempts/approve-plan-a1.md").exists(),
+        "waiting is not archived as an attempt"
+    );
+    assert_eq!(
+        crate::evidence::attempt_high_water(&issue, "approve-plan", None),
+        0
+    );
+
+    let path = issue.join("questions/01.md");
+    let mut question = Document::read(&path).expect("question parses");
+    question.front.set("answer", "yes");
+    question.front.set("state", "answered");
+    question.write_atomic(&path).expect("answer written");
+
+    let mut config = RunnerConfig::new(&issue, workflow, FakeHarness::new());
+    config.log = Box::new(MemoryLog::new());
+    let mut resumed = Runner::resume(config).expect("resume");
+    assert_eq!(resumed.run().expect("run"), RunStatus::Done);
+
+    let archived = crate::evidence::StepEvidence::read(&issue.join("attempts/approve-plan-a1.md"))
+        .expect("single attempt archive exists");
+    assert_eq!(archived.outcome, "done");
+    assert_eq!(archived.round, Some(1));
+    assert_eq!(archived.attempt, 1);
+    assert!(!issue.join("attempts/approve-plan-a2.md").exists());
+    let canonical = crate::evidence::StepEvidence::read(&issue.join("steps/approve-plan.md"))
+        .expect("canonical done evidence");
+    assert_eq!(canonical.round, Some(1));
+    assert_eq!(canonical.outcome, "done");
+    assert!(
+        run_md(&issue)
+            .body
+            .contains("| approve-plan | - | 1 | done |"),
+        "{}",
+        run_md(&issue).body
+    );
 }

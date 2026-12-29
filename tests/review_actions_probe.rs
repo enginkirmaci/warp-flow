@@ -2443,8 +2443,9 @@ fn restore_last_good_applies_through_a_worker_pauses_at_code_and_survives_a_new_
 
     let run = Document::read(fixture.issue.join("run.md")).expect("run.md");
     assert_eq!(run.front.get("status"), Some("paused"));
+    assert_eq!(run.front.get("running"), None);
     assert_eq!(
-        run.front.get("running"),
+        run.front.get("paused_at"),
         Some("code@01"),
         "the paused position names the task's code step"
     );

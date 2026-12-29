@@ -13,12 +13,38 @@
 //! A thin wrapper that only resolves an asset path is fine and does not trip
 //! these rules; re-declaring the box is what does.
 
-/// This app's drawing code, as it ships.
-const APP_SOURCES: [(&str, &str); 3] = [
-    ("ui/chrome.rs", include_str!("../src/ui/chrome.rs")),
-    ("ui/window.rs", include_str!("../src/ui/window.rs")),
-    ("ui/runs.rs", include_str!("../src/ui/runs.rs")),
-];
+/// This app's drawing code, as it ships: every `.rs` file under `src/ui/`.
+fn app_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, paths: &mut Vec<std::path::PathBuf>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+            .map(|entry| entry.expect("directory entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(&path, paths);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                paths.push(path);
+            }
+        }
+    }
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+    let mut paths = Vec::new();
+    walk(&root, &mut paths);
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let relative = path.strip_prefix(&root).expect("path under src/ui");
+            let label = format!("ui/{}", relative.to_string_lossy().replace('\\', "/"));
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            (label, source)
+        })
+        .collect()
+}
 
 /// The bar control's geometry, written out by hand.
 const WINDOW_CONTROL_WIDTH: &str = ".w(px(36.))";
@@ -43,7 +69,7 @@ fn code_lines(source: &str) -> impl Iterator<Item = &str> {
 #[test]
 fn the_window_control_is_not_drawn_by_hand() {
     let mut offenders = Vec::new();
-    for (file, source) in APP_SOURCES {
+    for (file, source) in app_sources() {
         let width = source.contains(WINDOW_CONTROL_WIDTH);
         let height = source.contains(WINDOW_CONTROL_HEIGHT);
         if width && height {
@@ -52,7 +78,7 @@ fn the_window_control_is_not_drawn_by_hand() {
                  {WINDOW_CONTROL_HEIGHT}); use shell::window_button"
             ));
         }
-        for line in code_lines(source) {
+        for line in code_lines(&source) {
             for (kit_shape, definition) in FORBIDDEN_DEFINITIONS {
                 if line.trim_start().starts_with(definition) {
                     offenders.push(format!("{file}: {} re-implements {kit_shape}", line.trim()));

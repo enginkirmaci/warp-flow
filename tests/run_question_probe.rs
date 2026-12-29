@@ -563,8 +563,8 @@ fn the_waiting_card_stays_above_the_selected_step_for_every_selection(cx: &mut T
         labels(cx)
     );
     assert!(
-        has_label(cx, "Read the whole brief"),
-        "the evidence preview opens the whole brief: {:?}",
+        cx.debug_bounds("flow-question-brief").is_some(),
+        "the evidence preview has the single brief opener: {:?}",
         labels(cx)
     );
     assert!(
@@ -917,8 +917,8 @@ fn the_result_gate_uses_its_copy_and_writes_literal_no(cx: &mut TestAppContext) 
         labels(cx)
     );
     assert!(
-        has_label(cx, "Read the whole summary"),
-        "the evidence preview opens the whole summary: {:?}",
+        cx.debug_bounds("flow-question-brief").is_some(),
+        "the summary preview has the single brief opener: {:?}",
         labels(cx)
     );
     assert!(
@@ -1278,8 +1278,6 @@ fn a_multi_question_is_keyboard_toggleable_and_answerable(cx: &mut TestAppContex
         "the title is the first focus stop"
     );
 
-    // Tab -> option 0, Space toggles it; Tab -> option 1, Space toggles it;
-    // Tab -> Answer, Enter submits the two ticked options.
     press_key(cx, "tab");
     press_key(cx, "space");
     press_key(cx, "tab");

@@ -215,6 +215,15 @@ pub struct DoorClient {
     closed: Arc<AtomicBool>,
     failure: Failure,
     reader: Option<JoinHandle<()>>,
+    endpoint: PassiveEndpoint,
+}
+
+/// Where an already-connected client dialed, so a closed connection can make
+/// one passive reconnect attempt to the same port without spawning anything.
+#[derive(Debug, Clone)]
+struct PassiveEndpoint {
+    port: u16,
+    token: String,
 }
 
 impl fmt::Debug for DoorClient {
@@ -343,6 +352,10 @@ impl DoorClient {
             closed,
             failure,
             reader: Some(reader),
+            endpoint: PassiveEndpoint {
+                port,
+                token: token.to_owned(),
+            },
         })
     }
 
@@ -594,6 +607,13 @@ impl DoorClient {
     /// closed the connection.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Open one fresh passive connection to this client's endpoint: dials the
+    /// same port and authenticates, never calling `ensure_started` or spawning
+    /// a host. Used only by MCP restore when the step's socket has died.
+    fn reconnect_passive(&self) -> Result<Self> {
+        Self::connect(self.endpoint.port, &self.endpoint.token)
     }
 
     /// Why the reader stopped, for an error that mentions a dead connection.
@@ -1360,9 +1380,18 @@ impl DoorHarness {
         // A step that declares disable_mcp asks Warp Agent to disconnect this
         // workspace's runtime MCP servers before the session exists, and turns
         // them back on when the step leaves (every early return included). A
-        // door that cannot turn MCP off fails the step closed.
+        // door that cannot turn MCP off fails the step closed. A clean door
+        // refusal (`ok: false`) rejected the switch up front and needs no
+        // rollback; a transport, closed-socket or timeout error may have left
+        // servers partially disconnected on the host, so it gets one
+        // best-effort `mcp_set(true)` rollback. Neither creates a session.
         let _mcp_guard = if request.step.disable_mcp {
-            self.call("mcp_set", mcp_set_params(harness, &directory, false))?;
+            if let Err(error) = self.call("mcp_set", mcp_set_params(harness, &directory, false)) {
+                if mcp_disable_state_uncertain(&error) {
+                    restore_mcp_servers(&self.client, harness, &directory);
+                }
+                return Err(error);
+            }
             Some(McpRestoreGuard {
                 client: &self.client,
                 harness,
@@ -2315,6 +2344,53 @@ fn mcp_set_params(harness: &str, directory: &str, enabled: bool) -> Value {
     json!({"harness": harness, "directory": directory, "enabled": enabled})
 }
 
+/// Whether a failed `mcp_set(false)` leaves server-side state unknown.
+///
+/// An explicit refusal (`ok: false`, surfaced as `Error::Harness` with "the
+/// door refused") means the host declined the operation, whereas a socket
+/// close, write failure or unanswered-request timeout can follow a partial
+/// disconnect on the host.
+fn mcp_disable_state_uncertain(error: &Error) -> bool {
+    match error {
+        Error::DoorUnavailable(_) => true,
+        Error::Harness(message) => message.contains("did not answer `harness`"),
+        _ => false,
+    }
+}
+
+/// Best-effort `mcp_set(true)` restore that never panics.
+///
+/// Tries the step's client first; when that fails and the connection is closed
+/// (or closing after a socket write error), opens one fresh passive connection
+/// to the same endpoint and retries once. Any failure warns visibly naming the
+/// harness and directory whose MCP servers may still be disabled.
+fn restore_mcp_servers(client: &DoorClient, harness: &str, directory: &str) {
+    let call = |client: &DoorClient| {
+        let params = mcp_set_params(harness, directory, true);
+        client.request("harness", json!({"method": "mcp_set", "params": params}))
+    };
+    if let Err(first_error) = call(client) {
+        let mut detail = first_error.to_string();
+        if client.is_closed() || matches!(first_error, Error::DoorUnavailable(_)) {
+            match client.reconnect_passive() {
+                Ok(fresh) => match call(&fresh) {
+                    Ok(_) => return,
+                    Err(retry_error) => {
+                        detail = format!("{detail}; fresh connection also failed: {retry_error}");
+                    }
+                },
+                Err(connect_error) => {
+                    detail = format!("{detail}; passive reconnect failed: {connect_error}");
+                }
+            }
+        }
+        eprintln!(
+            "warp-flow: warning: could not re-enable MCP servers for harness `{harness}` in \
+             `{directory}` after an MCP-off step; MCP servers may still be disabled: {detail}"
+        );
+    }
+}
+
 /// Restores a workspace's MCP servers when an MCP-off step leaves `run_step`,
 /// whether it finished, blocked or returned an error partway through.
 struct McpRestoreGuard<'a> {
@@ -2325,11 +2401,7 @@ struct McpRestoreGuard<'a> {
 
 impl Drop for McpRestoreGuard<'_> {
     fn drop(&mut self) {
-        let params = mcp_set_params(self.harness, &self.directory, true);
-        // Best-effort restore on drop, the same policy step interrupt uses.
-        let _ = self
-            .client
-            .request("harness", json!({"method": "mcp_set", "params": params}));
+        restore_mcp_servers(self.client, self.harness, &self.directory);
     }
 }
 
@@ -3244,5 +3316,357 @@ mod tests {
         let choice = choose_for(&catalog(), &published, Some("standard")).expect("chosen");
         assert_eq!(choice.agent.as_deref(), Some("standard"));
         assert!(choice.agent_fallback.is_none());
+    }
+
+    const MCP_TOKEN: &str = "mcp-test-token";
+    const MCP_SESSION: &str = "ses_mcp_unit_test";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum McpDoorMode {
+        RoundTrip,
+        RefuseDisable,
+        DropOnDisable,
+        FailCreate,
+        CloseOnPrompt,
+    }
+
+    struct McpFakeDoor {
+        port: u16,
+        records: Arc<Mutex<Vec<Value>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl McpFakeDoor {
+        fn start(mode: McpDoorMode) -> Self {
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake MCP door");
+            let port = listener.local_addr().expect("listener address").port();
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let records = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_records = Arc::clone(&records);
+            let thread_stop = Arc::clone(&stop);
+            let handle = thread::Builder::new()
+                .name("fake-mcp-door".to_owned())
+                .spawn(move || {
+                    while !thread_stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let records = Arc::clone(&thread_records);
+                                thread::spawn(move || serve_mcp_fake(stream, mode, &records));
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                })
+                .expect("start fake MCP door thread");
+            Self {
+                port,
+                records,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn mcp_enables(&self) -> Vec<bool> {
+            lock(&self.records)
+                .iter()
+                .filter(|frame| {
+                    frame.get("cmd").and_then(Value::as_str) == Some("harness")
+                        && frame.get("method").and_then(Value::as_str) == Some("mcp_set")
+                })
+                .filter_map(|frame| frame.pointer("/params/enabled").and_then(Value::as_bool))
+                .collect()
+        }
+
+        fn create_count(&self) -> usize {
+            lock(&self.records)
+                .iter()
+                .filter(|frame| {
+                    frame.get("cmd").and_then(Value::as_str) == Some("harness")
+                        && frame.get("method").and_then(Value::as_str) == Some("create")
+                })
+                .count()
+        }
+    }
+
+    impl Drop for McpFakeDoor {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn mcp_fake_send(stream: &mut TcpStream, frame: &Value) -> std::io::Result<()> {
+        let mut line = serde_json::to_string(frame).map_err(io::Error::other)?;
+        line.push('\n');
+        stream.write_all(line.as_bytes())?;
+        stream.flush()
+    }
+
+    fn mcp_fake_push(
+        stream: &mut TcpStream,
+        harness: &str,
+        kind: &str,
+        data: Value,
+        subscription: &str,
+    ) -> std::io::Result<()> {
+        mcp_fake_send(
+            stream,
+            &json!({
+                "event": "harness-event",
+                "harness": harness,
+                "type": kind,
+                "session": MCP_SESSION,
+                "data": data,
+                "subscription": subscription,
+            }),
+        )
+    }
+
+    fn serve_mcp_fake(stream: TcpStream, mode: McpDoorMode, records: &Arc<Mutex<Vec<Value>>>) {
+        let Ok(read_half) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(read_half);
+        let mut writer = stream;
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let authenticated = serde_json::from_str::<Value>(line.trim())
+            .ok()
+            .and_then(|frame| frame.get("auth").and_then(Value::as_str).map(str::to_owned))
+            .as_deref()
+            == Some(MCP_TOKEN);
+        if !authenticated || mcp_fake_send(&mut writer, &json!({"ok": true})).is_err() {
+            return;
+        }
+
+        let mut subscription = String::new();
+        loop {
+            line.clear();
+            if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
+                return;
+            }
+            let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                return;
+            };
+            lock(records).push(frame.clone());
+            let id = frame.get("id").cloned().unwrap_or(Value::Null);
+            let cmd = frame.get("cmd").and_then(Value::as_str).unwrap_or_default();
+            let method = frame.get("method").and_then(Value::as_str);
+            let params = frame.get("params").cloned().unwrap_or(Value::Null);
+            let harness = params
+                .get("harness")
+                .and_then(Value::as_str)
+                .unwrap_or("dsh")
+                .to_owned();
+
+            let result = match (cmd, method) {
+                ("ping", _) => mcp_fake_send(
+                    &mut writer,
+                    &json!({"id": id, "ok": true, "version": 4, "app": "warp-agent"}),
+                ),
+                ("harness", Some("metadata")) => {
+                    let mut answer = metadata();
+                    answer["id"] = id;
+                    answer["ok"] = json!(true);
+                    mcp_fake_send(&mut writer, &answer)
+                }
+                ("models", _) => {
+                    let mut answer = models();
+                    answer["id"] = id;
+                    answer["ok"] = json!(true);
+                    mcp_fake_send(&mut writer, &answer)
+                }
+                ("harness", Some("agents")) => {
+                    mcp_fake_send(&mut writer, &json!({"id": id, "ok": true, "agents": []}))
+                }
+                ("subscribe", _) => {
+                    subscription = frame
+                        .get("subscription")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    mcp_fake_send(&mut writer, &json!({"id": id, "ok": true}))
+                }
+                ("harness", Some("mcp_set")) => {
+                    if params.get("enabled").and_then(Value::as_bool) == Some(false) {
+                        match mode {
+                            McpDoorMode::RefuseDisable => mcp_fake_send(
+                                &mut writer,
+                                &json!({"id": id, "ok": false, "error": "unsupported mcp_set"}),
+                            ),
+                            McpDoorMode::DropOnDisable => {
+                                let _ = writer.shutdown(Shutdown::Both);
+                                return;
+                            }
+                            _ => mcp_fake_send(&mut writer, &json!({"id": id, "ok": true})),
+                        }
+                    } else {
+                        mcp_fake_send(&mut writer, &json!({"id": id, "ok": true}))
+                    }
+                }
+                ("harness", Some("create")) => {
+                    if mode == McpDoorMode::FailCreate {
+                        mcp_fake_send(
+                            &mut writer,
+                            &json!({"id": id, "ok": false, "error": "create refused"}),
+                        )
+                    } else {
+                        let pushed = mcp_fake_push(
+                            &mut writer,
+                            &harness,
+                            "session-changed",
+                            json!({"title": params.get("title").cloned().unwrap_or(Value::Null)}),
+                            &subscription,
+                        );
+                        pushed.and_then(|()| {
+                            mcp_fake_send(&mut writer, &json!({"id": id, "ok": true}))
+                        })
+                    }
+                }
+                ("harness", Some("send_prompt")) => {
+                    if mode == McpDoorMode::CloseOnPrompt {
+                        let _ = writer.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    mcp_fake_send(&mut writer, &json!({"id": id, "ok": true})).and_then(|()| {
+                        mcp_fake_push(
+                            &mut writer,
+                            &harness,
+                            "session-status",
+                            json!({"state": "idle"}),
+                            &subscription,
+                        )
+                    })
+                }
+                ("harness", Some("transcript")) => mcp_fake_send(
+                    &mut writer,
+                    &json!({
+                        "id": id,
+                        "ok": true,
+                        "messages": [{
+                            "message": {"role": "assistant"},
+                            "parts": [{"payload": {"kind": "text", "text": "ok"}}]
+                        }]
+                    }),
+                ),
+                _ => mcp_fake_send(&mut writer, &json!({"id": id, "ok": true})),
+            };
+            if result.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn mcp_request(workdir: &Path) -> StepRequest {
+        let mut step = step("code");
+        step.disable_mcp = true;
+        StepRequest {
+            step,
+            issue: workdir.to_path_buf(),
+            workdir: workdir.to_path_buf(),
+            prompt: "Reply with ok".to_owned(),
+            task: None,
+            attempt: 1,
+            session: Arc::new(Mutex::new(None)),
+            progress: Arc::new(Mutex::new(SessionProgress::default())),
+        }
+    }
+
+    #[test]
+    fn mcp_disable_transport_failure_rolls_back_and_never_creates_a_session() {
+        let dir = crate::test_support::TempDir::new();
+        let fake = McpFakeDoor::start(McpDoorMode::DropOnDisable);
+        let mut harness = DoorHarness::connect(fake.port, MCP_TOKEN).expect("connect");
+        let error = harness
+            .run(&mcp_request(dir.path()))
+            .expect_err("dropped disable connection fails the step closed");
+        assert!(error.to_string().contains("door"), "{error}");
+        assert_eq!(
+            fake.create_count(),
+            0,
+            "a session is never created when disable fails"
+        );
+        assert_eq!(
+            fake.mcp_enables(),
+            vec![false, true],
+            "failed disable was followed by one best-effort enable rollback"
+        );
+    }
+
+    #[test]
+    fn mcp_disable_clean_refusal_fails_closed_without_rollback_calls() {
+        let dir = crate::test_support::TempDir::new();
+        let fake = McpFakeDoor::start(McpDoorMode::RefuseDisable);
+        let mut harness = DoorHarness::connect(fake.port, MCP_TOKEN).expect("connect");
+        harness
+            .run(&mcp_request(dir.path()))
+            .expect_err("clean refusal fails closed");
+        assert_eq!(fake.create_count(), 0, "no session created");
+        assert_eq!(fake.mcp_enables(), vec![false], "no redundant restore call");
+    }
+
+    #[test]
+    fn mcp_guard_restores_once_when_a_later_step_fails() {
+        let dir = crate::test_support::TempDir::new();
+        let fake = McpFakeDoor::start(McpDoorMode::FailCreate);
+        let mut harness = DoorHarness::connect(fake.port, MCP_TOKEN).expect("connect");
+        let error = harness
+            .run(&mcp_request(dir.path()))
+            .expect_err("create fails the step");
+        assert!(error.to_string().contains("create"), "{error}");
+        assert_eq!(fake.create_count(), 1, "create was attempted");
+        assert_eq!(
+            fake.mcp_enables(),
+            vec![false, true],
+            "one disable and exactly one restore on error return"
+        );
+    }
+
+    #[test]
+    fn mcp_guard_restores_once_on_success() {
+        let dir = crate::test_support::TempDir::new();
+        let fake = McpFakeDoor::start(McpDoorMode::RoundTrip);
+        let mut harness = DoorHarness::connect(fake.port, MCP_TOKEN).expect("connect");
+        let outcome = harness
+            .run(&mcp_request(dir.path()))
+            .expect("round trip succeeds");
+        assert!(
+            matches!(outcome, StepOutcome::Done { ref text, .. } if text == "ok"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            fake.mcp_enables(),
+            vec![false, true],
+            "one disable and exactly one restore on success"
+        );
+    }
+
+    #[test]
+    fn mcp_guard_reconnects_passively_when_the_client_died_mid_step() {
+        let dir = crate::test_support::TempDir::new();
+        let fake = McpFakeDoor::start(McpDoorMode::CloseOnPrompt);
+        let mut harness = DoorHarness::connect(fake.port, MCP_TOKEN).expect("connect");
+        harness
+            .run(&mcp_request(dir.path()))
+            .expect_err("closed socket fails the step");
+        assert_eq!(fake.create_count(), 1, "the session was created");
+        assert_eq!(
+            fake.mcp_enables(),
+            vec![false, true],
+            "restore succeeded over a fresh passive connection after socket loss"
+        );
     }
 }

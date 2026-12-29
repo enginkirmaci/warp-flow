@@ -714,11 +714,6 @@ impl ReviewAction {
     pub fn note_required(&self) -> bool {
         matches!(self, Self::RequestChanges { .. } | Self::SkipTask { .. })
     }
-
-    /// Whether its confirm is styled as destructive.
-    pub fn is_destructive(&self) -> bool {
-        matches!(self, Self::RestoreLastGood { .. })
-    }
 }
 
 /// One actionable control of the review bar with the host's verdict.
@@ -780,8 +775,6 @@ pub struct ReviewBar {
     pub actions: Vec<BarAction>,
     /// Controls behind the overflow trigger.
     pub overflow: Vec<BarAction>,
-    /// Real landing facts; empty when the record has none.
-    pub facts: Vec<String>,
 }
 
 /// One task's recorded branch and worktree, read from the task's branch diff.
@@ -900,7 +893,6 @@ pub fn review_bar(
             },
             actions: Vec::new(),
             overflow: Vec::new(),
-            facts,
         };
     }
 
@@ -915,11 +907,12 @@ pub fn review_bar(
             ),
             actions: Vec::new(),
             overflow: Vec::new(),
-            facts: Vec::new(),
         };
     }
 
-    if run.held_result && run.status.is_blocked() {
+    // Same predicate as the Run tab (`Run::is_held`): a held flag beside an
+    // open question belongs to the question, never to `Result on hold`.
+    if run.is_held() {
         let mut bar = ReviewBar {
             state: ReviewBarState::Held,
             task: selected,
@@ -927,7 +920,6 @@ pub fn review_bar(
             helper: "Approving starts cleanup; nothing has been removed yet.".to_owned(),
             actions: Vec::new(),
             overflow: Vec::new(),
-            facts: Vec::new(),
         };
         if held_pending {
             bar.helper = "Approval sent; waiting for the next scan.".to_owned();
@@ -953,12 +945,9 @@ pub fn review_bar(
             state: ReviewBarState::OpenResult,
             task: selected,
             scope: None,
-            helper: "Approve result finishes the run and removes the task worktrees; \
-                     Hold the run keeps them for review. Merged work is already on main."
-                .to_owned(),
+            helper: open_result_bar_helper(run),
             actions: Vec::new(),
             overflow: Vec::new(),
-            facts: Vec::new(),
         };
         if gate_pending {
             bar.helper = "Answer sent; waiting for the next scan to close the question.".to_owned();
@@ -984,6 +973,10 @@ pub fn review_bar(
         if let (Some(task), Some(Ok(review))) = (selected, eligibility) {
             let (request, restart, restore, skip) = task_bar_actions(task, review);
             let mut offered = false;
+            // Deliberate difference from `Review`: while the result gate is
+            // open, only task actions the engine allows sit beside the gate's
+            // two answers (`changes_probe` pins refused ones hidden here),
+            // whereas `Review` shows refused supported actions disabled.
             for action in [request, restart, restore, skip] {
                 if !action.enabled {
                     continue;
@@ -1017,7 +1010,6 @@ pub fn review_bar(
             ),
             actions: Vec::new(),
             overflow: Vec::new(),
-            facts: Vec::new(),
         };
     }
 
@@ -1029,7 +1021,6 @@ pub fn review_bar(
             helper: "There is no task to review yet.".to_owned(),
             actions: Vec::new(),
             overflow: Vec::new(),
-            facts: Vec::new(),
         };
     };
     let scope_label = task_scope(run, task);
@@ -1040,7 +1031,6 @@ pub fn review_bar(
         helper,
         actions: Vec::new(),
         overflow: Vec::new(),
-        facts: Vec::new(),
     };
     match eligibility {
         None => quiet(
@@ -1158,6 +1148,27 @@ fn held_availability(
     Err("Checking whether the held result can be approved…".to_owned())
 }
 
+/// Shared outcome clause for a paused result gate, used by both the bar's
+/// helper and the modal's `Then` row so neither promises immediate cleanup.
+/// `Host::answer` only resumes a host in `Phase::Waiting`; a paused record
+/// saves the answer and waits for a person to press Resume.
+const PAUSED_GATE_OUTCOME: &str =
+    "the gate is satisfied and the run stays paused until you Resume (cleanup then starts)";
+
+fn open_result_bar_helper(run: &Run) -> String {
+    if run.status.is_paused() {
+        format!(
+            "This run is paused. Your choice is saved; Resume continues the run. With Approve \
+             result {PAUSED_GATE_OUTCOME}; Hold the run keeps them for review. Merged work is \
+             already on main."
+        )
+    } else {
+        "Approve result finishes the run and removes the task worktrees; \
+         Hold the run keeps them for review. Merged work is already on main."
+            .to_owned()
+    }
+}
+
 /// Build the shared confirmation table for `action`.
 pub fn confirmation(context: ConfirmContext<'_>) -> ConfirmContent {
     match context.action {
@@ -1205,7 +1216,7 @@ fn approve_content(context: &ConfirmContext<'_>, open: bool) -> ConfirmContent {
         },
         ConfirmRow {
             label: "Then",
-            value: approve_then(open),
+            value: approve_then(run, open),
         },
     ];
     ConfirmContent {
@@ -1215,11 +1226,9 @@ fn approve_content(context: &ConfirmContext<'_>, open: bool) -> ConfirmContent {
         note_required: false,
         rows,
         helper: Some(if open {
-            "This is the same approve-result question the Run card answers; nothing is sent \
-             until you confirm."
-                .to_owned()
+            "This is the same approve-result question the Run card answers.".to_owned()
         } else {
-            "The result is on hold; nothing is sent until you confirm.".to_owned()
+            "The result is on hold.".to_owned()
         }),
     }
 }
@@ -1278,9 +1287,7 @@ fn hold_content(context: &ConfirmContext<'_>) -> ConfirmContent {
         note_required: false,
         rows,
         helper: Some(
-            "This is the same approve-result question the Run card answers with Hold; \
-             nothing is sent until you confirm."
-                .to_owned(),
+            "This is the same approve-result question the Run card answers with Hold.".to_owned(),
         ),
     }
 }
@@ -1931,10 +1938,14 @@ fn approve_not_touched(open: bool) -> String {
     }
 }
 
-fn approve_then(open: bool) -> String {
+fn approve_then(run: &Run, open: bool) -> String {
     if open {
-        "Answers the open result question with yes; the gate is satisfied and cleanup starts."
-            .to_owned()
+        if run.status.is_paused() {
+            format!("Answers the open result question with yes; {PAUSED_GATE_OUTCOME}.")
+        } else {
+            "Answers the open result question with yes; the gate is satisfied and cleanup starts."
+                .to_owned()
+        }
     } else {
         "Marks the result gate satisfied and continues at cleanup; nothing has been removed yet."
             .to_owned()
@@ -2347,7 +2358,11 @@ depends_on = ["approve-result"]
         bare.attempts = 0;
         let bar = review_bar(&bare, None, None, None, false, false);
         assert_eq!(bar.helper, "The run landed.");
-        assert!(bar.facts.is_empty(), "no landing fact is invented");
+        assert!(
+            !bar.helper.contains("Recorded"),
+            "no landing fact is invented: {}",
+            bar.helper
+        );
 
         let mut closed = run(RunState::Abandoned);
         closed.held_result = true;
@@ -2439,6 +2454,111 @@ depends_on = ["approve-result"]
         assert_eq!(
             bar.actions[0].reason.as_deref(),
             Some("cleanup has started")
+        );
+    }
+
+    #[test]
+    fn held_flag_with_open_question_is_not_the_held_bar() {
+        let mut held = run(RunState::Blocked);
+        held.held_result = true;
+        held.graph = Some(result_graph());
+        let question = Question {
+            kind: "text".to_owned(),
+            title: "Which?".to_owned(),
+            asked_by: "review".to_owned(),
+            ..approve_question("review")
+        };
+        held.question = Some(question.clone());
+        held.open_questions = vec![question];
+        let bar = review_bar(&held, Some(1), None, None, false, false);
+        assert_eq!(bar.state, ReviewBarState::Waiting);
+        assert_eq!(bar.state.word(), "Waiting on you");
+        assert!(
+            bar.actions
+                .iter()
+                .all(|action| action.action != ReviewAction::ApproveResultHeld),
+            "an open question never offers Approve held result"
+        );
+
+        // An open result gate with a stale held flag belongs to the gate,
+        // with the open gate's two answers rather than the held approval.
+        let gate = approve_question("approve-result");
+        held.question = Some(gate.clone());
+        held.open_questions = vec![gate];
+        let bar = review_bar(&held, Some(1), None, None, false, false);
+        assert_eq!(bar.state, ReviewBarState::OpenResult);
+        assert!(
+            bar.actions
+                .iter()
+                .all(|action| action.action != ReviewAction::ApproveResultHeld)
+        );
+    }
+
+    #[test]
+    fn open_result_copy_promises_cleanup_immediately_only_when_not_paused() {
+        let stats = BTreeMap::new();
+        let branches = BTreeMap::new();
+        let action = ReviewAction::ApproveResultOpen {
+            question: PathBuf::from("/tmp/repo/.scratch/demo/questions/01.md"),
+        };
+
+        let mut active = run(RunState::Waiting);
+        active.graph = Some(result_graph());
+        let question = approve_question("approve-result");
+        active.question = Some(question.clone());
+        active.open_questions = vec![question];
+        let bar = review_bar(&active, Some(1), None, None, false, false);
+        assert!(
+            bar.helper
+                .contains("Approve result finishes the run and removes the task worktrees")
+        );
+        let content = confirmation(ConfirmContext {
+            run: &active,
+            action: &action,
+            eligibility: None,
+            held_eligibility: None,
+            rerun_eligibility: None,
+            stats: &stats,
+            branches: &branches,
+        });
+        assert!(content.rows.iter().any(|row| {
+            row.label == "Then"
+                && row
+                    .value
+                    .contains("the gate is satisfied and cleanup starts.")
+        }));
+        let helper = content.helper.unwrap_or_default();
+        assert!(!helper.contains("nothing is sent until you confirm"));
+
+        let mut paused = active.clone();
+        paused.status = RunState::Paused;
+        let bar = review_bar(&paused, Some(1), None, None, false, false);
+        assert!(
+            bar.helper
+                .contains("This run is paused. Your choice is saved")
+        );
+        assert!(bar.helper.contains(PAUSED_GATE_OUTCOME));
+        assert!(!bar.helper.contains("Approve result finishes the run"));
+        let content = confirmation(ConfirmContext {
+            run: &paused,
+            action: &action,
+            eligibility: None,
+            held_eligibility: None,
+            rerun_eligibility: None,
+            stats: &stats,
+            branches: &branches,
+        });
+        assert!(
+            content
+                .rows
+                .iter()
+                .any(|row| row.label == "Then" && row.value.contains(PAUSED_GATE_OUTCOME))
+        );
+        assert!(
+            !content
+                .helper
+                .unwrap_or_default()
+                .contains("nothing is sent until you confirm")
         );
     }
 

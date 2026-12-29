@@ -444,12 +444,9 @@ impl FlowApp {
                 }
                 cx.stop_propagation();
             }
-            "enter" | "space" => {
-                // Plain Space is text in the input unless nothing is typed;
-                // Enter always runs the cursor's row.
-                if key == "space" && !self.palette.query.is_empty() {
-                    return;
-                }
+            "enter" => {
+                // Enter runs the cursor's row; Space is always text in the
+                // query input, even while the query is still empty.
                 self.activate_palette_cursor(window, cx);
                 cx.stop_propagation();
             }
@@ -528,10 +525,15 @@ impl FlowApp {
                 self.open_flow_in_editor(repo, flow, path, window, cx);
             }
             PaletteAction::OpenSection(section) => self.open_section(section, window, cx),
-            PaletteAction::NewRun { target } => self.open_new_run(target, window, cx),
+            PaletteAction::NewRun { target } => self.open_new_run_guarded(target, window, cx),
             PaletteAction::AddRepository => self.open_add_repo(window, cx),
             PaletteAction::Refresh => self.refresh_now(cx),
-            PaletteAction::ShowShortcuts => self.toggle_shortcuts(window, cx),
+            PaletteAction::ShowShortcuts => {
+                // The palette just dismissed its own focus handle; give the
+                // sheet a live screen handle to save and restore.
+                self.focus_screen(window, cx);
+                self.toggle_shortcuts(window, cx);
+            }
             PaletteAction::Primary {
                 run,
                 issue,
@@ -562,11 +564,7 @@ impl FlowApp {
                 self.open_palette_confirm(PaletteConfirm::Delete { key }, window, cx);
             }
             PaletteAction::ApproveResult { key } => {
-                let Some(run) = self.snapshot.find(&key).cloned() else {
-                    return;
-                };
-                let held = self.host.held_result_eligibility(&run.dir).ok();
-                self.open_held_result_modal(key, held, window, cx);
+                self.request_held_result_modal(key, window, cx);
             }
             PaletteAction::CopyFilePath { path } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path));
@@ -604,7 +602,7 @@ impl FlowApp {
 
     /// Open the destructive confirmation for `confirm`, focused on its safe
     /// Cancel by default.
-    fn open_palette_confirm(
+    pub(crate) fn open_palette_confirm(
         &mut self,
         confirm: PaletteConfirm,
         window: &mut Window,
@@ -852,25 +850,20 @@ impl FlowApp {
             items.push(item);
         }
 
-        if run.status == RunState::Abandoned {
-            let stopping = host_run.is_some_and(|host| {
-                matches!(
-                    host.phase,
-                    crate::host::Phase::Starting
-                        | crate::host::Phase::Running
-                        | crate::host::Phase::Pausing
-                        | crate::host::Phase::Finishing
-                )
-            });
+        if let Some(delete) = actions::delete_flag(run, phase) {
             let mut item = PaletteItem::new(
                 group,
                 "Delete the run",
-                format!("{title} · removes the issue folder, worktrees and branches"),
+                if run.has_run {
+                    format!("{title} · removes the issue folder, worktrees and branches")
+                } else {
+                    format!("{title} · removes the unstarted issue folder")
+                },
                 PaletteAction::DeleteRun { key: key.clone() },
             )
             .destructive();
-            if stopping {
-                item = item.disabled("The run is still stopping.");
+            if !delete.enabled {
+                item = item.disabled(delete.reason.unwrap_or("The run is still stopping."));
             }
             items.push(item);
         }
@@ -1160,15 +1153,6 @@ impl FlowApp {
             .collect()
     }
 
-    /// The enabled flags of the visible rows, for the palette probe.
-    #[doc(hidden)]
-    pub fn palette_enabled_for_probe(&self, cx: &App) -> Vec<bool> {
-        self.filtered_palette_items(cx)
-            .into_iter()
-            .map(|item| item.enabled)
-            .collect()
-    }
-
     /// The destructive flags of the visible rows, for the action panel probe.
     #[doc(hidden)]
     pub fn palette_destructive_for_probe(&self, cx: &App) -> Vec<bool> {
@@ -1176,12 +1160,6 @@ impl FlowApp {
             .into_iter()
             .map(|item| item.destructive)
             .collect()
-    }
-
-    /// The cursor's row index, for the palette probe.
-    #[doc(hidden)]
-    pub fn palette_cursor_for_probe(&self) -> usize {
-        self.palette.cursor
     }
 
     /// Whether a destructive confirmation is waiting, for the palette probe.
@@ -1194,26 +1172,6 @@ impl FlowApp {
     #[doc(hidden)]
     pub fn palette_confirm_cancel_focus_handle(&self) -> FocusHandle {
         self.palette.confirm_cancel_focus.clone()
-    }
-
-    /// Open the palette in one mode directly, for probes that do not bind
-    /// keys.
-    #[doc(hidden)]
-    pub fn open_palette_for_probe(
-        &mut self,
-        actions: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_palette(
-            if actions {
-                PaletteMode::Actions
-            } else {
-                PaletteMode::Command
-            },
-            window,
-            cx,
-        );
     }
 
     // ---- rendering ---------------------------------------------------------
@@ -1377,14 +1335,7 @@ impl FlowApp {
                             )
                         })
                         .when_some(item.shortcut, |line, shortcut| {
-                            line.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(theme::code_font())
-                                    .text_size(px(theme::font_micro()))
-                                    .text_color(theme::text_muted())
-                                    .child(shortcut),
-                            )
+                            line.child(field::kbd(shortcut))
                         }),
                 );
                 let detail = if let Some(reason) = &item.reason {
@@ -1490,24 +1441,42 @@ impl FlowApp {
     pub(crate) fn render_palette_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let confirm = self.palette.confirm.as_ref()?;
         let (title, body, verb) = match confirm {
-            PaletteConfirm::Abandon { key, .. } => (
-                "Abandon this run?",
-                format!(
-                    "Abandon `{}` at its next step boundary. The record keeps status: abandoned \
-                     and the work is not removed.",
-                    key.id
-                ),
-                "Abandon run",
-            ),
-            PaletteConfirm::Delete { key } => (
-                "Delete this run?",
-                format!(
-                    "Delete `{}` and its issue folder, worktrees and task branches. This cannot \
-                     be undone.",
-                    key.id
-                ),
-                "Delete run",
-            ),
+            PaletteConfirm::Abandon { key, .. } => {
+                let held = self.snapshot.find(key).is_some_and(|run| run.is_held());
+                let extra = if held {
+                    " Work already merged to `main` stays on `main`."
+                } else {
+                    ""
+                };
+                (
+                    "Abandon this run?",
+                    format!(
+                        "Abandon `{}` at its next step boundary. The record keeps status: abandoned \
+                         and the work is not removed.{extra}",
+                        key.id
+                    ),
+                    "Abandon run",
+                )
+            }
+            PaletteConfirm::Delete { key } => {
+                let unstarted = self.snapshot.find(key).is_some_and(|run| !run.has_run);
+                let detail = if unstarted {
+                    format!(
+                        "Delete `{}` and its unstarted issue folder and files.",
+                        key.id
+                    )
+                } else {
+                    format!(
+                        "Delete `{}` and its issue folder, worktrees and task branches.",
+                        key.id
+                    )
+                };
+                (
+                    "Delete this run?",
+                    format!("{detail} This cannot be undone."),
+                    "Delete run",
+                )
+            }
         };
         let cancel = div()
             .id("flow-palette-confirm-cancel")
@@ -1517,7 +1486,7 @@ impl FlowApp {
             .track_focus(&self.palette.confirm_cancel_focus)
             .tab_index(0)
             .cursor_pointer()
-            .h(px(theme::scaled(30.)))
+            .h(shell::control_height())
             .px(px(12.))
             .rounded(px(6.))
             .border_1()
@@ -1546,14 +1515,14 @@ impl FlowApp {
             .test_support()
             .tab_index(0)
             .cursor_pointer()
-            .h(px(theme::scaled(30.)))
+            .h(shell::control_height())
             .px(px(12.))
             .rounded(px(6.))
             .bg(theme::DANGER)
             .flex()
             .items_center()
             .text_size(px(theme::font_control()))
-            .text_color(theme::on_accent())
+            .text_color(theme::ON_DANGER)
             .hover(|style| style.opacity(0.9))
             .focus_visible(|style| style.bg(theme::DANGER))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

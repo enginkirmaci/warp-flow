@@ -175,22 +175,12 @@ pub fn plan(run: &Run, phase: Option<Phase>) -> Plan {
     plan_with_busy(run, phase, None, None)
 }
 
-/// [`plan`] with the repository's live run-lock holder, when another
-/// warp-flow process is driving a run in the same repository right now.
-///
-/// A record that says running while another process holds the lock is a run
-/// that is **being driven elsewhere** — the CLI or another window — so this
-/// window's plan offers no Resume (there is nothing to take over) and no
-/// Abandon (it cannot stop that process). Only when nobody holds the lock is
-/// the running record a takeover for this window to resume.
-pub fn plan_with(run: &Run, phase: Option<Phase>, elsewhere: Option<&str>) -> Plan {
-    plan_with_busy(run, phase, elsewhere, None)
-}
-
-/// [`plan_with`] with the other run currently driving this run's repository,
-/// when there is one. A Start/Resume/Retry that would drive this run is
-/// offered disabled with a reason naming that run; a held result still has
-/// no primary and its Abandon waits for the repository to be free.
+/// [`plan`] with the repository's live run-lock holder (`elsewhere`), when
+/// another warp-flow process is driving a run in the same repository right
+/// now, and with the other run currently driving this run's repository
+/// (`repo_busy`), when there is one. A Start/Resume/Retry that would drive
+/// this run is offered disabled with a reason naming that run; a held result
+/// still has no primary and its Abandon waits for the repository to be free.
 pub fn plan_with_busy(
     run: &Run,
     phase: Option<Phase>,
@@ -218,6 +208,8 @@ pub fn plan_with_busy(
             Flag::parked("The engine is starting.")
         } else if repo_busy.is_some() {
             Flag::parked("Another run is driving this repository; wait for it to finish.")
+        } else if elsewhere.is_some() {
+            Flag::parked("Another warp-flow process is driving this run; wait for it to stop.")
         } else {
             Flag::live()
         }
@@ -342,14 +334,14 @@ pub fn plan_with_busy(
 
     if run.status.is_running() {
         if elsewhere.is_some() || repo_busy.is_some() {
-            // Another process holds the repository's run lock: the run is
-            // being driven there and nothing here may offer to resume or
-            // abandon work this window does not own.
+            // Another process holds the repository's run lock: nothing here
+            // may resume or stop its live work, so Abandon stays visible but
+            // parked with the reason instead of disappearing.
             return Plan {
                 primary: None,
                 primary_reason: None,
                 repo_busy: busy_reason,
-                abandon: None,
+                abandon,
                 driving: false,
                 ..Plan::default()
             };
@@ -372,6 +364,41 @@ pub fn plan_with_busy(
         repo_busy: busy_reason,
         abandon,
         ..Plan::default()
+    }
+}
+
+/// [`plan_with_busy`]'s secondary Abandon for the run head's visible button
+/// row. A live question card already carries its own Abandon button, so the
+/// head stays quiet there and never puts two Abandons on one screen.
+pub fn head_abandon(run: &Run, plan: &Plan) -> Option<Flag> {
+    if run.question.is_some() {
+        return None;
+    }
+    plan.abandon
+}
+
+/// Whether Delete is offered, and whether it can be pressed right now:
+/// only an `abandoned` record or a folder that has never started (`run.md`
+/// absent) may be deleted. A still-moving host phase parks it with a reason
+/// rather than hiding it.
+pub fn delete_flag(run: &Run, phase: Option<Phase>) -> Option<Flag> {
+    let deletable_state = run.status == RunState::Abandoned
+        || (!run.has_run && !run.status.is_terminal() && run.status != RunState::Running);
+    if !deletable_state {
+        return None;
+    }
+    let moving = phase.is_some_and(|phase| {
+        matches!(
+            phase,
+            Phase::Starting | Phase::Running | Phase::Pausing | Phase::Finishing
+        )
+    });
+    if moving {
+        Some(Flag::parked(
+            "The run is still stopping; wait for it to settle.",
+        ))
+    } else {
+        Some(Flag::live())
     }
 }
 
@@ -458,6 +485,74 @@ mod tests {
             asked_by: "analyze".to_owned(),
             task: None,
             options: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_external_driver_parks_abandon_instead_of_hiding_it() {
+        let plan = plan_with_busy(
+            &run(RunState::Running),
+            None,
+            Some("pid 4242 · warp-flow"),
+            None,
+        );
+        let abandon = plan.abandon.expect("external driver keeps Abandon visible");
+        assert!(!abandon.enabled, "external driver's Abandon is locked");
+        assert!(
+            abandon
+                .reason
+                .is_some_and(|reason| reason.contains("process")),
+            "reason names the external process: {abandon:?}"
+        );
+    }
+
+    #[test]
+    fn head_abandon_follows_the_plan_but_leaves_the_question_card_alone() {
+        let driving = plan(&run(RunState::Running), Some(Phase::Running));
+        assert!(head_abandon(&run(RunState::Running), &driving).is_some());
+
+        let mut asking = run(RunState::Waiting);
+        asking.question = Some(open_question());
+        let asking_plan = plan(&asking, Some(Phase::Waiting));
+        assert!(
+            head_abandon(&asking, &asking_plan).is_none(),
+            "the question card already carries Abandon"
+        );
+
+        let done = run(RunState::Done);
+        let done_plan = plan(&done, Some(Phase::Done));
+        assert!(head_abandon(&done, &done_plan).is_none());
+    }
+
+    #[test]
+    fn delete_is_offered_for_abandoned_and_unstarted_runs_only() {
+        assert_eq!(
+            delete_flag(&run(RunState::Abandoned), None),
+            Some(Flag::live())
+        );
+        let moving = delete_flag(&run(RunState::Abandoned), Some(Phase::Running))
+            .expect("abandoned record keeps Delete visible while host settles");
+        assert!(!moving.enabled, "a still-moving host parks Delete");
+
+        let mut unstarted = run(RunState::ReadyForAgent);
+        unstarted.has_run = false;
+        assert_eq!(delete_flag(&unstarted, None), Some(Flag::live()));
+        let starting = delete_flag(&unstarted, Some(Phase::Starting))
+            .expect("starting host parks Delete on an unstarted record");
+        assert!(!starting.enabled);
+
+        for state in [
+            RunState::Done,
+            RunState::Merged,
+            RunState::Wontfix,
+            RunState::Blocked,
+            RunState::Running,
+        ] {
+            assert_eq!(
+                delete_flag(&run(state), None),
+                None,
+                "{state} is not deletable"
+            );
         }
     }
 
@@ -755,7 +850,7 @@ mod tests {
         let busy = RepoBusy::Run("run-a".to_owned());
         let plan = plan_with_busy(&run(RunState::Running), None, None, Some(&busy));
         assert_eq!(plan.primary, None, "no Resume over another run's lock");
-        assert!(plan.abandon.is_none());
+        assert!(plan.abandon.is_some_and(|flag| !flag.enabled));
         assert!(plan.repo_busy.is_some());
         assert!(!plan.driving);
     }

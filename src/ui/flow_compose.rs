@@ -759,11 +759,6 @@ impl FlowCompose {
         &self.examples
     }
 
-    /// The selected example, when one is chosen.
-    pub fn selected_example(&self) -> Option<&ComposeExample> {
-        self.selected.as_ref()
-    }
-
     /// The selected example's `repo / flow` label, when one is chosen.
     pub fn selected_label(&self) -> Option<String> {
         self.selected.as_ref().map(ComposeExample::label)
@@ -845,13 +840,6 @@ impl FlowCompose {
         }
     }
 
-    /// Offer an exact suggestion text as the chip (a caller that already built
-    /// the sentence); [`FlowCompose::offer_suggested_prompt`] derives it from
-    /// the repository and flow names. Only text, never a field value.
-    pub fn offer_suggestion_text(&mut self, text: impl Into<String>) {
-        self.suggestion = Some(text.into());
-    }
-
     /// The suggested prompt on offer as a chip, when there is one.
     pub fn suggestion(&self) -> Option<&str> {
         self.suggestion.as_deref()
@@ -887,26 +875,20 @@ impl FlowCompose {
         self.picker_open
     }
 
-    /// Whether the preview modal is open.
-    pub fn preview_open(&self) -> bool {
+    /// Whether the preview modal is open (probe-only read hook).
+    pub fn preview_open_for_probe(&self) -> bool {
         self.preview.is_some()
     }
 
     /// The `repo / flow` label of the previewed example, when the preview is
-    /// open.
-    pub fn preview_label(&self) -> Option<String> {
+    /// open (probe-only read hook).
+    pub fn preview_label_for_probe(&self) -> Option<String> {
         self.preview.as_ref().map(|preview| preview.example.label())
     }
 
-    /// The read-only preview body entity, when the preview is open. The caller
-    /// usually renders it; a probe may read its selected step.
-    pub fn preview_detail(&self) -> Option<Entity<FlowDetail>> {
-        self.preview.as_ref().map(|preview| preview.detail.clone())
-    }
-
     /// The step the preview's inspector currently shows, when the preview is
-    /// open.
-    pub fn preview_selected_step(&self, cx: &App) -> Option<String> {
+    /// open (probe-only read hook).
+    pub fn preview_selected_step_for_probe(&self, cx: &App) -> Option<String> {
         self.preview
             .as_ref()?
             .detail

@@ -209,6 +209,29 @@ pub(crate) fn push_task_branch(
     Ok(())
 }
 
+/// Bring a recorded PR's branch and head record up to the local branch tip
+/// before re-checking the PR.
+///
+/// A review round or a local fix can add commits after the PR opened. Resuming
+/// the wait must push those commits so the open PR (and a later merge) carries
+/// them, and update `pr.head` so `check_pr_merge` verifies against the head
+/// GitHub actually merges. Never force-pushes; returns `Ok(true)` when `pr.head`
+/// was updated (after ensuring the tip is pushed), `Ok(false)` when it already
+/// matched the local branch tip.
+pub(crate) fn sync_pr_branch_head(
+    repo: &Repo,
+    worktree: &TaskWorktree,
+    pr: &mut TaskPr,
+) -> std::result::Result<bool, PrFailure> {
+    let head = branch_tip(worktree)?;
+    if pr.head.as_deref() == Some(head.as_str()) {
+        return Ok(false);
+    }
+    push_task_branch(repo, worktree, &head)?;
+    pr.head = Some(head);
+    Ok(true)
+}
+
 /// The PR number in a `gh pr create` URL or task PR line.
 fn number_from_url(url: &str) -> Option<u32> {
     let tail = url.trim_end_matches('/').rsplit('/').next()?;
@@ -540,7 +563,17 @@ impl<H: Harness + Send + 'static> Runner<H> {
         attempt: u32,
     ) -> Result<StepRun> {
         self.pr_waiting = false;
-        if let Some(pr) = task.pr.clone() {
+        if let Some(mut pr) = task.pr.clone() {
+            match sync_pr_branch_head(repo, worktree, &mut pr) {
+                Ok(true) => {
+                    let mut issue = Issue::open(&self.issue)?;
+                    if let Err(error) = issue.set_pr(task.number, &pr) {
+                        return self.block_merge_engine_failure(step, task, attempt, &error);
+                    }
+                }
+                Ok(false) => {}
+                Err(failure) => return self.block_pr_failure(step, task, attempt, failure),
+            }
             return self.resume_pr_wait(step, task, repo, &pr, label, attempt);
         }
         let head = match branch_tip(worktree) {
@@ -751,5 +784,114 @@ impl<H: Harness + Send + 'static> Runner<H> {
         self.write_run()?;
         self.log_line("run blocked");
         Ok(StepRun::Blocked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    use std::fs;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn sync_pr_branch_head_pushes_newer_commits_and_records_new_head() {
+        let dir = TempDir::new();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).expect("root dir");
+        git(&root, &["init", "--initial-branch=main", "--quiet"]);
+        git(&root, &["config", "user.email", "engine@example.com"]);
+        git(&root, &["config", "user.name", "Engine Probe"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("readme.md"), "base\n").expect("readme");
+        git(&root, &["add", "readme.md"]);
+        git(&root, &["commit", "--quiet", "-m", "base"]);
+
+        let remote = dir.path().join("origin.git");
+        fs::create_dir(&remote).expect("remote dir");
+        git(
+            &remote,
+            &["init", "--bare", "--initial-branch=main", "--quiet"],
+        );
+        let remote_str = remote.to_str().expect("utf8 remote").to_owned();
+        git(&root, &["remote", "add", "origin", &remote_str]);
+        git(&root, &["push", "--quiet", "-u", "origin", "main"]);
+
+        let repo = Repo::open(&root).expect("repo opens");
+        let branch = "agent/01-first";
+        let worktree_path = root.join(".wt");
+        git(&root, &["branch", branch, "main"]);
+        let worktree_text = worktree_path.to_string_lossy().into_owned();
+        git(
+            &root,
+            &["worktree", "add", "--quiet", &worktree_text, branch],
+        );
+        let worktree = TaskWorktree {
+            task: 1,
+            path: worktree_path.clone(),
+            branch: branch.to_owned(),
+        };
+
+        fs::write(worktree_path.join("one.txt"), "one\n").expect("one");
+        git(&worktree_path, &["add", "one.txt"]);
+        git(&worktree_path, &["commit", "--quiet", "-m", "one"]);
+        let head1 = branch_tip(&worktree).expect("head1");
+        push_task_branch(&repo, &worktree, &head1).expect("initial push");
+
+        let mut pr = TaskPr {
+            number: 5,
+            url: "https://github.com/o/r/pull/5".to_owned(),
+            head: Some(head1.clone()),
+        };
+        assert!(
+            !sync_pr_branch_head(&repo, &worktree, &mut pr).expect("unchanged"),
+            "no push needed while the branch tip equals pr.head"
+        );
+
+        // Newer local commit appears while the PR is open: a resume must push it.
+        fs::write(worktree_path.join("two.txt"), "two\n").expect("two");
+        git(&worktree_path, &["add", "two.txt"]);
+        git(&worktree_path, &["commit", "--quiet", "-m", "two"]);
+        let head2 = branch_tip(&worktree).expect("head2");
+        assert_ne!(head1, head2);
+        assert!(
+            sync_pr_branch_head(&repo, &worktree, &mut pr).expect("pushes newer head"),
+            "a moved branch tip is pushed"
+        );
+        assert_eq!(pr.head.as_deref(), Some(head2.as_str()));
+        assert!(pr.field_value().contains(&format!("head {head2}")));
+        let remote_head = git(&remote, &["rev-parse", branch]).trim().to_owned();
+        assert_eq!(remote_head, head2, "origin received the newer commit");
+
+        // With `pr.head` missing, a resume also reconciles the record.
+        pr.head = None;
+        assert!(
+            sync_pr_branch_head(&repo, &worktree, &mut pr).expect("reconciles cleanly"),
+            "a missing recorded head updates the record"
+        );
+        assert_eq!(pr.head.as_deref(), Some(head2.as_str()));
+
+        // A push failure is reported as PrFailure (for block_pr_failure),
+        // never escaping as a scheduler Err from `?`.
+        git(&root, &["remote", "remove", "origin"]);
+        fs::write(worktree_path.join("three.txt"), "three\n").expect("three");
+        git(&worktree_path, &["add", "three.txt"]);
+        git(&worktree_path, &["commit", "--quiet", "-m", "three"]);
+        assert!(sync_pr_branch_head(&repo, &worktree, &mut pr).is_err());
     }
 }

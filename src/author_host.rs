@@ -534,6 +534,17 @@ impl AuthorHost {
     }
 }
 
+impl Drop for AuthorHost {
+    fn drop(&mut self) {
+        // `shutdown_within` is idempotent (it takes each join handle once and
+        // cancel flags ignore repeat cancels). Use a short bounded budget here
+        // so dropping the last handle cancels active sessions and cleans their
+        // checkouts without blocking forever on a stuck worker; explicit app
+        // quit already ran the full `DEFAULT_SHUTDOWN_TIMEOUT` budget.
+        self.shutdown_within(Duration::from_secs(2));
+    }
+}
+
 impl Authoring for AuthorHost {
     fn start(&self, request: AuthorRequest) -> Result<(), AuthorStartError> {
         AuthorHost::start(self, request)
@@ -743,7 +754,21 @@ fn author_worker(
     let mut workspace = match create_draft_workspace(&repo, &shared.cancel) {
         Ok(workspace) => workspace,
         Err(error) => {
-            if shared.is_cancelled() {
+            // Overlap is checked before any directory is created and any
+            // partially prepared workspace is removed, but still compare the
+            // target fingerprint on this early exit so a target change or
+            // leftover residue is never silently skipped.
+            let after = target_fingerprint(&repo);
+            if let Some(problem) = target_change(&before, &after) {
+                shared.finish_failed(
+                    format!(
+                        "could not prepare the isolated draft workspace and the target repository \
+                         `{}` changed: {problem}. Workspace error: {error}",
+                        repo.display()
+                    ),
+                    Vec::new(),
+                );
+            } else if shared.is_cancelled() {
                 shared.finish_cancelled(Some(CANCELLED_EARLY.to_owned()), Vec::new());
             } else {
                 shared.finish_failed(error, Vec::new());
@@ -963,14 +988,7 @@ fn create_draft_workspace(target: &Path, cancel: &DraftCancel) -> Result<DraftWo
     let target = target
         .canonicalize()
         .map_err(|error| format!("could not resolve the target repository: {error}"))?;
-    let base = std::env::temp_dir();
-    if !base.is_dir() {
-        return Err(format!(
-            "the system temporary folder `{}` is not available; flow authoring needs a \
-             temporary folder outside the target repository",
-            base.display()
-        ));
-    }
+    let base = checked_temp_base(&target, &std::env::temp_dir())?;
     let path = unique_workspace_path(&base)?;
     let mut workspace = DraftWorkspace::new(path);
     if overlaps(&target, workspace.path()) {
@@ -993,6 +1011,33 @@ fn create_draft_workspace(target: &Path, cancel: &DraftCancel) -> Result<DraftWo
         ));
     }
     Ok(workspace)
+}
+
+/// Canonicalize and validate the temporary base folder **before** any
+/// workspace directory is created in it.
+///
+/// A child workspace inside `base` can only land inside `target` when `base`
+/// itself is `target` or inside `target` (`TMPDIR` pointing into the checkout).
+/// An ancestor `base` such as `/tmp` is fine: a uniquely named child directory
+/// under it is still outside `target`.
+fn checked_temp_base(target: &Path, base: &Path) -> Result<PathBuf, String> {
+    if !base.is_dir() {
+        return Err(format!(
+            "the system temporary folder `{}` is not available; flow authoring needs a \
+             temporary folder outside the target repository",
+            base.display()
+        ));
+    }
+    let canonical_base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    if canonical_base == target || canonical_base.starts_with(target) {
+        return Err(format!(
+            "the temporary draft folder `{}` would overlap the target repository `{}`; set \
+             TMPDIR outside the repository and generate again",
+            canonical_base.display(),
+            target.display()
+        ));
+    }
+    Ok(canonical_base)
 }
 
 /// A unique directory name under `base`, created with owner-only permissions.
@@ -1640,5 +1685,106 @@ mod tests {
             "{error}"
         );
         let _ = fs::remove_file(&workspace);
+    }
+
+    #[test]
+    fn temp_base_overlap_is_refused_before_any_directory_is_created() {
+        let dir = TempDir::new();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("tmp")).expect("nested tmp folder");
+        let target = repo.canonicalize().expect("canonical target");
+
+        let inside = repo.join("tmp");
+        let error = checked_temp_base(&target, &inside).expect_err("base inside target is refused");
+        assert!(error.contains("overlap"), "{error}");
+        assert!(error.contains("TMPDIR"), "{error}");
+
+        let missing_inside = repo.join("tmp/nested-not-yet-made");
+        assert!(checked_temp_base(&target, &missing_inside).is_err());
+        assert!(
+            !missing_inside.exists(),
+            "no directory was created inside the target"
+        );
+        assert_eq!(
+            fs::read_dir(&inside).expect("read tmp").count(),
+            0,
+            "tmp stayed empty"
+        );
+
+        // An ancestor temp folder (like `/tmp` for a repo under `/tmp`) is
+        // fine: its uniquely named child workspaces are outside `target`.
+        let parent_base = checked_temp_base(&target, dir.path()).expect("ancestor base is allowed");
+        assert_eq!(
+            parent_base,
+            dir.path().canonicalize().expect("canonical dir")
+        );
+    }
+
+    #[test]
+    fn dropping_the_host_cancels_active_drafts_and_shutdown_is_idempotent() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let dir = TempDir::new();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).expect("repo folder");
+        let init = git_command()
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "--quiet"])
+            .status()
+            .expect("git init runs");
+        assert!(init.success(), "target is a git repository");
+
+        let make_runner = |started: Arc<AtomicBool>, cancelled: Arc<AtomicBool>| {
+            move |_input: AuthorSessionInput, cancel: &DraftCancel| {
+                started.store(true, AtomicOrdering::SeqCst);
+                while !cancel.is_cancelled() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                cancelled.store(true, AtomicOrdering::SeqCst);
+                Err(DraftError::NoSessionModel("cancelled".to_owned()))
+            }
+        };
+        let wait_started = |started: &Arc<AtomicBool>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !started.load(AtomicOrdering::SeqCst) {
+                assert!(Instant::now() < deadline, "runner never started");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // 1. Dropping the last handle cancels and joins the active worker.
+        let started = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let host =
+            AuthorHost::with_runner(make_runner(Arc::clone(&started), Arc::clone(&cancelled)));
+        host.start(AuthorRequest::new(&repo, "Draft a flow before drop"))
+            .expect("draft starts");
+        wait_started(&started);
+        drop(host);
+        assert!(
+            cancelled.load(AtomicOrdering::SeqCst),
+            "Drop cancelled the active runner and waited for it to stop"
+        );
+
+        // 2. An explicit shutdown followed by Drop is idempotent and prompt.
+        let started_second = Arc::new(AtomicBool::new(false));
+        let cancelled_second = Arc::new(AtomicBool::new(false));
+        let host_second = AuthorHost::with_runner(make_runner(
+            Arc::clone(&started_second),
+            Arc::clone(&cancelled_second),
+        ));
+        host_second
+            .start(AuthorRequest::new(
+                &repo,
+                "Draft a flow before explicit shutdown",
+            ))
+            .expect("second draft starts");
+        wait_started(&started_second);
+        host_second.shutdown_within(Duration::from_secs(2));
+        assert!(cancelled_second.load(AtomicOrdering::SeqCst));
+        let began = Instant::now();
+        drop(host_second);
+        assert!(began.elapsed() < Duration::from_millis(500));
     }
 }

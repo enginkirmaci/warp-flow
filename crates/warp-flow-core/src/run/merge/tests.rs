@@ -3170,3 +3170,143 @@ fn cleanup_leaves_a_skipped_tasks_branch_and_worktree_in_place() {
     let task = fs::read_to_string(issue.join("issues/02-task.md")).expect("task file");
     assert!(task.contains("**Skipped:** parked for later · 2026-01-01T00:00:00Z"));
 }
+
+#[test]
+fn remove_merged_row_matches_durable_round_not_window_attempt() {
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    let text = merge_only_workflow(true);
+    fs::write(crate::layout::pinned_workflow(&issue), &text).expect("workflow");
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "merge-only"]);
+
+    let repo = Repo::open(&root).expect("repo opens");
+    let graph = Workflow::parse(&text).expect("workflow parses");
+    let mut config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo);
+    let mut runner = Runner::new(config).expect("runner");
+
+    let task = Issue::open(&issue)
+        .expect("issue opens")
+        .task(1)
+        .expect("task 1")
+        .clone();
+    let step = runner.workflow.step("merge").expect("merge step").clone();
+
+    // An earlier row at round 1 must survive removal of the new round-2 row.
+    runner
+        .rows
+        .push("| merge | 01 | 1 | merged | 2026-01-01T00:00:00Z |\n".to_owned());
+    // Prior conflicted/gate-failed attempts pushed durable high-water to 2.
+    fs::create_dir_all(issue.join("attempts")).expect("attempts dir");
+    fs::write(issue.join("attempts/merge-task-01-a1.md"), "a1\n").expect("a1");
+    fs::write(issue.join("attempts/merge-task-01-a2.md"), "a2\n").expect("a2");
+
+    // Window attempt is 1, but record_row writes durable round 2.
+    runner
+        .record_row(&step, Some(&task), 1, "merged")
+        .expect("record merged row");
+    assert!(
+        runner
+            .rows
+            .iter()
+            .any(|line| line.contains("| merge | 01 | 2 | merged |")),
+        "record_row writes the durable round: {:?}",
+        runner.rows
+    );
+
+    runner.remove_merged_row(&step, &task, 1);
+    assert!(
+        !runner
+            .rows
+            .iter()
+            .any(|line| line.contains("| merge | 01 | 2 | merged |")),
+        "the round-2 merged row written by this window attempt is removed: {:?}",
+        runner.rows
+    );
+    assert!(
+        runner
+            .rows
+            .iter()
+            .any(|line| line.contains("| merge | 01 | 1 | merged |")),
+        "an earlier durable round's merged row stays: {:?}",
+        runner.rows
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_push_failure_after_retry_removes_the_durable_round_merged_row() {
+    // A4: prior failed attempts push durable_round to 2; a person's Retry opens
+    // window attempt 1. Squash writes `merged` with attempt 2, push fails, and
+    // removal must drop that row from self.rows and run.md so review verbs and
+    // `task_landed` never see a phantom merge.
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new();
+    let root = repository(&dir);
+    let issue = issue_in(&root);
+    let text = merge_only_workflow(true);
+    fs::write(crate::layout::pinned_workflow(&issue), &text).expect("workflow");
+    run_git(&root, &["add", "-A"]);
+    run_git(&root, &["commit", "--quiet", "-m", "workflow"]);
+    let remote = bare_remote(&dir, &root);
+    let hook = remote.join("hooks/pre-receive");
+    fs::create_dir_all(hook.parent().expect("hooks folder")).expect("hooks folder");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("pre-receive hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("hook executable");
+
+    let repo = Repo::open(&root).expect("repo opens");
+    let opened = Issue::open(&issue).expect("issue opens");
+    let worktree = TaskWorktree::create(&repo, opened.task(1).expect("task 1")).expect("worktree");
+    record_branch(&issue, 1, &worktree.branch);
+    fs::write(worktree.path.join("feature.txt"), "done\n").expect("feature file");
+    run_git(&worktree.path, &["add", "feature.txt"]);
+    run_git(&worktree.path, &["commit", "--quiet", "-m", "task work"]);
+
+    // First window fails its push at window attempt 1 / durable round 1.
+    let graph = Workflow::parse(&text).expect("workflow parses");
+    let mut config = RunnerConfig::new(&issue, graph.clone(), FakeHarness::new());
+    config.workdir = root.clone();
+    config.repo = Some(repo.clone());
+    let mut runner = Runner::new(config).expect("runner");
+    assert_eq!(runner.run().expect("run"), RunStatus::Blocked);
+    drop(runner);
+    assert!(!run_md(&issue).body.contains("| merged |"));
+
+    // Another failed attempt archive moves durable high-water to 2, and a
+    // person's Retry resets the window attempt to 1.
+    fs::write(
+        issue.join("attempts/merge-task-01-a2.md"),
+        "prior attempt\n",
+    )
+    .expect("a2 archive");
+    let mut retry_config = RunnerConfig::new(&issue, graph, FakeHarness::new());
+    retry_config.workdir = root.clone();
+    retry_config.repo = Some(repo);
+    retry_config.resume = ResumeReason::Retry;
+    let mut retried = Runner::resume(retry_config).expect("resume for retry");
+    assert_eq!(retried.run().expect("retry run"), RunStatus::Blocked);
+    assert!(
+        !retried.rows.iter().any(|line| line.contains("| merged |")),
+        "in-memory rows carry no phantom merged row: {:?}",
+        retried.rows
+    );
+    drop(retried);
+
+    let document = run_md(&issue);
+    assert_eq!(document.front.get("status"), Some("blocked"));
+    assert!(
+        !document.body.contains("| merged |"),
+        "a failed push after Retry removes the durable-round merged row:\n{}",
+        document.body
+    );
+    let reopened = Issue::open(&issue).expect("issue reopens");
+    assert_eq!(
+        reopened.task(1).expect("task 1").status,
+        Status::ReadyForAgent,
+        "the task is unresolved while the push is owed"
+    );
+}

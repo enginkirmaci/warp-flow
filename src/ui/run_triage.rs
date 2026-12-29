@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, KeyDownEvent, MouseButton, Role, SharedString,
-    Window, div, px, relative,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role,
+    SharedString, Window, div, px, relative,
 };
 use gpui_kit::TestSupportExt as _;
 use warpui_kit_core::controls::{self, BtnKind};
@@ -47,15 +47,34 @@ enum TriageSave {
     Failed(String),
 }
 
+/// The action that a dirty triage draft interrupted and that should run once
+/// the draft is saved or discarded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TriagePendingAction {
+    /// Only drop the draft and stay on the triage band (the band's Discard).
+    DiscardOnly,
+    /// Close the run screen back to the list/board (`close_run_screen`).
+    CloseScreen,
+    /// Close the open run detail (`close_detail`).
+    CloseDetail,
+    /// Pop one view from history (`go_back`).
+    GoBack,
+    /// Open another run after the draft is resolved.
+    SwitchRun(RunKey),
+}
+
 /// What a dirty triage draft is waiting for the person to choose: save the
-/// edits, drop them, or keep editing. One confirmation guards the ways a
-/// draft could otherwise disappear silently — the Discard button and Escape
-/// out of the run today; the run-switch and Back paths call the same
-/// [`FlowApp::triage_guard_dirty`] guard.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// edits, drop them, or keep editing. One confirmation guards every way a
+/// draft could otherwise disappear silently — the band's Discard button,
+/// Escape out of the run, Back, run switches and pane close — and remembers
+/// the interrupted action so confirming carries it out.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TriageConfirm {
-    /// Discard the dirty draft: Save, Discard, Cancel.
-    Discard,
+    /// Dirty draft awaiting choice: Save, Discard or Cancel for `pending`.
+    Discard(TriagePendingAction),
+    /// A Save started from the confirmation is in flight; `pending` runs when
+    /// it lands successfully, while the dialog stays open (controls held).
+    Saving(TriagePendingAction),
 }
 
 /// The Needs triage band's editable spec: the editor entity, the baseline the
@@ -83,7 +102,14 @@ pub(crate) struct TriageEdit {
     editor: Option<Entity<LiveEditorState>>,
     save: TriageSave,
     /// The open confirmation for a dirty draft, if any.
-    pub(super) confirm: Option<TriageConfirm>,
+    pub(crate) confirm: Option<TriageConfirm>,
+    /// Focus target for the confirmation card, created on first open.
+    confirm_focus: Option<FocusHandle>,
+    /// Whether the current confirmation has already taken focus once.
+    confirm_focus_given: bool,
+    /// Set when a confirmation closes via Cancel/Escape so the next frame
+    /// returns keyboard focus to the run pane.
+    confirm_restore_focus: bool,
 }
 
 impl TriageEdit {
@@ -253,7 +279,7 @@ impl FlowApp {
     }
 
     /// Whether the keyboard is in the triage editor.
-    pub(super) fn triage_editor_focused(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn triage_editor_focused(&self, window: &Window, cx: &App) -> bool {
         let Some(editor) = self.run_ui.triage.editor.as_ref() else {
             return false;
         };
@@ -261,39 +287,59 @@ impl FlowApp {
         window.focused(cx).is_some_and(|focused| &focused == handle)
     }
 
-    /// A dirty triage draft's guard: if the draft differs from disk, open the
-    /// one confirmation and report that the caller must wait; a clean buffer
+    /// A dirty triage draft's guard for a specific navigation `action`: if
+    /// the draft differs from disk, open the one confirmation remembering
+    /// `action` and report that the caller must wait; once the draft is saved
+    /// or discarded through that confirmation, `action` runs. A clean buffer
     /// is left free to discard or leave at once.
-    pub(crate) fn triage_guard_dirty(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn triage_guard_dirty_for(
+        &mut self,
+        action: TriagePendingAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.run_ui.triage.confirm.is_some() {
             return true;
         }
         if !self.triage_dirty(cx) {
             return false;
         }
-        self.run_ui.triage.confirm = Some(TriageConfirm::Discard);
+        self.run_ui.triage.confirm = Some(TriageConfirm::Discard(action));
+        self.run_ui.triage.confirm_focus_given = false;
+        self.run_ui.triage.confirm_restore_focus = false;
         cx.notify();
         true
     }
 
-    /// Close the confirmation without touching the draft.
+    /// Close the confirmation without touching the draft or running its
+    /// pending action. A Save already in flight is left to finish.
     pub(super) fn cancel_triage_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.run_ui.triage.confirm.is_none()
+            || matches!(self.run_ui.triage.confirm, Some(TriageConfirm::Saving(_)))
+        {
+            return;
+        }
         self.run_ui.triage.confirm = None;
+        self.run_ui.triage.confirm_focus_given = false;
+        self.run_ui.triage.confirm_restore_focus = true;
         cx.notify();
     }
 
-    /// Save the draft and close the confirmation. Start stays held until the
-    /// write lands, as it does for any other Save.
-    fn confirm_save_triage(&mut self, cx: &mut Context<Self>) {
-        self.run_ui.triage.confirm = None;
-        self.save_triage(cx);
+    /// Save the draft and, when the write lands, run the confirmation's
+    /// pending action. Start stays held until the write lands, as it does for
+    /// any other Save.
+    fn confirm_save_triage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(TriageConfirm::Discard(action)) = self.run_ui.triage.confirm.take() else {
+            return;
+        };
+        self.run_ui.triage.confirm = Some(TriageConfirm::Saving(action));
+        self.save_triage(window, cx);
     }
 
     // ---- actions -----------------------------------------------------------
 
     /// Write the whole triage buffer to `spec.md` through the one atomic
     /// writer and its edit-permission guard.
-    fn save_triage(&mut self, cx: &mut Context<Self>) {
+    fn save_triage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.run_ui.triage.save == TriageSave::Saving {
             return;
         }
@@ -302,13 +348,16 @@ impl FlowApp {
             self.run_ui.triage.key.clone(),
             self.run_ui.triage.path.clone(),
         ) else {
+            self.revert_saving_confirm();
             return;
         };
         let Some(run) = self.snapshot.find(&key).cloned() else {
+            self.revert_saving_confirm();
             return;
         };
         if let Err(error) = edit_permission(&self.host, &run) {
             self.run_ui.triage.save = TriageSave::Failed(error);
+            self.revert_saving_confirm();
             cx.notify();
             return;
         }
@@ -316,30 +365,48 @@ impl FlowApp {
         let host = Arc::clone(&self.host);
         self.run_ui.triage.save = TriageSave::Saving;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let written = cx
                 .background_executor()
                 .spawn(async move { write_artifact(&host, &run, &path, &text).map(|()| text) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                let triage = &mut this.run_ui.triage;
-                if triage.key.as_ref() != Some(&key) {
-                    return;
-                }
-                match written {
-                    Ok(text) => {
-                        triage.baseline = text;
-                        triage.loaded = true;
-                        triage.incoming = None;
-                        triage.read_error = None;
-                        triage.save = TriageSave::Saved;
-                        // A read launched before this save could land with
-                        // the old text; retire it and let the next prepare
-                        // read the file we just wrote.
-                        triage.read_token = triage.read_token.wrapping_add(1);
-                        triage.read_stamp = None;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let pending = {
+                    let triage = &mut this.run_ui.triage;
+                    if triage.key.as_ref() != Some(&key) {
+                        return;
                     }
-                    Err(error) => triage.save = TriageSave::Failed(error),
+                    match &written {
+                        Ok(text) => {
+                            triage.baseline = text.clone();
+                            triage.loaded = true;
+                            triage.incoming = None;
+                            triage.read_error = None;
+                            triage.save = TriageSave::Saved;
+                            // A read launched before this save could land with
+                            // the old text; retire it and let the next prepare
+                            // read the file we just wrote.
+                            triage.read_token = triage.read_token.wrapping_add(1);
+                            triage.read_stamp = None;
+                            triage.confirm.take().and_then(|confirm| match confirm {
+                                TriageConfirm::Saving(action) => Some(action),
+                                other => {
+                                    triage.confirm = Some(other);
+                                    None
+                                }
+                            })
+                        }
+                        Err(error) => {
+                            triage.save = TriageSave::Failed(error.clone());
+                            if let Some(TriageConfirm::Saving(action)) = triage.confirm.take() {
+                                triage.confirm = Some(TriageConfirm::Discard(action));
+                            }
+                            None
+                        }
+                    }
+                };
+                if let Some(action) = pending {
+                    this.run_triage_pending_action(action, window, cx);
                 }
                 cx.notify();
             });
@@ -347,11 +414,44 @@ impl FlowApp {
         .detach();
     }
 
+    /// Put a `Saving` confirmation back into its actionable `Discard` state
+    /// after a save could not start or failed, so Cancel and retry work.
+    fn revert_saving_confirm(&mut self) {
+        if let Some(TriageConfirm::Saving(action)) = self.run_ui.triage.confirm.take() {
+            self.run_ui.triage.confirm = Some(TriageConfirm::Discard(action));
+        }
+    }
+
+    /// Run the navigation/action a resolved confirmation was guarding. Only
+    /// runs once the draft is clean and no save is in flight; every callee's
+    /// own triage guard therefore passes without opening a second dialog.
+    fn run_triage_pending_action(
+        &mut self,
+        action: TriagePendingAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.triage_dirty(cx) || self.run_ui.triage.save == TriageSave::Saving {
+            return;
+        }
+        self.run_ui.triage.confirm = None;
+        self.run_ui.triage.confirm_focus_given = false;
+        self.run_ui.triage.confirm_restore_focus = false;
+        match action {
+            TriagePendingAction::DiscardOnly => window.focus(&self.run_focus, cx),
+            TriagePendingAction::CloseScreen => self.close_run_screen(window, cx),
+            TriagePendingAction::CloseDetail => self.close_detail(cx),
+            TriagePendingAction::GoBack => self.go_back(window, cx),
+            TriagePendingAction::SwitchRun(key) => self.open_run(key, window, cx),
+        }
+        cx.notify();
+    }
+
     /// Drop the draft and return the editor to the file's text (or to a newer
     /// read held back while the draft was dirty). A dirty draft asks first;
     /// a clean buffer is discarded at once.
     fn discard_triage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.triage_guard_dirty(cx) {
+        if self.triage_guard_dirty_for(TriagePendingAction::DiscardOnly, cx) {
             return;
         }
         self.discard_triage_now(window, cx);
@@ -359,13 +459,17 @@ impl FlowApp {
 
     /// Drop the draft without asking; the caller has already confirmed.
     fn discard_triage_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.run_ui.triage.save == TriageSave::Saving {
+            return;
+        }
+        let action = match self.run_ui.triage.confirm.take() {
+            Some(TriageConfirm::Discard(action)) | Some(TriageConfirm::Saving(action)) => action,
+            None => TriagePendingAction::DiscardOnly,
+        };
         let triage = &mut self.run_ui.triage;
         let Some(editor) = triage.editor.clone() else {
             return;
         };
-        if triage.save == TriageSave::Saving {
-            return;
-        }
         let text = triage
             .incoming
             .take()
@@ -374,10 +478,11 @@ impl FlowApp {
         triage.loaded = true;
         triage.save = TriageSave::Idle;
         triage.confirm = None;
+        triage.confirm_focus_given = false;
         editor.update(cx, |state, cx| {
             state.set_value(SharedString::from(text), window, cx);
         });
-        cx.notify();
+        self.run_triage_pending_action(action, window, cx);
     }
 
     // ---- rendering ---------------------------------------------------------
@@ -498,7 +603,7 @@ impl FlowApp {
                         .test_support()
                         .mt(px(theme::scaled(6.)))
                         .text_size(px(theme::font_sub()))
-                        .line_height(relative(1.5))
+                        .line_height(relative(1.45))
                         .text_color(theme::text_dim())
                         .child(body),
                 ),
@@ -553,7 +658,7 @@ impl FlowApp {
                                 .test_support()
                                 .text_size(px(theme::font_heading()))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .line_height(relative(1.2))
+                                .line_height(relative(1.3))
                                 .text_color(theme::text())
                                 .child(step.id.clone()),
                         )
@@ -771,6 +876,7 @@ impl FlowApp {
             );
         }
         let spec_path = run.dir.join("spec.md");
+        let click_spec_path = spec_path.clone();
         footer = footer.child(
             div()
                 .id("flow-triage-open-documents")
@@ -800,7 +906,13 @@ impl FlowApp {
                 .child("Open in Documents")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.open_artifact(spec_path.clone(), window, cx);
+                    this.open_artifact(click_spec_path.clone(), window, cx);
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                        cx.stop_propagation();
+                        this.open_artifact(spec_path.clone(), window, cx);
+                    }
                 })),
         );
         let blocked = if editor.is_none() {
@@ -824,17 +936,49 @@ impl FlowApp {
         }
         root = root.child(footer);
 
-        if self.run_ui.triage.confirm.is_some() {
-            root = root.child(self.render_triage_confirm(run, cx));
-        }
-
         root.into_any_element()
     }
 
     /// The one confirmation that guards an unsaved `spec.md` draft, over the
-    /// band: Save keeps the work, Discard drops it, Cancel keeps the draft and
-    /// stays. It reuses the shared dialog chrome the review modal draws.
-    fn render_triage_confirm(&self, run: &Run, cx: &mut Context<Self>) -> AnyElement {
+    /// whole window when mounted from `window.rs`'s root overlay chain: Save
+    /// keeps the work and runs the pending action, Discard drops it and runs
+    /// the pending action, Cancel keeps the draft and stays. It reuses the
+    /// shared dialog chrome the review modal draws.
+    pub(crate) fn render_triage_confirm_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.run_ui.triage.confirm.is_none() {
+            if self.run_ui.triage.confirm_restore_focus {
+                self.run_ui.triage.confirm_restore_focus = false;
+                window.focus(&self.run_focus, cx);
+            }
+            return None;
+        }
+        let focus = self
+            .run_ui
+            .triage
+            .confirm_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        if !self.run_ui.triage.confirm_focus_given {
+            self.run_ui.triage.confirm_focus_given = true;
+            window.focus(&focus, cx);
+        }
+        let saving = self.run_ui.triage.save == TriageSave::Saving
+            || matches!(self.run_ui.triage.confirm, Some(TriageConfirm::Saving(_)));
+        let save_error = match &self.run_ui.triage.save {
+            TriageSave::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        let run_id = self
+            .run_ui
+            .triage
+            .key
+            .as_ref()
+            .map(|key| key.id.clone())
+            .unwrap_or_else(|| "this run".to_owned());
         let title = "Discard the spec.md edits?";
         let escape = cx.listener(|this, event: &KeyDownEvent, _, cx| {
             if event.keystroke.key == "escape" {
@@ -842,13 +986,66 @@ impl FlowApp {
                 this.cancel_triage_confirm(cx);
             }
         });
-        let close_click = cx.listener(|this, _, _, cx| {
+        let close_button_click = cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
             this.cancel_triage_confirm(cx);
         });
+        let scrim_click = cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.cancel_triage_confirm(cx);
+        });
+        let weak = cx.entity().downgrade();
+        let cancel_activate = {
+            let weak = weak.clone();
+            move |_: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                let _ = weak.update(cx, |this, cx| this.cancel_triage_confirm(cx));
+            }
+        };
+        let weak = cx.entity().downgrade();
+        let discard_activate = move |window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            let _ = weak.update(cx, |this, cx| this.discard_triage_now(window, cx));
+        };
+        let weak = cx.entity().downgrade();
+        let save_activate = move |window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            let _ = weak.update(cx, |this, cx| this.confirm_save_triage(window, cx));
+        };
+        let mut body = div()
+            .id("flow-triage-confirm-body")
+            .debug_selector(|| "flow-triage-confirm-body".into())
+            .px(px(theme::scaled(16.)))
+            .py(px(theme::scaled(14.)))
+            .flex()
+            .flex_col()
+            .gap(px(theme::scaled(8.)))
+            .text_size(px(theme::font_sub()))
+            .line_height(relative(1.45))
+            .text_color(theme::text_dim())
+            .child(format!(
+                "spec.md in {run_id} has edits that are not written yet."
+            ));
+        if saving {
+            body = body.child(
+                div()
+                    .debug_selector(|| "flow-triage-confirm-saving".into())
+                    .text_color(theme::text_muted())
+                    .child("Saving spec.md…"),
+            );
+        }
+        if let Some(error) = save_error {
+            body = body.child(
+                div()
+                    .debug_selector(|| "flow-triage-confirm-error".into())
+                    .text_color(theme::DANGER)
+                    .child(error),
+            );
+        }
         let card = shell::dialog_card()
             .id("flow-triage-confirm-card")
             .debug_selector(|| "flow-triage-confirm-card".into())
+            .track_focus(&focus)
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -869,74 +1066,48 @@ impl FlowApp {
                     .child(title),
                 controls::quiet_close("flow-triage-confirm-x-button", "Close the confirmation")
                     .debug_selector(|| "flow-triage-confirm-x".into())
-                    .on_click(close_click),
+                    .on_click(close_button_click),
             ))
-            .child(
-                div()
-                    .id("flow-triage-confirm-body")
-                    .debug_selector(|| "flow-triage-confirm-body".into())
-                    .px(px(theme::scaled(16.)))
-                    .py(px(theme::scaled(14.)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme::scaled(8.)))
-                    .text_size(px(theme::font_sub()))
-                    .line_height(relative(1.45))
-                    .text_color(theme::text_dim())
-                    .child(format!(
-                        "spec.md in {} has edits that are not written yet.",
-                        run.key.id
-                    )),
-            )
+            .child(body)
             .child(shell::dialog_footer(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(theme::scaled(8.)))
-                    .child(review_modal::review_button(
+                    .child(review_modal::review_button_action(
                         "flow-triage-confirm-cancel",
                         "Cancel",
                         None,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.cancel_triage_confirm(cx);
-                        }),
+                        !saving,
+                        cancel_activate,
                     ))
-                    .child(review_modal::review_button(
+                    .child(review_modal::review_button_action(
                         "flow-triage-confirm-discard",
                         "Discard",
-                        Some(theme::DANGER),
-                        true,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.discard_triage_now(window, cx);
-                        }),
+                        None,
+                        !saving,
+                        discard_activate,
                     ))
-                    .child(review_modal::review_button(
+                    .child(review_modal::review_button_action(
                         "flow-triage-confirm-save",
                         "Save",
                         Some(theme::accent()),
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.confirm_save_triage(cx);
-                        }),
+                        !saving,
+                        save_activate,
                     )),
             ));
-        shell::dialog_scrim()
-            .id("flow-triage-confirm")
-            .debug_selector(|| "flow-triage-confirm".into())
-            .role(Role::Dialog)
-            .aria_label(title)
-            .on_key_down(escape)
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.cancel_triage_confirm(cx);
-            }))
-            .child(card)
-            .into_any_element()
+        Some(
+            shell::dialog_scrim()
+                .id("flow-triage-confirm")
+                .debug_selector(|| "flow-triage-confirm".into())
+                .role(Role::Dialog)
+                .aria_label(title)
+                .on_key_down(escape)
+                .on_click(scrim_click)
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     /// The editor's format commands: the kit's own [`Format`] vocabulary, so
@@ -961,7 +1132,8 @@ impl FlowApp {
             ("flow-triage-list", "List", "Bullet list", Format::Bullet),
             ("flow-triage-code", "Code", "Inline code", Format::Code),
         ] {
-            let editor = editor.clone();
+            let click_editor = editor.clone();
+            let key_editor = editor.clone();
             bar = bar.child(
                 div()
                     .id(id)
@@ -984,7 +1156,17 @@ impl FlowApp {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text_muted())
                     .on_click(cx.listener(move |_, _, window, cx| {
-                        editor.update(cx, |state, cx| {
+                        click_editor.update(cx, |state, cx| {
+                            state.apply_format(format, cx);
+                            state.focus(window, cx);
+                        });
+                    }))
+                    .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                        if !matches!(event.keystroke.key.as_str(), "enter" | "space" | " ") {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        key_editor.update(cx, |state, cx| {
                             state.apply_format(format, cx);
                             state.focus(window, cx);
                         });
@@ -1098,7 +1280,7 @@ impl FlowApp {
                     theme::accent(),
                     theme::font_control(),
                     true,
-                    cx.listener(|this, _, _, cx| this.save_triage(cx)),
+                    cx.listener(|this, _, window, cx| this.save_triage(window, cx)),
                 ),
             ));
         }
