@@ -327,12 +327,13 @@ fn new_workspace() -> std::result::Result<PathBuf, ChatError> {
     Ok(path)
 }
 
-/// Remove the temporary workspace on every exit path.
+/// Remove the temporary workspace on every exit path, tolerating brief
+/// Windows file locks left by winding-down session children.
 struct WorkspaceCleanup(PathBuf);
 
 impl Drop for WorkspaceCleanup {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = author::remove_temporary_tree(&self.0);
     }
 }
 

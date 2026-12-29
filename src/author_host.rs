@@ -1352,16 +1352,15 @@ impl DraftWorkspace {
     }
 
     fn remove(mut self) -> Result<(), String> {
-        match remove_workspace_tree(&self.path) {
-            Ok(()) => {
-                self.removed = true;
-                Ok(())
-            }
-            Err(error) => Err(format!(
+        // Mark removed either way so Drop does not run a second full retry
+        // budget after `remove` already exhausted its own.
+        self.removed = true;
+        remove_workspace_tree(&self.path).map_err(|error| {
+            format!(
                 "could not remove the temporary draft workspace `{}`: {error}",
                 self.path.display()
-            )),
-        }
+            )
+        })
     }
 }
 
@@ -1373,52 +1372,8 @@ impl Drop for DraftWorkspace {
     }
 }
 
-/// Remove a temporary tree, making our own read-only debris writable and
-/// retrying once. The path is always a workspace this host created, never the
-/// target repository.
 fn remove_workspace_tree(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-        Ok(_) => {}
-    }
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            make_writable(path);
-            fs::remove_dir_all(path).map_err(|_| first)
-        }
-    }
-}
-
-fn make_writable(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if metadata.file_type().is_symlink() {
-        return;
-    }
-    let _ = fs::set_permissions(path, writable(metadata.permissions()));
-    if metadata.is_dir()
-        && let Ok(entries) = fs::read_dir(path)
-    {
-        for entry in entries.flatten() {
-            make_writable(&entry.path());
-        }
-    }
-}
-
-fn writable(mut permissions: fs::Permissions) -> fs::Permissions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        permissions.set_mode(permissions.mode() | 0o700);
-    }
-    #[cfg(not(unix))]
-    {
-        permissions.set_readonly(false);
-    }
-    permissions
+    author::remove_temporary_tree(path)
 }
 
 /// How many entries a tree fingerprint keeps before it fails. A repository

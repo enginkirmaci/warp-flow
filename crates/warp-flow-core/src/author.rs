@@ -1439,9 +1439,31 @@ fn drive_session(
     let mut create = base_params(harness, directory);
     insert(&mut create, "title", &title);
     insert(&mut create, "model", model);
-    harness_call(client, "create", create)
+    let create_answer = harness_call(client, "create", create)
         .map_err(|error| before_create_error(error, "could not create the drafting session"))?;
-    let session = await_session(client, harness, &title, timeouts, cancel)?;
+    let session = match await_session(
+        client,
+        harness,
+        &title,
+        directory,
+        &create_sub,
+        timeouts,
+        cancel,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            // An overflow or timeout before the push named the session may
+            // still leave a created session behind: find it by its unique
+            // title (or read the create answer's session id) so teardown can
+            // interrupt it rather than leak it.
+            if let Some(found) = find_created_session(client, harness, directory, &title)
+                .or_else(|| session_id_from_answer(&create_answer))
+            {
+                state.session = Some(found);
+            }
+            return Err(error);
+        }
+    };
     state.session = Some(session.clone());
 
     if let Err(error) = client.unsubscribe(&create_sub) {
@@ -1458,12 +1480,12 @@ fn drive_session(
         .map_err(|error| {
             after_create_error(error, "could not subscribe to the drafting session")
         })?;
-    state.run_sub = Some(run_sub);
+    state.run_sub = Some(run_sub.clone());
 
     // A session that was just created may already have pushed its initial
     // `idle` or `error`; those predate the prompt and must not finish this
     // turn. Discard everything queued before `send_prompt`.
-    discard_pre_prompt(client)?;
+    discard_pre_prompt(client, &run_sub, harness, &session)?;
     if cancel.is_cancelled() {
         return Err(DraftError::Cancelled {
             detail: " before the prompt was sent".to_owned(),
@@ -1474,9 +1496,15 @@ fn drive_session(
     let params = prompt_params(harness, model, &session, directory, prompt);
     harness_call(client, "send_prompt", params)
         .map_err(|error| after_create_error(error, "could not send the prompt"))?;
-    await_idle(client, harness, &session, timeouts, cancel)?;
+    await_idle(
+        client, harness, &session, directory, &run_sub, timeouts, cancel,
+    )?;
     Ok(session)
 }
+
+/// How many `subscribe-overflow` pushes in a row, with no intervening session
+/// progress, are resubscribed before the stream is given up as unusable.
+const MAX_CONSECUTIVE_OVERFLOWS: u32 = 8;
 
 /// Wait for the push that names the session `harness create` just made.
 ///
@@ -1486,10 +1514,13 @@ fn await_session(
     client: &DoorClient,
     harness: &str,
     title: &str,
+    directory: &str,
+    create_sub: &str,
     timeouts: DoorTimeouts,
     cancel: &DraftCancel,
 ) -> Result<String, DraftError> {
     let deadline = Instant::now() + timeouts.session;
+    let mut consecutive_overflows = 0_u32;
     loop {
         if cancel.is_cancelled() {
             return Err(DraftError::Cancelled {
@@ -1521,12 +1552,29 @@ fn await_session(
             }
             continue;
         };
-        if let Some(error) = overflow_error(&event) {
-            return Err(error);
+        if event.name() == Some("subscribe-overflow") {
+            // The door's push stream skipped frames, but the subscription
+            // itself is still live. Re-subscribing with the same id replaces
+            // its filter atomically on the door, then a passive list read
+            // finds the session even when its create push was skipped.
+            consecutive_overflows += 1;
+            if consecutive_overflows > MAX_CONSECUTIVE_OVERFLOWS {
+                return Err(repeated_overflow_error(&event));
+            }
+            client
+                .subscribe(create_sub, harness, None)
+                .map_err(|error| {
+                    after_create_error(error, "could not resubscribe after `subscribe-overflow`")
+                })?;
+            if let Some(found) = find_created_session(client, harness, directory, title) {
+                return Ok(found);
+            }
+            continue;
         }
         if !event.is_harness_event() || event.harness() != Some(harness) {
             continue;
         }
+        consecutive_overflows = 0;
         let Some(session) = event.session() else {
             continue;
         };
@@ -1542,17 +1590,23 @@ fn await_session(
 /// Two caps, as in a run step: the silence window resets on every distinct
 /// frame the session pushes, and the turn ceiling is indifferent to progress.
 /// A non-interactive session that asks a question and waits produces silence,
-/// so the silence cap is the actionable stall error.
+/// so the silence cap is the actionable stall error. A `subscribe-overflow`
+/// re-subscribes and checks the session's live status/transcript so a skipped
+/// `idle` is still seen without waiting out the silence cap.
 fn await_idle(
     client: &DoorClient,
     harness: &str,
     session: &str,
+    directory: &str,
+    subscription: &str,
     timeouts: DoorTimeouts,
     cancel: &DraftCancel,
 ) -> Result<(), DraftError> {
     let started = Instant::now();
     let mut last_progress = started;
     let mut statuses: HashSet<String> = HashSet::new();
+    let mut saw_activity = false;
+    let mut consecutive_overflows = 0_u32;
     loop {
         if cancel.is_cancelled() {
             return Err(DraftError::Cancelled {
@@ -1599,8 +1653,37 @@ fn await_idle(
             }
             continue;
         };
-        if let Some(error) = overflow_error(&event) {
-            return Err(error);
+        if event.name() == Some("subscribe-overflow") {
+            consecutive_overflows += 1;
+            if consecutive_overflows > MAX_CONSECUTIVE_OVERFLOWS {
+                return Err(repeated_overflow_error(&event));
+            }
+            client
+                .subscribe(subscription, harness, Some(session))
+                .map_err(|error| {
+                    after_create_error(error, "could not resubscribe after `subscribe-overflow`")
+                })?;
+            match session_running(client, harness, session, directory) {
+                Some(true) => {
+                    saw_activity = true;
+                    consecutive_overflows = 0;
+                    last_progress = Instant::now();
+                    continue;
+                }
+                Some(false) if saw_activity => return Ok(()),
+                Some(false) | None => {
+                    match probe_transcript_turn(client, harness, session, directory) {
+                        TranscriptTurn::Completed => return Ok(()),
+                        TranscriptTurn::Failed(message) => {
+                            return Err(DraftError::Session {
+                                reason: format!("the harness reported an error: {message}"),
+                                cleanup: String::new(),
+                            });
+                        }
+                        TranscriptTurn::Unfinished => continue,
+                    }
+                }
+            }
         }
         if !event.is_harness_event()
             || event.harness() != Some(harness)
@@ -1608,6 +1691,7 @@ fn await_idle(
         {
             continue;
         }
+        consecutive_overflows = 0;
         match event.kind() {
             Some("session-status") => {
                 if !statuses.insert(fingerprint(&event)) {
@@ -1625,7 +1709,7 @@ fn await_idle(
                             cleanup: String::new(),
                         });
                     }
-                    _ => {}
+                    _ => saw_activity = true,
                 }
             }
             Some("error") => {
@@ -1634,25 +1718,44 @@ fn await_idle(
                     cleanup: String::new(),
                 });
             }
-            _ => last_progress = Instant::now(),
+            _ => {
+                saw_activity = true;
+                last_progress = Instant::now();
+            }
         }
     }
 }
 
 /// Discard pushes already queued before the prompt is sent.
 ///
-/// A pushed `subscribe-overflow` is not discarded: it says the stream about to
-/// be waited on already lost events, so the turn would only time out.
-fn discard_pre_prompt(client: &DoorClient) -> Result<(), DraftError> {
+/// A `subscribe-overflow` is resubscribed rather than treated as fatal: before
+/// `send_prompt` no turn exists yet, so after re-subscribing it is enough to
+/// finish draining the pre-prompt pushes.
+fn discard_pre_prompt(
+    client: &DoorClient,
+    subscription: &str,
+    harness: &str,
+    session: &str,
+) -> Result<(), DraftError> {
+    let mut consecutive_overflows = 0_u32;
     while let Some(event) = client.next_event(Duration::ZERO) {
-        if let Some(error) = overflow_error(&event) {
-            return Err(error);
+        if event.name() == Some("subscribe-overflow") {
+            consecutive_overflows += 1;
+            if consecutive_overflows > MAX_CONSECUTIVE_OVERFLOWS {
+                return Err(repeated_overflow_error(&event));
+            }
+            client
+                .subscribe(subscription, harness, Some(session))
+                .map_err(|error| {
+                    after_create_error(error, "could not resubscribe after `subscribe-overflow`")
+                })?;
         }
     }
     Ok(())
 }
 
-/// Interrupt (when asked) and unsubscribe everything still active, returning
+/// Interrupt (when asked), stop the workspace-scoped v1 server for the
+/// disposable checkout and unsubscribe everything still active, returning
 /// notes for any failure or for a successful interrupt.
 fn teardown(client: &DoorClient, state: &mut SessionState, interrupt: bool) -> Vec<String> {
     let mut notes = Vec::new();
@@ -1666,6 +1769,22 @@ fn teardown(client: &DoorClient, state: &mut SessionState, interrupt: bool) -> V
             Ok(_) => notes.push("the session was interrupted".to_owned()),
             Err(error) => notes.push(format!("interrupt failed: {error}")),
         }
+    }
+    // OpenCode v1 is workspace-scoped: `harness start` launched a dedicated
+    // server with `current_dir(directory)`, and it stays alive after the turn
+    // or abort (with LSP/watch children) holding the checkout open. Both
+    // `run_session` callers work in a private temporary workspace that is
+    // deleted immediately after this returns, so stop that per-directory
+    // server now to release the folder on Windows. App-scoped harnesses (dsh,
+    // opencode-v2) are never stopped here; a clean stop adds no note.
+    if state.harness == "opencode"
+        && let Err(error) = harness_call(
+            client,
+            "stop",
+            base_params(&state.harness, &state.directory),
+        )
+    {
+        notes.push(format!("workspace harness stop failed: {error}"));
     }
     for slot in [&mut state.create_sub, &mut state.run_sub] {
         if let Some(subscription) = slot.take()
@@ -1703,23 +1822,212 @@ fn after_create_error(error: Error, action: &str) -> DraftError {
     }
 }
 
-/// The error a `subscribe-overflow` push carries, if the event is one.
-fn overflow_error(event: &Event) -> Option<DraftError> {
-    if event.name() != Some("subscribe-overflow") {
-        return None;
-    }
+/// The error reported when a `subscribe-overflow` storm never lets up even
+/// after repeated re-subscribes and reconciliation.
+fn repeated_overflow_error(event: &Event) -> DraftError {
     let detail = event
         .frame()
         .get("error")
         .and_then(Value::as_str)
         .unwrap_or("the door did not say why");
-    Some(DraftError::Session {
+    DraftError::Session {
         reason: format!(
-            "the door reported `subscribe-overflow` and the drafting session's event stream was \
-             lost: {detail}"
+            "the door kept reporting `subscribe-overflow` and the drafting session's event stream \
+             could not be kept up: {detail}"
         ),
         cleanup: String::new(),
-    })
+    }
+}
+
+/// The session id in a `session_record_json` answer (`session`/`session_id`,
+/// falling back to `id` on other list shapes).
+fn session_id_from_answer(answer: &Value) -> Option<String> {
+    ["session", "session_id", "id"]
+        .iter()
+        .find_map(|key| answer.get(key).and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+/// Find the session this call's `harness create` made by its unique title, via
+/// the door's runtime session list (`harness sessions`), when a push carrying
+/// the name may have been skipped by an overflow.
+fn find_created_session(
+    client: &DoorClient,
+    harness: &str,
+    directory: &str,
+    title: &str,
+) -> Option<String> {
+    let answer = harness_call(client, "sessions", base_params(harness, directory)).ok()?;
+    let entries = answer.get("sessions")?.as_array()?;
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.get("title").and_then(Value::as_str) == Some(title)
+                && entry
+                    .get("harness")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| id == harness)
+        })
+        .max_by_key(|entry| entry.get("created_ms").and_then(Value::as_i64).unwrap_or(0))
+        .and_then(session_id_from_answer)
+}
+
+/// Whether the runtime currently tracks `session` as running. `None` means the
+/// door did not publish a `running` flag (an older door or an unsupported
+/// probe), so the caller falls back to transcript/push evidence.
+fn session_running(
+    client: &DoorClient,
+    harness: &str,
+    session: &str,
+    directory: &str,
+) -> Option<bool> {
+    let mut params = base_params(harness, directory);
+    insert(&mut params, "session", session);
+    let answer = harness_call(client, "session", params).ok()?;
+    answer.get("running").and_then(Value::as_bool)
+}
+
+/// What a transcript pull proves about the turn after the last user message.
+enum TranscriptTurn {
+    Completed,
+    Failed(String),
+    Unfinished,
+}
+
+/// Read `harness transcript` for a terminal assistant reply after the latest
+/// user message: a completed assistant message without an error proves the
+/// turn finished even when its `idle` push was dropped by an overflow.
+fn probe_transcript_turn(
+    client: &DoorClient,
+    harness: &str,
+    session: &str,
+    directory: &str,
+) -> TranscriptTurn {
+    let mut params = base_params(harness, directory);
+    insert(&mut params, "session", session);
+    let Ok(answer) = harness_call(client, "transcript", params) else {
+        return TranscriptTurn::Unfinished;
+    };
+    let Some(messages) = answer.get("messages").and_then(Value::as_array) else {
+        return TranscriptTurn::Unfinished;
+    };
+    let tail = match messages
+        .iter()
+        .rposition(|m| m.pointer("/message/role").and_then(Value::as_str) == Some("user"))
+    {
+        Some(index) => &messages[index + 1..],
+        None => messages.as_slice(),
+    };
+    let Some(last) = tail.last() else {
+        return TranscriptTurn::Unfinished;
+    };
+    if last.pointer("/message/role").and_then(Value::as_str) != Some("assistant") {
+        return TranscriptTurn::Unfinished;
+    }
+    if let Some(error) = last
+        .pointer("/message/error")
+        .filter(|value| !value.is_null())
+    {
+        let message = match error {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        return TranscriptTurn::Failed(message);
+    }
+    if last
+        .pointer("/message/completed_ms")
+        .and_then(Value::as_i64)
+        .is_some()
+    {
+        return TranscriptTurn::Completed;
+    }
+    TranscriptTurn::Unfinished
+}
+
+/// How long [`remove_temporary_tree`] keeps retrying a lock/permission failure
+/// before giving up. Long enough for an interrupted session's child processes
+/// to exit and release Windows handles, short enough to fit inside the
+/// authoring host's shutdown budget.
+const REMOVE_LOCK_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Delay between transient-lock removal attempts.
+const REMOVE_RETRY_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Remove a temporary workspace tree this process created (a draft checkout
+/// or isolation chat folder), tolerating read-only files and brief Windows
+/// sharing/access locks from processes that are still winding down.
+///
+/// A missing path is `Ok(())`. Non-directory paths and non-transient errors
+/// fail immediately; transient lock errors retry with a short sleep until
+/// `REMOVE_LOCK_TIMEOUT` and report the latest error if the budget runs out.
+pub fn remove_temporary_tree(path: &Path) -> std::io::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() {
+        return fs::remove_dir_all(path);
+    }
+    let deadline = Instant::now() + REMOVE_LOCK_TIMEOUT;
+    loop {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                if !is_transient_lock_error(&error) || Instant::now() >= deadline {
+                    return Err(error);
+                }
+                make_writable(path);
+                std::thread::sleep(REMOVE_RETRY_INTERVAL);
+            }
+        }
+    }
+}
+
+fn is_transient_lock_error(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // Windows lock/handle codes: 5 ERROR_ACCESS_DENIED, 32
+        // ERROR_SHARING_VIOLATION, 33 ERROR_LOCK_VIOLATION, 145
+        // ERROR_DIR_NOT_EMPTY (a writer still closing handles inside).
+        matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145))
+            || error.kind() == std::io::ErrorKind::PermissionDenied
+    }
+    #[cfg(not(windows))]
+    {
+        error.kind() == std::io::ErrorKind::PermissionDenied
+    }
+}
+
+fn make_writable(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    let _ = fs::set_permissions(path, writable(metadata.permissions()));
+    if metadata.is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            make_writable(&entry.path());
+        }
+    }
+}
+
+fn writable(mut permissions: fs::Permissions) -> fs::Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        permissions.set_mode(permissions.mode() | 0o700);
+    }
+    #[cfg(not(unix))]
+    {
+        permissions.set_readonly(false);
+    }
+    permissions
 }
 
 /// A dedupe key that ignores the `subscription` field, as in a run step: two
@@ -2394,5 +2702,60 @@ model = "{MODEL}"
         let error = choose_session_model(&[]).expect_err("empty catalog");
         assert!(matches!(error, DraftError::NoSessionModel(_)), "{error}");
         assert!(error.to_string().contains("publishes no harness"));
+    }
+
+    #[test]
+    fn temporary_tree_removal_removes_nested_trees_and_accepts_missing_paths() {
+        let dir = TempDir::new();
+        let tree = dir.path().join("draft-tree");
+        fs::create_dir_all(tree.join(".flow/sub")).expect("nested dirs");
+        fs::write(tree.join(".flow/workflow.toml"), "schema = 3\n").expect("flow file");
+        fs::write(tree.join(".flow/sub/named.toml"), "schema = 3\n").expect("named flow");
+
+        remove_temporary_tree(&tree).expect("nested tree is removed");
+        assert!(!tree.exists());
+        remove_temporary_tree(&tree).expect("an already-removed tree is Ok");
+    }
+
+    #[test]
+    fn temporary_tree_removal_fails_fast_on_a_non_directory_without_touching_it() {
+        let dir = TempDir::new();
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, "left behind\n").expect("file at tree path");
+        let started = Instant::now();
+        let error = remove_temporary_tree(&file).expect_err("a regular file is not a tree");
+        assert!(error.kind() != std::io::ErrorKind::NotFound);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "non-directory failure does not burn the lock retry budget: {:?}",
+            started.elapsed()
+        );
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn temporary_tree_removal_repairs_read_only_permissions_before_retrying() {
+        let dir = TempDir::new();
+        let tree = dir.path().join("readonly-tree");
+        let nested = tree.join("locked");
+        fs::create_dir_all(&nested).expect("locked dir");
+        let inner = nested.join("draft.toml");
+        fs::write(&inner, "schema = 3\n").expect("inner file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&inner, fs::Permissions::from_mode(0o444)).expect("read-only file");
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o555))
+                .expect("locked dir mode");
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(&inner).expect("meta").permissions();
+            perms.set_readonly(true);
+            let _ = fs::set_permissions(&inner, perms);
+        }
+
+        remove_temporary_tree(&tree).expect("read-only debris is made writable and removed");
+        assert!(!tree.exists());
     }
 }

@@ -54,6 +54,18 @@ deadline.
   workflow gates. The runtime must not adopt, auto-continue or auto-answer
   Flow's sessions. The one exception to `run-prompt` is the app-level
   read-only **Explain this failure** action below; it is not a run path.
+- External sessions in `author.rs` (`draft` and `run_external_session`, shared
+  by drafting and isolation chat) resubscribe with the same subscription id on
+  a `subscribe-overflow` push and reconcile through `harness session`/
+  `sessions`/`transcript` instead of failing on the first lost stream (run
+  steps in `door.rs` deliberately keep failing overflow fast into a repair).
+  Their teardown stops a workspace-scoped `opencode` (v1) server with `harness
+  stop` for the private temporary `directory` (never app-scoped `dsh` or
+  `opencode-v2`), and temporary checkouts are removed through
+  `author::remove_temporary_tree`, which retries transient lock/permission
+  errors (`5`/`32`/`33`/`145` on Windows) with backoff: the v1 server is spawned
+  with `current_dir(directory)` and otherwise keeps the folder locked on
+  Windows (`os error 32`).
 - **Explain this failure is the only read-only AI action.** `src/explain.rs`
   is pure: it builds the bounded context and prompt from the run record and
   the host snapshot, never reads `.scratch`, and never includes a session

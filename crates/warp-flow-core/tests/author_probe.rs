@@ -33,7 +33,7 @@ const MODEL: &str = "opencode-go/deepseek-v4.1-flash";
 const SESSION: &str = "author-session-0001";
 
 /// How the fake door ends a prompt.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// Push the turn and finish with idle (twice, like the backend).
     Success,
@@ -43,8 +43,21 @@ enum Mode {
     ErrorStatus,
     /// Keep pushing part snapshots so only the turn ceiling can fire.
     Streaming,
-    /// Complete the prompt stream with `subscribe-overflow`.
+    /// Emit `subscribe-overflow` and keep emitting one after each re-subscribe,
+    /// with no session progress: resubscribes run out and the client fails fast.
     Overflow,
+    /// Push `busy`, then `subscribe-overflow`, while the runtime is already
+    /// idle (`running: false`): reconciliation sees completion without `idle`.
+    OverflowSkipsIdle,
+    /// Push only `subscribe-overflow` before any session event; the session is
+    /// running (`running: true`) and pushes `idle` shortly afterwards.
+    OverflowThenIdlePush,
+    /// Push only `subscribe-overflow` after the turn already finished; the
+    /// transcript shows a completed assistant reply (`running: false`).
+    OverflowCompletedBeforeProbe,
+    /// Skip the `session-changed` push and push `subscribe-overflow` instead;
+    /// `harness sessions` names the created session by its unique title.
+    OverflowCreatePushLost,
     /// Acknowledge create but never push the session id.
     SessionPushMissing,
     /// Refuse `harness create`.
@@ -100,10 +113,17 @@ struct FakeDoor {
     handle: Option<JoinHandle<()>>,
 }
 
+const HARNESS_V1: &str = "opencode";
+
 impl FakeDoor {
     /// Start a fake door serving `mode`, optionally writing `artifact` into
     /// the draft workspace when the prompt is accepted.
     fn start(mode: Mode, artifact: Option<(PathBuf, String)>) -> Self {
+        Self::start_for(mode, artifact, HARNESS)
+    }
+
+    /// Start a fake door serving a specific harness id as well as `mode`.
+    fn start_for(mode: Mode, artifact: Option<(PathBuf, String)>, harness: &'static str) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind the fake door");
         let port = listener
             .local_addr()
@@ -136,7 +156,14 @@ impl FakeDoor {
                                 let _ = thread::Builder::new()
                                     .name("fake-author-connection".to_owned())
                                     .spawn(move || {
-                                        serve(stream, &records, &prompt_sent, mode, artifact);
+                                        serve(
+                                            stream,
+                                            &records,
+                                            &prompt_sent,
+                                            mode,
+                                            artifact,
+                                            harness,
+                                        );
                                         closed.fetch_add(1, Ordering::SeqCst);
                                     });
                             }
@@ -195,6 +222,7 @@ fn serve(
     prompt_sent: &Arc<AtomicBool>,
     mode: Mode,
     artifact: Option<(PathBuf, String)>,
+    harness: &'static str,
 ) {
     let Ok(read_half) = stream.try_clone() else {
         return;
@@ -214,6 +242,8 @@ fn serve(
     }
 
     let mut subscription: Option<String> = None;
+    let mut created_title: Option<String> = None;
+    let running = Arc::new(AtomicBool::new(false));
     let stream_stop = Arc::new(AtomicBool::new(false));
     loop {
         line.clear();
@@ -265,6 +295,16 @@ fn serve(
                         "subscription": frame.get("subscription").cloned().unwrap_or(Value::Null),
                     }),
                 )
+                .and_then(|()| {
+                    if mode == Mode::Overflow {
+                        send(
+                            &mut writer,
+                            &json!({"event": "subscribe-overflow", "error": "event stream lagged; resubscribe"}),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                })
             }
             ("unsubscribe", _) => {
                 let requested = frame.get("subscription").and_then(Value::as_str);
@@ -311,13 +351,36 @@ fn serve(
                         "directory": params.get("directory").cloned().unwrap_or(Value::Null),
                     }),
                 ),
+                Mode::OverflowCreatePushLost => {
+                    created_title = params
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    send(
+                        &mut writer,
+                        &json!({
+                            "id": id,
+                            "ok": true,
+                            "title": params.get("title").cloned().unwrap_or(Value::Null),
+                            "directory": params.get("directory").cloned().unwrap_or(Value::Null),
+                        }),
+                    )
+                    .and_then(|()| {
+                        send(
+                            &mut writer,
+                            &json!({"event": "subscribe-overflow", "error": "event stream lagged; resubscribe"}),
+                        )
+                    })
+                }
                 _ => {
                     let title = params.get("title").cloned().unwrap_or(Value::Null);
+                    created_title = title.as_str().map(str::to_owned);
                     push_event(
                         &mut writer,
                         "session-changed",
                         json!({"title": title.clone(), "parent": null, "agent": null}),
                         subscription.as_deref().unwrap_or_default(),
+                        harness,
                     )
                     .and_then(|()| {
                         send(
@@ -348,7 +411,7 @@ fn serve(
                             }
                             let _ = fs::write(path, contents);
                         }
-                        push_turn(&mut writer, mode, &sub, &stream_stop)
+                        push_turn(&mut writer, mode, &sub, &stream_stop, harness, &running)
                     })
                 }
             }
@@ -362,6 +425,48 @@ fn serve(
                 } else {
                     send(&mut writer, &json!({"id": id, "ok": true}))
                 }
+            }
+            ("harness", Some("stop")) => send(&mut writer, &json!({"id": id, "ok": true})),
+            ("harness", Some("session")) => send(
+                &mut writer,
+                &json!({
+                    "id": id,
+                    "ok": true,
+                    "session": SESSION,
+                    "running": running.load(Ordering::SeqCst),
+                }),
+            ),
+            ("harness", Some("sessions")) => {
+                let sessions = if mode == Mode::OverflowCreatePushLost {
+                    json!([{
+                        "id": SESSION,
+                        "session": SESSION,
+                        "title": created_title.clone().unwrap_or_default(),
+                        "harness": harness,
+                        "running": running.load(Ordering::SeqCst),
+                        "created_ms": 1,
+                    }])
+                } else {
+                    json!([])
+                };
+                send(
+                    &mut writer,
+                    &json!({"id": id, "ok": true, "sessions": sessions}),
+                )
+            }
+            ("harness", Some("transcript")) => {
+                let messages = if mode == Mode::OverflowCompletedBeforeProbe {
+                    json!([
+                        {"message": {"id": "m-user", "role": "user", "completed_ms": 10, "error": null}, "parts": []},
+                        {"message": {"id": "m-assistant", "role": "assistant", "completed_ms": 20, "error": null}, "parts": [{"id": "p1", "payload": {"kind": "text", "text": "drafted"}}]}
+                    ])
+                } else {
+                    json!([])
+                };
+                send(
+                    &mut writer,
+                    &json!({"id": id, "ok": true, "messages": messages}),
+                )
             }
             _ => send(
                 &mut writer,
@@ -385,29 +490,37 @@ fn push_turn(
     mode: Mode,
     subscription: &str,
     stream_stop: &Arc<AtomicBool>,
+    harness: &'static str,
+    running: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     match mode {
         Mode::Silent => Ok(()),
         Mode::ErrorStatus => {
+            running.store(true, Ordering::SeqCst);
             push_event(
                 stream,
                 "session-status",
                 json!({"state": "busy"}),
                 subscription,
+                harness,
             )?;
+            running.store(false, Ordering::SeqCst);
             push_event(
                 stream,
                 "session-status",
                 json!({"state": "error", "message": "the probe model failed"}),
                 subscription,
+                harness,
             )
         }
         Mode::Streaming => {
+            running.store(true, Ordering::SeqCst);
             push_event(
                 stream,
                 "session-status",
                 json!({"state": "busy"}),
                 subscription,
+                harness,
             )?;
             let mut writer = stream.try_clone()?;
             let sub = subscription.to_owned();
@@ -428,6 +541,7 @@ fn push_turn(
                                 "payload": {"kind": "text", "text": format!("working {step}")},
                             }),
                             &sub,
+                            harness,
                         )
                         .is_err()
                         {
@@ -437,18 +551,73 @@ fn push_turn(
                 });
             Ok(())
         }
-        Mode::Overflow => send(
-            stream,
-            &json!({"event": "subscribe-overflow", "error": "the probe lost the stream"}),
-        ),
-        Mode::InterruptRefused | Mode::UnsubscribeRefusedSilent => Ok(()),
-        Mode::SessionPushMissing | Mode::CreateRefused | Mode::PromptRefused => Ok(()),
-        _ => {
+        Mode::Overflow => {
+            running.store(false, Ordering::SeqCst);
+            send(
+                stream,
+                &json!({"event": "subscribe-overflow", "error": "event stream lagged; resubscribe"}),
+            )
+        }
+        Mode::OverflowSkipsIdle => {
+            running.store(true, Ordering::SeqCst);
             push_event(
                 stream,
                 "session-status",
                 json!({"state": "busy"}),
                 subscription,
+                harness,
+            )?;
+            // The turn finished on the runtime, but its `idle` push was lost.
+            running.store(false, Ordering::SeqCst);
+            send(
+                stream,
+                &json!({"event": "subscribe-overflow", "error": "event stream lagged; resubscribe"}),
+            )
+        }
+        Mode::OverflowThenIdlePush => {
+            running.store(true, Ordering::SeqCst);
+            send(
+                stream,
+                &json!({"event": "subscribe-overflow", "error": "event stream lagged; resubscribe"}),
+            )?;
+            let mut writer = stream.try_clone()?;
+            let running = Arc::clone(running);
+            let sub = subscription.to_owned();
+            let stop = Arc::clone(stream_stop);
+            let _ = thread::Builder::new()
+                .name("fake-author-late-idle".to_owned())
+                .spawn(move || {
+                    thread::sleep(Duration::from_millis(60));
+                    if !stop.load(Ordering::SeqCst) {
+                        running.store(false, Ordering::SeqCst);
+                        let _ = push_event(
+                            &mut writer,
+                            "session-status",
+                            json!({"state": "idle"}),
+                            &sub,
+                            harness,
+                        );
+                    }
+                });
+            Ok(())
+        }
+        Mode::OverflowCompletedBeforeProbe => {
+            running.store(false, Ordering::SeqCst);
+            send(
+                stream,
+                &json!({"event": "subscribe-overflow", "error": "event stream lagged; resubscribe"}),
+            )
+        }
+        Mode::InterruptRefused | Mode::UnsubscribeRefusedSilent => Ok(()),
+        Mode::SessionPushMissing | Mode::CreateRefused | Mode::PromptRefused => Ok(()),
+        _ => {
+            running.store(true, Ordering::SeqCst);
+            push_event(
+                stream,
+                "session-status",
+                json!({"state": "busy"}),
+                subscription,
+                harness,
             )?;
             // The backend broadcasts some statuses twice.
             push_event(
@@ -456,12 +625,14 @@ fn push_turn(
                 "session-status",
                 json!({"state": "busy"}),
                 subscription,
+                harness,
             )?;
             push_event(
                 stream,
                 "message",
                 json!({"id": "msg-user", "role": "user"}),
                 subscription,
+                harness,
             )?;
             push_event(
                 stream,
@@ -472,12 +643,14 @@ fn push_turn(
                     "payload": {"kind": "text", "text": "the prompt"},
                 }),
                 subscription,
+                harness,
             )?;
             push_event(
                 stream,
                 "message",
                 json!({"id": "msg-assistant", "role": "assistant"}),
                 subscription,
+                harness,
             )?;
             push_event(
                 stream,
@@ -488,18 +661,22 @@ fn push_turn(
                     "payload": {"kind": "text", "text": "drafted"},
                 }),
                 subscription,
+                harness,
+            )?;
+            running.store(false, Ordering::SeqCst);
+            push_event(
+                stream,
+                "session-status",
+                json!({"state": "idle"}),
+                subscription,
+                harness,
             )?;
             push_event(
                 stream,
                 "session-status",
                 json!({"state": "idle"}),
                 subscription,
-            )?;
-            push_event(
-                stream,
-                "session-status",
-                json!({"state": "idle"}),
-                subscription,
+                harness,
             )
         }
     }
@@ -510,12 +687,13 @@ fn push_event(
     kind: &str,
     data: Value,
     subscription: &str,
+    harness: &str,
 ) -> std::io::Result<()> {
     send(
         stream,
         &json!({
             "event": "harness-event",
-            "harness": HARNESS,
+            "harness": harness,
             "type": kind,
             "session": SESSION,
             "data": data,
@@ -611,6 +789,29 @@ harness = "{HARNESS}"
 model = "{MODEL}"
 "#
     )
+}
+
+fn flow_toml_v1(name: &str, revision: u32) -> String {
+    flow_toml(name, revision).replace(
+        &format!("harness = \"{HARNESS}\""),
+        &format!("harness = \"{HARNESS_V1}\""),
+    )
+}
+
+fn opencode_v1_request(scratch: &Scratch) -> DraftRequest {
+    let mut request = draft_request(scratch);
+    request.catalog = vec![CatalogHarness {
+        id: HARNESS_V1.to_owned(),
+        label: "opencode".to_owned(),
+        available: true,
+        managed: true,
+        models: vec![CatalogModel {
+            key: MODEL.to_owned(),
+            variants: vec!["low".to_owned()],
+        }],
+        agents: Vec::new(),
+    }];
+    request
 }
 
 /// A request with sibling target and workspace directories, an example and an
@@ -1080,6 +1281,7 @@ fn a_create_that_never_names_its_session_times_out_and_unsubscribes() {
             "harness:start",
             "subscribe",
             "harness:create",
+            "harness:sessions",
             "unsubscribe"
         ]
     );
@@ -1183,7 +1385,7 @@ fn a_refused_prompt_interrupts_the_session_and_unsubscribes() {
 }
 
 #[test]
-fn an_overflowing_event_stream_fails_fast_and_interrupts() {
+fn an_unrelenting_overflow_storm_resubscribes_then_fails_and_interrupts() {
     let scratch = Scratch::new("overflow");
     let mut request = draft_request(&scratch);
     request.timeouts = DoorTimeouts {
@@ -1194,14 +1396,13 @@ fn an_overflowing_event_stream_fails_fast_and_interrupts() {
     let fake = FakeDoor::start(Mode::Overflow, None);
     let started = Instant::now();
     let error = author::draft(&request, connect(&fake), &DraftCancel::new())
-        .expect_err("the stream overflows");
+        .expect_err("an unrelenting overflow storm fails");
     let text = error.to_string();
     assert!(matches!(error, DraftError::Session { .. }), "{text}");
     assert!(text.contains("subscribe-overflow"), "{text}");
-    assert!(text.contains("event stream was lost"), "{text}");
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "the overflow fails before the long caps"
+        "the overflow storm fails before the long caps"
     );
     let records = fake.records();
     assert!(
@@ -1209,6 +1410,238 @@ fn an_overflowing_event_stream_fails_fast_and_interrupts() {
             .iter()
             .any(|record| record.label() == "harness:interrupt")
     );
+    let session_subscribes: Vec<&Recorded> = records
+        .iter()
+        .filter(|record| {
+            record.cmd == "subscribe"
+                && record.frame.get("session").and_then(Value::as_str) == Some(SESSION)
+        })
+        .collect();
+    assert!(
+        session_subscribes.len() > 1,
+        "the client resubscribed before failing: {:?}",
+        label(&records)
+    );
+    let first_id = session_subscribes[0].subscription();
+    assert!(
+        session_subscribes
+            .iter()
+            .all(|record| record.subscription() == first_id),
+        "every resubscribe reuses the same subscription id"
+    );
+    wait_closed(&fake);
+}
+
+#[test]
+fn an_overflow_that_skips_idle_reconciles_and_finishes_the_draft() {
+    let scratch = Scratch::new("overflow-skips-idle");
+    let mut request = draft_request(&scratch);
+    request.timeouts = DoorTimeouts {
+        session: Duration::from_secs(2),
+        idle: Duration::from_secs(5),
+        turn: Duration::from_secs(10),
+    };
+    let fake = FakeDoor::start(
+        Mode::OverflowSkipsIdle,
+        Some((
+            author::draft_artifact_path(&request.workspace),
+            flow_toml("authored", 1),
+        )),
+    );
+    let started = Instant::now();
+    let draft = author::draft(&request, connect(&fake), &DraftCancel::new())
+        .expect("the skipped idle is reconciled");
+    assert_eq!(draft.workflow.name, "authored");
+    assert!(
+        draft.cleanup_warnings.is_empty(),
+        "{:?}",
+        draft.cleanup_warnings
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "reconciliation did not wait for the silence cap"
+    );
+    let records = fake.records();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.label() == "harness:session"),
+        "the runtime session status was probed after overflow: {:?}",
+        label(&records)
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|record| record.label() == "harness:interrupt"),
+        "a completed session is not interrupted"
+    );
+    assert_no_forbidden_requests(&records);
+    wait_closed(&fake);
+}
+
+#[test]
+fn an_overflow_while_still_running_keeps_waiting_for_idle() {
+    let scratch = Scratch::new("overflow-running");
+    let mut request = draft_request(&scratch);
+    request.timeouts = DoorTimeouts {
+        session: Duration::from_secs(2),
+        idle: Duration::from_secs(2),
+        turn: Duration::from_secs(5),
+    };
+    let fake = FakeDoor::start(
+        Mode::OverflowThenIdlePush,
+        Some((
+            author::draft_artifact_path(&request.workspace),
+            flow_toml("authored", 1),
+        )),
+    );
+    let draft = author::draft(&request, connect(&fake), &DraftCancel::new())
+        .expect("the later idle push still finishes the draft");
+    assert_eq!(draft.workflow.name, "authored");
+    let labels = label(&fake.records());
+    assert!(labels.contains(&"harness:session".to_owned()), "{labels:?}");
+    assert!(
+        !labels.contains(&"harness:interrupt".to_owned()),
+        "{labels:?}"
+    );
+    wait_closed(&fake);
+}
+
+#[test]
+fn an_overflow_that_drops_the_whole_turn_uses_transcript_proof() {
+    let scratch = Scratch::new("overflow-transcript");
+    let request = draft_request(&scratch);
+    let fake = FakeDoor::start(
+        Mode::OverflowCompletedBeforeProbe,
+        Some((
+            author::draft_artifact_path(&request.workspace),
+            flow_toml("authored", 1),
+        )),
+    );
+    let draft = author::draft(&request, connect(&fake), &DraftCancel::new())
+        .expect("transcript terminal proof completes the turn");
+    assert_eq!(draft.workflow.name, "authored");
+    let labels = label(&fake.records());
+    assert!(
+        labels.contains(&"harness:transcript".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.contains(&"harness:interrupt".to_owned()),
+        "{labels:?}"
+    );
+    wait_closed(&fake);
+}
+
+#[test]
+fn an_overflow_losing_the_create_push_finds_the_session_by_title() {
+    let scratch = Scratch::new("overflow-create");
+    let request = draft_request(&scratch);
+    let fake = FakeDoor::start(
+        Mode::OverflowCreatePushLost,
+        Some((
+            author::draft_artifact_path(&request.workspace),
+            flow_toml("authored", 1),
+        )),
+    );
+    let draft = author::draft(&request, connect(&fake), &DraftCancel::new())
+        .expect("the session id is found from harness sessions after overflow");
+    assert_eq!(draft.session, SESSION);
+    let records = fake.records();
+    let labels = label(&records);
+    assert!(
+        labels.contains(&"harness:sessions".to_owned()),
+        "{labels:?}"
+    );
+    let broad_subscribes: Vec<&Recorded> = records
+        .iter()
+        .filter(|record| record.cmd == "subscribe" && record.frame.get("session").is_none())
+        .collect();
+    assert_eq!(
+        broad_subscribes.len(),
+        2,
+        "broad subscription resubscribed once"
+    );
+    assert_eq!(
+        broad_subscribes[0].subscription(),
+        broad_subscribes[1].subscription(),
+        "resubscribe kept the broad subscription id"
+    );
+    wait_closed(&fake);
+}
+
+#[test]
+fn opencode_v1_teardown_stops_the_workspace_server_on_success_and_failure() {
+    // Success: the draft finishes clean, the workspace-scoped server is stopped
+    // so its cwd no longer locks the temporary checkout, and no warning remains.
+    let scratch = Scratch::new("v1-stop-success");
+    let request = opencode_v1_request(&scratch);
+    let fake = FakeDoor::start_for(
+        Mode::Success,
+        Some((
+            author::draft_artifact_path(&request.workspace),
+            flow_toml_v1("authored", 1),
+        )),
+        HARNESS_V1,
+    );
+    let draft =
+        author::draft(&request, connect(&fake), &DraftCancel::new()).expect("v1 draft is accepted");
+    assert_eq!(draft.workflow.name, "authored");
+    assert!(
+        draft.cleanup_warnings.is_empty(),
+        "{:?}",
+        draft.cleanup_warnings
+    );
+    let labels = label(&fake.records());
+    assert_eq!(
+        labels,
+        vec![
+            "harness:start",
+            "subscribe",
+            "harness:create",
+            "unsubscribe",
+            "subscribe",
+            "harness:send_prompt",
+            "harness:stop",
+            "unsubscribe",
+        ],
+        "stop runs after the turn and before unsubscribe, with no interrupt"
+    );
+    let records = fake.records();
+    let stop = &records[6];
+    assert_eq!(
+        stop.params().get("harness"),
+        Some(&json!(HARNESS_V1)),
+        "the v1 workspace server is addressed"
+    );
+    assert_eq!(
+        stop.params().get("directory"),
+        Some(&json!(request.workspace.to_string_lossy())),
+        "stop is scoped to the private draft workspace"
+    );
+    assert_no_forbidden_requests(&records);
+    wait_closed(&fake);
+
+    // Failure: interrupt still runs and `stop` follows it to release handles.
+    let scratch = Scratch::new("v1-stop-failure");
+    let request = opencode_v1_request(&scratch);
+    let fake = FakeDoor::start_for(Mode::ErrorStatus, None, HARNESS_V1);
+    let error = author::draft(&request, connect(&fake), &DraftCancel::new())
+        .expect_err("v1 error status fails the draft");
+    assert!(
+        error.to_string().contains("the session was interrupted"),
+        "{error}"
+    );
+    let labels = label(&fake.records());
+    let interrupt_at = labels
+        .iter()
+        .position(|label| label == "harness:interrupt")
+        .expect("interrupt present");
+    let stop_at = labels
+        .iter()
+        .position(|label| label == "harness:stop")
+        .expect("stop present after failure");
+    assert!(interrupt_at < stop_at, "{labels:?}");
     wait_closed(&fake);
 }
 
